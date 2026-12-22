@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod config;
+pub mod edge;
 pub mod error;
 pub mod keys;
 pub mod limits;
@@ -10,6 +11,8 @@ pub mod nodes;
 pub mod proxy;
 pub mod reqlog;
 pub mod sse;
+pub mod validate;
+pub mod waf;
 
 use std::sync::Arc;
 
@@ -19,16 +22,19 @@ use axum::routing::{get, post, put};
 
 use crate::config::Config;
 use crate::keys::KeyStore;
-use crate::limits::{AuthLockoutTracker, Limiter};
+use crate::limits::{AuthLockoutTracker, IpRateLimiter, Limiter};
 use crate::metrics::Metrics;
 use crate::nodes::NodeRegistry;
 use crate::reqlog::RequestLog;
+use crate::waf::Waf;
 
 pub struct App {
     pub config: Config,
     pub keys: Arc<KeyStore>,
     pub limiter: Limiter,
     pub lockout: AuthLockoutTracker,
+    pub ip_limiter: IpRateLimiter,
+    pub waf: Option<Waf>,
     pub nodes: NodeRegistry,
     pub metrics: Metrics,
     pub reqlog: RequestLog,
@@ -59,6 +65,8 @@ impl App {
         Ok(Arc::new(Self {
             limiter: Limiter::new(config.max_concurrent_requests),
             lockout: AuthLockoutTracker::new(config.auth_lockout.clone()),
+            ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
+            waf: config.waf.as_ref().map(Waf::load).transpose()?.flatten(),
             nodes: NodeRegistry::default(),
             config,
             keys,
@@ -78,6 +86,7 @@ impl App {
             loop {
                 tick.tick().await;
                 app.lockout.sweep();
+                app.ip_limiter.sweep();
             }
         });
     }
@@ -99,7 +108,35 @@ pub fn public_router(app: Arc<App>) -> Router {
         .route("/v1/chat/completions", post(proxy::completions))
         .route("/v1/completions", post(proxy::completions))
         .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            proxy::edge_guard,
+        ))
+        .layer(axum::middleware::map_response(security_headers))
         .with_state(app)
+}
+
+async fn security_headers(mut response: axum::response::Response) -> axum::response::Response {
+    use axum::http::{HeaderValue, header};
+    let headers = response.headers_mut();
+    headers.insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    response
 }
 
 pub fn admin_router(app: Arc<App>) -> Router {

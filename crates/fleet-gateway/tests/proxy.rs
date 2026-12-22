@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_common::gateway::{GatewayNode, NodeTable, RouteState};
-use fleet_gateway::config::{AuthLockout, Circuit, Config, Timeouts};
+use fleet_gateway::config::{AuthLockout, Circuit, Config, Edge, RequestLimits, Timeouts};
 use fleet_gateway::keys::{KeyStore, new_key};
 use fleet_gateway::{App, admin_router, public_router};
 use fleet_mock_llm::{AppState as MockState, Args as MockArgs};
@@ -78,6 +78,10 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
             block_secs: 60,
         },
         circuit: Circuit { open_ms: 5_000 },
+        tls: None,
+        edge: Edge::default(),
+        request_limits: RequestLimits::default(),
+        waf: None,
     };
     let app = App::new(config, keys, Some(BACKEND_KEY.into()), ADMIN_TOKEN.into()).unwrap();
     let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -184,7 +188,7 @@ async fn streaming_hides_injected_usage_but_counts_tokens() {
     gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
         .await;
     let resp = gw
-        .chat(json!({"model": "m", "messages": [], "stream": true, "max_tokens": 5}))
+        .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 5}))
         .send()
         .await
         .unwrap();
@@ -208,7 +212,7 @@ async fn streaming_forwards_usage_when_requested() {
     gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
         .await;
     let resp = gw
-        .chat(json!({"model": "m", "messages": [], "stream": true, "max_tokens": 2, "stream_options": {"include_usage": true}}))
+        .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 2, "stream_options": {"include_usage": true}}))
         .send()
         .await
         .unwrap();
@@ -226,14 +230,14 @@ async fn rejects_bad_keys_and_locks_out_ip() {
         gw.http
             .post(format!("{}/v1/chat/completions", gw.url))
             .bearer_auth("sk-fleet-nope")
-            .json(&json!({"model": "m", "messages": []}))
+            .json(&json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
     };
     for _ in 0..3 {
         assert_eq!(bad().send().await.unwrap().status(), 401);
     }
     // Blocked now, even with a valid key from the same IP.
     let resp = gw
-        .chat(json!({"model": "m", "messages": []}))
+        .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -248,7 +252,7 @@ async fn unknown_model_and_bad_body() {
     gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
         .await;
     assert_eq!(
-        gw.chat(json!({"model": "other", "messages": []}))
+        gw.chat(json!({"model": "other", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap()
@@ -259,6 +263,7 @@ async fn unknown_model_and_bad_body() {
         .http
         .post(format!("{}/v1/chat/completions", gw.url))
         .bearer_auth(&gw.secret)
+        .header("content-type", "application/json")
         .body("not json")
         .send()
         .await
@@ -288,7 +293,7 @@ async fn retries_dead_backend_before_first_byte() {
     .await;
     for _ in 0..10 {
         let resp = gw
-            .chat(json!({"model": "m", "messages": [], "stream": true}))
+            .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
             .send()
             .await
             .unwrap();
@@ -319,7 +324,7 @@ async fn draining_nodes_get_no_new_requests() {
     .await;
     for _ in 0..10 {
         let body: Value = gw
-            .chat(json!({"model": "m", "messages": []}))
+            .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap()
@@ -342,7 +347,7 @@ async fn in_flight_stream_survives_drain() {
     gw.put_nodes(1, vec![node("a", a, "m", RouteState::Ready)])
         .await;
     let resp = gw
-        .chat(json!({"model": "m", "messages": [], "stream": true, "max_tokens": 10}))
+        .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 10}))
         .send()
         .await
         .unwrap();
@@ -355,7 +360,7 @@ async fn in_flight_stream_survives_drain() {
     let text = collect_stream(resp).await;
     assert!(text.ends_with("data: [DONE]\n\n"));
     assert_eq!(
-        gw.chat(json!({"model": "m", "messages": []}))
+        gw.chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap()
@@ -371,7 +376,7 @@ async fn client_disconnect_aborts_backend_generation() {
     gw.put_nodes(1, vec![node("a", a, "m", RouteState::Ready)])
         .await;
     let resp = gw
-        .chat(json!({"model": "m", "messages": [], "stream": true, "max_tokens": 500}))
+        .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 500}))
         .send()
         .await
         .unwrap();
@@ -441,7 +446,7 @@ async fn backend_auth_failure_is_not_reported_as_client_401() {
         .http
         .post(format!("{url}/v1/chat/completions"))
         .bearer_auth(secret)
-        .json(&json!({"model": "m", "messages": []}))
+        .json(&json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();

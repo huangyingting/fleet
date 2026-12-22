@@ -33,6 +33,12 @@ tokio.workspace = true
 tokio-stream.workspace = true
 toml.workspace = true
 tracing.workspace = true
+rustls-acme = { version = "0.15", default-features = false, features = ["axum", "tokio", "aws-lc-rs", "tls12", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+zentinel-modsec = "0.20"
 
 [dev-dependencies]
 fleet-mock-llm = { path = "../fleet-mock-llm" }
+rcgen = "0.14"

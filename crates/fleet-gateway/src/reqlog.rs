@@ -28,6 +28,8 @@ pub struct RequestRecord {
     pub duration_ms: u64,
     pub client_ip: String,
     pub user_agent: Option<String>,
+    /// WAF match: `<mode>:<rule ids>`.
+    pub waf: Option<String>,
 }
 
 #[derive(Clone)]

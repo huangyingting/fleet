@@ -165,6 +165,48 @@ impl Limiter {
     }
 }
 
+/// Pre-authentication request budget per client IP.
+pub struct IpRateLimiter {
+    per_minute: f64,
+    buckets: DashMap<IpAddr, Bucket>,
+}
+
+impl IpRateLimiter {
+    pub fn new(per_minute: u32) -> Self {
+        Self {
+            per_minute: per_minute as f64,
+            buckets: DashMap::new(),
+        }
+    }
+
+    /// Take one request; on refusal returns seconds until one is available.
+    pub fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut bucket = self
+            .buckets
+            .entry(ip)
+            .or_insert_with(|| Bucket::new(self.per_minute, now));
+        bucket.refill(now);
+        if bucket.balance >= 1.0 {
+            bucket.balance -= 1.0;
+            Ok(())
+        } else {
+            Err(((1.0 - bucket.balance) * 60.0 / self.per_minute.max(1.0))
+                .ceil()
+                .max(1.0) as u64)
+        }
+    }
+
+    /// Forget addresses whose budget is full again.
+    pub fn sweep(&self) {
+        let now = Instant::now();
+        self.buckets.retain(|_, b| {
+            b.refill(now);
+            b.balance < b.capacity
+        });
+    }
+}
+
 /// Counts failed authentications per client IP and blocks noisy sources.
 pub struct AuthLockoutTracker {
     config: AuthLockout,
@@ -273,6 +315,16 @@ mod tests {
             Err(Rejection::TokenRate { retry_after }) => assert!(retry_after >= 200),
             other => panic!("unexpected {:?}", other.err()),
         }
+    }
+
+    #[test]
+    fn per_ip_budget() {
+        let limiter = IpRateLimiter::new(2);
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        assert!(limiter.check(a).is_ok());
+        assert!(limiter.check(a).is_ok());
+        assert!(limiter.check(a).unwrap_err() >= 1);
+        assert!(limiter.check("198.51.100.2".parse().unwrap()).is_ok());
     }
 
     #[test]

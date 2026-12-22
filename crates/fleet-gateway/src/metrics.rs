@@ -20,6 +20,9 @@ pub struct Metrics {
     pub node_inflight: IntGaugeVec,
     pub node_ready: IntGaugeVec,
     pub table_version: IntGauge,
+    pub connections_rejected: prometheus::IntCounter,
+    pub waf: IntCounterVec,
+    pub waf_rules: IntCounterVec,
 }
 
 impl Metrics {
@@ -88,8 +91,26 @@ impl Metrics {
         .unwrap();
         let table_version =
             IntGauge::new("node_table_version", "Version of the node table in use").unwrap();
+        let connections_rejected = prometheus::IntCounter::new(
+            "connections_rejected_total",
+            "Connections refused by global or per-IP connection limits",
+        )
+        .unwrap();
+        let waf = IntCounterVec::new(
+            Opts::new("waf_matches_total", "Requests matched by the WAF, by mode"),
+            &["mode"],
+        )
+        .unwrap();
+        let waf_rules = IntCounterVec::new(
+            Opts::new("waf_rule_matches_total", "WAF matches by CRS rule"),
+            &["rule"],
+        )
+        .unwrap();
         for collector in [
-            Box::new(requests.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(connections_rejected.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(waf.clone()),
+            Box::new(waf_rules.clone()),
+            Box::new(requests.clone()),
             Box::new(duration.clone()),
             Box::new(ttft.clone()),
             Box::new(tokens.clone()),
@@ -116,6 +137,9 @@ impl Metrics {
             node_inflight,
             node_ready,
             table_version,
+            connections_rejected,
+            waf,
+            waf_rules,
         }
     }
 

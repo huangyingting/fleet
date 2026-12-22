@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -131,22 +130,23 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     let app = App::new(config.clone(), keys, backend_key, admin_token)?;
     app.spawn_maintenance();
 
-    let public = tokio::net::TcpListener::bind(config.listen).await?;
     let admin = tokio::net::TcpListener::bind(config.admin_listen).await?;
     tracing::info!(listen = %config.listen, admin = %config.admin_listen, "gateway started");
-
     let admin_app = admin_router(app.clone());
     let admin_task = tokio::spawn(async move {
         axum::serve(admin, admin_app.into_make_service())
             .with_graceful_shutdown(shutdown())
             .await
     });
-    axum::serve(
-        public,
-        public_router(app).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown())
-    .await?;
+
+    let handle = axum_server::Handle::new();
+    let drain = handle.clone();
+    tokio::spawn(async move {
+        shutdown().await;
+        // Let in-flight generations finish before the process exits.
+        drain.graceful_shutdown(Some(std::time::Duration::from_secs(60)));
+    });
+    fleet_gateway::edge::serve_public(app.clone(), public_router(app), handle).await?;
     admin_task.await??;
     Ok(())
 }

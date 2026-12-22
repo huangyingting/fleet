@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Version, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -21,6 +22,8 @@ use crate::limits::{Admission, Rejection};
 use crate::nodes::InflightGuard;
 use crate::reqlog::RequestRecord;
 use crate::sse::{SseProcessor, Usage};
+use crate::validate::{Endpoint, Invalid, validate};
+use crate::waf::{RequestHead, Verdict, WafMode};
 
 const MAX_NON_STREAM_RESPONSE: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
@@ -228,16 +231,56 @@ pub async fn completions(
             .map(|s| s.chars().take(200).collect()),
         ..Default::default()
     };
-    let fin = Finalizer::new(app.clone(), record, started);
+    let mut fin = Finalizer::new(app.clone(), record, started);
+    fin.record.waf = req.extensions().get::<WafDetected>().map(|d| d.0.clone());
     let (key, mut fin) = match authorize(&app, ip, &headers, fin) {
         Ok(ok) => ok,
         Err(response) => return response,
     };
     fin.record.key_id = Some(key.id.clone());
 
-    let body = match axum::body::to_bytes(req.into_body(), app.config.max_body_bytes).await {
-        Ok(body) => body,
-        Err(_) => {
+    if req.uri().query().is_some() {
+        return reject(
+            fin,
+            StatusCode::BAD_REQUEST,
+            "unexpected_query",
+            "invalid_request_error",
+            "this endpoint takes no query parameters",
+        );
+    }
+    let json_body = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+        });
+    if !json_body {
+        return reject(
+            fin,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "invalid_request_error",
+            "Content-Type must be application/json",
+        );
+    }
+    let uri = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| path.clone());
+    let method = req.method().as_str().to_owned();
+    let version = http_version(req.version());
+    let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
+    let body = match timeout(
+        body_timeout,
+        axum::body::to_bytes(req.into_body(), app.config.max_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => {
             return reject(
                 fin,
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -246,7 +289,32 @@ pub async fn completions(
                 "request body too large",
             );
         }
+        Err(_) => {
+            return reject(
+                fin,
+                StatusCode::REQUEST_TIMEOUT,
+                "body_timeout",
+                "invalid_request_error",
+                "request body was not received in time",
+            );
+        }
     };
+    if let Some(waf) = &app.waf {
+        let head = RequestHead {
+            method: &method,
+            uri: &uri,
+            version,
+            headers: &headers,
+            peer: SocketAddr::new(ip, peer.port()),
+        };
+        if let Some(verdict) = waf.check_body(&head, &body) {
+            let (tag, response) = judge(&app, waf.mode, &verdict, ip, &path);
+            match response {
+                Some(response) => return finish_waf(fin, tag, response),
+                None => fin.record.waf = Some(tag),
+            }
+        }
+    }
     let mut json: Value = match serde_json::from_slice(&body) {
         Ok(v @ Value::Object(_)) => v,
         _ => {
@@ -259,15 +327,29 @@ pub async fn completions(
             );
         }
     };
-    let Some(model) = json.get("model").and_then(Value::as_str).map(str::to_owned) else {
+    let endpoint = if path == "/v1/chat/completions" {
+        Endpoint::Chat
+    } else {
+        Endpoint::Completion
+    };
+    if let Err(Invalid(message)) = validate(
+        endpoint,
+        json.as_object().unwrap(),
+        &app.config.request_limits,
+    ) {
         return reject(
             fin,
             StatusCode::BAD_REQUEST,
-            "missing_model",
+            "invalid_request",
             "invalid_request_error",
-            "'model' is required",
+            &message,
         );
-    };
+    }
+    let model = json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     // Unknown and forbidden models look identical to avoid leaking the catalogue.
     if !app.nodes.has_model(&model) || !key.allows_model(&model) {
         return reject(
@@ -350,6 +432,135 @@ pub async fn completions(
     };
 
     forward(app, fin, &path, &model, payload, stream, client_wants_usage).await
+}
+
+fn http_version(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_2 => "HTTP/2.0",
+        Version::HTTP_10 => "HTTP/1.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// Marks a request the WAF matched in detect mode.
+#[derive(Clone, Debug)]
+pub struct WafDetected(pub String);
+
+/// Count and log a WAF verdict; returns its log tag and, in block mode, the
+/// rejection to send.
+fn judge(
+    app: &App,
+    mode: WafMode,
+    verdict: &Verdict,
+    ip: IpAddr,
+    path: &str,
+) -> (String, Option<Response>) {
+    let rules = verdict.rules.join(",");
+    app.metrics.waf.with_label_values(&[mode.as_str()]).inc();
+    for rule in &verdict.rules {
+        app.metrics
+            .waf_rules
+            .with_label_values(&[rule.as_str()])
+            .inc();
+    }
+    tracing::warn!(%ip, mode = mode.as_str(), rules = %rules, path = %path.chars().take(200).collect::<String>(), "WAF match");
+    let response = (mode == WafMode::Block).then(|| {
+        let status = StatusCode::from_u16(verdict.status).unwrap_or(StatusCode::FORBIDDEN);
+        openai_error(
+            status,
+            "invalid_request_error",
+            "blocked",
+            "request blocked by security policy",
+        )
+    });
+    (format!("{}:{rules}", mode.as_str()), response)
+}
+
+fn finish_waf(mut fin: Finalizer, tag: String, response: Response) -> Response {
+    fin.app.metrics.rejected.with_label_values(&["waf"]).inc();
+    fin.record.status = response.status().as_u16();
+    fin.record.outcome = "rejected:waf".into();
+    fin.record.waf = Some(tag);
+    response
+}
+
+/// Runs before routing for every public request: per-IP request budget,
+/// then WAF evaluation of the request line and headers.
+pub async fn edge_guard(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let ip = client_ip(&app, peer, req.headers());
+    let ip_limited = app.ip_limiter.check(ip);
+    let mut blocked = None;
+    if let (Some(waf), Ok(())) = (&app.waf, &ip_limited) {
+        let uri = req
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/");
+        let head = RequestHead {
+            method: req.method().as_str(),
+            uri,
+            version: http_version(req.version()),
+            headers: req.headers(),
+            peer: SocketAddr::new(ip, peer.port()),
+        };
+        // Requests without a body are evaluated completely here (CRS checks
+        // query arguments in phase 2); bodies are inspected after
+        // authentication by the handler.
+        let has_body = req.headers().contains_key(header::TRANSFER_ENCODING)
+            || req
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .is_some_and(|v| v.as_bytes() != b"0");
+        let verdict = if has_body {
+            waf.check_head(&head)
+        } else {
+            waf.check_body(&head, b"")
+        };
+        if let Some(verdict) = verdict {
+            let (tag, response) = judge(&app, waf.mode, &verdict, ip, req.uri().path());
+            match response {
+                Some(response) => blocked = Some((tag, response)),
+                None => {
+                    req.extensions_mut().insert(WafDetected(tag));
+                }
+            }
+        }
+    }
+    if ip_limited.is_ok() && blocked.is_none() {
+        return next.run(req).await;
+    }
+    let record = RequestRecord {
+        ts: fleet_common::util::unix_now(),
+        request_id: request_id(),
+        endpoint: req.uri().path().chars().take(200).collect(),
+        client_ip: ip.to_string(),
+        user_agent: req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().take(200).collect()),
+        ..Default::default()
+    };
+    let fin = Finalizer::new(app.clone(), record, Instant::now());
+    match (ip_limited, blocked) {
+        (Err(retry_after), _) => with_retry_after(
+            reject(
+                fin,
+                StatusCode::TOO_MANY_REQUESTS,
+                "ip_rate_limit",
+                "rate_limit_error",
+                "too many requests from this address",
+            ),
+            retry_after,
+        ),
+        (Ok(()), Some((tag, response))) => finish_waf(fin, tag, response),
+        (Ok(()), None) => unreachable!("handled above"),
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {

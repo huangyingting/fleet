@@ -10,9 +10,11 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Public listener. In production Caddy (TLS + WAF) is the only client.
+    /// Public listener (HTTPS when `[tls]` is configured).
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
+    /// TLS termination; plain HTTP when absent (local development only).
+    pub tls: Option<Tls>,
     /// Admin API and Prometheus metrics; keep on loopback.
     #[serde(default = "default_admin_listen")]
     pub admin_listen: SocketAddr,
@@ -22,8 +24,9 @@ pub struct Config {
     pub backend_api_key_file: Option<PathBuf>,
     /// JSON-lines request log; disabled when absent.
     pub request_log: Option<PathBuf>,
-    /// Trust `X-Forwarded-For` only from loopback peers (the local Caddy).
-    #[serde(default = "default_true")]
+    /// Trust `X-Forwarded-For` from loopback peers (a local proxy). Off
+    /// when the gateway terminates client connections itself.
+    #[serde(default)]
     pub trust_loopback_forwarded_for: bool,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
@@ -39,8 +42,88 @@ pub struct Config {
     pub auth_lockout: AuthLockout,
     #[serde(default)]
     pub circuit: Circuit,
+    #[serde(default)]
+    pub edge: Edge,
+    #[serde(default)]
+    pub request_limits: RequestLimits,
+    /// Embedded OWASP CRS evaluation; disabled when absent.
+    pub waf: Option<crate::waf::WafConfig>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, tag = "mode", rename_all = "snake_case")]
+pub enum Tls {
+    /// Let's Encrypt via TLS-ALPN-01 on the HTTPS port itself.
+    Acme {
+        domains: Vec<String>,
+        contact: Option<String>,
+        cache_dir: PathBuf,
+        /// false uses the Let's Encrypt staging directory.
+        #[serde(default = "default_true")]
+        production: bool,
+    },
+    /// Certificate and key from PEM files.
+    Files {
+        cert_file: PathBuf,
+        key_file: PathBuf,
+    },
+}
+
+/// Connection-level protections applied before any request is parsed.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Edge {
+    pub max_connections: usize,
+    pub max_connections_per_ip: usize,
+    /// Pre-authentication request budget per client IP.
+    pub requests_per_minute_per_ip: u32,
+    pub tls_handshake_timeout_ms: u64,
+    /// Slow-header (slowloris) protection.
+    pub header_read_timeout_ms: u64,
+    /// Slow-body protection.
+    pub body_read_timeout_ms: u64,
+    /// Limits request line plus headers for HTTP/1.
+    pub max_header_bytes: usize,
+    pub http2_max_concurrent_streams: u32,
+}
+
+impl Default for Edge {
+    fn default() -> Self {
+        Self {
+            max_connections: 20_000,
+            max_connections_per_ip: 256,
+            requests_per_minute_per_ip: 1_200,
+            tls_handshake_timeout_ms: 10_000,
+            header_read_timeout_ms: 10_000,
+            body_read_timeout_ms: 30_000,
+            max_header_bytes: 32 * 1024,
+            http2_max_concurrent_streams: 128,
+        }
+    }
+}
+
+/// Positive validation of request parameters that drive backend cost.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RequestLimits {
+    pub max_output_tokens: u64,
+    pub max_n: u64,
+    pub max_messages: usize,
+    pub max_logprobs: u64,
+    pub max_stop_sequences: usize,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            max_output_tokens: 16_384,
+            max_n: 4,
+            max_messages: 2_048,
+            max_logprobs: 20,
+            max_stop_sequences: 8,
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Timeouts {

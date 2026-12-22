@@ -138,7 +138,8 @@ async fn main() -> anyhow::Result<()> {
     });
 
     tokio::spawn(probe_backend(agent.clone()));
-    tokio::spawn(watch_events(agent.clone()));
+    tokio::spawn(watch_simulate_file(agent.clone()));
+    tokio::spawn(watch_scheduled_events(agent.clone()));
     tokio::spawn(send_heartbeats(agent.clone()));
 
     let router = axum::Router::new()
@@ -216,22 +217,25 @@ fn disruptive_event(events: &ScheduledEvents, vm_name: &str) -> Option<EvictionN
         })
 }
 
-async fn imds_get(agent: &Agent, path: &str) -> anyhow::Result<reqwest::Response> {
+async fn imds_get(
+    agent: &Agent,
+    path: &str,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Response> {
     let resp = agent
         .imds
         .get(format!("{}{}", agent.config.imds_url, path))
         .header("Metadata", "true")
-        .timeout(Duration::from_secs(3))
+        .timeout(timeout)
         .send()
         .await?
         .error_for_status()?;
     Ok(resp)
 }
 
-async fn watch_events(agent: Arc<Agent>) {
+/// Local eviction drill: creating the simulate file drains the node.
+async fn watch_simulate_file(agent: Arc<Agent>) {
     let poll = Duration::from_millis(agent.config.event_poll_interval_ms);
-    let mut vm_name: Option<String> = None;
-    let mut imds_warned = false;
     loop {
         if agent.config.simulate_file.exists() {
             agent.set_eviction(EvictionNotice {
@@ -240,10 +244,20 @@ async fn watch_events(agent: Arc<Agent>) {
                 not_before: String::new(),
             });
         }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+async fn watch_scheduled_events(agent: Arc<Agent>) {
+    let poll = Duration::from_millis(agent.config.event_poll_interval_ms);
+    let mut vm_name: Option<String> = None;
+    let mut available = None::<bool>;
+    loop {
         if vm_name.is_none() {
             vm_name = match imds_get(
                 &agent,
                 "/metadata/instance/compute/name?api-version=2021-02-01&format=text",
+                Duration::from_secs(3),
             )
             .await
             {
@@ -252,29 +266,35 @@ async fn watch_events(agent: Arc<Agent>) {
             };
         }
         // The first Scheduled Events call enables the service on this VM and
-        // can take a while; later calls are fast.
-        let result = imds_get(&agent, "/metadata/scheduledevents?api-version=2020-07-01").await;
-        match (result, &vm_name) {
+        // can take up to two minutes; later calls return immediately.
+        let result = imds_get(
+            &agent,
+            "/metadata/scheduledevents?api-version=2020-07-01",
+            Duration::from_secs(150),
+        )
+        .await;
+        let ok = match (result, &vm_name) {
             (Ok(resp), Some(name)) => {
-                imds_warned = false;
                 if let Ok(events) = resp.json::<ScheduledEvents>().await
                     && let Some(notice) = disruptive_event(&events, name)
                 {
                     agent.set_eviction(notice);
                 }
+                true
             }
-            (Err(e), _) if !imds_warned => {
-                tracing::warn!(error = %e, "instance metadata unavailable; eviction notices will not be seen");
-                imds_warned = true;
+            (Err(e), _) => {
+                if available != Some(false) {
+                    tracing::warn!(error = %e, "scheduled events unavailable; eviction notices will not be seen");
+                }
+                false
             }
-            _ => {}
-        }
-        let delay = if imds_warned {
-            poll.max(Duration::from_secs(5))
-        } else {
-            poll
+            (Ok(_), None) => false,
         };
-        tokio::time::sleep(delay).await;
+        if ok && available != Some(true) {
+            tracing::info!("watching Azure Scheduled Events");
+        }
+        available = Some(ok);
+        tokio::time::sleep(if ok { poll } else { Duration::from_secs(5) }).await;
     }
 }
 
