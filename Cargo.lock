@@ -421,6 +421,21 @@ dependencies = [
 [[package]]
 name = "fleet-controller"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "fastrand",
+ "fleet-common",
+ "prometheus",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+]
 
 [[package]]
 name = "fleet-gateway"
@@ -469,6 +484,18 @@ dependencies = [
 [[package]]
 name = "fleet-node-agent"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "fleet-common",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+]
 
 [[package]]
 name = "fnv"
