@@ -1,0 +1,468 @@
+//! End-to-end tests: real gateway and mock backends on loopback sockets.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fleet_common::gateway::{GatewayNode, NodeTable, RouteState};
+use fleet_gateway::config::{AuthLockout, Circuit, Config, Timeouts};
+use fleet_gateway::keys::{KeyStore, new_key};
+use fleet_gateway::{App, admin_router, public_router};
+use fleet_mock_llm::{AppState as MockState, Args as MockArgs};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+const BACKEND_KEY: &str = "backend-secret";
+const ADMIN_TOKEN: &str = "admin-secret";
+
+async fn spawn_mock(
+    node_id: &str,
+    model: &str,
+    tokens_per_second: u64,
+) -> (SocketAddr, Arc<MockState>) {
+    let args = MockArgs {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        model: model.into(),
+        api_key_file: None,
+        ttft_ms: 20,
+        tokens_per_second,
+        default_max_tokens: 4,
+        max_running: 64,
+        node_id: node_id.into(),
+    };
+    let state = MockState::new(args, Some(BACKEND_KEY.into()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = fleet_mock_llm::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, state)
+}
+
+/// An address nothing listens on.
+async fn dead_addr() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+struct Gateway {
+    url: String,
+    admin_url: String,
+    secret: String,
+    app: Arc<App>,
+    http: reqwest::Client,
+}
+
+async fn spawn_gateway(lockout_failures: u32) -> Gateway {
+    let (entry, secret) = new_key("test", 10_000, 10_000_000, 64, None);
+    let keys = KeyStore::from_entries(vec![entry]);
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        admin_listen: "127.0.0.1:0".parse().unwrap(),
+        admin_token_file: "unused".into(),
+        keys_file: "unused".into(),
+        backend_api_key_file: None,
+        request_log: None,
+        trust_loopback_forwarded_for: true,
+        max_body_bytes: 64 * 1024,
+        max_concurrent_requests: 128,
+        max_attempts: 2,
+        timeouts: Timeouts {
+            connect_ms: 500,
+            first_byte_ms: 2_000,
+            idle_ms: 2_000,
+            total_ms: 20_000,
+        },
+        auth_lockout: AuthLockout {
+            max_failures: lockout_failures,
+            window_secs: 60,
+            block_secs: 60,
+        },
+        circuit: Circuit { open_ms: 5_000 },
+    };
+    let app = App::new(config, keys, Some(BACKEND_KEY.into()), ADMIN_TOKEN.into()).unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", public.local_addr().unwrap());
+    let admin_url = format!("http://{}", admin.local_addr().unwrap());
+    let public_app = public_router(app.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            public,
+            public_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let admin_app = admin_router(app.clone());
+    tokio::spawn(async move { axum::serve(admin, admin_app).await.unwrap() });
+    Gateway {
+        url,
+        admin_url,
+        secret,
+        app,
+        http: reqwest::Client::new(),
+    }
+}
+
+fn node(id: &str, addr: SocketAddr, model: &str, state: RouteState) -> GatewayNode {
+    GatewayNode {
+        id: id.into(),
+        region: "test".into(),
+        model: model.into(),
+        base_url: format!("http://{addr}"),
+        state,
+    }
+}
+
+impl Gateway {
+    async fn put_nodes(&self, version: u64, nodes: Vec<GatewayNode>) -> reqwest::StatusCode {
+        self.http
+            .put(format!("{}/admin/v1/nodes", self.admin_url))
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&NodeTable { version, nodes })
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn chat(&self, body: Value) -> reqwest::RequestBuilder {
+        self.http
+            .post(format!("{}/v1/chat/completions", self.url))
+            .bearer_auth(&self.secret)
+            .json(&body)
+    }
+
+    async fn metrics(&self) -> String {
+        self.http
+            .get(format!("{}/metrics", self.admin_url))
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn non_streaming_request_is_proxied_with_usage() {
+    let (addr, _) = spawn_mock("n1", "m", 1000).await;
+    let gw = spawn_gateway(20).await;
+    assert_eq!(
+        gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
+            .await,
+        200
+    );
+    let resp = gw.chat(json!({"model": "m", "messages": [{"role": "user", "content": "a b c"}], "max_tokens": 3})).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().contains_key("x-request-id"));
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["usage"]["prompt_tokens"], 3);
+    assert_eq!(body["usage"]["completion_tokens"], 3);
+    let metrics = gw.metrics().await;
+    assert!(
+        metrics.contains(r#"fleet_gateway_tokens_total{kind="completion",model="m"} 3"#),
+        "{metrics}"
+    );
+}
+
+async fn collect_stream(resp: reqwest::Response) -> String {
+    let mut out = String::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        out.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn streaming_hides_injected_usage_but_counts_tokens() {
+    let (addr, _) = spawn_mock("n1", "m", 1000).await;
+    let gw = spawn_gateway(20).await;
+    gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
+        .await;
+    let resp = gw
+        .chat(json!({"model": "m", "messages": [], "stream": true, "max_tokens": 5}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let text = collect_stream(resp).await;
+    assert!(text.ends_with("data: [DONE]\n\n"));
+    assert!(!text.contains("\"usage\":{"), "usage chunk leaked: {text}");
+    assert_eq!(text.matches("n1-t").count(), 5);
+    let metrics = gw.metrics().await;
+    assert!(
+        metrics.contains(r#"fleet_gateway_tokens_total{kind="completion",model="m"} 5"#),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_forwards_usage_when_requested() {
+    let (addr, _) = spawn_mock("n1", "m", 1000).await;
+    let gw = spawn_gateway(20).await;
+    gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
+        .await;
+    let resp = gw
+        .chat(json!({"model": "m", "messages": [], "stream": true, "max_tokens": 2, "stream_options": {"include_usage": true}}))
+        .send()
+        .await
+        .unwrap();
+    let text = collect_stream(resp).await;
+    assert!(text.contains("\"completion_tokens\":2"), "{text}");
+}
+
+#[tokio::test]
+async fn rejects_bad_keys_and_locks_out_ip() {
+    let (addr, _) = spawn_mock("n1", "m", 1000).await;
+    let gw = spawn_gateway(3).await;
+    gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
+        .await;
+    let bad = || {
+        gw.http
+            .post(format!("{}/v1/chat/completions", gw.url))
+            .bearer_auth("sk-fleet-nope")
+            .json(&json!({"model": "m", "messages": []}))
+    };
+    for _ in 0..3 {
+        assert_eq!(bad().send().await.unwrap().status(), 401);
+    }
+    // Blocked now, even with a valid key from the same IP.
+    let resp = gw
+        .chat(json!({"model": "m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    assert!(resp.headers().contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn unknown_model_and_bad_body() {
+    let (addr, _) = spawn_mock("n1", "m", 1000).await;
+    let gw = spawn_gateway(20).await;
+    gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
+        .await;
+    assert_eq!(
+        gw.chat(json!({"model": "other", "messages": []}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let resp = gw
+        .http
+        .post(format!("{}/v1/chat/completions", gw.url))
+        .bearer_auth(&gw.secret)
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let huge = "x".repeat(100 * 1024);
+    let resp = gw
+        .chat(json!({"model": "m", "messages": [{"role": "user", "content": huge}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413);
+}
+
+#[tokio::test]
+async fn retries_dead_backend_before_first_byte() {
+    let (live, _) = spawn_mock("live", "m", 1000).await;
+    let dead = dead_addr().await;
+    let gw = spawn_gateway(20).await;
+    gw.put_nodes(
+        1,
+        vec![
+            node("dead", dead, "m", RouteState::Ready),
+            node("live", live, "m", RouteState::Ready),
+        ],
+    )
+    .await;
+    for _ in 0..10 {
+        let resp = gw
+            .chat(json!({"model": "m", "messages": [], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(collect_stream(resp).await.contains("live-t0"));
+    }
+    let metrics = gw.metrics().await;
+    assert!(
+        metrics.contains(
+            r#"fleet_gateway_upstream_attempts_total{node="dead",outcome="connect_error"}"#
+        ),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn draining_nodes_get_no_new_requests() {
+    let (a, _) = spawn_mock("a", "m", 1000).await;
+    let (b, _) = spawn_mock("b", "m", 1000).await;
+    let gw = spawn_gateway(20).await;
+    gw.put_nodes(
+        1,
+        vec![
+            node("a", a, "m", RouteState::Draining),
+            node("b", b, "m", RouteState::Ready),
+        ],
+    )
+    .await;
+    for _ in 0..10 {
+        let body: Value = gw
+            .chat(json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            body["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("b-t0")
+        );
+    }
+}
+
+#[tokio::test]
+async fn in_flight_stream_survives_drain() {
+    let (a, _) = spawn_mock("a", "m", 20).await;
+    let gw = spawn_gateway(20).await;
+    gw.put_nodes(1, vec![node("a", a, "m", RouteState::Ready)])
+        .await;
+    let resp = gw
+        .chat(json!({"model": "m", "messages": [], "stream": true, "max_tokens": 10}))
+        .send()
+        .await
+        .unwrap();
+    // Drain while the stream is running; it must still complete.
+    assert_eq!(
+        gw.put_nodes(2, vec![node("a", a, "m", RouteState::Draining)])
+            .await,
+        200
+    );
+    let text = collect_stream(resp).await;
+    assert!(text.ends_with("data: [DONE]\n\n"));
+    assert_eq!(
+        gw.chat(json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+}
+
+#[tokio::test]
+async fn client_disconnect_aborts_backend_generation() {
+    let (a, mock) = spawn_mock("a", "m", 10).await;
+    let gw = spawn_gateway(20).await;
+    gw.put_nodes(1, vec![node("a", a, "m", RouteState::Ready)])
+        .await;
+    let resp = gw
+        .chat(json!({"model": "m", "messages": [], "stream": true, "max_tokens": 500}))
+        .send()
+        .await
+        .unwrap();
+    let mut stream = resp.bytes_stream();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    for _ in 0..50 {
+        if mock.aborted() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        mock.aborted(),
+        1,
+        "backend kept generating after the client left"
+    );
+    assert_eq!(gw.app.nodes.nodes()[0].inflight(), 0);
+}
+
+#[tokio::test]
+async fn admin_api_requires_token_and_rejects_stale_tables() {
+    let gw = spawn_gateway(20).await;
+    let unauth = gw
+        .http
+        .get(format!("{}/admin/v1/nodes", gw.admin_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    assert_eq!(gw.put_nodes(10, vec![]).await, 200);
+    assert_eq!(gw.put_nodes(9, vec![]).await, 409);
+}
+
+#[tokio::test]
+async fn backend_auth_failure_is_not_reported_as_client_401() {
+    let (a, _) = spawn_mock("a", "m", 1000).await;
+    let (entry, secret) = new_key("test", 1000, 1_000_000, 8, None);
+    let gw = spawn_gateway(20).await;
+    // Same gateway, but a separate App whose backend key is wrong.
+    let config = gw.app.config.clone();
+    let app = App::new(
+        config,
+        KeyStore::from_entries(vec![entry]),
+        Some("wrong".into()),
+        ADMIN_TOKEN.into(),
+    )
+    .unwrap();
+    app.nodes
+        .update(NodeTable {
+            version: 1,
+            nodes: vec![node("a", a, "m", RouteState::Ready)],
+        })
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = public_router(app);
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let resp = gw
+        .http
+        .post(format!("{url}/v1/chat/completions"))
+        .bearer_auth(secret)
+        .json(&json!({"model": "m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+}
+
+#[tokio::test]
+async fn models_endpoint_lists_routable_models() {
+    let (a, _) = spawn_mock("a", "m", 1000).await;
+    let gw = spawn_gateway(20).await;
+    gw.put_nodes(1, vec![node("a", a, "m", RouteState::Ready)])
+        .await;
+    let body: Value = gw
+        .http
+        .get(format!("{}/v1/models", gw.url))
+        .bearer_auth(&gw.secret)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["data"][0]["id"], "m");
+}

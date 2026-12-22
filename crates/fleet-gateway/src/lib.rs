@@ -1,0 +1,118 @@
+//! Fleet gateway: OpenAI-compatible data plane in front of Spot GPU nodes.
+
+pub mod admin;
+pub mod config;
+pub mod error;
+pub mod keys;
+pub mod limits;
+pub mod metrics;
+pub mod nodes;
+pub mod proxy;
+pub mod reqlog;
+pub mod sse;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::{get, post, put};
+
+use crate::config::Config;
+use crate::keys::KeyStore;
+use crate::limits::{AuthLockoutTracker, Limiter};
+use crate::metrics::Metrics;
+use crate::nodes::NodeRegistry;
+use crate::reqlog::RequestLog;
+
+pub struct App {
+    pub config: Config,
+    pub keys: Arc<KeyStore>,
+    pub limiter: Limiter,
+    pub lockout: AuthLockoutTracker,
+    pub nodes: NodeRegistry,
+    pub metrics: Metrics,
+    pub reqlog: RequestLog,
+    pub client: reqwest::Client,
+    pub backend_key: Option<String>,
+    pub admin_token: String,
+}
+
+impl App {
+    pub fn new(
+        config: Config,
+        keys: Arc<KeyStore>,
+        backend_key: Option<String>,
+        admin_token: String,
+    ) -> anyhow::Result<Arc<Self>> {
+        let metrics = Metrics::new();
+        let reqlog = match &config.request_log {
+            Some(path) => RequestLog::spawn(path.clone(), metrics.log_dropped.clone())?,
+            None => RequestLog::disabled(metrics.log_dropped.clone()),
+        };
+        let client = reqwest::Client::builder()
+            .connect_timeout(config.timeouts.connect())
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_max_idle_per_host(256)
+            .tcp_nodelay(true)
+            .no_proxy()
+            .build()?;
+        Ok(Arc::new(Self {
+            limiter: Limiter::new(config.max_concurrent_requests),
+            lockout: AuthLockoutTracker::new(config.auth_lockout.clone()),
+            nodes: NodeRegistry::default(),
+            config,
+            keys,
+            metrics,
+            reqlog,
+            client,
+            backend_key,
+            admin_token,
+        }))
+    }
+
+    /// Periodic housekeeping (lockout sweeps).
+    pub fn spawn_maintenance(self: &Arc<Self>) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                app.lockout.sweep();
+            }
+        });
+    }
+}
+
+async fn not_found() -> axum::response::Response {
+    error::openai_error(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        "not_found",
+        "unknown endpoint",
+    )
+}
+
+pub fn public_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/models", get(proxy::list_models))
+        .route("/v1/chat/completions", post(proxy::completions))
+        .route("/v1/completions", post(proxy::completions))
+        .fallback(not_found)
+        .with_state(app)
+}
+
+pub fn admin_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route(
+            "/admin/v1/nodes",
+            put(admin::put_nodes).get(admin::get_nodes),
+        )
+        .route("/admin/v1/keys/reload", post(admin::reload_keys))
+        .route("/metrics", get(admin::metrics))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            admin::require_token,
+        ))
+        .with_state(app)
+}

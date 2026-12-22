@@ -1,0 +1,147 @@
+//! Prometheus metrics. Labels are restricted to bounded sets (configured
+//! models, node IDs, status codes) — per-key analytics belong in the request
+//! log, not here.
+
+use prometheus::{
+    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    TextEncoder,
+};
+
+pub struct Metrics {
+    registry: Registry,
+    pub requests: IntCounterVec,
+    pub duration: HistogramVec,
+    pub ttft: HistogramVec,
+    pub tokens: IntCounterVec,
+    pub inflight: IntGauge,
+    pub upstream_attempts: IntCounterVec,
+    pub rejected: IntCounterVec,
+    pub log_dropped: prometheus::IntCounter,
+    pub node_inflight: IntGaugeVec,
+    pub node_ready: IntGaugeVec,
+    pub table_version: IntGauge,
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        let registry = Registry::new_custom(Some("fleet_gateway".into()), None).unwrap();
+        let latency_buckets = vec![
+            0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+        ];
+        let requests = IntCounterVec::new(
+            Opts::new(
+                "requests_total",
+                "Completed requests by model, status and outcome",
+            ),
+            &["model", "status", "outcome"],
+        )
+        .unwrap();
+        let duration = HistogramVec::new(
+            HistogramOpts::new("request_duration_seconds", "End-to-end request duration")
+                .buckets(latency_buckets.clone()),
+            &["model"],
+        )
+        .unwrap();
+        let ttft = HistogramVec::new(
+            HistogramOpts::new(
+                "time_to_first_byte_seconds",
+                "Time until the first response byte (first token for streams)",
+            )
+            .buckets(latency_buckets),
+            &["model"],
+        )
+        .unwrap();
+        let tokens = IntCounterVec::new(
+            Opts::new("tokens_total", "Tokens by model and kind"),
+            &["model", "kind"],
+        )
+        .unwrap();
+        let inflight =
+            IntGauge::new("inflight_requests", "Requests currently being proxied").unwrap();
+        let upstream_attempts = IntCounterVec::new(
+            Opts::new(
+                "upstream_attempts_total",
+                "Backend attempts by node and outcome",
+            ),
+            &["node", "outcome"],
+        )
+        .unwrap();
+        let rejected = IntCounterVec::new(
+            Opts::new("rejected_total", "Requests rejected before proxying"),
+            &["reason"],
+        )
+        .unwrap();
+        let log_dropped = prometheus::IntCounter::new(
+            "request_log_dropped_total",
+            "Request log records dropped under pressure",
+        )
+        .unwrap();
+        let node_inflight = IntGaugeVec::new(
+            Opts::new("node_inflight_requests", "In-flight requests per node"),
+            &["node", "region", "model"],
+        )
+        .unwrap();
+        let node_ready = IntGaugeVec::new(
+            Opts::new("node_ready", "1 when the node accepts new requests"),
+            &["node", "region", "model"],
+        )
+        .unwrap();
+        let table_version =
+            IntGauge::new("node_table_version", "Version of the node table in use").unwrap();
+        for collector in [
+            Box::new(requests.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(duration.clone()),
+            Box::new(ttft.clone()),
+            Box::new(tokens.clone()),
+            Box::new(inflight.clone()),
+            Box::new(upstream_attempts.clone()),
+            Box::new(rejected.clone()),
+            Box::new(log_dropped.clone()),
+            Box::new(node_inflight.clone()),
+            Box::new(node_ready.clone()),
+            Box::new(table_version.clone()),
+        ] {
+            registry.register(collector).unwrap();
+        }
+        Self {
+            registry,
+            requests,
+            duration,
+            ttft,
+            tokens,
+            inflight,
+            upstream_attempts,
+            rejected,
+            log_dropped,
+            node_inflight,
+            node_ready,
+            table_version,
+        }
+    }
+
+    pub fn render(&self, nodes: &crate::nodes::NodeRegistry) -> String {
+        self.node_inflight.reset();
+        self.node_ready.reset();
+        for node in nodes.nodes() {
+            let labels = [node.id.as_str(), node.region.as_str(), node.model.as_str()];
+            self.node_inflight
+                .with_label_values(&labels)
+                .set(node.inflight() as i64);
+            self.node_ready
+                .with_label_values(&labels)
+                .set(i64::from(node.is_ready()));
+        }
+        self.table_version.set(nodes.version() as i64);
+        let mut out = Vec::new();
+        TextEncoder::new()
+            .encode(&self.registry.gather(), &mut out)
+            .unwrap();
+        String::from_utf8(out).unwrap_or_default()
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
