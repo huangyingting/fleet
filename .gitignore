@@ -1,0 +1,13 @@
+/target/
+**/__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+.pytest_cache/
+
+# Deployment secrets and generated configuration never enter the repository.
+/.secrets/
+/.deploy/
+/dist/
+*.local.json
+local.settings.json
