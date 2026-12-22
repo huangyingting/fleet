@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Fleet deployment orchestration (idempotent).
+
+    scripts/deploy.py ENV.json up            # infra + configure
+    scripts/deploy.py ENV.json infra         # Azure resources only
+    scripts/deploy.py ENV.json configure     # build, render, install gateway host
+    scripts/deploy.py ENV.json status        # controller status
+    scripts/deploy.py ENV.json create-key NAME [--rpm N --tpm N --concurrency N]
+    scripts/deploy.py ENV.json ssh [COMMAND...]
+    scripts/deploy.py ENV.json destroy --yes
+
+Secrets (SSH key, WireGuard keys, tokens, function keys) live in
+.secrets/<env>/ and never enter the repository. See
+deploy/environments/example.json for the environment format.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ADMIN_USER = "fleetadmin"
+HUB_IP = "10.77.0.1"
+WG_PORT = 51820
+NODE_BINARIES = ["fleet-node-agent", "fleet-mock-llm"]
+GATEWAY_BINARIES = ["fleet-gateway", "fleet-controller"]
+
+
+def log(msg: str) -> None:
+    print(f"\033[1;34m==>\033[0m {msg}", flush=True)
+
+
+def run(cmd: list[str], *, capture: bool = True, check: bool = True, input: str | None = None) -> str:
+    result = subprocess.run(cmd, capture_output=capture, text=True, input=input)
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() if capture else ""
+        raise SystemExit(f"command failed ({result.returncode}): {' '.join(cmd[:6])} ...\n{detail}")
+    return result.stdout if capture else ""
+
+
+def az(*args: str, subscription: str | None = None, output: str = "json"):
+    cmd = ["az", *args, "--only-show-errors", "-o", output]
+    if subscription:
+        cmd += ["--subscription", subscription]
+    out = run(cmd)
+    if output == "json":
+        return json.loads(out) if out.strip() else None
+    return out.strip()
+
+
+@dataclass
+class Node:
+    id: str
+    tenant: str
+    group: str
+    subscription: str
+    resource_group: str
+    region: str
+    model: str
+    priority: int
+    tunnel_ip: str
+
+    @property
+    def vm_name(self) -> str:
+        return f"fleet-{self.id}"
+
+
+class Env:
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.cfg = json.loads(self.path.read_text())
+        self.name = self.cfg["name"]
+        self.secrets = ROOT / ".secrets" / self.name
+        self.work = ROOT / ".deploy" / self.name
+        self.secrets.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.secrets / "state.json"
+        self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+
+    def save_state(self) -> None:
+        self.state_path.write_text(json.dumps(self.state, indent=2))
+        os.chmod(self.state_path, 0o600)
+
+    @property
+    def gateway(self) -> dict:
+        return self.cfg["gateway"]
+
+    def nodes(self) -> list[Node]:
+        nodes = []
+        group_index = 0
+        for tenant in self.cfg["tenants"]:
+            for group in tenant["node_groups"]:
+                group_index += 1
+                for i in range(1, group["count"] + 1):
+                    nodes.append(Node(
+                        id=f"{group['name']}-{i}",
+                        tenant=tenant["name"],
+                        group=group["name"],
+                        subscription=tenant["subscription"],
+                        resource_group=group["resource_group"],
+                        region=group["location"],
+                        model=group["model"],
+                        priority=group.get("priority", 0),
+                        tunnel_ip=f"10.77.{group_index}.{10 + i}",
+                    ))
+        return nodes
+
+    # ------------------------------------------------------------ secrets
+    def secret(self, name: str, generate) -> str:
+        path = self.secrets / name
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path.write_text(generate() + "\n")
+            os.chmod(path, 0o600)
+        return path.read_text().strip()
+
+    def wg_private(self, name: str) -> str:
+        return self.secret(f"wg/{name}.key", lambda: run(["wg", "genkey"]).strip())
+
+    def wg_public(self, name: str) -> str:
+        return run(["wg", "pubkey"], input=self.wg_private(name) + "\n").strip()
+
+    def ssh_key(self) -> Path:
+        key = self.secrets / "ssh_ed25519"
+        if not key.exists():
+            run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"fleet-{self.name}", "-f", str(key)])
+        return key
+
+    def admin_token(self) -> str:
+        return self.secret("gateway-admin.token", lambda: secrets.token_urlsafe(32))
+
+    def backend_key(self) -> str:
+        return self.secret("backend.key", lambda: secrets.token_urlsafe(32))
+
+
+# ---------------------------------------------------------------- Azure
+def deploy_template(env: Env, *, subscription: str, resource_group: str, location: str,
+                    template: str, name: str, params: dict) -> dict:
+    az("group", "create", "-n", resource_group, "-l", location,
+       "--tags", "project=fleet", f"fleet-env={env.name}", subscription=subscription)
+    params_file = env.work / f"{name}.parameters.json"
+    params_file.write_text(json.dumps({
+        "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+        "contentVersion": "1.0.0.0",
+        "parameters": {k: {"value": v} for k, v in params.items()},
+    }))
+    os.chmod(params_file, 0o600)
+    try:
+        result = az("deployment", "group", "create", "-g", resource_group, "-n", name,
+                    "--template-file", str(ROOT / template), "--parameters", f"@{params_file}",
+                    subscription=subscription)
+    finally:
+        params_file.unlink(missing_ok=True)  # may hold secure custom data
+    return {k: v["value"] for k, v in (result["properties"].get("outputs") or {}).items()}
+
+
+def deploy_gateway(env: Env) -> None:
+    gw = env.gateway
+    nat_ips = sorted(env.state.get("nat_ips", {}).values())
+    log(f"gateway VM in {gw['location']} ({len(nat_ips)} node egress IPs allowed for WireGuard)")
+    outputs = deploy_template(env, subscription=gw["subscription"], resource_group=gw["resource_group"],
+                              location=gw["location"], template="infra/gateway/main.bicep",
+                              name="fleet-gateway", params={
+                                  "location": gw["location"],
+                                  "dnsLabel": gw["dns_label"],
+                                  "vmSize": gw.get("vm_size", "Standard_D2as_v5"),
+                                  "sshPublicKey": env.ssh_key().with_suffix(".pub").read_text().strip(),
+                                  "adminSourceCidrs": env.cfg["deployer_cidrs"],
+                                  "wireguardSourceIps": nat_ips,
+                              })
+    env.state["gateway_ip"] = outputs["publicIp"]
+    env.state["gateway_fqdn"] = outputs["fqdn"]
+    env.state["gateway_nat_ips"] = nat_ips
+    env.save_state()
+    log(f"gateway {outputs['fqdn']} ({outputs['publicIp']})")
+
+
+def render_node_cloud_init(env: Env, node: Node) -> str:
+    text = (ROOT / "deploy/node/cloud-init.yaml").read_text()
+    values = {
+        "WG_PRIVATE_KEY": env.wg_private(node.id),
+        "TUNNEL_IP": node.tunnel_ip,
+        "HUB_PUBLIC_KEY": env.wg_public("hub"),
+        "HUB_ENDPOINT": f"{env.state['gateway_ip']}:{WG_PORT}",
+        "NODE_ID": node.id,
+        "MODEL": node.model,
+        "BACKEND_KEY": env.backend_key(),
+    }
+    for key, value in values.items():
+        text = text.replace(f"@@{key}@@", value)
+    assert "@@" not in text, "unrendered placeholder in node cloud-init"
+    return text
+
+
+def deploy_node_groups(env: Env) -> None:
+    import base64
+
+    nat_ips = env.state.setdefault("nat_ips", {})
+    for tenant in env.cfg["tenants"]:
+        for group in tenant["node_groups"]:
+            nodes = [n for n in env.nodes() if n.tenant == tenant["name"] and n.group == group["name"]]
+            log(f"node group {group['name']}: {len(nodes)} Spot VMs in {group['location']} ({tenant['name']})")
+            custom = {n.id: base64.b64encode(render_node_cloud_init(env, n).encode()).decode() for n in nodes}
+            outputs = deploy_template(env, subscription=tenant["subscription"], resource_group=group["resource_group"],
+                                      location=group["location"], template="infra/nodes/main.bicep",
+                                      name=f"fleet-nodes-{group['name']}", params={
+                                          "location": group["location"],
+                                          "groupName": group["name"],
+                                          "nodeNames": [n.id for n in nodes],
+                                          "vmSize": group.get("vm_size", "Standard_D2as_v5"),
+                                          "sshPublicKey": env.ssh_key().with_suffix(".pub").read_text().strip(),
+                                          "nodeCustomData": custom,
+                                      })
+            nat_ips[group["name"]] = outputs["natPublicIp"]
+            env.save_state()
+
+
+def actuator_package(env: Env) -> Path:
+    path = env.work / "actuator.zip"
+    src = ROOT / "actuator"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel in ["function_app.py", "host.json", "requirements.txt"]:
+            z.write(src / rel, rel)
+        for file in sorted((src / "fleet_actuator").glob("*.py")):
+            z.write(file, f"fleet_actuator/{file.name}")
+    return path
+
+
+def deploy_actuators(env: Env) -> None:
+    nodes = env.nodes()
+    actuators = env.state.setdefault("actuators", {})
+    package = actuator_package(env)
+    for tenant in env.cfg["tenants"]:
+        name, sub = tenant["name"], tenant["subscription"]
+        vms = [{"name": n.id, "subscription_id": sub, "resource_group": n.resource_group, "vm_name": n.vm_name}
+               for n in nodes if n.tenant == name]
+        groups = sorted({n.resource_group for n in nodes if n.tenant == name})
+        log(f"actuator for tenant {name} ({len(vms)} VMs, network mode {tenant.get('network_mode', 'public')})")
+        outputs = deploy_template(env, subscription=sub, resource_group=tenant["resource_group"],
+                                  location=tenant["location"], template="infra/actuator/main.bicep",
+                                  name="fleet-actuator", params={
+                                      "tenantName": name,
+                                      "location": tenant["location"],
+                                      "actuatorConfig": {"tenant": name, "vms": vms},
+                                      "vmResourceGroups": [{"subscriptionId": sub, "resourceGroup": g} for g in groups],
+                                      "gatewayPublicIp": env.state["gateway_ip"],
+                                      "deployerSourceCidrs": env.cfg["deployer_cidrs"],
+                                      "networkMode": tenant.get("network_mode", "public"),
+                                  })
+        app = outputs["functionAppName"]
+        rg = tenant["resource_group"]
+        # Re-bind deployment storage once the identity's Blob role exists.
+        az("functionapp", "deployment", "config", "set", "-g", rg, "-n", app,
+           "--deployment-storage-name", outputs["storageAccountName"],
+           "--deployment-storage-container-name", outputs["deploymentContainer"],
+           "--deployment-storage-auth-type", "SystemAssignedIdentity", subscription=sub)
+        log(f"publishing actuator code to {app}")
+        for attempt in range(3):
+            try:
+                az("functionapp", "deployment", "source", "config-zip", "-g", rg, "-n", app,
+                   "--src", str(package), "--build-remote", "true", subscription=sub)
+                break
+            except SystemExit:
+                if attempt == 2:
+                    raise
+                time.sleep(30)
+        key = None
+        for _ in range(30):
+            functions = az("functionapp", "function", "list", "-g", rg, "-n", app, subscription=sub) or []
+            names = {f["name"].split("/")[-1] for f in functions}
+            if {"states", "desired", "reconcile"} <= names:
+                key = az("functionapp", "keys", "list", "-g", rg, "-n", app,
+                         "--query", "functionKeys.default", subscription=sub, output="tsv")
+                if key:
+                    break
+            time.sleep(10)
+        if not key:
+            raise SystemExit(f"actuator {app} did not register its functions")
+        (env.secrets / f"actuator-{name}.key").write_text(key + "\n")
+        os.chmod(env.secrets / f"actuator-{name}.key", 0o600)
+        actuators[name] = {"app": app, "url": outputs["functionBaseUrl"], "subscription": sub, "resource_group": rg}
+        env.save_state()
+
+
+def infra(env: Env) -> None:
+    for tool in ["az", "wg", "ssh-keygen"]:
+        if shutil.which(tool) is None:
+            raise SystemExit(f"{tool} is required")
+    env.ssh_key()
+    deploy_gateway(env)
+    deploy_node_groups(env)
+    if sorted(env.state["nat_ips"].values()) != env.state.get("gateway_nat_ips"):
+        deploy_gateway(env)  # admit the node groups' egress IPs to WireGuard
+    deploy_actuators(env)
+
+
+# ---------------------------------------------------------------- gateway host
+def render_gateway_toml(env: Env) -> str:
+    gw = env.gateway
+    contact = f'contact = "{gw["acme_contact"]}"\n' if gw.get("acme_contact") else ""
+    return f"""# Rendered by scripts/deploy.py
+listen = "0.0.0.0:443"
+admin_listen = "127.0.0.1:9101"
+admin_token_file = "/etc/fleet/secrets/gateway-admin.token"
+keys_file = "/var/lib/fleet/gateway/keys.json"
+backend_api_key_file = "/etc/fleet/secrets/backend.key"
+request_log = "/var/log/fleet/requests.jsonl"
+
+[tls]
+mode = "acme"
+domains = ["{env.state['gateway_fqdn']}"]
+{contact}cache_dir = "/var/lib/fleet/gateway/acme"
+production = {str(gw.get('acme_production', True)).lower()}
+
+[waf]
+mode = "{env.cfg.get('waf_mode', 'block')}"
+rules = [
+  "/etc/fleet/waf/fleet-engine.conf",
+  "/usr/share/fleet/coreruleset/crs-setup.conf.example",
+  "/etc/fleet/waf/fleet-before-crs.conf",
+  "/usr/share/fleet/coreruleset/rules/*.conf",
+]
+"""
+
+
+def render_controller_toml(env: Env) -> str:
+    timing = env.cfg.get("controller_timing", {})
+    lines = [
+        "# Rendered by scripts/deploy.py",
+        f'agent_listen = "{HUB_IP}:7001"',
+        'admin_listen = "127.0.0.1:9102"',
+        'state_file = "/var/lib/fleet/controller/state.json"',
+        'artifacts_dir = "/var/lib/fleet/artifacts"',
+        'gateway_admin_url = "http://127.0.0.1:9101"',
+        'gateway_admin_token_file = "/etc/fleet/secrets/gateway-admin.token"',
+        "",
+        "[timing]",
+        *[f"{k} = {v}" for k, v in timing.items()],
+        "",
+    ]
+    for name, actuator in env.state["actuators"].items():
+        lines += ["[[actuators]]", f'name = "{name}"', f'url = "{actuator["url"]}"',
+                  f'key_file = "/etc/fleet/secrets/actuator-{name}.key"', ""]
+    for model in env.cfg["models"]:
+        lines += ["[[models]]", f'name = "{model["name"]}"', f"replicas = {model['replicas']}", ""]
+    for node in env.nodes():
+        lines += ["[[nodes]]", f'id = "{node.id}"', f'actuator = "{node.tenant}"', f'region = "{node.region}"',
+                  f'model = "{node.model}"', f'tunnel_ip = "{node.tunnel_ip}"', f"priority = {node.priority}", ""]
+    return "\n".join(lines)
+
+
+def render_wireguard(env: Env) -> str:
+    lines = ["[Interface]", f"PrivateKey = {env.wg_private('hub')}", f"Address = {HUB_IP}/16",
+             f"ListenPort = {WG_PORT}", ""]
+    for node in env.nodes():
+        lines += [f"# {node.id} ({node.region})", "[Peer]", f"PublicKey = {env.wg_public(node.id)}",
+                  f"AllowedIPs = {node.tunnel_ip}/32", ""]
+    return "\n".join(lines)
+
+
+INSTALL_SCRIPT = r"""#!/bin/bash
+# Installs a Fleet gateway bundle (run as root on the gateway).
+set -eu
+b=/tmp/fleet-bundle
+install -m 0755 "$b"/bin/fleet-gateway "$b"/bin/fleet-controller /usr/local/bin/
+install -m 0644 "$b"/etc/gateway.toml "$b"/etc/controller.toml /etc/fleet/
+install -m 0644 "$b"/waf/*.conf /etc/fleet/waf/
+rm -rf /usr/share/fleet/coreruleset && cp -r "$b"/coreruleset /usr/share/fleet/coreruleset
+chmod -R a+rX /usr/share/fleet/coreruleset
+for f in "$b"/secrets/*; do install -m 0640 -o root -g fleet "$f" /etc/fleet/secrets/; done
+install -m 0600 -o root -g root "$b"/wg0.conf /etc/wireguard/wg0.conf
+install -m 0644 -o fleet -g fleet "$b"/artifacts/* /var/lib/fleet/artifacts/
+install -m 0644 "$b"/systemd/*.service /etc/systemd/system/
+[ -f /var/lib/fleet/gateway/keys.json ] || install -m 0640 -o fleet -g fleet /dev/null /var/lib/fleet/gateway/keys.json
+[ -s /var/lib/fleet/gateway/keys.json ] || echo '{"keys":[]}' > /var/lib/fleet/gateway/keys.json
+systemctl daemon-reload
+if systemctl is-active --quiet wg-quick@wg0; then
+  wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null || systemctl restart wg-quick@wg0
+else
+  systemctl enable --now wg-quick@wg0
+fi
+systemctl enable fleet-gateway fleet-controller
+systemctl restart fleet-gateway fleet-controller
+sleep 2
+systemctl --no-pager --lines=0 status fleet-gateway fleet-controller wg-quick@wg0 | grep -E "Active:|●" || true
+"""
+
+
+def ssh_base(env: Env) -> list[str]:
+    known = env.secrets / "known_hosts"
+    return ["-i", str(env.ssh_key()), "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=15", "-o", "BatchMode=yes"]
+
+
+def ssh(env: Env, command: str, *, capture: bool = True, check: bool = True) -> str:
+    return run(["ssh", *ssh_base(env), f"{ADMIN_USER}@{env.state['gateway_ip']}", command],
+               capture=capture, check=check)
+
+
+def wait_for_ssh(env: Env) -> None:
+    for _ in range(60):
+        if subprocess.run(["ssh", *ssh_base(env), f"{ADMIN_USER}@{env.state['gateway_ip']}",
+                           "cloud-init status --wait >/dev/null 2>&1; test -d /etc/fleet/secrets"],
+                          capture_output=True).returncode == 0:
+            return
+        time.sleep(10)
+    raise SystemExit("gateway did not finish cloud-init")
+
+
+def configure(env: Env) -> None:
+    log("building release binaries")
+    run(["cargo", "build", "--release", "--locked",
+         *[a for b in GATEWAY_BINARIES + NODE_BINARIES for a in ("-p", b)]], capture=False)
+    release = ROOT / "target" / "release"
+    bundle = env.work / "bundle"
+    shutil.rmtree(bundle, ignore_errors=True)
+    for d in ["bin", "etc", "waf", "secrets", "artifacts", "systemd"]:
+        (bundle / d).mkdir(parents=True)
+    for binary in GATEWAY_BINARIES:
+        shutil.copy2(release / binary, bundle / "bin" / binary)
+    manifest = {"files": {}}
+    for binary in NODE_BINARIES:
+        shutil.copy2(release / binary, bundle / "artifacts" / binary)
+        manifest["files"][binary] = hashlib.sha256((release / binary).read_bytes()).hexdigest()
+    (bundle / "artifacts" / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    (bundle / "etc" / "gateway.toml").write_text(render_gateway_toml(env))
+    (bundle / "etc" / "controller.toml").write_text(render_controller_toml(env))
+    for conf in (ROOT / "deploy/gateway/waf").glob("*.conf"):
+        shutil.copy2(conf, bundle / "waf" / conf.name)
+    shutil.copytree(ROOT / "third_party/coreruleset", bundle / "coreruleset")
+    for unit in (ROOT / "deploy/gateway/systemd").glob("*.service"):
+        shutil.copy2(unit, bundle / "systemd" / unit.name)
+    (bundle / "secrets" / "gateway-admin.token").write_text(env.admin_token() + "\n")
+    (bundle / "secrets" / "backend.key").write_text(env.backend_key() + "\n")
+    for name in env.state["actuators"]:
+        shutil.copy2(env.secrets / f"actuator-{name}.key", bundle / "secrets" / f"actuator-{name}.key")
+    (bundle / "wg0.conf").write_text(render_wireguard(env))
+    (bundle / "install.sh").write_text(INSTALL_SCRIPT)
+    archive = env.work / "bundle.tgz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(bundle, arcname="fleet-bundle")
+    os.chmod(archive, 0o600)
+    shutil.rmtree(bundle)
+
+    log(f"installing on gateway {env.state['gateway_fqdn']}")
+    wait_for_ssh(env)
+    run(["scp", *ssh_base(env), str(archive), f"{ADMIN_USER}@{env.state['gateway_ip']}:/tmp/fleet-bundle.tgz"])
+    archive.unlink()
+    out = ssh(env, "set -e; cd /tmp && rm -rf fleet-bundle && tar -xzf fleet-bundle.tgz && rm fleet-bundle.tgz && "
+                   "sudo bash /tmp/fleet-bundle/install.sh; sudo rm -rf /tmp/fleet-bundle")
+    print(out)
+
+
+def status(env: Env) -> None:
+    print(ssh(env, "curl -fsS http://127.0.0.1:9102/v1/status | jq ."))
+
+
+def create_key(env: Env, args) -> None:
+    cmd = (f"sudo -u fleet /usr/local/bin/fleet-gateway keys --file /var/lib/fleet/gateway/keys.json create "
+           f"--name {args.key_name} --rpm {args.rpm} --tpm {args.tpm} --max-concurrency {args.concurrency}")
+    print(ssh(env, cmd))
+
+
+def destroy(env: Env) -> None:
+    groups = [(env.gateway["subscription"], env.gateway["resource_group"])]
+    for tenant in env.cfg["tenants"]:
+        groups.append((tenant["subscription"], tenant["resource_group"]))
+        groups += [(tenant["subscription"], g["resource_group"]) for g in tenant["node_groups"]]
+    for sub, rg in groups:
+        log(f"deleting {rg}")
+        run(["az", "group", "delete", "-n", rg, "--subscription", sub, "--yes", "--no-wait"], check=False)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("env")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ["up", "infra", "configure", "status"]:
+        sub.add_parser(name)
+    key = sub.add_parser("create-key")
+    key.add_argument("key_name")
+    key.add_argument("--rpm", type=int, default=600)
+    key.add_argument("--tpm", type=int, default=1_000_000)
+    key.add_argument("--concurrency", type=int, default=32)
+    shell = sub.add_parser("ssh")
+    shell.add_argument("remote", nargs=argparse.REMAINDER)
+    gone = sub.add_parser("destroy")
+    gone.add_argument("--yes", action="store_true", required=True)
+    args = parser.parse_args()
+    env = Env(args.env)
+    if args.command in ("up", "infra"):
+        infra(env)
+    if args.command in ("up", "configure"):
+        configure(env)
+    if args.command == "status":
+        status(env)
+    if args.command == "create-key":
+        create_key(env, args)
+    if args.command == "ssh":
+        if args.remote:
+            print(ssh(env, " ".join(args.remote), check=False))
+        else:
+            os.execvp("ssh", ["ssh", *ssh_base(env), f"{ADMIN_USER}@{env.state['gateway_ip']}"])
+    if args.command == "destroy":
+        destroy(env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

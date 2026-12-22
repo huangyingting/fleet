@@ -1,6 +1,6 @@
 #cloud-config
-# Base host preparation for the Fleet gateway. Binaries and configuration
-# are installed afterwards by scripts/deploy.py over SSH.
+# Base host preparation for the Fleet gateway. Binaries, configuration and
+# secrets are installed afterwards by scripts/deploy.py over SSH.
 package_update: true
 package_upgrade: true
 packages:
@@ -40,6 +40,9 @@ write_files:
           ct state invalid drop
           iif lo accept
           ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept
+          # Azure platform services (DHCP, DNS, VM agent).
+          ip saddr 168.63.129.16 accept
+          udp sport 67 udp dport 68 accept
           tcp dport 22 accept
           tcp dport 443 accept
           udp dport 51820 accept
@@ -68,11 +71,9 @@ write_files:
 
 runcmd:
   - useradd --system --home-dir /var/lib/fleet --shell /usr/sbin/nologin fleet || true
-  - useradd --system --home-dir /var/lib/caddy --shell /usr/sbin/nologin caddy || true
-  - install -d -m 0755 /etc/fleet /etc/caddy /etc/caddy/coraza
+  - install -d -m 0755 /etc/fleet /etc/fleet/waf /usr/share/fleet
   - install -d -m 0750 -o root -g fleet /etc/fleet/secrets
   - install -d -m 0750 -o fleet -g fleet /var/lib/fleet /var/lib/fleet/gateway /var/lib/fleet/controller /var/lib/fleet/artifacts /var/log/fleet
-  - install -d -m 0750 -o caddy -g caddy /var/lib/caddy /var/log/caddy
   - sysctl --system
   - systemctl enable --now nftables
   - systemctl restart ssh

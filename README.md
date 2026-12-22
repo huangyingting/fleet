@@ -7,8 +7,7 @@ keeps capacity available by restarting or replacing evicted Spot VMs.
 
 ```
 clients ── HTTPS ──▶ gateway VM (on-demand)
-                     ├─ Caddy + Coraza WAF (TLS, OWASP CRS, edge rate limits)
-                     ├─ fleet-gateway      (Rust data plane: auth, quotas, routing, SSE)
+                     ├─ fleet-gateway      (Rust: TLS, OWASP CRS WAF, auth, quotas, routing, SSE)
                      ├─ fleet-controller   (Rust control plane: replica targets, failover)
                      └─ WireGuard hub      (nodes dial out; no inbound on nodes)
                                │                         │ HTTPS + function key
@@ -27,8 +26,18 @@ clients ── HTTPS ──▶ gateway VM (on-demand)
 | `crates/fleet-mock-llm` | OpenAI-compatible simulator used until vLLM is deployed |
 | `actuator/` | Per-tenant Azure Function (Python) that owns all VM power actions |
 | `infra/` | Bicep for the gateway, actuators, and Spot node groups |
-| `deploy/` | Host configuration: Caddy/WAF, systemd units, cloud-init |
+| `deploy/` | WAF tuning, systemd units, node cloud-init, environments |
 | `scripts/` | Build and deployment orchestration |
 | `docs/` | Architecture, security, and operations |
+| `third_party/coreruleset` | OWASP CRS v4.25.0 rules (Apache-2.0) |
 
-See [docs/architecture.md](docs/architecture.md) for the design.
+Documentation: [architecture](docs/architecture.md),
+[security](docs/security.md), [operations](docs/operations.md).
+
+Development:
+
+```bash
+cargo test --workspace
+(cd actuator && python -m unittest discover -s tests)
+python scripts/local-e2e.py      # gateway + controller + fake actuators + simulated nodes
+```
