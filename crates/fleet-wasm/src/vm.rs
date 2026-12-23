@@ -7,7 +7,7 @@
 //! time limit. A trap (time, memory, a panic in the plugin) poisons the
 //! instance, which is then replaced.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +18,10 @@ use wasmtime::{
     StoreLimitsBuilder, Val,
 };
 
+use tokio::sync::mpsc;
+
 use crate::abi::{self, Pairs, action, buffer, map, metric, status, stream};
+use crate::grpc::{self, StreamSend};
 
 /// Plugin-wide state, shared by its instances.
 pub struct Shared {
@@ -93,6 +96,16 @@ pub struct Call {
     pub timeout: Duration,
 }
 
+/// Work a callback asked for, started once it returns.
+pub enum Op {
+    Http(Call),
+    Grpc {
+        token: u32,
+        request: grpc::Request,
+        sends: mpsc::UnboundedReceiver<StreamSend>,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CallResponse {
     pub headers: Pairs,
@@ -120,8 +133,18 @@ pub struct Ctx {
     pub local: Option<Local>,
     pub resumed: bool,
     pub closed: bool,
-    pub calls: Vec<Call>,
+    /// Calls to start when the callback returns.
+    pub ops: Vec<Op>,
+    /// Calls whose answer the plugin awaits.
+    pub open: HashSet<u32>,
+    /// Of those, unary gRPC calls (and the message received so far).
+    pub unary: HashMap<u32, Option<Vec<u8>>>,
     pub call_response: Option<CallResponse>,
+    pub grpc_initial: Pairs,
+    pub grpc_trailing: Pairs,
+    pub grpc_message: Option<Vec<u8>>,
+    /// Status of the last gRPC call closed (`proxy_get_status`).
+    pub status: (u32, Vec<u8>),
     pub props: Props,
     custom: HashMap<Vec<u8>, Vec<u8>>,
 }
@@ -138,8 +161,14 @@ impl Ctx {
             local: None,
             resumed: false,
             closed: false,
-            calls: Vec::new(),
+            ops: Vec::new(),
+            open: HashSet::new(),
+            unary: HashMap::new(),
             call_response: None,
+            grpc_initial: Vec::new(),
+            grpc_trailing: Vec::new(),
+            grpc_message: None,
+            status: (0, Vec::new()),
             props,
             custom: HashMap::new(),
         }
@@ -153,11 +182,19 @@ pub struct Host {
     pub contexts: HashMap<u32, Ctx>,
     pub tick: Option<Duration>,
     next_token: u32,
+    /// Open gRPC streams the plugin sends on, by token.
+    pub grpc_streams: HashMap<u32, mpsc::UnboundedSender<StreamSend>>,
 }
 
 impl Host {
     fn ctx(&mut self) -> Option<&mut Ctx> {
         self.contexts.get_mut(&self.effective)
+    }
+
+    fn token(&mut self) -> u32 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        token
     }
 }
 
@@ -194,6 +231,7 @@ impl Vm {
             contexts: HashMap::new(),
             tick: None,
             next_token: 1,
+            grpc_streams: HashMap::new(),
         };
         let mut store = Store::new(pre.module().engine(), host);
         store.limiter(|h| &mut h.limits);
@@ -302,7 +340,14 @@ impl Vm {
             let _ = self.callback(context, "proxy_on_done", &[context as i32]);
             let _ = self.callback(context, "proxy_on_delete", &[context as i32]);
         }
-        self.store.data_mut().contexts.remove(&context);
+        let host = self.store.data_mut();
+        if let Some(ctx) = host.contexts.remove(&context) {
+            for token in ctx.open {
+                if let Some(sender) = host.grpc_streams.remove(&token) {
+                    let _ = sender.send(StreamSend::Cancel);
+                }
+            }
+        }
     }
 
     pub fn ctx(&mut self, context: u32) -> Option<&mut Ctx> {
@@ -388,6 +433,8 @@ fn pairs_mut(host: &mut Host, map_type: i32) -> Option<&mut Pairs> {
         map::HTTP_RESPONSE_TRAILERS => Some(&mut ctx.response_trailers),
         map::HTTP_CALL_RESPONSE_HEADERS => ctx.call_response.as_mut().map(|r| &mut r.headers),
         map::HTTP_CALL_RESPONSE_TRAILERS => None,
+        map::GRPC_RECEIVE_INITIAL_METADATA => Some(&mut ctx.grpc_initial),
+        map::GRPC_RECEIVE_TRAILING_METADATA => Some(&mut ctx.grpc_trailing),
         _ => None,
     }
 }
@@ -404,6 +451,7 @@ fn buffer_of(host: &mut Host, buffer_type: i32) -> Option<Vec<u8>> {
                 buffer::HTTP_CALL_RESPONSE_BODY => {
                     ctx.call_response.as_ref().map(|r| r.body.clone())
                 }
+                buffer::GRPC_RECEIVE_BUFFER => ctx.grpc_message.clone(),
                 _ => None,
             }
         }
@@ -906,18 +954,18 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
             };
             let body = read(&mut caller, bptr, blen).unwrap_or_default();
             let host = caller.data_mut();
-            let token = host.next_token;
-            host.next_token = host.next_token.wrapping_add(1).max(1);
+            let token = host.token();
             let Some(ctx) = host.ctx() else {
                 return Ok(status::BAD_ARGUMENT);
             };
-            ctx.calls.push(Call {
+            ctx.open.insert(token);
+            ctx.ops.push(Op::Http(Call {
                 token,
                 base,
                 headers,
                 body,
                 timeout: Duration::from_millis((timeout as u32 as u64).clamp(1, 60_000)),
-            });
+            }));
             Ok(if write(&mut caller, ret_token, &token.to_le_bytes()) {
                 status::OK
             } else {
@@ -929,12 +977,150 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
         linker,
         "proxy_get_status",
         |caller, ret_code: i32, ret_ptr: i32, ret_size: i32| {
-            if !write(&mut caller, ret_code, &0u32.to_le_bytes()) {
+            let (code, message) = caller
+                .data_mut()
+                .ctx()
+                .map(|c| c.status.clone())
+                .unwrap_or_default();
+            if !write(&mut caller, ret_code, &code.to_le_bytes()) {
                 return Ok(status::BAD_ARGUMENT);
             }
-            give(&mut caller, b"", ret_ptr, ret_size)
+            give(&mut caller, &message, ret_ptr, ret_size)
         }
     );
+    host_fn!(
+        linker,
+        "proxy_grpc_call",
+        |caller,
+         uptr: i32,
+         ulen: i32,
+         sptr: i32,
+         slen: i32,
+         mptr: i32,
+         mlen: i32,
+         hptr: i32,
+         hlen: i32,
+         bptr: i32,
+         blen: i32,
+         timeout: i32,
+         ret_token: i32| {
+            let Some((request, token)) = grpc_request(
+                &mut caller,
+                [uptr, ulen, sptr, slen, mptr, mlen, hptr, hlen],
+                Some(timeout),
+            )?
+            else {
+                return Ok(status::PARSE_FAILURE);
+            };
+            let message = read(&mut caller, bptr, blen).unwrap_or_default();
+            let (sender, sends) = mpsc::unbounded_channel();
+            let _ = sender.send(StreamSend::Message(message));
+            let _ = sender.send(StreamSend::End);
+            let Some(ctx) = caller.data_mut().ctx() else {
+                return Ok(status::INTERNAL_FAILURE);
+            };
+            ctx.open.insert(token);
+            ctx.unary.insert(token, None);
+            ctx.ops.push(Op::Grpc {
+                token,
+                request,
+                sends,
+            });
+            Ok(if write(&mut caller, ret_token, &token.to_le_bytes()) {
+                status::OK
+            } else {
+                status::INTERNAL_FAILURE
+            })
+        }
+    );
+    host_fn!(
+        linker,
+        "proxy_grpc_stream",
+        |caller,
+         uptr: i32,
+         ulen: i32,
+         sptr: i32,
+         slen: i32,
+         mptr: i32,
+         mlen: i32,
+         hptr: i32,
+         hlen: i32,
+         ret_token: i32| {
+            let Some((request, token)) = grpc_request(
+                &mut caller,
+                [uptr, ulen, sptr, slen, mptr, mlen, hptr, hlen],
+                None,
+            )?
+            else {
+                return Ok(status::PARSE_FAILURE);
+            };
+            let (sender, sends) = mpsc::unbounded_channel();
+            let host = caller.data_mut();
+            host.grpc_streams.insert(token, sender);
+            let Some(ctx) = host.ctx() else {
+                return Ok(status::INTERNAL_FAILURE);
+            };
+            ctx.open.insert(token);
+            ctx.ops.push(Op::Grpc {
+                token,
+                request,
+                sends,
+            });
+            Ok(if write(&mut caller, ret_token, &token.to_le_bytes()) {
+                status::OK
+            } else {
+                status::INTERNAL_FAILURE
+            })
+        }
+    );
+    host_fn!(
+        linker,
+        "proxy_grpc_send",
+        |caller, token: i32, ptr: i32, len: i32, end: i32| {
+            let Some(message) = read(&mut caller, ptr, len) else {
+                return Ok(status::BAD_ARGUMENT);
+            };
+            let Some(sender) = caller.data().grpc_streams.get(&(token as u32)).cloned() else {
+                return Ok(status::NOT_FOUND);
+            };
+            if len > 0 || end == 0 {
+                let _ = sender.send(StreamSend::Message(message));
+            }
+            if end != 0 {
+                let _ = sender.send(StreamSend::End);
+            }
+            Ok(status::OK)
+        }
+    );
+    host_fn!(linker, "proxy_grpc_cancel", |caller, token: i32| {
+        let token = token as u32;
+        let host = caller.data_mut();
+        if let Some(sender) = host.grpc_streams.remove(&token) {
+            let _ = sender.send(StreamSend::Cancel);
+        }
+        // Its answer, if it still comes, is not delivered.
+        Ok(if forget(host, token) {
+            status::OK
+        } else {
+            status::NOT_FOUND
+        })
+    });
+    host_fn!(linker, "proxy_grpc_close", |caller, token: i32| {
+        let token = token as u32;
+        let host = caller.data_mut();
+        match host.grpc_streams.get(&token) {
+            // No more messages from the plugin; the answer still comes.
+            Some(sender) => {
+                let _ = sender.send(StreamSend::End);
+                Ok(status::OK)
+            }
+            None => Ok(if forget(host, token) {
+                status::OK
+            } else {
+                status::NOT_FOUND
+            }),
+        }
+    });
     host_fn!(
         linker,
         "proxy_set_effective_context",
@@ -1070,6 +1256,66 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
         })
     });
     Ok(())
+}
+
+/// Stop waiting for a call's answer; false when there was no such call.
+fn forget(host: &mut Host, token: u32) -> bool {
+    match host.ctx() {
+        Some(ctx) if ctx.open.contains(&token) => {
+            ctx.open.remove(&token);
+            ctx.unary.remove(&token);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A gRPC call's upstream, service, method and metadata, and its token.
+/// None when the plugin named an upstream the configuration does not
+/// declare, or a service or method that is not a name.
+fn grpc_request(
+    caller: &mut C,
+    [uptr, ulen, sptr, slen, mptr, mlen, hptr, hlen]: [i32; 8],
+    timeout: Option<i32>,
+) -> anyhow::Result<Option<(grpc::Request, u32)>> {
+    let text = |caller: &mut C, ptr, len| {
+        read(caller, ptr, len).map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let (Some(upstream), Some(service), Some(method)) = (
+        text(caller, uptr, ulen),
+        text(caller, sptr, slen),
+        text(caller, mptr, mlen),
+    ) else {
+        return Ok(None);
+    };
+    let Some(metadata) = read(caller, hptr, hlen).and_then(|b| abi::decode_pairs(&b)) else {
+        return Ok(None);
+    };
+    let Some(base) = caller.data().shared.upstreams.get(&upstream).cloned() else {
+        return Ok(None);
+    };
+    // A service or method cannot leave the path.
+    let name_ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !name_ok(&service) || !name_ok(&method) {
+        return Ok(None);
+    }
+    let token = caller.data_mut().token();
+    Ok(Some((
+        grpc::Request {
+            base,
+            service,
+            method,
+            metadata,
+            timeout: timeout
+                .filter(|t| *t > 0)
+                .map(|t| Duration::from_millis(t as u32 as u64)),
+        },
+        token,
+    )))
 }
 
 /// The little of WASI (preview 1) plugins need: their output goes to the

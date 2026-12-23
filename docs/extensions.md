@@ -108,10 +108,10 @@ What the host provides:
 | --- | --- |
 | Lifecycle | `_initialize`/`_start`, then `main` (as Envoy); `proxy_on_vm_start`, `proxy_on_configure`, `proxy_on_context_create`, `proxy_on_log`, `proxy_on_done`, `proxy_on_delete`, `proxy_on_tick` |
 | HTTP | request and response headers (pseudo-headers `:method`, `:path`, `:authority`, `:scheme`, `:status`), bodies (buffered when the plugin asks), `send_local_response`, `continue_stream`, `close_stream` |
-| Calls | `proxy_http_call` to configured upstreams; the request pauses until the plugin resumes or answers |
+| Calls | `proxy_http_call`, `proxy_grpc_call`, `proxy_grpc_stream` (send, close, cancel) to configured upstreams, from request and root contexts; a paused request waits for the answers (60 s at most) until the plugin resumes or answers |
 | State | properties (request, source, response, plugin, `fleet.*`), shared data with CAS, shared queues, metrics (counter, gauge, histogram) |
 | Logging | `proxy_log` and WASI stdout/stderr go to the gateway's log |
-| Not supported | gRPC calls and streams, foreign functions, TCP stream filters: they trap when called |
+| Not supported | Foreign functions, TCP stream filters: they trap when called |
 
 Each plugin runs several instances (Envoy runs one per worker). A request
 stays on one instance, and its contexts share that instance's memory. An

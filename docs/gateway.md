@@ -292,7 +292,8 @@ configuration = { directives_map = { default = ["Include @demo-conf", "SecRuleEn
                   "Include @crs-setup-conf", "Include @owasp_crs/*.conf"] }, default_directives = "default" }
 request_body = true              # show it request bodies (buffered up to max_body_bytes)
 # response_body = false          # response bodies, chunk by chunk as they stream
-# upstreams = { auth = "http://127.0.0.1:9000" }   # what it may reach with dispatch_http_call
+# upstreams = { auth = "http://127.0.0.1:9000", authz = "https://opa.internal:9191" }
+#                                # what it may reach (HTTP calls, gRPC calls and streams)
 # instances = 8                  # parallel instances (default: CPUs, at most 8)
 # max_memory_mb = 64
 # timeout_ms = 100               # per callback
@@ -308,7 +309,9 @@ plugins = ["coraza"]             # in order; responses pass them in reverse
   headers and `forward_auth`; before the site. A plugin can:
   * rewrite the request (headers, `:path`, `:method`, body);
   * answer it itself (`send_http_response`);
-  * pause it while it calls an upstream (`dispatch_http_call`);
+    * pause it while it calls an upstream: HTTP (`dispatch_http_call`), or
+    gRPC (`dispatch_grpc_call`, `open_grpc_stream`), for services such as
+    Envoy's external authorization or rate limit protocol;
   * rewrite the response.
 * **Bodies.**
   * Request bodies are handed over whole, up to `max_body_bytes`: the WAF
@@ -333,8 +336,17 @@ plugins = ["coraza"]             # in order; responses pass them in reverse
   request with 500 unless `fail_open`, and its instance is replaced.
 * **Checks.** `check` loads and configures every plugin as `serve` would, so
   a plugin that refuses its configuration fails the check, not the reload.
-* **Not supported.** gRPC calls and foreign functions, Envoy-specific
-  extensions. A plugin that calls them fails, it is not given a fake answer.
+* **Calls.**
+  * HTTP and gRPC calls go only to the configured `upstreams`. gRPC speaks
+    HTTP/2: h2c for `http://` upstreams, TLS with the system's roots for
+    `https://`.
+  * Messages are bytes the plugin encodes, usually protobuf.
+  * Unary calls get one answer or a status, streams get every message, and
+    deadlines are enforced.
+  * Root contexts may call too, from `on_vm_start` or on a timer
+    (`on_tick`), for example to refresh rules.
+* **Not supported.** Foreign functions (Envoy-specific extensions). A plugin
+  that calls one fails; it is not given a fake answer.
 
 **HTTP/3.** Set `http3 = true` (with `[tls]`) and open UDP on the `listen`
 port. Responses then advertise HTTP/3 (`Alt-Svc`), and browsers switch to

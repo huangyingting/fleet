@@ -9,6 +9,13 @@
 //!
 //! * `stream=upper`: response bodies are upper-cased chunk by chunk as they
 //!   stream, instead of being held until complete.
+//! * `grpc=<upstream>`: `x-grpc-unary: text` makes a unary call to
+//!   `test.Echo/Unary` (or the method in `x-grpc-method`), putting the answer
+//!   in `x-grpc-reply` (502 with the status if it fails); `x-grpc-stream:
+//!   a,b,c` sends the parts on a `test.Echo/Stream` stream and puts what
+//!   comes back in `x-grpc-stream-reply`.
+//! * `fetch=<upstream>`: the root context fetches `/config` from it every
+//!   100 ms; responses carry the latest in `x-fetched`.
 //!
 //! Every request gets `x-plugin-request` and `x-plugin-client` (its source
 //! address); request bodies have `secret` replaced; responses get
@@ -23,7 +30,7 @@ use proxy_wasm::types::{Action, ContextType, LogLevel, MetricType};
 proxy_wasm::main! {{
     proxy_wasm::set_log_level(LogLevel::Info);
     proxy_wasm::set_root_context(|_| -> Box<dyn RootContext> {
-        Box::new(Root { config: Config::default(), metric: 0 })
+                Box::new(Root { config: Config::default(), metric: 0, fetching: false })
     });
 }}
 
@@ -32,14 +39,24 @@ struct Config {
     deny: Option<String>,
     auth: Option<String>,
     stream_upper: bool,
+    grpc: Option<String>,
+    fetch: Option<String>,
 }
 
 struct Root {
     config: Config,
     metric: u32,
+    fetching: bool,
 }
 
-impl Context for Root {}
+impl Context for Root {
+    fn on_http_call_response(&mut self, _token: u32, _headers: usize, body_size: usize, _trailers: usize) {
+        self.fetching = false;
+        if let Some(body) = self.get_http_call_response_body(0, body_size) {
+            let _ = self.set_shared_data("fetched", Some(&body), None);
+        }
+    }
+}
 
 impl RootContext for Root {
     fn on_vm_start(&mut self, _size: usize) -> bool {
@@ -57,18 +74,42 @@ impl RootContext for Root {
             match line.split_once('=') {
                 Some(("deny", v)) => self.config.deny = Some(v.trim().to_string()),
                 Some(("auth", v)) => self.config.auth = Some(v.trim().to_string()),
-                Some(("stream", "upper")) => self.config.stream_upper = true,
+                                Some(("stream", "upper")) => self.config.stream_upper = true,
+                Some(("grpc", v)) => self.config.grpc = Some(v.trim().to_string()),
+                Some(("fetch", v)) => self.config.fetch = Some(v.trim().to_string()),
                 _ => {}
             }
+        }
+                if self.config.fetch.is_some() {
+            self.set_tick_period(Duration::from_millis(100));
         }
         proxy_wasm::hostcalls::log(LogLevel::Info, "test plugin configured").unwrap();
         true
     }
 
+    fn on_tick(&mut self) {
+        let Some(upstream) = self.config.fetch.clone() else {
+            return;
+        };
+        if self.fetching {
+            return;
+        }
+        let call = self.dispatch_http_call(
+            &upstream,
+            vec![(":method", "GET"), (":path", "/config"), (":authority", "config")],
+            None,
+            vec![],
+            Duration::from_secs(1),
+        );
+        self.fetching = call.is_ok();
+    }
+
     fn create_http_context(&self, _context_id: u32) -> Option<Box<dyn HttpContext>> {
-        Some(Box::new(Request {
+                Some(Box::new(Request {
             config: self.config.clone(),
             metric: self.metric,
+            parts: Vec::new(),
+            server: None,
         }))
     }
 
@@ -80,6 +121,9 @@ impl RootContext for Root {
 struct Request {
     config: Config,
     metric: u32,
+    /// What a gRPC stream sent back, and the server's name.
+    parts: Vec<String>,
+    server: Option<String>,
 }
 
 impl Request {
@@ -114,8 +158,44 @@ impl Context for Request {
             self.set_http_request_header("x-ticket-user", Some(user.trim()));
             self.resume_http_request();
         } else {
-            self.send_http_response(401, vec![("x-denied-by", "plugin-auth")], Some(b"bad ticket"));
+                        self.send_http_response(401, vec![("x-denied-by", "plugin-auth")], Some(b"bad ticket"));
         }
+    }
+
+    fn on_grpc_call_response(&mut self, _token: u32, status: u32, size: usize) {
+        if status == 0 {
+            let reply = self
+                .get_grpc_call_response_body(0, size)
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default();
+            self.set_http_request_header("x-grpc-reply", Some(&reply));
+            self.resume_http_request();
+        } else {
+            let (code, message) = self.get_grpc_status();
+            let body = format!("grpc {code}: {}", message.unwrap_or_default());
+            self.send_http_response(502, vec![], Some(body.as_bytes()));
+        }
+    }
+
+    fn on_grpc_stream_initial_metadata(&mut self, _token: u32, _count: u32) {
+        self.server = self
+            .get_grpc_stream_initial_metadata_value("x-server")
+            .and_then(|v| String::from_utf8(v).ok());
+    }
+
+    fn on_grpc_stream_message(&mut self, _token: u32, size: usize) {
+        if let Some(part) = self.get_grpc_stream_message(0, size) {
+            self.parts.push(String::from_utf8_lossy(&part).into_owned());
+        }
+    }
+
+    fn on_grpc_stream_close(&mut self, _token: u32, status: u32) {
+        let reply = self.parts.join(",");
+        self.set_http_request_header("x-grpc-stream-reply", Some(&reply));
+        let server = self.server.clone().unwrap_or_default();
+        self.set_http_request_header("x-grpc-server", Some(&server));
+        self.set_http_request_header("x-grpc-stream-status", Some(&status.to_string()));
+        self.resume_http_request();
     }
 }
 
@@ -140,6 +220,39 @@ impl HttpContext for Request {
             .and_then(|b| String::from_utf8(b).ok())
             .unwrap_or_default();
         self.set_http_request_header("x-plugin-client", Some(&client));
+                if let (Some(upstream), Some(text)) =
+            (self.config.grpc.clone(), self.get_http_request_header("x-grpc-unary"))
+        {
+            let method = self
+                .get_http_request_header("x-grpc-method")
+                .unwrap_or_else(|| "Unary".into());
+            let call = self.dispatch_grpc_call(
+                &upstream,
+                "test.Echo",
+                &method,
+                vec![("x-meta", b"m")],
+                Some(text.as_bytes()),
+                Duration::from_secs(1),
+            );
+            if call.is_err() {
+                self.send_http_response(500, vec![], Some(b"grpc call failed"));
+            }
+            return Action::Pause;
+        }
+        if let (Some(upstream), Some(list)) =
+            (self.config.grpc.clone(), self.get_http_request_header("x-grpc-stream"))
+        {
+            match self.open_grpc_stream(&upstream, "test.Echo", "Stream", vec![]) {
+                Ok(token) => {
+                    for part in list.split(',') {
+                        self.send_grpc_stream_message(token, Some(part.as_bytes()), false);
+                    }
+                    self.send_grpc_stream_message(token, None, true);
+                }
+                Err(_) => self.send_http_response(500, vec![], Some(b"grpc stream failed")),
+            }
+            return Action::Pause;
+        }
         if let (Some(upstream), Some(ticket)) =
             (&self.config.auth, self.get_http_request_header("x-ticket"))
         {
@@ -179,7 +292,10 @@ impl HttpContext for Request {
         let count = count
             .and_then(|v| String::from_utf8(v).ok())
             .unwrap_or_default();
-        self.set_http_response_header("x-plugin-count", Some(&count));
+                self.set_http_response_header("x-plugin-count", Some(&count));
+        if let (Some(fetched), _) = self.get_shared_data("fetched") {
+            self.set_http_response_header("x-fetched", Some(&String::from_utf8_lossy(&fetched)));
+        }
         Action::Continue
     }
 

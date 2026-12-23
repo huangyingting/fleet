@@ -15,6 +15,7 @@
 //! ```
 
 pub mod abi;
+mod grpc;
 mod vm;
 
 use std::collections::{BTreeMap, HashMap};
@@ -38,7 +39,10 @@ use sha2::{Digest, Sha256};
 use wasmtime::{Engine, InstancePre};
 
 use crate::abi::Pairs;
-use crate::vm::{Call, CallResponse, Host, Props, Shared, Vm};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+
+use crate::vm::{Call, CallResponse, Host, Op, Props, Shared, Vm};
 
 /// The top-level key this module owns.
 pub const CONFIG_KEYS: &[&str] = &["plugins"];
@@ -342,6 +346,32 @@ impl Extension for Wasm {
     }
 
     fn spawn_tasks(&self) {
+        // Answers to calls root contexts made (in on_vm_start, on_tick, ...).
+        for plugin in self.plugins.values() {
+            let Some(mut events) = plugin
+                .root_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            else {
+                continue;
+            };
+            let plugin = plugin.clone();
+            tokio::spawn(async move {
+                while let Some((slot, generation, event)) = events.recv().await {
+                    let sink = plugin.root_sink(slot, generation);
+                    let delivered = plugin.with(slot, generation, |vm| {
+                        let root = vm.root;
+                        deliver(vm, root, event)?;
+                        start_ops(vm, root, &plugin.client, &sink);
+                        Ok(())
+                    });
+                    if let Err(e) = delivered {
+                        tracing::debug!(plugin = %plugin.shared.name, error = %format!("{e:#}"), "answer for a replaced instance dropped");
+                    }
+                }
+            });
+        }
         // Ticks for plugins that asked for them (proxy_set_tick_period).
         let plugins: Vec<Arc<Plugin>> = self.plugins.values().cloned().collect();
         tokio::spawn(async move {
@@ -362,6 +392,9 @@ impl Extension for Wasm {
                             if let Err(e) = slot.vm.tick() {
                                 tracing::warn!(plugin = %plugin.shared.name, error = %format!("{e:#}"), "plugin tick failed");
                             }
+                            let root = slot.vm.root;
+                            let sink = plugin.root_sink(i, slot.generation);
+                            start_ops(&mut slot.vm, root, &plugin.client, &sink);
                         }
                     }
                 }
@@ -386,6 +419,9 @@ pub struct Plugin {
     generations: AtomicU64,
     client: reqwest::Client,
     size: usize,
+    /// Answers for root contexts, tagged with their instance.
+    root_tx: mpsc::UnboundedSender<(usize, u64, Event)>,
+    root_events: Mutex<Option<mpsc::UnboundedReceiver<(usize, u64, Event)>>>,
 }
 
 impl Plugin {
@@ -406,7 +442,8 @@ impl Plugin {
                 )
             })?;
         let mut linker = vm::linker(engine)?;
-        // gRPC and anything newer than the ABI: a trap if ever called.
+        // Foreign functions, TCP-only calls and anything newer than the ABI:
+        // a trap if ever called.
         linker
             .define_unknown_imports_as_traps(&module)
             .map_err(|e| anyhow!("{e:#}"))?;
@@ -423,10 +460,17 @@ impl Plugin {
             Duration::from_millis(config.timeout_ms),
             metrics,
         );
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()?;
+        let (root_tx, root_events) = mpsc::unbounded_channel();
         let mut slots = Vec::with_capacity(instances);
-        for _ in 0..instances {
-            let vm = Vm::new(&pre, shared.clone())
+        for i in 0..instances {
+            let mut vm = Vm::new(&pre, shared.clone())
                 .with_context(|| format!("plugin {}: starting", config.name))?;
+            let root = vm.root;
+            start_ops(&mut vm, root, &client, &tagged(&root_tx, i, 0));
             slots.push(Mutex::new(Slot { vm, generation: 0 }));
         }
         Ok(Self {
@@ -436,12 +480,30 @@ impl Plugin {
             slots,
             next: AtomicUsize::new(0),
             generations: AtomicU64::new(0),
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()?,
+            client,
             size: bytes.len(),
+            root_tx,
+            root_events: Mutex::new(Some(root_events)),
         })
+    }
+
+    fn root_sink(&self, slot: usize, generation: u64) -> Sink {
+        tagged(&self.root_tx, slot, generation)
+    }
+
+    /// A fresh instance for a poisoned one.
+    fn replace(&self, i: usize, slot: &mut Slot) -> anyhow::Result<()> {
+        slot.vm = Vm::new(&self.pre, self.shared.clone())?;
+        slot.generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
+        let root = slot.vm.root;
+        start_ops(
+            &mut slot.vm,
+            root,
+            &self.client,
+            &self.root_sink(i, slot.generation),
+        );
+        tracing::warn!(plugin = %self.shared.name, "plugin instance replaced after a failure");
+        Ok(())
     }
 
     /// Run `f` on slot `i` if it is still `generation`; a poisoned instance
@@ -454,10 +516,7 @@ impl Plugin {
     ) -> anyhow::Result<R> {
         let mut slot = self.slots[i].lock().unwrap_or_else(|e| e.into_inner());
         if slot.vm.poisoned {
-            let vm = Vm::new(&self.pre, self.shared.clone())?;
-            slot.vm = vm;
-            slot.generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::warn!(plugin = %self.shared.name, "plugin instance replaced after a failure");
+            self.replace(i, &mut slot)?;
         }
         ensure!(
             slot.generation == generation,
@@ -488,8 +547,7 @@ impl Filter for WasmFilter {
         let generation = {
             let mut s = plugin.slots[slot].lock().unwrap_or_else(|e| e.into_inner());
             if s.vm.poisoned {
-                s.vm = Vm::new(&plugin.pre, plugin.shared.clone())?;
-                s.generation = plugin.generations.fetch_add(1, Ordering::Relaxed) + 1;
+                plugin.replace(slot, &mut s)?;
             }
             s.generation
         };
@@ -501,6 +559,7 @@ impl Filter for WasmFilter {
             protocol: String::new(),
         };
         let context = plugin.with(slot, generation, |vm| vm.begin(props))?;
+        let (tx, events) = mpsc::unbounded_channel();
         Ok(Box::new(WasmStream {
             plugin,
             slot,
@@ -510,6 +569,11 @@ impl Filter for WasmFilter {
             open: true,
             failed: false,
             held: Vec::new(),
+            events,
+            sink: Arc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+            tasks: Vec::new(),
         }))
     }
 }
@@ -525,6 +589,11 @@ struct WasmStream {
     failed: bool,
     /// Response data the plugin holds back (it paused).
     held: Vec<u8>,
+    /// Answers to the calls this request's context made.
+    events: mpsc::UnboundedReceiver<Event>,
+    sink: Sink,
+    /// Those calls, stopped if the request ends first.
+    tasks: Vec<AbortHandle>,
 }
 
 /// What a phase came to.
@@ -540,10 +609,10 @@ impl WasmStream {
             .with(self.slot, self.generation, |vm| f(vm, context))
     }
 
-    /// Call `callback`, then serve the HTTP calls it (and the callbacks of
-    /// their answers) dispatched. A plugin that pauses must answer or
-    /// resume once its calls are done.
-    async fn phase(&self, callback: &'static str, args: [i32; 2]) -> anyhow::Result<Outcome> {
+    /// Call `callback`, then, while the plugin is paused on calls (HTTP,
+    /// gRPC) it made, deliver their answers. A plugin that pauses must
+    /// answer or resume once its calls are done.
+    async fn phase(&mut self, callback: &'static str, args: [i32; 2]) -> anyhow::Result<Outcome> {
         self.phase_paused(callback, args)
             .await
             .map(|(outcome, _)| outcome)
@@ -552,52 +621,39 @@ impl WasmStream {
     /// [`Self::phase`], and whether the plugin paused (for bodies: hold the
     /// data back).
     async fn phase_paused(
-        &self,
+        &mut self,
         callback: &'static str,
         args: [i32; 2],
     ) -> anyhow::Result<(Outcome, bool)> {
-        let context = self.context as i32;
-        let paused = self.with(|vm, ctx| {
+        let id = self.context as i32;
+        // Answers that came in since the last phase, first.
+        while let Ok(event) = self.events.try_recv() {
+            self.deliver(event)?;
+        }
+        let (client, sink) = (self.plugin.client.clone(), self.sink.clone());
+        let (paused, started) = self.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
                 c.resumed = false;
             }
-            Ok(vm::paused(vm.callback(
-                ctx,
-                callback,
-                &[context, args[0], args[1]],
-            )?))
+            let paused = vm::paused(vm.callback(ctx, callback, &[id, args[0], args[1]])?);
+            Ok((paused, start_ops(vm, ctx, &client, &sink)))
         })?;
-        let mut called = false;
+        let mut had_calls = !started.is_empty();
+        self.tasks.extend(started);
         loop {
-            let calls: Vec<Call> = self.with(|vm, ctx| {
-                Ok(vm
-                    .ctx(ctx)
-                    .map(|c| std::mem::take(&mut c.calls))
-                    .unwrap_or_default())
+            let waiting = self.with(|vm, ctx| {
+                Ok(vm.ctx(ctx).is_some_and(|c| {
+                    paused && !c.resumed && c.local.is_none() && !c.closed && !c.open.is_empty()
+                }))
             })?;
-            if calls.is_empty() {
+            if !waiting {
                 break;
             }
-            called = true;
-            for call in calls {
-                let token = call.token;
-                let answer = execute(&self.plugin.client, call).await;
-                self.with(|vm, ctx| {
-                    let (headers, body) = (answer.headers.len() as i32, answer.body.len() as i32);
-                    if let Some(c) = vm.ctx(ctx) {
-                        c.call_response = Some(answer);
-                    }
-                    vm.callback(
-                        ctx,
-                        "proxy_on_http_call_response",
-                        &[context, token as i32, headers, body, 0],
-                    )?;
-                    if let Some(c) = vm.ctx(ctx) {
-                        c.call_response = None;
-                    }
-                    Ok(())
-                })?;
-            }
+            let event = tokio::time::timeout(MAX_WAIT, self.events.recv())
+                .await
+                .map_err(|_| anyhow!("the plugin waited more than {MAX_WAIT:?} for its calls"))?
+                .ok_or_else(|| anyhow!("the plugin's calls were lost"))?;
+            had_calls |= self.deliver(event)?;
         }
         self.with(|vm, ctx| {
             let c = vm.ctx(ctx).ok_or_else(|| anyhow!("request context lost"))?;
@@ -605,14 +661,26 @@ impl WasmStream {
                 return Ok((Outcome::Respond(local_response(local)), paused));
             }
             ensure!(!c.closed, "the plugin reset the request");
-            // Pausing for more of a body is fine; pausing after calls
-            // without resuming would hang the request.
+            // Pausing for more of a body is fine; pausing on calls without
+            // resuming once they are answered would hang the request.
             ensure!(
-                !(paused && called && !c.resumed),
+                !(paused && had_calls && !c.resumed),
                 "the plugin left the request paused"
             );
-            Ok((Outcome::Continue, paused && !called))
+            Ok((Outcome::Continue, paused && !had_calls))
         })
+    }
+
+    /// Hand an answer to the plugin; true when that started more calls.
+    fn deliver(&mut self, event: Event) -> anyhow::Result<bool> {
+        let (client, sink) = (self.plugin.client.clone(), self.sink.clone());
+        let started = self.with(|vm, ctx| {
+            deliver(vm, ctx, event)?;
+            Ok(start_ops(vm, ctx, &client, &sink))
+        })?;
+        let more = !started.is_empty();
+        self.tasks.extend(started);
+        Ok(more)
     }
 
     /// With `fail_open`, a failed plugin steps aside for the rest of the
@@ -810,6 +878,9 @@ const MAX_HELD: usize = 16 * 1024 * 1024;
 
 impl Drop for WasmStream {
     fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
         if self.open {
             self.open = false;
             let _ = self.with(|vm, ctx| {
@@ -818,6 +889,150 @@ impl Drop for WasmStream {
             });
         }
     }
+}
+
+/// How long a request may wait on its plugin's calls.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// An answer for a plugin, to a call it made.
+enum Event {
+    Http { token: u32, response: CallResponse },
+    Grpc { token: u32, event: grpc::GrpcEvent },
+}
+
+/// Where a context's answers go.
+type Sink = Arc<dyn Fn(Event) + Send + Sync>;
+
+fn tagged(tx: &mpsc::UnboundedSender<(usize, u64, Event)>, slot: usize, generation: u64) -> Sink {
+    let tx = tx.clone();
+    Arc::new(move |event| {
+        let _ = tx.send((slot, generation, event));
+    })
+}
+
+/// Start the calls a callback of `ctx` asked for; their answers go to
+/// `sink`.
+fn start_ops(vm: &mut Vm, ctx: u32, client: &reqwest::Client, sink: &Sink) -> Vec<AbortHandle> {
+    let ops = vm
+        .ctx(ctx)
+        .map(|c| std::mem::take(&mut c.ops))
+        .unwrap_or_default();
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!("plugin calls outside a running gateway are not made");
+        return Vec::new();
+    };
+    ops.into_iter()
+        .map(|op| {
+            let sink = sink.clone();
+            match op {
+                Op::Http(call) => {
+                    let client = client.clone();
+                    let token = call.token;
+                    runtime
+                        .spawn(async move {
+                            let response = execute(&client, call).await;
+                            sink(Event::Http { token, response });
+                        })
+                        .abort_handle()
+                }
+                Op::Grpc {
+                    token,
+                    request,
+                    sends,
+                } => runtime
+                    .spawn(grpc::call(request, sends, move |event| {
+                        sink(Event::Grpc { token, event })
+                    }))
+                    .abort_handle(),
+            }
+        })
+        .collect()
+}
+
+/// Hand an answer to the plugin, as the SDKs expect it: an HTTP call's
+/// response; a unary gRPC call's message (`proxy_on_grpc_receive`) or, if it
+/// failed, its status (`proxy_on_grpc_close`); a gRPC stream's metadata,
+/// messages, trailers and close.
+fn deliver(vm: &mut Vm, ctx: u32, event: Event) -> anyhow::Result<()> {
+    let id = ctx as i32;
+    match event {
+        Event::Http { token, response } => {
+            let Some(c) = vm.ctx(ctx) else {
+                return Ok(());
+            };
+            if !c.open.remove(&token) {
+                return Ok(());
+            }
+            let (headers, body) = (response.headers.len() as i32, response.body.len() as i32);
+            c.call_response = Some(response);
+            vm.callback(
+                ctx,
+                "proxy_on_http_call_response",
+                &[id, token as i32, headers, body, 0],
+            )?;
+            if let Some(c) = vm.ctx(ctx) {
+                c.call_response = None;
+            }
+        }
+        Event::Grpc { token, event } => {
+            let t = token as i32;
+            let Some(c) = vm.ctx(ctx) else {
+                return Ok(());
+            };
+            if !c.open.contains(&token) {
+                return Ok(());
+            }
+            let unary = c.unary.contains_key(&token);
+            match event {
+                grpc::GrpcEvent::InitialMetadata(pairs) if !unary => {
+                    let n = pairs.len() as i32;
+                    c.grpc_initial = pairs;
+                    vm.callback(ctx, "proxy_on_grpc_receive_initial_metadata", &[id, t, n])?;
+                }
+                grpc::GrpcEvent::Message(message) if unary => {
+                    c.unary.insert(token, Some(message));
+                }
+                grpc::GrpcEvent::Message(message) => {
+                    let n = message.len() as i32;
+                    c.grpc_message = Some(message);
+                    vm.callback(ctx, "proxy_on_grpc_receive", &[id, t, n])?;
+                    if let Some(c) = vm.ctx(ctx) {
+                        c.grpc_message = None;
+                    }
+                }
+                grpc::GrpcEvent::TrailingMetadata(pairs) if !unary => {
+                    let n = pairs.len() as i32;
+                    c.grpc_trailing = pairs;
+                    vm.callback(ctx, "proxy_on_grpc_receive_trailing_metadata", &[id, t, n])?;
+                }
+                grpc::GrpcEvent::Close { code, message } => {
+                    c.open.remove(&token);
+                    let received = c.unary.remove(&token).flatten();
+                    vm.store.data_mut().grpc_streams.remove(&token);
+                    let c = vm.ctx(ctx).expect("checked");
+                    match received {
+                        Some(body) if code == 0 => {
+                            let n = body.len() as i32;
+                            c.grpc_message = Some(body);
+                            vm.callback(ctx, "proxy_on_grpc_receive", &[id, t, n])?;
+                        }
+                        _ => {
+                            c.status = (code, message.into_bytes());
+                            vm.callback(ctx, "proxy_on_grpc_close", &[id, t, code as i32])?;
+                        }
+                    }
+                    if let Some(c) = vm.ctx(ctx) {
+                        c.grpc_message = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn declares_body(headers: &HeaderMap) -> bool {
