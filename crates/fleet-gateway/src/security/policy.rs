@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, HeaderName};
 use regex::Regex;
 use serde::Deserialize;
 
+use super::antivirus::AntivirusConfig;
 use super::bots::{Bot, BotConfig, Lookups, compile_bots};
 use super::challenge::ChallengeConfig;
 use super::feeds::{Feed, Feeds};
@@ -39,6 +40,63 @@ pub struct PolicyFile {
     /// (Googlebot, Bingbot, Applebot, Yandex, Baidu, Petal, Naver, Sogou).
     #[serde(default)]
     pub bots: Vec<BotConfig>,
+    /// Deep inspection for reverse-proxy sites, keyed by any hostname of
+    /// the site.
+    #[serde(default)]
+    pub sites: BTreeMap<String, SiteInspection>,
+    /// ClamAV daemon for `scan_uploads`.
+    pub antivirus: Option<AntivirusConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteInspection {
+    /// Run the CRS response rules (data leakage, SQL error pages, web
+    /// shells) over upstream responses.
+    #[serde(default)]
+    pub inspect_responses: bool,
+    /// Responses are buffered and inspected up to this size; beyond it only
+    /// the first part is inspected.
+    #[serde(default = "default_response_limit")]
+    pub response_limit_bytes: usize,
+    /// Response content types inspected.
+    #[serde(default = "default_response_types")]
+    pub response_types: Vec<String>,
+    /// JSON Schema validation of request bodies.
+    #[serde(default)]
+    pub schemas: Vec<SchemaRoute>,
+    /// Scan multipart uploads and binary bodies with ClamAV.
+    #[serde(default)]
+    pub scan_uploads: bool,
+    /// Inspect WebSocket messages.
+    pub websocket: Option<WebSocketInspection>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaRoute {
+    /// Exact path, or a prefix ending in `*` (`/api/orders/*`).
+    pub path: String,
+    #[serde(default = "default_schema_methods")]
+    pub methods: Vec<String>,
+    /// JSON Schema file (draft 4 to 2020-12); local `$ref`s resolve
+    /// relative to it.
+    pub schema_file: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocketInspection {
+    /// Run the WAF over client messages (text as JSON; other text wrapped).
+    #[serde(default = "default_true")]
+    pub waf: bool,
+    #[serde(default = "default_ws_message")]
+    pub max_message_bytes: usize,
+    /// Client messages per minute per connection; 0: unlimited.
+    #[serde(default)]
+    pub max_messages_per_minute: u32,
+    #[serde(default = "default_true")]
+    pub allow_binary: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -226,6 +284,29 @@ fn default_ban_window() -> u64 {
 }
 fn default_ban_secs() -> u64 {
     3_600
+}
+fn default_true() -> bool {
+    true
+}
+fn default_response_limit() -> usize {
+    1024 * 1024
+}
+fn default_response_types() -> Vec<String> {
+    [
+        "text/html",
+        "text/plain",
+        "application/json",
+        "application/xml",
+        "text/xml",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+fn default_schema_methods() -> Vec<String> {
+    ["POST", "PUT", "PATCH"].map(String::from).to_vec()
+}
+fn default_ws_message() -> usize {
+    1024 * 1024
 }
 fn default_limit_by() -> Vec<String> {
     vec!["ip".into()]
@@ -517,6 +598,53 @@ pub struct Policy {
     pub feed_urls: HashSet<String>,
     pub bots: Vec<Bot>,
     pub challenge: ChallengeConfig,
+    /// Deep inspection by site name.
+    pub sites: std::collections::HashMap<String, Arc<SitePolicy>>,
+    pub antivirus: Option<AntivirusConfig>,
+}
+
+pub struct SchemaCheck {
+    path: String,
+    prefix: bool,
+    methods: Vec<String>,
+    pub file: PathBuf,
+    pub validator: jsonschema::Validator,
+}
+
+pub struct SitePolicy {
+    pub inspect_responses: bool,
+    pub response_limit_bytes: usize,
+    pub response_types: Vec<String>,
+    pub schemas: Vec<SchemaCheck>,
+    pub scan_uploads: bool,
+    pub websocket: Option<WebSocketInspection>,
+}
+
+impl SitePolicy {
+    /// The schema for a request, if one applies.
+    pub fn schema_for(&self, method: &str, path: &str) -> Option<&SchemaCheck> {
+        self.schemas.iter().find(|s| {
+            s.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
+                && if s.prefix {
+                    path.starts_with(&s.path)
+                } else {
+                    path == s.path
+                }
+        })
+    }
+
+    /// Whether responses of this content type are inspected.
+    pub fn inspects(&self, content_type: Option<&str>) -> bool {
+        let media = content_type
+            .and_then(|c| c.split(';').next())
+            .map(|c| c.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        self.inspect_responses
+            && self
+                .response_types
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&media))
+    }
 }
 
 fn regex(field: &str, rule: &str, pattern: &str) -> anyhow::Result<Regex> {
@@ -533,7 +661,11 @@ impl Policy {
 
     /// Compile a policy. Reads IP list files and geo databases; feeds are
     /// registered with `feeds` (their content arrives asynchronously).
-    pub fn compile(file: PolicyFile, feeds: &Feeds) -> anyhow::Result<Self> {
+    pub fn compile(
+        file: PolicyFile,
+        feeds: &Feeds,
+        config: &crate::config::Config,
+    ) -> anyhow::Result<Self> {
         let mut watched = Vec::new();
         let mut feed_urls = HashSet::new();
         let mut sets: BTreeMap<String, IpMatcher> = BTreeMap::new();
@@ -784,6 +916,76 @@ impl Policy {
             );
         }
 
+        let mut sites = std::collections::HashMap::new();
+        for (key, inspection) in &file.sites {
+            let Some(site) = config
+                .sites
+                .iter()
+                .find(|s| s.hosts.iter().any(|h| h == key))
+            else {
+                bail!("sites.\"{key}\" is not a hostname of a configured site");
+            };
+            ensure!(
+                site.kind == crate::config::SiteKind::Proxy,
+                "sites.\"{key}\": deep inspection applies to reverse-proxy sites"
+            );
+            let name = site.hosts[0].clone();
+            ensure!(!sites.contains_key(&name), "sites names {name} twice");
+            ensure!(
+                !inspection.scan_uploads || file.antivirus.is_some(),
+                "sites.\"{key}\".scan_uploads needs [antivirus]"
+            );
+            ensure!(
+                inspection.response_limit_bytes >= 1024,
+                "response_limit_bytes is too small"
+            );
+            let mut schemas = Vec::new();
+            for route in &inspection.schemas {
+                ensure!(
+                    route.path.starts_with('/'),
+                    "schema path {} must start with /",
+                    route.path
+                );
+                let text = std::fs::read_to_string(&route.schema_file)
+                    .with_context(|| format!("reading {}", route.schema_file.display()))?;
+                let schema: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("{} is not JSON", route.schema_file.display()))?;
+                let base = std::fs::canonicalize(&route.schema_file)?;
+                let validator = jsonschema::options()
+                    .with_base_uri(format!("file://{}", base.display()))
+                    .build(&schema)
+                    .map_err(|e| {
+                        anyhow::anyhow!("{}: invalid schema: {e}", route.schema_file.display())
+                    })?;
+                watched.push(route.schema_file.clone());
+                let (path, prefix) = match route.path.strip_suffix('*') {
+                    Some(p) => (p.to_string(), true),
+                    None => (route.path.clone(), false),
+                };
+                schemas.push(SchemaCheck {
+                    path,
+                    prefix,
+                    methods: route.methods.clone(),
+                    file: route.schema_file.clone(),
+                    validator,
+                });
+            }
+            sites.insert(
+                name,
+                Arc::new(SitePolicy {
+                    inspect_responses: inspection.inspect_responses,
+                    response_limit_bytes: inspection.response_limit_bytes,
+                    response_types: inspection.response_types.clone(),
+                    schemas,
+                    scan_uploads: inspection.scan_uploads,
+                    websocket: inspection.websocket,
+                }),
+            );
+        }
+        if let Some(av) = &file.antivirus {
+            av.validate()?;
+        }
+
         let challenge = file.challenge;
         if let Some(c) = &challenge {
             ensure!(
@@ -801,6 +1003,8 @@ impl Policy {
             feed_urls,
             bots,
             challenge: challenge.unwrap_or_default(),
+            sites,
+            antivirus: file.antivirus,
         })
     }
 
@@ -837,7 +1041,11 @@ mod tests {
     }
 
     fn compile(text: &str) -> anyhow::Result<Policy> {
-        Policy::compile(Policy::parse(text)?, &Feeds::new(None))
+        Policy::compile(
+            Policy::parse(text)?,
+            &Feeds::new(None),
+            &crate::config::Config::default(),
+        )
     }
 
     #[test]

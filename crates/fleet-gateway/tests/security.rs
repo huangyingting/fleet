@@ -29,10 +29,43 @@ async fn serve(router: axum::Router) -> SocketAddr {
 }
 
 async fn upstream() -> SocketAddr {
-    let echo = |uri: axum::http::Uri, _headers: HeaderMap, body: axum::body::Bytes| async move {
-        format!("{uri} {}", String::from_utf8_lossy(&body))
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    let echo = |uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| async move {
+        let encoding = headers
+            .get("accept-encoding")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-")
+            .to_string();
+        format!(
+            "{uri} {} encoding={encoding}",
+            String::from_utf8_lossy(&body)
+        )
     };
-    serve(axum::Router::new().fallback(echo)).await
+    const SQL_ERROR: &str = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1";
+    let leak = || async {
+        (
+            [("content-type", "text/html")],
+            format!("<html><body>Error: {SQL_ERROR}</body></html>"),
+        )
+    };
+    let image = || async { ([("content-type", "image/png")], SQL_ERROR) };
+    let ws = |upgrade: WebSocketUpgrade| async move {
+        upgrade.on_upgrade(|mut socket| async move {
+            while let Some(Ok(msg)) = socket.recv().await {
+                if let Message::Text(t) = msg {
+                    let _ = socket.send(Message::Text(format!("echo:{t}").into())).await;
+                }
+            }
+        })
+    };
+    serve(
+        axum::Router::new()
+            .route("/leak", axum::routing::get(leak))
+            .route("/image", axum::routing::get(image))
+            .route("/ws", axum::routing::get(ws))
+            .fallback(echo),
+    )
+    .await
 }
 
 fn repo(path: &str) -> PathBuf {
@@ -782,4 +815,234 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
     app.security.reload(false).await.unwrap();
     assert_eq!(client().get(&url).send().await.unwrap().status(), 403);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn responses_are_inspected_on_opted_in_sites() {
+    let gw = Gateway::start(
+        r#"
+        [sites."app.test"]
+        inspect_responses = true
+        "#,
+        |_| {},
+    )
+    .await;
+    let leak = gw.get("app.test", "/leak", "198.51.100.1").await;
+    assert_eq!(leak.status(), 403);
+    let text = leak.text().await.unwrap();
+    assert!(!text.contains("SQL syntax"), "{text}");
+    // Other content types pass; upstreams are asked for uncompressed bodies.
+    assert_eq!(gw.status("app.test", "/image", "198.51.100.1").await, 200);
+    let echo = gw
+        .get("app.test", "/hello", "198.51.100.1")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(echo.contains("encoding=identity"), "{echo}");
+    let audit = gw.audit().await;
+    let event = audit
+        .iter()
+        .find(|e| e["source"] == "waf_response")
+        .expect("audited");
+    assert!(
+        event["waf_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().starts_with("951"))
+    );
+}
+
+#[tokio::test]
+async fn request_bodies_are_validated_against_schemas() {
+    let gw = Gateway::start("", |_| {}).await;
+    std::fs::write(
+        gw.dir.join("order.json"),
+        r#"{"type":"object","required":["item","qty"],"additionalProperties":false,
+            "properties":{"item":{"type":"string","maxLength":40},"qty":{"$ref":"common.json#/$defs/positive"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        gw.dir.join("common.json"),
+        r#"{"$defs":{"positive":{"type":"integer","minimum":1}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        gw.dir.join("policy.toml"),
+        format!(
+            "[sites.\"app.test\"]\nschemas = [{{ path = \"/api/orders\", schema_file = \"{}\" }}]\n",
+            gw.dir.join("order.json").display()
+        ),
+    )
+    .unwrap();
+    gw.app.security.reload(false).await.unwrap();
+    let post = |path: &'static str, body: &'static str| {
+        gw.http
+            .post(format!("{}{path}", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.1")
+            .header("user-agent", "Mozilla/5.0")
+            .header("accept", "*/*")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    assert_eq!(
+        post("/api/orders", r#"{"item":"book","qty":2}"#)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let bad = post("/api/orders", r#"{"item":"book","qty":0,"admin":true}"#)
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let details: Value = bad.json().await.unwrap();
+    let text = details["details"].to_string();
+    assert!(text.contains("/qty") && text.contains("admin"), "{text}");
+    assert_eq!(post("/api/orders", "not json").await.unwrap().status(), 400);
+    // Other routes are not validated.
+    assert_eq!(
+        post("/api/other", r#"{"anything":1}"#)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(gw.audit().await.iter().any(|e| e["source"] == "schema"));
+}
+
+#[tokio::test]
+async fn uploads_are_scanned_for_malware() {
+    use fleet_gateway::security::antivirus::{EICAR, fake_clamd};
+    let clamd = fake_clamd().await;
+    let gw = Gateway::start(
+        &format!(
+            "[antivirus]\nclamd = \"tcp:{clamd}\"\n\n[sites.\"app.test\"]\nscan_uploads = true\n"
+        ),
+        |_| {},
+    )
+    .await;
+    let upload = |content: &str| {
+        let body = format!(
+            "--B0undary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"report.pdf\"\r\nContent-Type: application/pdf\r\n\r\n{content}\r\n--B0undary--\r\n"
+        );
+        gw.http
+            .post(format!("{}/upload", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.1")
+            .header("user-agent", "Mozilla/5.0")
+            .header("accept", "*/*")
+            .header("content-type", "multipart/form-data; boundary=B0undary")
+            .body(body)
+            .send()
+    };
+    assert_eq!(
+        upload("%PDF-1.7 quarterly numbers").await.unwrap().status(),
+        200
+    );
+    assert_eq!(upload(EICAR).await.unwrap().status(), 403);
+    let audit = gw.audit().await;
+    let event = audit.iter().find(|e| e["source"] == "antivirus").unwrap();
+    assert_eq!(event["detail"], "Eicar-Test-Signature in report.pdf");
+
+    // Without a scanner, uploads are refused (fail closed).
+    std::fs::write(
+        gw.dir.join("policy.toml"),
+        "[antivirus]\nclamd = \"tcp:127.0.0.1:1\"\ntimeout_ms = 500\n\n[sites.\"app.test\"]\nscan_uploads = true\n",
+    )
+    .unwrap();
+    gw.app.security.reload(false).await.unwrap();
+    assert_eq!(upload("%PDF-1.7").await.unwrap().status(), 503);
+}
+
+async fn closed_with<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> Option<u16>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    while let Some(Ok(message)) = socket.next().await {
+        if let tokio_tungstenite::tungstenite::Message::Close(frame) = message {
+            return frame.map(|f| f.code.into());
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn websocket_messages_are_inspected() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let gw = Gateway::start(
+        r#"
+        [sites."app.test"]
+        websocket = { max_message_bytes = 1024, max_messages_per_minute = 5, allow_binary = false }
+        "#,
+        |_| {},
+    )
+    .await;
+    let connect = || async {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = (gw.url.replace("http://", "ws://") + "/ws")
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("host", "app.test".parse().unwrap());
+        headers.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
+        headers.insert("user-agent", "Mozilla/5.0".parse().unwrap());
+        let (socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        assert_eq!(response.status(), 101);
+        socket
+    };
+
+    let mut ws = connect().await;
+    ws.send(Message::Text(r#"{"q":"hello"}"#.into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text(r#"echo:{"q":"hello"}"#.into())
+    );
+    ws.send(Message::Text(
+        "1' UNION SELECT password FROM users--".into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(closed_with(&mut ws).await, Some(1008));
+
+    let mut ws = connect().await;
+    ws.send(Message::Binary(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
+    assert_eq!(closed_with(&mut ws).await, Some(1003));
+
+    let mut ws = connect().await;
+    ws.send(Message::Text("x".repeat(4096).into()))
+        .await
+        .unwrap();
+    assert_eq!(closed_with(&mut ws).await, Some(1009));
+
+    let mut ws = connect().await;
+    for i in 0..5 {
+        ws.send(Message::Text(format!("m{i}").into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            ws.next().await.unwrap().unwrap(),
+            Message::Text(_)
+        ));
+    }
+    ws.send(Message::Text("one too many".into())).await.unwrap();
+    assert_eq!(closed_with(&mut ws).await, Some(1008));
+
+    let audit = gw.audit().await;
+    let reasons: Vec<&str> = audit
+        .iter()
+        .filter(|e| e["source"] == "websocket")
+        .filter_map(|e| e["detail"].as_str())
+        .collect();
+    assert_eq!(reasons.len(), 4, "{reasons:?}");
+    assert!(reasons[0].starts_with("WAF rules 942"), "{reasons:?}");
 }

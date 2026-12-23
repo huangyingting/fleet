@@ -333,6 +333,7 @@ pub async fn completions(
                 mode,
                 &verdict,
                 (&method, &request_uri, &headers),
+                "waf",
             )
             .await;
             fin.record.waf = Some(tag);
@@ -520,6 +521,7 @@ pub(crate) async fn waf_verdict(
     mode: WafMode,
     verdict: &Verdict,
     request: (&str, &Uri, &HeaderMap),
+    source: &'static str,
 ) -> (String, Option<Denial>) {
     let (method, uri, headers) = request;
     let rules = verdict.rules.join(",");
@@ -539,7 +541,7 @@ pub(crate) async fn waf_verdict(
         uri,
         headers,
         if block { "block" } else { "detect" },
-        "waf",
+        source,
         if block { verdict.status } else { 0 },
     );
     event.waf_rules = verdict.rules.clone();
@@ -874,6 +876,7 @@ pub async fn edge_guard(
                 mode,
                 &verdict,
                 (req.method().as_str(), req.uri(), req.headers()),
+                "waf",
             )
             .await;
             match denial {

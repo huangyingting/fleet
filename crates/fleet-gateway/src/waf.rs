@@ -73,11 +73,13 @@ pub struct RequestHead<'a> {
     pub peer: SocketAddr,
 }
 
-/// Real detections are CRS rules 911100–944999 whose last three digits are
-/// at least 100; lower suffixes are paranoia-level markers.
+/// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
+/// (responses) whose last three digits are at least 100; lower suffixes are
+/// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping.
 fn attack_rule(id: &str) -> bool {
-    id.parse::<u32>()
-        .is_ok_and(|n| (911_000..945_000).contains(&n) && n % 1000 >= 100)
+    id.parse::<u32>().is_ok_and(|n| {
+        ((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100
+    })
 }
 
 impl Waf {
@@ -170,14 +172,30 @@ impl Waf {
     }
 
     fn verdict(tx: &zentinel_modsec::engine::Transaction) -> Option<Verdict> {
-        tx.intervention().map(|i| Verdict {
-            status: if i.status >= 400 { i.status } else { 403 },
-            rules: tx
-                .matched_rules()
-                .iter()
-                .filter(|id| attack_rule(id))
-                .cloned()
-                .collect(),
+        tx.intervention().map(|i| {
+            // Detections log a message with a severity; flow-control rules
+            // (skips, setvars) do not.
+            let mut rules: Vec<String> = Vec::new();
+            for message in tx.messages() {
+                if let (Some(id), Some(_)) = (&message.rule_id, message.severity)
+                    && attack_rule(id)
+                    && !rules.contains(id)
+                {
+                    rules.push(id.clone());
+                }
+            }
+            if rules.is_empty() {
+                rules = tx
+                    .matched_rules()
+                    .iter()
+                    .filter(|id| attack_rule(id))
+                    .cloned()
+                    .collect();
+            }
+            Verdict {
+                status: if i.status >= 400 { i.status } else { 403 },
+                rules,
+            }
         })
     }
 
@@ -187,6 +205,46 @@ impl Waf {
             Ok(tx) => Self::verdict(&tx),
             Err(e) => {
                 tracing::warn!(error = %e, "WAF could not evaluate request headers");
+                None
+            }
+        }
+    }
+
+    /// Response phases (3 and 4) for a request that was allowed: the request
+    /// is replayed through phases 1 and 2 first so CRS state is initialised.
+    pub fn check_response(
+        &self,
+        head: &RequestHead<'_>,
+        request_body: &[u8],
+        status: u16,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<Verdict> {
+        let result = self.transaction(head).and_then(|mut tx| {
+            tx.append_request_body(request_body)
+                .map_err(|e| e.to_string())?;
+            tx.process_request_body().map_err(|e| e.to_string())?;
+            if Self::verdict(&tx).is_some() {
+                // Already judged on the way in.
+                return Ok(None);
+            }
+            tx.set_response_status(status, head.version);
+            for (name, value) in headers {
+                tx.add_response_header_bytes(name.as_str().as_bytes(), value.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.process_response_headers().map_err(|e| e.to_string())?;
+            if let Some(v) = Self::verdict(&tx) {
+                return Ok(Some(v));
+            }
+            tx.append_response_body(body).map_err(|e| e.to_string())?;
+            tx.process_response_body().map_err(|e| e.to_string())?;
+            Ok(Self::verdict(&tx))
+        });
+        match result {
+            Ok(verdict) => verdict,
+            Err(e) => {
+                tracing::warn!(error = %e, "WAF could not evaluate a response");
                 None
             }
         }

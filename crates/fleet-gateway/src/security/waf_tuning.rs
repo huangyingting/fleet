@@ -223,6 +223,38 @@ impl Gen {
     }
 }
 
+/// Engine settings for response inspection, when any site asks for it.
+/// Only those sites' responses are ever given to the engine.
+pub fn response_directives(policy: &super::policy::Policy) -> String {
+    let inspecting: Vec<_> = policy
+        .sites
+        .values()
+        .filter(|s| s.inspect_responses)
+        .collect();
+    if inspecting.is_empty() {
+        return String::new();
+    }
+    let limit = inspecting
+        .iter()
+        .map(|s| s.response_limit_bytes)
+        .max()
+        .unwrap_or(0);
+    let mut types: Vec<String> = inspecting
+        .iter()
+        .flat_map(|s| s.response_types.iter().map(|t| t.to_ascii_lowercase()))
+        .filter(|t| {
+            t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/+.-".contains(c))
+        })
+        .collect();
+    types.sort();
+    types.dedup();
+    format!(
+        "SecResponseBodyAccess On\nSecResponseBodyMimeType {}\nSecResponseBodyLimit {limit}\nSecResponseBodyLimitAction ProcessPartial\n",
+        types.join(" ")
+    )
+}
+
 /// SecLang implementing `tuning` for the sites in `config`.
 pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
     let mut g = Gen {

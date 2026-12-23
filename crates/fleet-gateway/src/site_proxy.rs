@@ -15,6 +15,8 @@ use tokio::time::timeout;
 
 use crate::App;
 use crate::reqlog::RequestRecord;
+use crate::security::RequestContext;
+use crate::security::audit::SecurityEvent;
 use crate::sites::{ProxyRoute, Site};
 use crate::waf::{RequestHead, WafMode};
 
@@ -181,8 +183,17 @@ pub async fn handle(
         log.finish(404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
+    let policy = app.security.policy.load_full();
+    let inspection = policy.sites.get(&site.name).cloned();
     if is_websocket(&req) {
-        return websocket(app, route, ip, host, req, log).await;
+        let inspect = inspection.as_ref().and_then(|i| i.websocket).map(|rules| {
+            let waf = app.waf().filter(|w| {
+                rules.waf && !ctx.skip_waf && site.waf_mode(Some(w.mode)) != WafMode::Off
+            });
+            let mode = site.waf_mode(waf.as_ref().map(|w| w.mode));
+            MessageInspection { rules, waf, mode }
+        });
+        return websocket(app, route, &ctx, inspect, host, req, log).await;
     }
 
     let declared = req
@@ -206,13 +217,27 @@ pub async fn handle(
     } else {
         site.waf_mode(waf.as_ref().map(|w| w.mode))
     };
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let schema = inspection
+        .as_ref()
+        .and_then(|i| i.schema_for(req.method().as_str(), &path));
+    let antivirus = inspection
+        .as_ref()
+        .filter(|i| {
+            i.scan_uploads && crate::security::antivirus::scannable(content_type.as_deref())
+        })
+        .and(policy.antivirus.as_ref());
     let (parts, body) = req.into_parts();
     let mut body = Some(body);
 
-    // Bodies are buffered when the WAF must inspect them (and so can be
+    // Bodies are buffered when something must inspect them (and so can be
     // retried); otherwise they stream straight through, size-limited.
     let mut buffered: Option<Bytes> = (!has_body).then(Bytes::new);
-    if has_body && mode != WafMode::Off {
+    if has_body && (mode != WafMode::Off || schema.is_some() || antivirus.is_some()) {
         let limited =
             http_body_util::Limited::new(body.take().expect("unread"), site.max_body_bytes);
         let read = timeout(
@@ -234,7 +259,7 @@ pub async fn handle(
                 );
             }
         };
-        if let Some(waf) = &waf {
+        if let (Some(waf), true) = (&waf, mode != WafMode::Off) {
             let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
             let head = RequestHead {
                 method: parts.method.as_str(),
@@ -251,6 +276,7 @@ pub async fn handle(
                     mode,
                     &verdict,
                     (parts.method.as_str(), &parts.uri, &parts.headers),
+                    "waf",
                 )
                 .await;
                 if let Some(denial) = denial {
@@ -258,6 +284,66 @@ pub async fn handle(
                     log.record.waf = Some(tag);
                     log.finish(denial.status, None, "rejected:waf");
                     return crate::proxy::denial_response(&denial, true);
+                }
+            }
+        }
+        if let Some(schema) = schema
+            && let Err(errors) = check_schema(schema, content_type.as_deref(), &bytes)
+        {
+            let event = SecurityEvent::new(
+                &ctx,
+                parts.method.as_str(),
+                &parts.uri,
+                &parts.headers,
+                "block",
+                "schema",
+                400,
+            );
+            app.security.audit.record(event.detail(format!(
+                "{}: {}",
+                schema.file.display(),
+                errors.join("; ")
+            )));
+            log.finish(400, None, "rejected:schema");
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "request body does not match the schema",
+                    "details": errors,
+                })),
+            )
+                .into_response();
+        }
+        if let Some(av) = antivirus {
+            match crate::security::antivirus::scan_body(av, content_type.as_deref(), &bytes).await {
+                Ok(crate::security::antivirus::Scan::Clean) => {}
+                Ok(crate::security::antivirus::Scan::Infected { signature, part }) => {
+                    tracing::warn!(%ip, site = %site.name, %signature, %part, "malware upload blocked");
+                    let event = SecurityEvent::new(
+                        &ctx,
+                        parts.method.as_str(),
+                        &parts.uri,
+                        &parts.headers,
+                        "block",
+                        "antivirus",
+                        403,
+                    );
+                    app.security
+                        .refused(event.detail(format!("{signature} in {part}")), ip, true)
+                        .await;
+                    log.finish(403, None, "rejected:malware");
+                    return status(StatusCode::FORBIDDEN, "upload rejected: malware detected");
+                }
+                Err(e) if av.fail_open => {
+                    tracing::warn!(error = %format!("{e:#}"), "upload not scanned (antivirus unavailable; failing open)");
+                }
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), "upload refused: antivirus unavailable");
+                    log.finish(503, None, "rejected:antivirus_unavailable");
+                    return status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "uploads cannot be scanned right now; try again later",
+                    );
                 }
             }
         }
@@ -270,7 +356,17 @@ pub async fn handle(
         _ => None,
     };
 
-    let headers = upstream_headers(&app, &parts.headers, ip, &host, false);
+    let mut headers = upstream_headers(&app, &parts.headers, ip, &host, false);
+    let inspect_responses = waf.is_some()
+        && mode != WafMode::Off
+        && inspection.as_ref().is_some_and(|i| i.inspect_responses);
+    if inspect_responses {
+        // Compressed responses cannot be inspected.
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -303,8 +399,52 @@ pub async fn handle(
                 upstream.reset();
                 let code = resp.status();
                 let headers = response_headers(resp.headers());
+                let response_type = headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok());
+                let body = match (&waf, &inspection) {
+                    (Some(waf), Some(insp))
+                        if inspect_responses && insp.inspects(response_type) =>
+                    {
+                        let head = RequestHead {
+                            method: parts.method.as_str(),
+                            uri: &path_and_query,
+                            version: crate::proxy::http_version(parts.version),
+                            headers: &parts.headers,
+                            authority: parts.uri.authority().map(|a| a.as_str()),
+                            peer: SocketAddr::new(ip, peer.port()),
+                        };
+                        let request_body = buffered.clone().unwrap_or_default();
+                        let inspected = inspect_response(
+                            &app,
+                            waf,
+                            mode,
+                            (&ctx, &head, &request_body, &parts.uri),
+                            code.as_u16(),
+                            &headers,
+                            resp,
+                            insp.response_limit_bytes,
+                        )
+                        .await;
+                        match inspected {
+                            Ok(body) => body,
+                            Err(denial) => {
+                                log.finish(
+                                    denial.status,
+                                    Some(&upstream.base),
+                                    "rejected:waf_response",
+                                );
+                                return status(
+                                    StatusCode::from_u16(denial.status)
+                                        .unwrap_or(StatusCode::FORBIDDEN),
+                                    "response blocked by security policy",
+                                );
+                            }
+                        }
+                    }
+                    _ => Body::from_stream(resp.bytes_stream()),
+                };
                 log.finish(code.as_u16(), Some(&upstream.base), "completed");
-                let body = Body::from_stream(resp.bytes_stream());
                 let mut out = Response::new(body);
                 *out.status_mut() = code;
                 *out.headers_mut() = headers;
@@ -332,15 +472,106 @@ pub async fn handle(
     status(StatusCode::BAD_GATEWAY, "upstream unavailable")
 }
 
+/// Validate a JSON body against a schema; up to five readable errors.
+fn check_schema(
+    schema: &crate::security::policy::SchemaCheck,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<(), Vec<String>> {
+    let json = content_type
+        .and_then(|c| c.split(';').next())
+        .is_some_and(|t| {
+            let t = t.trim().to_ascii_lowercase();
+            t == "application/json" || t.ends_with("+json")
+        });
+    if !json {
+        return Err(vec!["Content-Type must be application/json".into()]);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| vec![format!("body is not valid JSON: {e}")])?;
+    let errors: Vec<String> = schema
+        .validator
+        .iter_errors(&value)
+        .take(5)
+        .map(|e| {
+            let at = e.instance_path().to_string();
+            if at.is_empty() {
+                e.to_string()
+            } else {
+                format!("{at}: {e}")
+            }
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Buffer up to `limit` bytes of a response and run the CRS response rules
+/// over them. Returns the body to send (the inspected prefix followed by the
+/// rest, unbuffered) or the denial.
+#[allow(clippy::too_many_arguments)]
+async fn inspect_response(
+    app: &App,
+    waf: &crate::waf::Waf,
+    mode: WafMode,
+    request: (&RequestContext, &RequestHead<'_>, &Bytes, &axum::http::Uri),
+    status_code: u16,
+    headers: &HeaderMap,
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Body, crate::security::Denial> {
+    use futures_util::StreamExt;
+    let (ctx, head, request_body, uri) = request;
+    let mut stream = response.bytes_stream();
+    let mut prefix = bytes::BytesMut::new();
+    let mut complete = false;
+    while prefix.len() < limit {
+        match timeout(app.config.timeouts.idle(), stream.next()).await {
+            Ok(Some(Ok(chunk))) => prefix.extend_from_slice(&chunk),
+            Ok(None) => {
+                complete = true;
+                break;
+            }
+            // Let the client see the upstream's failure as it happens.
+            Ok(Some(Err(_))) | Err(_) => break,
+        }
+    }
+    let prefix = prefix.freeze();
+    if let Some(verdict) = waf.check_response(head, request_body, status_code, headers, &prefix) {
+        let (_, denial) = crate::proxy::waf_verdict(
+            app,
+            ctx,
+            mode,
+            &verdict,
+            (head.method, uri, head.headers),
+            "waf_response",
+        )
+        .await;
+        if let Some(denial) = denial {
+            return Err(denial);
+        }
+    }
+    if complete {
+        return Ok(Body::from(prefix));
+    }
+    let first = futures_util::stream::once(async move { Ok::<_, reqwest::Error>(prefix) });
+    Ok(Body::from_stream(first.chain(stream)))
+}
+
 /// WebSocket: forward the upgrade handshake, then splice the two sockets.
 async fn websocket(
     app: Arc<App>,
     route: &ProxyRoute,
-    ip: IpAddr,
+    ctx: &RequestContext,
+    inspect: Option<MessageInspection>,
     host: String,
     mut req: Request,
     log: Logged,
 ) -> Response {
+    let ip = ctx.ip;
     let Some(upstream) = route.order().into_iter().next() else {
         log.finish(502, None, "upstream_error");
         return status(StatusCode::BAD_GATEWAY, "no upstream");
@@ -429,13 +660,24 @@ async fn websocket(
         out.headers_mut().append(name.clone(), value.clone());
     }
     let base = upstream.base.clone();
+    let ctx = ctx.clone();
+    let (uri, headers) = (req.uri().clone(), req.headers().clone());
     tokio::spawn(async move {
         match tokio::try_join!(client_upgrade, upstream_upgrade) {
             Ok((client, upstream)) => {
                 let mut client = hyper_util::rt::TokioIo::new(client);
                 let mut upstream = hyper_util::rt::TokioIo::new(upstream);
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                log.finish(101, Some(&base), "completed");
+                let outcome = match inspect {
+                    Some(inspect) => {
+                        relay_messages(&app, &ctx, (&uri, &headers), inspect, client, upstream)
+                            .await
+                    }
+                    None => {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                        "completed"
+                    }
+                };
+                log.finish(101, Some(&base), outcome);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "WebSocket upgrade failed");
@@ -444,4 +686,180 @@ async fn websocket(
         }
     });
     out
+}
+
+/// How a site's WebSocket messages are checked.
+struct MessageInspection {
+    rules: crate::security::policy::WebSocketInspection,
+    /// The WAF, when messages are to be run through it.
+    waf: Option<Arc<crate::waf::Waf>>,
+    mode: WafMode,
+}
+
+/// A client message the site's rules refuse: close code and reason.
+fn message_violation(
+    inspect: &MessageInspection,
+    head: &RequestHead<'_>,
+    message: &tokio_tungstenite::tungstenite::Message,
+) -> Option<(u16, String, Option<crate::waf::Verdict>)> {
+    use tokio_tungstenite::tungstenite::Message;
+    let text = match message {
+        Message::Text(text) => text.as_str(),
+        Message::Binary(_) if !inspect.rules.allow_binary => {
+            return Some((1003, "binary messages are not accepted".into(), None));
+        }
+        _ => return None,
+    };
+    let waf = inspect.waf.as_ref()?;
+    // JSON messages are inspected as JSON; other text as one JSON string.
+    let body = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_)) => text.to_string(),
+        _ => serde_json::json!({ "message": text }).to_string(),
+    };
+    let mut headers = head.headers.clone();
+    headers.insert(header::CONTENT_LENGTH, body.len().into());
+    let head = RequestHead {
+        headers: &headers,
+        ..*head
+    };
+    let verdict = waf.check_body(&head, body.as_bytes())?;
+    Some((
+        1008,
+        format!("WAF rules {}", verdict.rules.join(",")),
+        Some(verdict),
+    ))
+}
+
+/// Relay WebSocket messages, inspecting what the client sends. Returns the
+/// request log outcome.
+async fn relay_messages(
+    app: &App,
+    ctx: &RequestContext,
+    request: (&axum::http::Uri, &HeaderMap),
+    inspect: MessageInspection,
+    client: hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
+    upstream: hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
+) -> &'static str {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+    use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+
+    let (uri, upgrade_headers) = request;
+    let limited = WebSocketConfig::default()
+        .max_message_size(Some(inspect.rules.max_message_bytes))
+        .max_frame_size(Some(inspect.rules.max_message_bytes));
+    let mut client = WebSocketStream::from_raw_socket(client, Role::Server, Some(limited)).await;
+    let mut upstream = WebSocketStream::from_raw_socket(upstream, Role::Client, None).await;
+
+    // Messages are judged as JSON request bodies to the upgrade URL.
+    let mut headers = HeaderMap::new();
+    for (name, value) in upgrade_headers {
+        let n = name.as_str();
+        if !HOP_BY_HOP.contains(&n) && !n.starts_with("sec-websocket-") {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let path_and_query = uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
+    let head = RequestHead {
+        method: "POST",
+        uri: &path_and_query,
+        version: "HTTP/1.1",
+        headers: &headers,
+        authority: uri.authority().map(|a| a.as_str()),
+        peer: SocketAddr::new(ctx.ip, 0),
+    };
+
+    let per_minute = inspect.rules.max_messages_per_minute;
+    let mut window = Instant::now();
+    let mut count = 0u32;
+    let close = |code: u16, reason: &str| {
+        Message::Close(Some(CloseFrame {
+            code: code.into(),
+            reason: reason.chars().take(100).collect::<String>().into(),
+        }))
+    };
+    loop {
+        tokio::select! {
+            incoming = client.next() => {
+                let message = match incoming {
+                    Some(Ok(message)) => message,
+                    Some(Err(WsError::Capacity(_))) => {
+                        let _ = client.send(close(1009, "message too big")).await;
+                        let _ = upstream.close(None).await;
+                        audit_message(app, ctx, uri, upgrade_headers, "message exceeds max_message_bytes", false).await;
+                        return "closed:message_too_big";
+                    }
+                    _ => {
+                        let _ = upstream.close(None).await;
+                        return "completed";
+                    }
+                };
+                if per_minute > 0 && matches!(message, Message::Text(_) | Message::Binary(_)) {
+                    if window.elapsed() >= Duration::from_secs(60) {
+                        window = Instant::now();
+                        count = 0;
+                    }
+                    count += 1;
+                    if count > per_minute {
+                        let _ = client.send(close(1008, "too many messages")).await;
+                        let _ = upstream.close(None).await;
+                        audit_message(app, ctx, uri, upgrade_headers, "message rate exceeded", false).await;
+                        return "closed:message_rate";
+                    }
+                }
+                if let Some((code, reason, verdict)) = message_violation(&inspect, &head, &message) {
+                    let blocking = verdict.is_none() || inspect.mode == WafMode::Block;
+                    if let Some(verdict) = &verdict {
+                        app.metrics.waf.with_label_values(&[inspect.mode.as_str()]).inc();
+                        for rule in &verdict.rules {
+                            app.metrics.waf_rules.with_label_values(&[rule.as_str()]).inc();
+                        }
+                    }
+                    tracing::warn!(ip = %ctx.ip, site = ?ctx.site, %reason, blocking, "WebSocket message refused");
+                    audit_message(app, ctx, uri, upgrade_headers, &reason, verdict.is_some() && blocking).await;
+                    if blocking {
+                        let _ = client.send(close(code, "policy violation")).await;
+                        let _ = upstream.close(None).await;
+                        return "closed:policy_violation";
+                    }
+                }
+                if upstream.send(message).await.is_err() {
+                    let _ = client.close(None).await;
+                    return "completed";
+                }
+            }
+            outgoing = upstream.next() => match outgoing {
+                Some(Ok(message)) => {
+                    if client.send(message).await.is_err() {
+                        let _ = upstream.close(None).await;
+                        return "completed";
+                    }
+                }
+                _ => {
+                    let _ = client.close(None).await;
+                    return "completed";
+                }
+            },
+        }
+    }
+}
+
+async fn audit_message(
+    app: &App,
+    ctx: &RequestContext,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    reason: &str,
+    strike: bool,
+) {
+    let event = SecurityEvent::new(ctx, "GET", uri, headers, "block", "websocket", 0);
+    app.security
+        .refused(event.detail(reason), ctx.ip, strike)
+        .await;
 }

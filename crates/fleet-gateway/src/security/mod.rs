@@ -3,6 +3,7 @@
 //! tuning and a security audit log. The policy file and WAF rules reload
 //! while the gateway runs.
 
+pub mod antivirus;
 pub mod audit;
 pub mod bots;
 pub mod challenge;
@@ -278,8 +279,9 @@ impl Security {
             }
             None => PolicyFile::default(),
         };
-        let policy = Policy::compile(file, feeds)?;
-        let tuning = waf_tuning::generate(config, &policy.waf)?;
+        let policy = Policy::compile(file, feeds, config)?;
+        let mut tuning = waf_tuning::generate(config, &policy.waf)?;
+        tuning.push_str(&waf_tuning::response_directives(&policy));
         let waf = match &config.waf {
             Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => {
                 Some(Waf::load_with(waf_config, &tuning).context("loading WAF rules")?)

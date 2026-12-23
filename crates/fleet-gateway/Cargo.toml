@@ -49,10 +49,13 @@ maxminddb = "0.34"
 regex = "1"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
 serde_urlencoded = "0.7"
+jsonschema = { version = "0.67", default-features = false, features = ["resolve-file"] }
+multer = "3"
+tokio-tungstenite = "0.28"
 
 [dev-dependencies]
+tokio-tungstenite = "0.28"
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1"
 fleet-mock-llm = { path = "../fleet-mock-llm" }
 rcgen = "0.14"
-tokio-tungstenite = "0.28"
