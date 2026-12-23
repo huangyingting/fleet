@@ -104,6 +104,8 @@ struct TestFile {
 #[derive(Deserialize)]
 struct Test {
     #[serde(default)]
+    test_id: Option<serde_yaml::Value>,
+    #[serde(default)]
     stages: Vec<Stage>,
 }
 #[derive(Deserialize)]
@@ -339,6 +341,16 @@ fn crs_regression_corpus() {
                 if ok {
                     pass += 1;
                 } else {
+                    if std::env::var_os("CRS_CONFORMANCE_LIST").is_some() {
+                        let expect: Vec<String> = log.expect_ids.iter().map(scalar).collect();
+                        let forbid: Vec<String> = log.no_expect_ids.iter().map(scalar).collect();
+                        println!(
+                            "FAIL {fname} #{} {} {} expect={expect:?} no_expect={forbid:?} got={got:?}",
+                            t.test_id.as_ref().map(scalar).unwrap_or_default(),
+                            stage.input.method.as_deref().unwrap_or("GET"),
+                            stage.input.uri.as_deref().unwrap_or("/").chars().take(80).collect::<String>(),
+                        );
+                    }
                     fail += 1;
                     *by_file.entry(fname.clone()).or_default() += 1;
                 }
