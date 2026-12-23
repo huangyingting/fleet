@@ -43,7 +43,8 @@ actuator action, and active region/quota backoffs. Metrics:
 
 * gateway (`127.0.0.1:9101/metrics`, admin token): requests, latency, TTFB,
   tokens, rejections by reason, WAF matches, security decisions and rule
-  matches, policy reloads, per-node in-flight;
+  matches, policy reloads, per-node in-flight, prompt-injection classifier
+  latency and results;
 * controller (`127.0.0.1:9102/metrics`): node status, ready/selected/target
   replicas, evictions, start failures by class, backoffs, recovery time.
 
@@ -93,6 +94,19 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/securit
 `sudo fleet-gateway waf rollback` returns to the previous release). For
 weekly updates: `sudo systemctl enable --now fleet-crs-update.timer`. A
 `configure` never downgrades a newer CRS installed this way.
+
+**Prompt-injection classifier.** `configure` downloads the model to
+`/var/lib/fleet/models/prompt-injection` and checks it against pinned
+SHA-256 digests. If the download fails, the install stops before the
+gateway restarts.
+
+* **False positives:** blocked prompts appear in the security audit log with
+  `injection_model`. Set `action = "log"` in `[llm.injection_model]` while
+  investigating, or raise `threshold`. To score a text by hand, run
+  `fleet-gateway guard score --dir /var/lib/fleet/models/prompt-injection`.
+* **Timeouts:** `results_total{result="timeout"}` rising means
+  classifications are queueing; requests still pass (`fail_open`). Raise
+  `max_concurrency` on a larger VM.
 
 **Eviction drill.** `az vm simulate-eviction -g <node rg> -n fleet-<node>`
 sends a real `Preempt` notice ~30 s before eviction. Watch `status`: the node

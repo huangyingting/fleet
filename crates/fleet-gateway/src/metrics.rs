@@ -7,8 +7,36 @@ use prometheus::{
     TextEncoder,
 };
 
+/// Prompt-injection model latency (process-wide: models are shared across
+/// policy reloads).
+pub static GUARD_SECONDS: std::sync::LazyLock<prometheus::Histogram> =
+    std::sync::LazyLock::new(|| {
+        prometheus::Histogram::with_opts(
+            HistogramOpts::new(
+                "fleet_gateway_injection_model_seconds",
+                "Prompt-injection model classification time",
+            )
+            .buckets(vec![0.01, 0.025, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2]),
+        )
+        .unwrap()
+    });
+
+/// Prompt-injection model outcomes: injection, safe, cached, skipped,
+/// timeout, error.
+pub static GUARD_RESULTS: std::sync::LazyLock<IntCounterVec> = std::sync::LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "fleet_gateway_injection_model_results_total",
+            "Prompt-injection model verdicts by result",
+        ),
+        &["result"],
+    )
+    .unwrap()
+});
+
 pub struct Metrics {
     registry: Registry,
+    shared: Registry,
     pub requests: IntCounterVec,
     pub duration: HistogramVec,
     pub ttft: HistogramVec,
@@ -163,6 +191,10 @@ impl Metrics {
             &["exporter", "result"],
         )
         .unwrap();
+        // Process-wide collectors carry their full names (no registry prefix).
+        let shared = Registry::new();
+        shared.register(Box::new(GUARD_SECONDS.clone())).unwrap();
+        shared.register(Box::new(GUARD_RESULTS.clone())).unwrap();
         for collector in [
             Box::new(security_exported.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(redis_errors.clone()),
@@ -190,6 +222,7 @@ impl Metrics {
         }
         Self {
             registry,
+            shared,
             requests,
             duration,
             ttft,
@@ -228,9 +261,9 @@ impl Metrics {
         }
         self.table_version.set(nodes.version() as i64);
         let mut out = Vec::new();
-        TextEncoder::new()
-            .encode(&self.registry.gather(), &mut out)
-            .unwrap();
+        let mut families = self.registry.gather();
+        families.extend(self.shared.gather());
+        TextEncoder::new().encode(&families, &mut out).unwrap();
         String::from_utf8(out).unwrap_or_default()
     }
 }

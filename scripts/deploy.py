@@ -473,6 +473,10 @@ install -m 0644 -o fleet -g fleet "$b"/artifacts/* /var/lib/fleet/artifacts/
 install -m 0644 "$b"/systemd/*.service "$b"/systemd/*.timer /etc/systemd/system/
 [ -f /var/lib/fleet/gateway/keys.json ] || install -m 0640 -o fleet -g fleet /dev/null /var/lib/fleet/gateway/keys.json
 [ -s /var/lib/fleet/gateway/keys.json ] || echo '{"keys":[]}' > /var/lib/fleet/gateway/keys.json
+# The prompt-injection model security.toml names (downloaded once, verified
+# by SHA-256 on every install; the policy does not load without it).
+install -d -m 0755 -o fleet -g fleet /var/lib/fleet/models
+runuser -u fleet -- /usr/local/bin/fleet-gateway guard fetch-model --dir /var/lib/fleet/models/prompt-injection
 systemctl daemon-reload
 if systemctl is-active --quiet wg-quick@wg0; then
   wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null || systemctl restart wg-quick@wg0

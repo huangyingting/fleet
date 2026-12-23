@@ -40,3 +40,14 @@ when = { path_regex = '^/(?:\.env|\.git/|\.aws/|wp-(?:admin|login|content|includ
 [llm]
 input = { secrets = "log", injection = "log" }
 output = { secrets = "redact" }
+
+# Prompt injections in prompts and tool results are refused by a classifier
+# run inside the gateway (protectai/deberta-v3-base-prompt-injection-v2;
+# scripts/deploy.py downloads it). It is English-trained: only mostly-Latin
+# texts are scored. Requests pass if it has no verdict within 3 s. Sized for
+# the 2-vCPU gateway VM: one classification at a time, on both cores.
+[llm.injection_model]
+model_dir = "/var/lib/fleet/models/prompt-injection"
+action = "block"
+threads = 2
+max_concurrency = 1

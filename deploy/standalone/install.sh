@@ -17,6 +17,7 @@ id fleet >/dev/null 2>&1 || useradd --system --home-dir /var/lib/fleet --shell /
 install -d -m 0755 /etc/fleet /etc/fleet/waf /usr/share/fleet
 install -d -m 0750 -o root -g fleet /etc/fleet/secrets
 install -d -m 0750 -o fleet -g fleet /var/lib/fleet /var/lib/fleet/gateway /var/lib/fleet/gateway/security /var/log/fleet
+install -d -m 0755 -o fleet -g fleet /var/lib/fleet/models
 
 # Binary: atomic replacement, so a running process keeps its old inode.
 install -m 0755 "$HERE/bin/fleet-gateway" /usr/local/bin/fleet-gateway.new
@@ -73,6 +74,9 @@ Next steps:
   3. Start:     systemctl enable --now fleet-gateway
   4. API keys:  runuser -u fleet -- fleet-gateway keys create --name <client>
   5. Optional:  systemctl enable --now fleet-crs-update.timer   (weekly CRS updates)
+  6. Optional:  prompt-injection classifier (~740 MB):
+                runuser -u fleet -- fleet-gateway guard fetch-model --dir /var/lib/fleet/models/prompt-injection
+                then enable [llm.injection_model] in /etc/fleet/security.toml
 EOF
   exit 0
 fi

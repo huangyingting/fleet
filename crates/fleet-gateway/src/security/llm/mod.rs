@@ -6,6 +6,7 @@
 pub mod content_safety;
 pub mod detectors;
 pub mod injection;
+pub mod injection_model;
 
 use std::collections::HashMap;
 
@@ -15,6 +16,7 @@ use serde_json::Value;
 use self::content_safety::{ContentSafety, ContentSafetyConfig};
 use self::detectors::{Class, Detector, Finding};
 use self::injection::InjectionDetector;
+use self::injection_model::{InjectionModel, InjectionModelConfig, Verdict};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +89,9 @@ pub struct LlmConfig {
     #[serde(default)]
     pub patterns: Vec<PatternConfig>,
     pub content_safety: Option<ContentSafetyConfig>,
+    /// Prompt-injection classifier run in the gateway (user and tool
+    /// messages).
+    pub injection_model: Option<InjectionModelConfig>,
 }
 
 struct Stage {
@@ -197,6 +202,7 @@ pub struct LlmGuard {
     injection: Mode,
     injections: InjectionDetector,
     content_safety: Option<ContentSafety>,
+    injection_model: Option<InjectionModel>,
 }
 
 /// Mutable views of the texts in a request: (role, text).
@@ -295,7 +301,17 @@ impl LlmGuard {
                 .clone()
                 .map(ContentSafety::new)
                 .transpose()?,
+            injection_model: config
+                .injection_model
+                .clone()
+                .map(InjectionModel::load)
+                .transpose()
+                .map_err(|e| e.context("llm.injection_model"))?,
         })
+    }
+
+    pub fn injection_model(&self) -> Option<&InjectionModel> {
+        self.injection_model.as_ref()
     }
 
     /// Whether completions need inspecting.
@@ -354,6 +370,36 @@ impl LlmGuard {
                 reason,
                 report,
             });
+        }
+
+        if let Some(model) = &self.injection_model {
+            for text in user_texts.iter().chain(&documents) {
+                match model.check(text).await {
+                    Verdict::Score(p) if model.is_injection(p) => {
+                        report.add(model.config.action, "injection_model");
+                        if model.config.action == Mode::Block {
+                            return Err(Blocked {
+                                status: 400,
+                                reason: "prompt injection".into(),
+                                report,
+                            });
+                        }
+                    }
+                    Verdict::Score(_) | Verdict::Skipped => {}
+                    Verdict::Unavailable(why) if model.config.fail_open => {
+                        tracing::warn!(reason = %why, "prompt-injection model gave no verdict; allowing the request");
+                        report.add(Mode::Log, "injection_model_unavailable");
+                    }
+                    Verdict::Unavailable(why) => {
+                        tracing::warn!(reason = %why, "prompt-injection model gave no verdict; refusing the request");
+                        return Err(Blocked {
+                            status: 503,
+                            reason: "prompt-injection check unavailable".into(),
+                            report,
+                        });
+                    }
+                }
+            }
         }
 
         let Some(cs) = &self.content_safety else {

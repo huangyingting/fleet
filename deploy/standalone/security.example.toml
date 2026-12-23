@@ -153,6 +153,17 @@ unless = { verified_bot = true }
 # action = "block"
 # scope = "input"                     # input | output | both
 #
+# [llm.injection_model]               # local prompt-injection classifier
+# model_dir = "/var/lib/fleet/models/prompt-injection"   # fleet-gateway guard fetch-model --dir ...
+# action = "block"                    # log | block
+# threshold = 0.5
+# latin_only = true                   # the model is English-trained
+# threads = 2                         # CPU threads per classification
+# max_concurrency = 2                 # classifications at once; others queue
+# timeout_ms = 3000                   # queueing included
+# fail_open = true                    # pass requests that get no verdict in time
+# max_windows = 4                     # 510-token windows scored per text
+#
 # [llm.content_safety]                # Azure AI Content Safety
 # endpoint = "https://<resource>.cognitiveservices.azure.com"
 # auth = { kind = "managed_identity" }  # or { kind = "api_key", key_file = "/etc/fleet/secrets/content-safety.key" }

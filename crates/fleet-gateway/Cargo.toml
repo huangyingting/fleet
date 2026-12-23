@@ -13,6 +13,7 @@ name = "fleet-gateway"
 path = "src/main.rs"
 
 [dependencies]
+fleet-guard = { path = "../fleet-guard" }
 fleet-common.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "fleet-guard"
+description = "Pure-Rust CPU inference for DeBERTa-v2/v3 text classifiers (prompt-injection detection)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+gemm = { version = "0.19", default-features = false, features = ["std", "rayon", "x86-v4"] }
+rayon = "1"
+memmap2 = "0.9"
+safetensors = "0.8"
+libm = "0.2"
+tokenizers = { version = "0.23", default-features = false, features = ["unstable_wasm"] }
