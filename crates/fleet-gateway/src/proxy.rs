@@ -849,6 +849,23 @@ pub async fn edge_guard(
     mut req: Request,
     next: Next,
 ) -> Response {
+    // Routing, the WAF, the policy and the upstream must all see the same
+    // host: one Host header (RFC 9112 §3.2), and for absolute-form targets
+    // and HTTP/2 the target's authority, which takes precedence over Host
+    // (RFC 9112 §3.2.2).
+    if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
+        return (StatusCode::BAD_REQUEST, "more than one Host header").into_response();
+    }
+    if let Some(host) = req.uri().host() {
+        // Without any userinfo the authority may carry.
+        let authority = match req.uri().port_u16() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        if let Ok(value) = HeaderValue::from_str(&authority) {
+            req.headers_mut().insert(header::HOST, value);
+        }
+    }
     let ip = client_ip(&app, peer, req.headers());
     let host = crate::sites::request_host(&req);
     let site = app.sites.find(host.as_deref());

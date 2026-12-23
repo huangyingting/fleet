@@ -108,6 +108,19 @@ gateway restarts.
   classifications are queueing; requests still pass (`fail_open`). Raise
   `max_concurrency` on a larger VM.
 
+**Kernel packet filter (XDP).** `fleet-xdp.service` attaches the gateway's
+XDP filter to `eth0`. It drops the gateway's bans and the Spamhaus lists in
+the network driver, and caps each source at 50 new connections a second.
+
+* **Status:** `sudo fleet-gateway xdp status` shows the counters
+  (`denied`, `syn_limited`, ...), and `journalctl -u fleet-xdp` the updates.
+* **Fail-open:** if the service stops for any reason, the filter is
+  detached and traffic flows unfiltered.
+* **Turn it off:** `sudo systemctl disable --now fleet-xdp`.
+* **A legitimate source is limited** (`syn_limited` rising for a
+  partner's NAT, say): add it to `[xdp] allow`, or raise
+  `xdp_syn_per_second` in the environment, then run `configure`.
+
 **Eviction drill.** `az vm simulate-eviction -g <node rg> -n fleet-<node>`
 sends a real `Preempt` notice ~30 s before eviction. Watch `status`: the node
 becomes `draining`, a replacement in another region is selected, and the

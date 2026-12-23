@@ -40,6 +40,11 @@ enum Command {
         #[command(subcommand)]
         action: GuardAction,
     },
+    /// The XDP packet filter (a separate, privileged process).
+    Xdp {
+        #[command(subcommand)]
+        action: XdpAction,
+    },
     /// Manage API keys in the keys file (the running gateway reloads it).
     Keys {
         #[arg(long, default_value = "/var/lib/fleet/gateway/keys.json")]
@@ -47,6 +52,18 @@ enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+}
+
+#[derive(Subcommand)]
+enum XdpAction {
+    /// Attach the filter to `[xdp] interface` and keep it in step with the
+    /// gateway's bans until stopped (needs CAP_BPF and CAP_NET_ADMIN).
+    Run {
+        #[arg(long, default_value = "/etc/fleet/gateway.toml")]
+        config: PathBuf,
+    },
+    /// Counters of the running filter.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -148,7 +165,29 @@ async fn main() -> anyhow::Result<()> {
         Command::Keys { file, action } => keys(file, action),
         Command::Waf { action } => waf(action).await,
         Command::Guard { action } => guard(action).await,
+        Command::Xdp { action } => xdp(action).await,
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn xdp(action: XdpAction) -> anyhow::Result<()> {
+    match action {
+        XdpAction::Run { config } => {
+            fleet_common::util::init_logging();
+            fleet_gateway::xdp::run(&Config::load(&config)?).await
+        }
+        XdpAction::Status => {
+            for (name, value) in fleet_gateway::xdp::status()? {
+                println!("{name:12} {value}");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn xdp(_action: XdpAction) -> anyhow::Result<()> {
+    anyhow::bail!("XDP needs Linux")
 }
 
 async fn guard(action: GuardAction) -> anyhow::Result<()> {
@@ -290,6 +329,25 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
     let keys = KeyFile::read(&config.keys_file)?;
     fleet_gateway::routing::Router::from_config(&config)?;
     let (policy, waf) = fleet_gateway::security::Security::check(&config)?;
+    if let Some(xdp) = &config.xdp {
+        for name in &xdp.deny_ip_sets {
+            anyhow::ensure!(
+                policy.ip_sets.contains_key(name),
+                "xdp.deny_ip_sets: the security policy has no ip_set {name}"
+            );
+        }
+        println!(
+            "xdp: {} ({:?}; {} SYN/s per source, burst {}; drops bans{})",
+            xdp.interface,
+            xdp.mode,
+            xdp.syn_per_second,
+            xdp.syn_burst,
+            xdp.deny_ip_sets
+                .iter()
+                .map(|n| format!(", {n}"))
+                .collect::<String>()
+        );
+    }
     match &config.tls {
         None => println!("tls: off (plain HTTP on {})", config.listen),
         Some(Tls::Files {

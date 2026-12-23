@@ -1,13 +1,17 @@
 //! Public listener: TLS termination (ACME or PEM files) and connection-level
 //! protections — global and per-IP connection caps, TLS handshake and header
-//! read timeouts, HTTP/2 stream limits.
+//! read timeouts, HTTP/2 stream limits, and closing connections that only
+//! hold a slot: idle ones (no request in flight; sooner when the listener is
+//! nearly full), ones whose client stopped taking a response, and silent
+//! WebSockets.
 
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -105,6 +109,7 @@ pub struct GuardedStream<S> {
     inner: S,
     _guard: ConnectionGuard,
     _ja4: Option<crate::security::ja4::Ja4Guard>,
+    activity: Registration,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
@@ -113,7 +118,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let activity = self.activity.activity.clone();
+        // A connection closed by the watcher reads as ended: HTTP/1 and
+        // HTTP/2 shut down, a spliced WebSocket stops.
+        if activity.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
+        activity.waker.register(cx.waker());
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            activity.last_io.store(now_ms(), Ordering::Relaxed);
+        }
+        result
     }
 }
 
@@ -123,7 +140,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let activity = self.activity.activity.clone();
+        if activity.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        activity.waker.register(cx.waker());
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            activity.last_io.store(now_ms(), Ordering::Relaxed);
+        }
+        result
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
@@ -136,10 +162,230 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        let activity = self.activity.activity.clone();
+        if activity.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        activity.waker.register(cx.waker());
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            activity.last_io.store(now_ms(), Ordering::Relaxed);
+        }
+        result
     }
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
+    }
+}
+
+/// Milliseconds on a monotonic clock.
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+
+/// What one connection is doing, for the watcher.
+pub struct Activity {
+    /// Requests whose responses have not finished.
+    active: AtomicUsize,
+    /// When the last request finished (or the connection opened).
+    idle_since: AtomicU64,
+    /// Last byte read or written.
+    last_io: AtomicU64,
+    /// Upgraded to a WebSocket: judged by traffic, not by requests.
+    upgraded: AtomicBool,
+    /// Per response: when it last handed data over without being asked for
+    /// more (0: not waiting on the client).
+    streams: Mutex<Vec<Weak<AtomicU64>>>,
+    closed: AtomicBool,
+    waker: futures_util::task::AtomicWaker,
+}
+
+impl Activity {
+    fn new() -> Self {
+        let now = now_ms();
+        Self {
+            active: AtomicUsize::new(0),
+            idle_since: AtomicU64::new(now),
+            last_io: AtomicU64::new(now),
+            upgraded: AtomicBool::new(false),
+            streams: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            waker: futures_util::task::AtomicWaker::new(),
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.waker.wake();
+    }
+}
+
+/// Every open connection's activity, by peer address (set at accept time,
+/// read by the request middleware).
+#[derive(Clone, Default)]
+pub struct Connections(Arc<DashMap<SocketAddr, Arc<Activity>>>);
+
+impl Connections {
+    fn register(&self, peer: SocketAddr) -> Registration {
+        let activity = Arc::new(Activity::new());
+        self.0.insert(peer, activity.clone());
+        Registration {
+            connections: self.clone(),
+            peer,
+            activity,
+        }
+    }
+
+    pub fn get(&self, peer: &SocketAddr) -> Option<Arc<Activity>> {
+        self.0.get(peer).map(|a| a.clone())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Close the connections that only hold a slot; returns how many, by
+    /// reason.
+    fn sweep(&self, limits: &Sweep, load: f64) -> [usize; 3] {
+        let now = now_ms();
+        // Nearly full: idle connections go first, so new clients get in.
+        let idle_limit = if load >= 0.8 {
+            limits.idle_ms.min(PRESSURE_IDLE_MS)
+        } else {
+            limits.idle_ms
+        };
+        let mut closed = [0; 3];
+        for entry in self.0.iter() {
+            let a = entry.value();
+            if a.closed.load(Ordering::Acquire) {
+                continue;
+            }
+            let reason = if a.upgraded.load(Ordering::Acquire) {
+                (now.saturating_sub(a.last_io.load(Ordering::Relaxed)) > limits.websocket_idle_ms)
+                    .then_some(2)
+            } else if a.active.load(Ordering::Acquire) == 0 {
+                (now.saturating_sub(a.idle_since.load(Ordering::Relaxed)) > idle_limit).then_some(0)
+            } else {
+                let mut streams = a.streams.lock().unwrap();
+                streams.retain(|s| s.strong_count() > 0);
+                streams
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .map(|s| s.load(Ordering::Relaxed))
+                    .any(|since| since != 0 && now.saturating_sub(since) > limits.send_ms)
+                    .then_some(1)
+            };
+            if let Some(reason) = reason {
+                a.close();
+                closed[reason] += 1;
+            }
+        }
+        closed
+    }
+}
+
+/// Idle limit while the listener is at 80% of its connection cap or more.
+const PRESSURE_IDLE_MS: u64 = 5_000;
+
+struct Sweep {
+    idle_ms: u64,
+    send_ms: u64,
+    websocket_idle_ms: u64,
+}
+
+/// Removes a connection from [`Connections`] when it closes.
+struct Registration {
+    connections: Connections,
+    peer: SocketAddr,
+    activity: Arc<Activity>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.connections
+            .0
+            .remove_if(&self.peer, |_, a| Arc::ptr_eq(a, &self.activity));
+    }
+}
+
+/// Request middleware: counts the connection's requests in flight until
+/// their responses finish, and notes responses waiting on the client.
+pub async fn track_requests(
+    axum::extract::State(app): axum::extract::State<Arc<App>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let Some(activity) = app.connections.get(&peer) else {
+        return next.run(req).await;
+    };
+    activity.active.fetch_add(1, Ordering::AcqRel);
+    let mut tracked = Tracked {
+        inner: axum::body::Body::empty(),
+        activity: activity.clone(),
+        handed: Arc::new(AtomicU64::new(0)),
+    };
+    let response = next.run(req).await;
+    if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
+        activity.upgraded.store(true, Ordering::Release);
+    }
+    activity
+        .streams
+        .lock()
+        .unwrap()
+        .push(Arc::downgrade(&tracked.handed));
+    let (parts, body) = response.into_parts();
+    tracked.inner = body;
+    axum::response::Response::from_parts(parts, axum::body::Body::new(tracked))
+}
+
+/// A response body that reports to its connection's [`Activity`].
+struct Tracked {
+    inner: axum::body::Body,
+    activity: Arc<Activity>,
+    /// When data was last handed over without the next frame being asked
+    /// for (0: not waiting on the client).
+    handed: Arc<AtomicU64>,
+}
+
+impl hyper::body::Body for Tracked {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let result = Pin::new(&mut self.inner).poll_frame(cx);
+        let waiting = matches!(&result, Poll::Ready(Some(Ok(_))));
+        self.handed
+            .store(if waiting { now_ms() } else { 0 }, Ordering::Relaxed);
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if self.activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.activity.idle_since.store(now_ms(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -151,6 +397,9 @@ pub struct EdgeAcceptor<A> {
     handshake_timeout: Duration,
     /// TLS listeners record each connection's JA4 fingerprint here.
     ja4: Option<crate::security::ja4::Ja4Registry>,
+    connections: Connections,
+    /// Peers refused before the TLS handshake (banned addresses).
+    refuse: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
 }
 
 impl<A, S> Accept<TcpStream, S> for EdgeAcceptor<A>
@@ -169,10 +418,18 @@ where
         let inner = self.inner.clone();
         let handshake_timeout = self.handshake_timeout;
         let ja4 = self.ja4.clone();
+        let connections = self.connections.clone();
+        let refuse = self.refuse.clone();
         Box::pin(async move {
             let peer = stream.peer_addr()?;
+            // A banned client gets nothing, not even a TLS handshake (an
+            // ECDSA signature per connection is what a handshake flood
+            // costs the gateway).
+            if refuse(peer.ip().to_canonical()) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "banned"));
+            }
             let guard = limiter
-                .try_acquire(peer.ip().to_canonical())
+                .try_acquire(crate::security::ipset::client_key(peer.ip()))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::ConnectionRefused, "connection limit reached")
                 })?;
@@ -198,6 +455,7 @@ where
                     inner: stream,
                     _guard: guard,
                     _ja4: fingerprint,
+                    activity: connections.register(peer),
                 },
                 service,
             ))
@@ -444,6 +702,45 @@ pub async fn serve_public(
         app.metrics.connections_rejected.clone(),
     );
     let handshake_timeout = Duration::from_millis(edge.tls_handshake_timeout_ms);
+    let refuse: Arc<dyn Fn(IpAddr) -> bool + Send + Sync> = {
+        let app = app.clone();
+        let banned = app
+            .metrics
+            .connections_closed
+            .with_label_values(&["banned"]);
+        Arc::new(move |ip| {
+            // Behind a trusted proxy the client is only known from headers.
+            let refused =
+                !app.security.client_ip.is_trusted(ip) && app.security.state.banned(ip).is_some();
+            if refused {
+                banned.inc();
+            }
+            refused
+        })
+    };
+    {
+        let (connections, limiter) = (app.connections.clone(), limiter.clone());
+        let closed_metric = app.metrics.connections_closed.clone();
+        let limits = Sweep {
+            idle_ms: edge.idle_timeout_ms,
+            send_ms: edge.send_timeout_ms,
+            websocket_idle_ms: edge.websocket_idle_timeout_ms,
+        };
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let load =
+                    limiter.total.load(Ordering::Relaxed) as f64 / limiter.max_total.max(1) as f64;
+                let closed = connections.sweep(&limits, load);
+                for (reason, n) in ["idle", "send_stall", "websocket_idle"].iter().zip(closed) {
+                    if n > 0 {
+                        closed_metric.with_label_values(&[reason]).inc_by(n as u64);
+                    }
+                }
+            }
+        });
+    }
     let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
     let listen = app.config.listen;
     macro_rules! serve_with {
@@ -454,6 +751,8 @@ pub async fn serve_public(
                     limiter,
                     handshake_timeout,
                     ja4: $ja4,
+                    connections: app.connections.clone(),
+                    refuse: refuse.clone(),
                 })
                 .handle(handle);
             harden(server.http_builder(), &edge);

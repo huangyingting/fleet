@@ -77,6 +77,20 @@ state_dir = "/var/lib/fleet/gateway/security" # bans, IP feed cache, challenge k
 # trusted_proxies = ["147.243.0.0/16"]    # AzureFrontDoor.Backend ranges
 # client_ip_header = "x-forwarded-for"    # cf-connecting-ip for Cloudflare
 # require_header = { name = "x-azure-fdid", values = ["<your Front Door ID>"] }
+# max_connections_per_ip = 256            # IPv6 clients are counted per /64
+# idle_timeout_ms = 60000                 # no request in flight; 5 s when 80% full
+# send_timeout_ms = 60000                 # client stopped reading
+# websocket_idle_timeout_ms = 600000
+
+# Kernel packet filter (systemctl enable --now fleet-xdp): bans, block lists
+# and SYN floods dropped in the network driver. Fail-open: it is detached
+# whenever fleet-xdp stops.
+# [xdp]
+# interface = "eth0"
+# syn_per_second = 50                     # per source (IPv6 /64); 0: off
+# syn_burst = 100
+# deny_ip_sets = ["spamhaus_drop", "spamhaus_drop_v6"]   # names from security.toml
+# allow = []                              # never dropped; trusted_proxies are added
 
 # ---------------------------------------------------------------- Sites
 # An LLM API (OpenAI and Azure OpenAI compatible).

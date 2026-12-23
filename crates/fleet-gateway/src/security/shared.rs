@@ -204,7 +204,8 @@ impl Shared {
         let _: () = conn
             .hset(
                 self.key("bans"),
-                ban.ip.to_string(),
+                // By client (an IPv6 /64), as bans are matched.
+                super::ipset::client_key(ban.ip).to_string(),
                 serde_json::to_string(ban)?,
             )
             .await?;
@@ -215,7 +216,9 @@ impl Shared {
 
     pub async fn unban(&self, ip: IpAddr) -> anyhow::Result<()> {
         let mut conn = self.connection().await?;
-        let _: () = conn.hdel(self.key("bans"), ip.to_string()).await?;
+        let _: () = conn
+            .hdel(self.key("bans"), super::ipset::client_key(ip).to_string())
+            .await?;
         let message = serde_json::to_string(&BanMessage::Unban { ip })?;
         let _: () = conn.publish(self.channel(), message).await?;
         Ok(())

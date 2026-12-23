@@ -410,7 +410,15 @@ rules = [
 policy_file = "/etc/fleet/security.toml"
 audit_log = "/var/log/fleet/security.jsonl"
 state_dir = "/var/lib/fleet/gateway/security"
-{entra}"""
+{entra}
+# Kernel packet filter (fleet-xdp.service): the gateway's bans and the
+# Spamhaus lists are dropped in the network driver, and each source may open
+# {gw.get('xdp_syn_per_second', 50)} connections a second.
+[xdp]
+interface = "{gw.get('xdp_interface', 'eth0')}"
+syn_per_second = {gw.get('xdp_syn_per_second', 50)}
+deny_ip_sets = ["spamhaus_drop", "spamhaus_drop_v6"]
+"""
 
 
 def render_controller_toml(env: Env) -> str:
@@ -471,6 +479,9 @@ for f in "$b"/secrets/*; do install -m 0640 -o root -g fleet "$f" /etc/fleet/sec
 install -m 0600 -o root -g root "$b"/wg0.conf /etc/wireguard/wg0.conf
 install -m 0644 -o fleet -g fleet "$b"/artifacts/* /var/lib/fleet/artifacts/
 install -m 0644 "$b"/systemd/*.service "$b"/systemd/*.timer /etc/systemd/system/
+install -m 0644 "$b"/etc/logrotate-fleet /etc/logrotate.d/fleet
+install -d -m 0755 /etc/systemd/system/logrotate.timer.d
+install -m 0644 "$b"/etc/logrotate-hourly.conf /etc/systemd/system/logrotate.timer.d/fleet-hourly.conf
 [ -f /var/lib/fleet/gateway/keys.json ] || install -m 0640 -o fleet -g fleet /dev/null /var/lib/fleet/gateway/keys.json
 [ -s /var/lib/fleet/gateway/keys.json ] || echo '{"keys":[]}' > /var/lib/fleet/gateway/keys.json
 # The prompt-injection model security.toml names (downloaded once, verified
@@ -483,8 +494,9 @@ if systemctl is-active --quiet wg-quick@wg0; then
 else
   systemctl enable --now wg-quick@wg0
 fi
-systemctl enable fleet-gateway fleet-controller
+systemctl enable fleet-gateway fleet-controller fleet-xdp
 systemctl restart fleet-gateway fleet-controller
+systemctl restart fleet-xdp || echo "fleet-xdp did not start; the gateway runs without the kernel filter"
 sleep 2
 systemctl --no-pager --lines=0 status fleet-gateway fleet-controller wg-quick@wg0 | grep -E "Active:|●" || true
 """
@@ -536,6 +548,8 @@ def configure(env: Env) -> None:
                  *(ROOT / "deploy/gateway/systemd").glob("*.timer")]:
         shutil.copy2(unit, bundle / "systemd" / unit.name)
     shutil.copy2(ROOT / "deploy/gateway/security.toml", bundle / "etc" / "security.toml")
+    shutil.copy2(ROOT / "deploy/gateway/logrotate-fleet", bundle / "etc" / "logrotate-fleet")
+    shutil.copy2(ROOT / "deploy/gateway/logrotate-hourly.conf", bundle / "etc" / "logrotate-hourly.conf")
     (bundle / "secrets" / "gateway-admin.token").write_text(env.admin_token() + "\n")
     (bundle / "secrets" / "backend.key").write_text(env.backend_key() + "\n")
     for name in env.state["actuators"]:

@@ -6,9 +6,14 @@
 | --- | --- |
 | Stolen or forged OAuth / Entra tokens | Signature against the provider's published keys (RSA, RSA-PSS, ECDSA, Ed25519; a key only with its own algorithm; HMAC and `none` refused), expiry (5 min skew), issuer, audience or scope (one of them required); optional roles, required claims (e.g. tenant) and subject allow-list; opaque tokens by introspection |
 | Credential guessing | Keys are 192-bit random secrets stored as SHA-256; per-IP lockout after repeated failures; per-IP request budget before authentication |
-| Volumetric / connection floods | Azure platform DDoS protection; global and per-IP connection caps; per-IP request budget; global concurrency cap with fast 503 |
-| Slow-client attacks | TLS handshake, header read and body read timeouts; header size limit |
-| Protocol abuse (HTTP/2) | Concurrent stream limit; hyper's reset-flood mitigations |
+| Volumetric floods | Azure platform DDoS protection (optionally DDoS IP Protection, or a CDN in front); nothing on the VM can stop a flood that fills its link |
+| SYN floods, handshake floods, banned or listed sources | XDP filter in the network driver: bans and block lists dropped, per-source SYN rate cap (IPv6 per /64); kernel SYN cookies; bans enforced before the TLS handshake |
+| Connection exhaustion | Global and per-IP connection caps; idle connections closed (5 s when the listener is 80% full), including HTTP/2 connections kept alive by PINGs; per-IP request budget; global concurrency cap with fast 503 |
+| Slow-client attacks | TLS handshake, header read and body read timeouts; clients that stop reading a response (including HTTP/2 zero-window) cut off; silent WebSockets closed; header size limit |
+| Address rotation within IPv6 | Connection caps, request budgets, lockouts, bans and IP rate limits count an IPv6 /64 as one client |
+| Protocol abuse (HTTP/1, HTTP/2) | Request smuggling refused (conflicting framing, obs-fold, NUL); one Host per request, matching the target; concurrent stream limit; Rapid Reset, CONTINUATION-flood and MadeYouReset fixes |
+| WAF denial of service | Linear-time regex engine (no catastrophic backtracking); no request decompression (no zip bombs) |
+| Log flooding | Bounded log queues (dropped and counted, never blocking requests); logs rotated at 512 MB, checked hourly |
 | Injection / scanners / known exploits in headers, URI, query | Embedded OWASP CRS 4.32 (zentinel-modsec), anomaly scoring, early blocking; per-site tuning |
 | Known-bad networks, unwanted regions, abusive sources | Policy rules on IP sets (inline, files, refreshed feeds such as Spamhaus DROP), country and ASN, DNS blocklists; automatic bans after repeated blocks; operator bans |
 | Bots, credential stuffing, scraping | Per-route rate limits (by IP, header, JA4, ...), browser proof-of-work challenge, crawler verification by reverse+forward DNS, JA4 TLS fingerprints |

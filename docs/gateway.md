@@ -15,7 +15,8 @@ in place of Caddy.
 | Deep inspection | Response inspection, JSON Schema validation, ClamAV upload scanning, WebSocket message inspection |
 | LLM protection | PII (incl. Asian national IDs) and credential detection with block / redact / log, prompt-injection heuristics and an in-process prompt-injection classifier (DeBERTa, pure Rust), Azure AI Content Safety, streamed output filtering |
 | Audit and SIEM | Security audit log; export to Azure Monitor / Sentinel, Splunk, HTTP; shared bans and limits across instances via Redis |
-| Edge protection | Connection caps (global, per IP), TLS/header/body timeouts, per-IP request budget, HTTP/2 stream limits, size limits, trusted proxies / CDN origin lock |
+| Edge protection | Connection caps (global, per IP), TLS/header/body timeouts, idle and slow-read cut-offs (sooner when nearly full), bans enforced before the TLS handshake, IPv6 clients counted per /64, per-IP request budget, HTTP/2 stream limits, size limits, trusted proxies / CDN origin lock |
+| Kernel packet filter | Optional XDP program in the network driver: bans and block lists dropped, per-source SYN rate cap; a separate privileged service, detached (fail-open) whenever it stops |
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
 | LLM auth | Fleet API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
@@ -307,7 +308,10 @@ Conditions: `ip`, `ip_set`, `country`, `asn`, `host` (`*.example.com`),
 `path` (prefixes, matched after percent-decoding and `..` removal),
 `path_regex`, `method`, `user_agent`, `headers = { name = "regex" }`,
 `query`, `ja4`, `verified_bot`, `claimed_bot`, `bot`, `dnsbl`. All given
-conditions must hold; lists match any entry; `unless` excludes. Actions:
+conditions must hold; lists match any entry; `unless` excludes. Paths and
+regexes are case-sensitive: start a regex with `(?i)` when the upstream
+treats paths case-insensitively (IIS, Windows), or `/ADMIN` gets past a
+rule for `/admin`. Actions:
 `allow` (skips remaining rules, the per-IP budget and the WAF), `block`
 (`status`), `log`, `rate_limit` (`limit.by`: ip, host, path, method, country,
 asn, ja4, `header:<name>`), `ban` (`ban_secs`), `challenge`. `dry_run = true`
@@ -479,6 +483,105 @@ Metrics:
 * `fleet_gateway_injection_model_results_total{result}`, where `result` is
   `injection`, `safe`, `cached`, `skipped`, `timeout` or `error`.
 
+### Edge protection and DDoS
+
+Connections are protected in layers, cheapest first.
+
+**What the gateway enforces** (`[edge]` defaults shown):
+
+```toml
+[edge]
+max_connections = 20000            # whole listener
+max_connections_per_ip = 256       # per client (IPv6: per /64)
+requests_per_minute_per_ip = 1200  # before authentication
+tls_handshake_timeout_ms = 10000
+header_read_timeout_ms = 10000     # slowloris
+body_read_timeout_ms = 30000       # slow uploads (408)
+idle_timeout_ms = 60000            # no request in flight (5 s when 80% full)
+send_timeout_ms = 60000            # client stopped reading the response
+websocket_idle_timeout_ms = 600000 # no WebSocket traffic either way
+max_header_bytes = 32768           # request line + headers (431 beyond)
+http2_max_concurrent_streams = 128
+```
+
+* **Idle connections.** A connection with no request in flight is closed
+  after `idle_timeout_ms`. HTTP/2 clients otherwise keep a connection
+  forever by answering PINGs. When the listener is 80% full, the limit drops
+  to 5 s, so a flood of idle connections cannot lock new clients out.
+* **Slow reads.** A client that stops reading a response for
+  `send_timeout_ms` is cut off. This includes HTTP/2 clients that keep their
+  flow-control window closed, which would otherwise hold the upstream
+  connection.
+* **Bans before TLS.** Banned addresses are refused before the TLS
+  handshake, which costs the gateway about 0.5 ms of CPU each.
+* **IPv6 clients are counted per /64.** That is what one subscriber gets,
+  and per-address limits mean nothing to someone holding 2^64 addresses.
+  This applies to the connection cap, the request budget, the
+  authentication lockout, bans and `by = ["ip"]` rate limits.
+* **One host per request.** Requests with more than one `Host` header are
+  refused. Absolute-form targets set `Host`, so routing, the WAF and the
+  upstream all see the same host.
+
+The HTTP/1 and HTTP/2 parsers (hyper, h2) refuse request smuggling
+(conflicting `Content-Length` / `Transfer-Encoding`, obs-fold, bare CR, NUL)
+and include the Rapid Reset, CONTINUATION-flood and MadeYouReset fixes. WAF
+rules run on Rust's linear-time regex engine, so the WAF cannot be made to
+backtrack (no ReDoS).
+
+**Kernel packet filter (XDP).** `fleet-gateway xdp run`
+(`fleet-xdp.service`) attaches a small eBPF program to the public interface.
+The approach is the one Cloudflare's L4Drop uses: drop in the network
+driver, before the kernel's TCP stack or the gateway spend anything on a
+packet. In order:
+
+1. sources in `allow` and `edge.trusted_proxies` pass;
+2. the gateway's bans and the listed `[ip_sets]` are dropped;
+3. TCP SYNs beyond `syn_per_second` per source (IPv6: per /64) are dropped.
+
+```toml
+[xdp]
+interface = "eth0"
+mode = "auto"                      # native (in the driver), generic, or auto
+syn_per_second = 50                # new connections per second per source; 0: off
+syn_burst = 100
+deny_ip_sets = ["spamhaus_drop", "spamhaus_drop_v6"]   # names from the security policy
+allow = ["198.51.100.0/24"]        # never dropped (operators); Azure's 168.63.129.16 always is
+```
+
+```bash
+sudo systemctl enable --now fleet-xdp
+sudo fleet-gateway xdp status      # passed, allowed, denied, syn_limited, syn
+```
+
+* **Separate service.** The filter runs in its own root service with only
+  CAP_BPF and CAP_NET_ADMIN. It reads bans (every 2 s) and IP sets (every
+  minute) from the admin API, so the gateway itself stays unprivileged.
+* **Fail-open.** The program is attached through a BPF link: when the
+  service stops, for any reason including `kill -9`, the filter is gone and
+  traffic flows as without it.
+* **Errors keep the tables.** If the admin API cannot be read, the tables
+  stay as they are; they are never emptied.
+* **Azure.** The netvsc driver runs XDP natively (propagated to the
+  Accelerated Networking VF) once LRO is off, which the service does itself.
+* **Measured.** In a namespace test (`scripts/test-xdp.sh`), the filter cut
+  a 250 kpps SYN flood from one source to its 20/s rate while other clients
+  were served normally, and dropped banned and listed sources within 2 s of
+  the ban.
+
+**What no VM can do.** Every layer above runs on the VM, so it cannot stop
+an attack that fills the VM's network link or Azure's per-VM packet rate.
+For that, traffic has to be absorbed before it reaches the VM:
+
+* Azure's free DDoS infrastructure protection covers every public IP;
+* Azure DDoS IP Protection adapts that protection to your traffic, about
+  US$199 per IP a month;
+* a CDN or proxy in front (Azure Front Door, Cloudflare), with
+  `trusted_proxies` and `require_header` so the origin cannot be reached
+  around it.
+
+The `[edge]` and XDP limits then handle what gets through, and attacks at
+the application layer.
+
 ### Several instances, SIEM, CDNs
 
 ```toml
@@ -528,6 +631,8 @@ The Azure Monitor table needs the event's columns (`TimeGenerated`,
 Key metrics: `fleet_gateway_requests_total`, `..._time_to_first_byte_seconds`,
 `..._tokens_total`, `..._rejected_total{reason}`, `..._waf_matches_total`,
 `..._site_requests_total{site,status}`, `..._connections_rejected_total`,
+`..._connections_closed_total{reason}` (idle, send_stall, websocket_idle,
+banned),
 `..._security_decisions_total{source,action}`,
 `..._security_rule_matches_total{rule,action}`, `..._security_reloads_total`,
 `..._security_exported_total{exporter,result}`, `..._security_redis_errors_total`.

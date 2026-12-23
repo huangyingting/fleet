@@ -54,7 +54,12 @@ install -d -m 0755 /etc/systemd/system /etc/logrotate.d
 install -m 0644 "$HERE/systemd/fleet-gateway.service" /etc/systemd/system/fleet-gateway.service
 # Weekly CRS updates: systemctl enable --now fleet-crs-update.timer
 install -m 0644 "$HERE/systemd/fleet-crs-update.service" "$HERE/systemd/fleet-crs-update.timer" /etc/systemd/system/
+# Kernel packet filter (optional): set [xdp] in the configuration, then
+# systemctl enable --now fleet-xdp
+install -m 0644 "$HERE/systemd/fleet-xdp.service" /etc/systemd/system/
 install -m 0644 "$HERE/logrotate/fleet" /etc/logrotate.d/fleet
+install -d -m 0755 /etc/systemd/system/logrotate.timer.d
+install -m 0644 "$HERE/logrotate/hourly.conf" /etc/systemd/system/logrotate.timer.d/fleet-hourly.conf
 systemctl daemon-reload
 
 FIRST=0
@@ -74,6 +79,8 @@ Next steps:
   3. Start:     systemctl enable --now fleet-gateway
   4. API keys:  runuser -u fleet -- fleet-gateway keys create --name <client>
   5. Optional:  systemctl enable --now fleet-crs-update.timer   (weekly CRS updates)
+     Optional:  kernel packet filter (bans, block lists, SYN floods): set [xdp]
+                in $CONFIG, then systemctl enable --now fleet-xdp
   6. Optional:  prompt-injection classifier (~740 MB):
                 runuser -u fleet -- fleet-gateway guard fetch-model --dir /var/lib/fleet/models/prompt-injection
                 then enable [llm.injection_model] in /etc/fleet/security.toml

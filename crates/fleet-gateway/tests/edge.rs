@@ -335,3 +335,174 @@ async fn http2_clients_pass_the_waf() {
         "attacks over HTTP/2 are still blocked"
     );
 }
+
+/// An upstream with an endless download and a WebSocket echo.
+async fn slot_upstream() -> SocketAddr {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    let endless = || async {
+        let chunk = axum::body::Bytes::from(vec![b'x'; 64 * 1024]);
+        let stream =
+            futures_util::stream::repeat_with(move || Ok::<_, std::io::Error>(chunk.clone()));
+        axum::body::Body::from_stream(stream)
+    };
+    let ws = |upgrade: WebSocketUpgrade| async move {
+        upgrade.on_upgrade(|mut socket| async move {
+            while let Some(Ok(msg)) = socket.recv().await {
+                if let Message::Text(t) = msg {
+                    let _ = socket.send(Message::Text(t)).await;
+                }
+            }
+        })
+    };
+    let router = axum::Router::new()
+        .route("/endless", axum::routing::get(endless))
+        .route("/ws", axum::routing::get(ws));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    addr
+}
+
+/// A proxy site for app.test, with short slot-holding limits.
+async fn start_slots() -> Running {
+    let edge = Edge {
+        idle_timeout_ms: 500,
+        send_timeout_ms: 500,
+        websocket_idle_timeout_ms: 1_500,
+        ..Edge::default()
+    };
+    let upstream = slot_upstream().await;
+    start(Config {
+        sites: vec![fleet_gateway::config::Site {
+            hosts: vec!["app.test".into()],
+            kind: fleet_gateway::config::SiteKind::Proxy,
+            upstreams: vec![format!("http://{upstream}")],
+            routes: vec![],
+            waf: None,
+            max_body_bytes: None,
+        }],
+        ..config(edge, None, None)
+    })
+    .await
+}
+
+/// Read until the server closes; `None` if it is still sending after
+/// `limit`.
+async fn read_to_close(conn: &mut tokio::net::TcpStream, limit: Duration) -> Option<usize> {
+    let mut total = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match tokio::time::timeout_at(deadline, conn.read(&mut buf)).await {
+            Err(_) => return None,
+            Ok(Ok(0)) | Ok(Err(_)) => return Some(total),
+            Ok(Ok(n)) => total += n,
+        }
+    }
+}
+
+#[tokio::test]
+async fn idle_http2_connections_are_closed() {
+    // HTTP/2 clients answer the server's PINGs, so without an idle limit a
+    // connection with no requests holds its slot forever.
+    let running = start_slots().await;
+    let mut conn = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    conn.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert!(
+        read_to_close(&mut conn, Duration::from_secs(5))
+            .await
+            .is_some(),
+        "idle connection kept"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "closed before the idle limit"
+    );
+}
+
+#[tokio::test]
+async fn clients_that_stop_reading_are_cut_off() {
+    let running = start_slots().await;
+    let mut conn = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    conn.write_all(b"GET /endless HTTP/1.1\r\nHost: app.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1024];
+    assert!(conn.read(&mut buf).await.unwrap() > 0);
+    // Stop reading: the gateway's writes back up, then it gives up.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        read_to_close(&mut conn, Duration::from_secs(5))
+            .await
+            .is_some(),
+        "the endless download was still flowing"
+    );
+}
+
+#[tokio::test]
+async fn websockets_live_while_they_talk() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let running = start_slots().await;
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{}/ws",
+            running.addr
+        ))
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("host", "app.test".parse().unwrap());
+    let (mut ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+    // Messages every 400 ms for 3 s: past the request idle limit (0.5 s) and
+    // the WebSocket one (1.5 s) in total, but never silent that long.
+    for i in 0..8 {
+        ws.send(Message::Text(format!("m{i}").into()))
+            .await
+            .unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        assert_eq!(reply.into_text().unwrap().as_str(), format!("m{i}"));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    // Silent past the WebSocket limit: closed.
+    let closed = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+    assert!(
+        matches!(
+            closed,
+            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_))))
+        ),
+        "{closed:?}"
+    );
+}
+
+#[tokio::test]
+async fn banned_clients_are_refused_before_any_handshake() {
+    let running = start(config(Edge::default(), None, None)).await;
+    let mut conn = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    conn.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    assert!(
+        conn.read(&mut buf).await.unwrap() > 0,
+        "served before the ban"
+    );
+    running
+        ._app
+        .security
+        .state
+        .ban("127.0.0.1".parse().unwrap(), 60, "test")
+        .await;
+    let mut conn = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    let _ = conn
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await;
+    let read = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+        .await
+        .unwrap();
+    assert!(matches!(read, Ok(0) | Err(_)), "banned client got {read:?}");
+}

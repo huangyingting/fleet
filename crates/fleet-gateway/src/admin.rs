@@ -88,6 +88,27 @@ pub async fn list_bans(State(app): State<Arc<App>>) -> Response {
     Json(json!({"bans": app.security.state.bans()})).into_response()
 }
 
+/// An `[ip_sets]` entry's current contents as CIDR blocks (for the XDP
+/// filter).
+pub async fn ip_set(
+    State(app): State<Arc<App>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    let policy = app.security.policy.load();
+    match policy.ip_sets.get(&name) {
+        Some(set) => {
+            let cidrs: Vec<String> = set
+                .snapshot()
+                .to_cidrs()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            Json(json!({"name": name, "cidrs": cidrs})).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "no such ip_set").into_response(),
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct BanRequest {
     #[serde(default = "default_ban_secs")]

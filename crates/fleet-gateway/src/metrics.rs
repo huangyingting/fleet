@@ -62,6 +62,7 @@ pub struct Metrics {
     pub node_ready: IntGaugeVec,
     pub table_version: IntGauge,
     pub connections_rejected: prometheus::IntCounter,
+    pub connections_closed: IntCounterVec,
     pub waf: IntCounterVec,
     pub waf_rules: IntCounterVec,
     pub site_requests: IntCounterVec,
@@ -144,6 +145,14 @@ impl Metrics {
             "Connections refused by global or per-IP connection limits",
         )
         .unwrap();
+        let connections_closed = IntCounterVec::new(
+            Opts::new(
+                "connections_closed_total",
+                "Connections closed by the gateway: idle, send_stall, websocket_idle, banned (refused before TLS)",
+            ),
+            &["reason"],
+        )
+        .unwrap();
         let waf = IntCounterVec::new(
             Opts::new("waf_matches_total", "Requests matched by the WAF, by mode"),
             &["mode"],
@@ -218,6 +227,7 @@ impl Metrics {
             Box::new(audit_dropped.clone()),
             Box::new(site_requests.clone()),
             Box::new(connections_rejected.clone()),
+            Box::new(connections_closed.clone()),
             Box::new(waf.clone()),
             Box::new(waf_rules.clone()),
             Box::new(requests.clone()),
@@ -249,6 +259,7 @@ impl Metrics {
             node_ready,
             table_version,
             connections_rejected,
+            connections_closed,
             waf,
             waf_rules,
             site_requests,

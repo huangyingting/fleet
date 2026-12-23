@@ -1,5 +1,6 @@
 //! Per-key quotas, a global concurrency cap, and authentication lockout.
 
+use crate::security::ipset::client_key;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -184,7 +185,7 @@ impl IpRateLimiter {
         let now = Instant::now();
         let mut bucket = self
             .buckets
-            .entry(ip)
+            .entry(client_key(ip))
             .or_insert_with(|| Bucket::new(self.per_minute, now));
         bucket.refill(now);
         if bucket.balance >= 1.0 {
@@ -230,7 +231,7 @@ impl AuthLockoutTracker {
 
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
         self.entries
-            .get(&ip)
+            .get(&client_key(ip))
             .and_then(|e| e.blocked_until)
             .is_some_and(|until| Instant::now() < until)
     }
@@ -239,7 +240,7 @@ impl AuthLockoutTracker {
     pub fn record_failure(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         let window = Duration::from_secs(self.config.window_secs);
-        let mut entry = self.entries.entry(ip).or_insert(LockoutEntry {
+        let mut entry = self.entries.entry(client_key(ip)).or_insert(LockoutEntry {
             window_start: now,
             failures: 0,
             blocked_until: None,
@@ -340,5 +341,20 @@ mod tests {
         assert!(tracker.record_failure(ip));
         assert!(tracker.is_blocked(ip));
         assert!(!tracker.is_blocked("203.0.113.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv6_clients_are_limited_by_their_64() {
+        let limiter = IpRateLimiter::new(2);
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff:ffff:ffff:ffff".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(limiter.check(a).is_ok() && limiter.check(b).is_ok());
+        assert!(limiter.check(a).is_err(), "the /64 shares one budget");
+        assert!(limiter.check(other).is_ok());
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(crate::security::ipset::client_key(v4), v4);
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(crate::security::ipset::client_key(mapped), v4);
     }
 }

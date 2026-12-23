@@ -390,6 +390,13 @@ impl IpMatcher {
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.fixed.contains(ip) || self.feeds.iter().any(|f| f.contains(ip))
     }
+
+    /// Everything in the set now (feeds as last downloaded).
+    pub fn snapshot(&self) -> IpSet {
+        self.feeds.iter().fold((*self.fixed).clone(), |set, feed| {
+            set.union(&feed.snapshot())
+        })
+    }
 }
 
 enum HostPattern {
@@ -569,7 +576,7 @@ impl Rule {
         for part in by {
             key.push('|');
             match part {
-                LimitPart::Ip => key.push_str(&f.ip.to_canonical().to_string()),
+                LimitPart::Ip => key.push_str(&super::ipset::client_key(f.ip).to_string()),
                 LimitPart::Host => key.push_str(f.host),
                 LimitPart::Path => key.push_str(f.path),
                 LimitPart::Method => key.push_str(f.method),
@@ -598,6 +605,8 @@ pub struct Policy {
     pub watched: Vec<PathBuf>,
     /// Feed URLs in use.
     pub feed_urls: HashSet<String>,
+    /// `[ip_sets]` by name.
+    pub ip_sets: BTreeMap<String, IpMatcher>,
     pub bots: Vec<Bot>,
     pub challenge: ChallengeConfig,
     /// Deep inspection by site name.
@@ -1004,6 +1013,7 @@ impl Policy {
             waf: file.waf,
             watched,
             feed_urls,
+            ip_sets: sets,
             bots,
             challenge: challenge.unwrap_or_default(),
             sites,

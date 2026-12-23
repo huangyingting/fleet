@@ -34,6 +34,10 @@ impl Feed {
     pub fn ranges(&self) -> usize {
         self.set.load().ranges()
     }
+
+    pub fn snapshot(&self) -> Arc<IpSet> {
+        self.set.load_full()
+    }
 }
 
 pub struct Feeds {

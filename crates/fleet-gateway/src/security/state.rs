@@ -1,6 +1,7 @@
 //! Security state: rate-limit counters (fixed windows) and address bans.
 //! Bans survive restarts through a JSON file.
 
+use super::ipset::client_key;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,11 +115,13 @@ impl State {
     }
 
     pub fn banned(&self, ip: IpAddr) -> Option<Ban> {
-        let ip = ip.to_canonical();
+        let ip = client_key(ip);
         let ban = self.bans.get(&ip)?;
         (ban.until > now()).then(|| ban.clone())
     }
 
+    /// Ban a client: the ban records the address, and covers its /64 for
+    /// IPv6.
     pub async fn ban(&self, ip: IpAddr, secs: u64, reason: &str) -> Ban {
         let ip = ip.to_canonical();
         let now = now();
@@ -128,7 +131,7 @@ impl State {
             created: now,
             reason: reason.chars().take(200).collect(),
         };
-        self.bans.insert(ip, ban.clone());
+        self.bans.insert(client_key(ip), ban.clone());
         self.dirty.store(true, Ordering::Relaxed);
         if let Some(shared) = &self.shared {
             super::shared::attempt(shared, "ban", shared.ban(&ban)).await;
@@ -137,7 +140,7 @@ impl State {
     }
 
     pub async fn unban(&self, ip: IpAddr) -> bool {
-        let ip = ip.to_canonical();
+        let ip = client_key(ip);
         let mut removed = self.bans.remove(&ip).is_some();
         if let Some(shared) = &self.shared {
             // Another instance may hold the ban even if this one does not.
@@ -155,10 +158,10 @@ impl State {
     pub fn apply(&self, message: super::shared::BanMessage) {
         match message {
             super::shared::BanMessage::Ban { ban } => {
-                self.bans.insert(ban.ip.to_canonical(), ban);
+                self.bans.insert(client_key(ban.ip), ban);
             }
             super::shared::BanMessage::Unban { ip } => {
-                self.bans.remove(&ip.to_canonical());
+                self.bans.remove(&client_key(ip));
             }
         }
         self.dirty.store(true, Ordering::Relaxed);
@@ -167,10 +170,10 @@ impl State {
     /// Adopt the shared ban list.
     pub fn replace(&self, bans: Vec<Ban>) {
         let keep: std::collections::HashSet<IpAddr> =
-            bans.iter().map(|b| b.ip.to_canonical()).collect();
+            bans.iter().map(|b| client_key(b.ip)).collect();
         self.bans.retain(|ip, _| keep.contains(ip));
         for ban in bans {
-            self.bans.insert(ban.ip.to_canonical(), ban);
+            self.bans.insert(client_key(ban.ip), ban);
         }
         self.dirty.store(true, Ordering::Relaxed);
     }

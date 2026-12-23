@@ -407,6 +407,9 @@ async fn repeated_blocks_ban_the_source_until_lifted() {
         .unwrap();
     assert_eq!(put.status(), 200);
     assert_eq!(gw.status("app.test", "/", "2001:db8::7").await, 403);
+    // An IPv6 ban covers the /64: the next address is no way around it.
+    assert_eq!(gw.status("app.test", "/", "2001:db8::8").await, 403);
+    assert_eq!(gw.status("app.test", "/", "2001:db8:0:1::8").await, 200);
     let unauthenticated = admin
         .put(format!("{}/admin/v1/security/bans/192.0.2.1", gw.admin))
         .send()

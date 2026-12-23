@@ -31,6 +31,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: scripts/crs-conformance.sh
 
+  # The XDP filter end to end in a network namespace (needs root; clang
+  # compiles the eBPF program).
+  xdp:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p fleet-gateway
+      - run: scripts/test-xdp.sh
+
   actuator:
     runs-on: ubuntu-24.04
     defaults:

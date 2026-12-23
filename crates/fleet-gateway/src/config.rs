@@ -72,6 +72,9 @@ pub struct Config {
     /// accepted for LLM requests, next to Fleet API keys.
     #[serde(default)]
     pub oauth: Vec<OAuth>,
+    /// The kernel packet filter run by `fleet-gateway xdp run` (a separate,
+    /// privileged process).
+    pub xdp: Option<Xdp>,
     /// Public model names and where requests for them go. Without models,
     /// every pool is exposed under its own name.
     #[serde(default)]
@@ -198,6 +201,56 @@ pub struct OAuth {
     pub tpm: u64,
     #[serde(default = "default_principal_concurrency")]
     pub max_concurrency: u32,
+}
+
+/// XDP guard: drops banned and block-listed sources and SYN floods in the
+/// network driver, before the kernel's TCP stack or the gateway see them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Xdp {
+    /// Network interface carrying the public traffic (e.g. eth0).
+    pub interface: String,
+    /// native (in the driver), generic (in the kernel stack; any device),
+    /// or auto: native when the driver supports it.
+    #[serde(default)]
+    pub mode: XdpAttach,
+    /// New TCP connections (SYNs) per second per source (IPv6: per /64);
+    /// 0 turns the limit off.
+    #[serde(default = "default_syn_per_second")]
+    pub syn_per_second: u32,
+    /// SYNs a source may send at once beyond the rate.
+    #[serde(default = "default_syn_burst")]
+    pub syn_burst: u32,
+    /// `[ip_sets]` of the security policy dropped outright (e.g. Spamhaus
+    /// DROP). The gateway's bans always are.
+    #[serde(default)]
+    pub deny_ip_sets: Vec<String>,
+    /// Sources never dropped (operators, monitoring); `edge.trusted_proxies`
+    /// are added.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// How often bans and IP sets are copied into the kernel.
+    #[serde(default = "default_xdp_sync")]
+    pub sync_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XdpAttach {
+    #[default]
+    Auto,
+    Native,
+    Generic,
+}
+
+fn default_syn_per_second() -> u32 {
+    50
+}
+fn default_syn_burst() -> u32 {
+    100
+}
+fn default_xdp_sync() -> u64 {
+    2
 }
 
 /// RFC 7662 token introspection, authenticated with client_secret_basic.
@@ -377,6 +430,15 @@ pub struct Edge {
     /// Limits request line plus headers for HTTP/1.
     pub max_header_bytes: usize,
     pub http2_max_concurrent_streams: u32,
+    /// Close connections without a request in flight for this long (HTTP/2
+    /// clients otherwise keep them forever by answering PINGs). 5 s while
+    /// the listener is at 80% of `max_connections`.
+    pub idle_timeout_ms: u64,
+    /// Close connections whose client has not taken response data for this
+    /// long (slow-read attacks hold upstream connections otherwise).
+    pub send_timeout_ms: u64,
+    /// Close WebSockets with no traffic either way for this long.
+    pub websocket_idle_timeout_ms: u64,
     /// Proxies or CDNs in front of the gateway (addresses or CIDRs). For
     /// their connections the client address comes from `client_ip_header`
     /// and the per-IP connection cap does not apply.
@@ -399,6 +461,9 @@ impl Default for Edge {
             body_read_timeout_ms: 30_000,
             max_header_bytes: 32 * 1024,
             http2_max_concurrent_streams: 128,
+            idle_timeout_ms: 60_000,
+            send_timeout_ms: 60_000,
+            websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),
             client_ip_header: "x-forwarded-for".into(),
             require_header: None,
@@ -564,6 +629,7 @@ impl Default for Config {
             sites: Vec::new(),
             entra: None,
             oauth: Vec::new(),
+            xdp: None,
             models: Vec::new(),
             providers: Vec::new(),
             pools: Vec::new(),
@@ -692,6 +758,16 @@ impl Config {
                 !entra.audiences.is_empty(),
                 "entra.audiences must not be empty"
             );
+        }
+        if let Some(xdp) = &self.xdp {
+            ensure!(!xdp.interface.is_empty(), "xdp.interface must be set");
+            ensure!(
+                xdp.syn_per_second == 0 || xdp.syn_burst >= 1,
+                "xdp.syn_burst must be at least 1"
+            );
+            ensure!(xdp.sync_secs >= 1, "xdp.sync_secs must be at least 1");
+            crate::security::ipset::IpSet::parse(xdp.allow.iter().map(String::as_str))
+                .context("xdp.allow")?;
         }
         let mut names: HashSet<&str> = HashSet::new();
         if self.entra.is_some() {

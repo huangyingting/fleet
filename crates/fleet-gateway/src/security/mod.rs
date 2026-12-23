@@ -598,7 +598,10 @@ impl Security {
         }
         let hit = self
             .state
-            .hit(&format!("strike|{}", ip.to_canonical()), auto.window_secs)
+            .hit(
+                &format!("strike|{}", ipset::client_key(ip)),
+                auto.window_secs,
+            )
             .await;
         if hit.count < auto.threshold || self.state.banned(ip).is_some() {
             return None;

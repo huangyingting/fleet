@@ -1,0 +1,30 @@
+[Unit]
+Description=Fleet XDP guard: drops banned and block-listed sources and SYN floods in the network driver
+Documentation=https://github.com/huangyingting/fleet/blob/main/docs/gateway.md
+After=network-online.target fleet-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Reads [xdp] and the admin API address/token from the gateway's
+# configuration. When this service stops, for any reason, the filter is
+# detached and traffic flows as without it.
+ExecStart=/usr/local/bin/fleet-gateway xdp run --config /etc/fleet/gateway.toml
+Restart=always
+RestartSec=5
+# Root, but only what loading the filter and setting the NIC need.
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/bpf
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

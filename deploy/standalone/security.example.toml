@@ -62,7 +62,7 @@ when = { ip_set = ["spamhaus_drop", "spamhaus_drop_v6"] }
 name = "probes"
 action = "block"
 status = 404
-when = { path_regex = '^/(?:\.env|\.git/|\.aws/|wp-(?:admin|login|content|includes)|phpmyadmin|xmlrpc\.php|actuator/|cgi-bin/|vendor/phpunit)' }
+when = { path_regex = '(?i)^/(?:\.env|\.git/|\.aws/|wp-(?:admin|login|content|includes)|phpmyadmin|xmlrpc\.php|actuator/|cgi-bin/|vendor/phpunit)' }
 
 # Crawlers that claim to be Googlebot, Bingbot, ... but are not (reverse and
 # forward DNS).

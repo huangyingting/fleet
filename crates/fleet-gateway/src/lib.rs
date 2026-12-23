@@ -20,6 +20,8 @@ pub mod sites;
 pub mod sse;
 pub mod validate;
 pub mod waf;
+#[cfg(target_os = "linux")]
+pub mod xdp;
 
 use std::sync::Arc;
 
@@ -58,6 +60,8 @@ pub struct App {
     /// (downloads and event streams may be long).
     pub proxy_client: reqwest::Client,
     pub nodes: NodeRegistry,
+    /// Open public connections and what they are doing.
+    pub connections: edge::Connections,
     pub metrics: Metrics,
     pub reqlog: RequestLog,
     pub client: reqwest::Client,
@@ -120,6 +124,7 @@ impl App {
                     .map(|p| (p.name.clone(), p.backends.clone()))
                     .collect(),
             ),
+            connections: edge::Connections::default(),
             config,
             keys,
             metrics,
@@ -227,6 +232,10 @@ pub fn public_router(app: Arc<App>) -> Router {
             proxy::edge_guard,
         ))
         .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            edge::track_requests,
+        ))
 }
 
 async fn dispatch(
@@ -291,6 +300,7 @@ pub fn admin_router(app: Arc<App>) -> Router {
         .route("/admin/v1/keys/reload", post(admin::reload_keys))
         .route("/admin/v1/security/reload", post(admin::reload_security))
         .route("/admin/v1/security/bans", get(admin::list_bans))
+        .route("/admin/v1/security/ip_sets/{name}", get(admin::ip_set))
         .route(
             "/admin/v1/security/bans/{ip}",
             put(admin::put_ban).delete(admin::delete_ban),

@@ -1,9 +1,23 @@
 //! IP address sets: CIDR lists merged into sorted, non-overlapping ranges so
 //! membership is a binary search regardless of list size.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use anyhow::Context;
+
+/// The address that stands for a client in limits, lockouts and bans: an
+/// IPv4 address as is, an IPv6 address by its /64. A /64 is what one
+/// subscriber gets, so per-address limits would mean nothing to an
+/// attacker who can use any of its 2^64 addresses.
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IpSet {
@@ -127,6 +141,58 @@ impl IpSet {
             v6: merge(self.v6.iter().chain(&other.v6).copied().collect()),
         }
     }
+
+    /// The set as the fewest CIDR blocks (for kernel prefix tables).
+    pub fn to_cidrs(&self) -> Vec<ipnet::IpNet> {
+        let mut out = Vec::new();
+        for &(start, end) in &self.v4 {
+            for (net, len) in range_cidrs(start as u128, end as u128, 32) {
+                let addr = std::net::Ipv4Addr::from(net as u32);
+                out.push(ipnet::IpNet::V4(
+                    ipnet::Ipv4Net::new(addr, len).expect("valid prefix"),
+                ));
+            }
+        }
+        for &(start, end) in &self.v6 {
+            for (net, len) in range_cidrs(start, end, 128) {
+                out.push(ipnet::IpNet::V6(
+                    ipnet::Ipv6Net::new(Ipv6Addr::from(net), len).expect("valid prefix"),
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Split the inclusive range `start..=end` of `bits`-bit addresses into
+/// aligned blocks: (network, prefix length).
+fn range_cidrs(mut start: u128, end: u128, bits: u8) -> Vec<(u128, u8)> {
+    let mut out = Vec::new();
+    loop {
+        // The largest block aligned at `start` that ends within the range;
+        // `start` being a multiple of the block size, its end cannot
+        // overflow.
+        let mut size = if start == 0 {
+            bits as u32
+        } else {
+            start.trailing_zeros().min(bits as u32)
+        };
+        let last = |size: u32| {
+            if size >= 128 {
+                u128::MAX
+            } else {
+                start + ((1u128 << size) - 1)
+            }
+        };
+        while last(size) > end {
+            size -= 1;
+        }
+        out.push((start, bits - size as u8));
+        if last(size) >= end {
+            return out;
+        }
+        start = last(size) + 1;
+    }
 }
 
 #[cfg(test)]
@@ -180,5 +246,45 @@ mod tests {
         assert!(!set.contains(ip("::1")));
         let set = IpSet::parse(["255.255.255.255", "::/0"]).unwrap();
         assert!(set.contains(ip("255.255.255.255")) && set.contains(ip("ffff::1")));
+    }
+
+    #[test]
+    fn ranges_become_minimal_cidrs() {
+        let cidrs = |entries: &[&str]| -> Vec<String> {
+            IpSet::parse(entries.iter().copied())
+                .unwrap()
+                .to_cidrs()
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            cidrs(&["10.0.0.0/8", "198.51.100.7"]),
+            ["10.0.0.0/8", "198.51.100.7/32"]
+        );
+        // 10.0.0.0/24 and 10.0.1.0/24 merge into one /23.
+        assert_eq!(cidrs(&["10.0.0.0/24", "10.0.1.0/24"]), ["10.0.0.0/23"]);
+        assert_eq!(
+            cidrs(&["10.0.0.1/32", "10.0.0.2/31"]),
+            ["10.0.0.1/32", "10.0.0.2/31"]
+        );
+        assert_eq!(cidrs(&["0.0.0.0/0", "::/0"]), ["0.0.0.0/0", "::/0"]);
+        assert_eq!(
+            cidrs(&["2001:db8::/64", "2001:db8:0:1::/64"]),
+            ["2001:db8::/63"]
+        );
+        // Every address of a random set is covered, and nothing else.
+        let set =
+            IpSet::parse(["192.0.2.3", "192.0.2.4/30", "192.0.2.9", "192.0.2.200/29"]).unwrap();
+        let again = IpSet::parse(
+            set.to_cidrs()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str),
+        )
+        .unwrap();
+        assert_eq!(set, again);
     }
 }

@@ -57,6 +57,10 @@ redis = { version = "1.8", default-features = false, features = ["tokio-comp", "
 flate2 = "1"
 tar = "0.4"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Loads the XDP guard (xdp/xdp_guard.c); pure Rust, no libbpf.
+aya = { version = "0.16", default-features = false }
+
 [dev-dependencies]
 tokio-tungstenite = "0.28"
 axum = { version = "0.8", features = ["ws"] }
