@@ -5,12 +5,12 @@ pub mod auth;
 pub mod config;
 pub mod crs;
 pub mod edge;
-pub mod entra;
 pub mod error;
 pub mod keys;
 pub mod limits;
 pub mod metrics;
 pub mod nodes;
+pub mod oauth;
 pub mod proxy;
 pub mod reqlog;
 pub mod routing;
@@ -47,8 +47,9 @@ pub struct App {
     /// Policy, bans, audit and the (reloadable) WAF.
     pub security: Arc<Security>,
     pub router: ModelRouter,
-    pub entra: Option<Arc<entra::EntraValidator>>,
-    /// Quota identities of Entra principals, by object ID.
+    /// OAuth providers (including the Entra preset), when any.
+    pub oauth: Option<Arc<oauth::Validator>>,
+    /// Quota identities of OAuth principals, by principal ID.
     pub principals: dashmap::DashMap<String, Arc<keys::KeyEntry>>,
     /// Client for instance metadata (managed identity tokens).
     pub imds: reqwest::Client,
@@ -89,10 +90,19 @@ impl App {
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
             security: Arc::new(Security::new(&config, &metrics)?),
             router: ModelRouter::from_config(&config)?,
-            entra: config
-                .entra
-                .clone()
-                .map(|e| entra::EntraValidator::new(e, client.clone())),
+            oauth: {
+                let providers: Vec<oauth::Provider> = config
+                    .entra
+                    .iter()
+                    .map(oauth::Provider::entra)
+                    .chain(config.oauth.iter().map(oauth::Provider::from_config))
+                    .collect();
+                if providers.is_empty() {
+                    None
+                } else {
+                    Some(oauth::Validator::new(providers, client.clone())?)
+                }
+            },
             principals: dashmap::DashMap::new(),
             imds: reqwest::Client::builder().no_proxy().build()?,
             sites: sites::Sites::from_config(&config),
@@ -151,12 +161,12 @@ impl App {
         }
     }
 
-    /// Periodic housekeeping (lockout sweeps, Entra key refresh, security
+    /// Periodic housekeeping (lockout sweeps, OAuth key refresh, security
     /// policy reloads and feeds).
     pub fn spawn_maintenance(self: &Arc<Self>) {
         self.security.spawn_tasks(self.client.clone());
-        if let Some(entra) = &self.entra {
-            entra.spawn_refresher();
+        if let Some(oauth) = &self.oauth {
+            oauth.spawn_refresher();
         }
         let app = self.clone();
         tokio::spawn(async move {

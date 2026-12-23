@@ -12,7 +12,7 @@ use axum::response::IntoResponse;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fleet_gateway::config::{
-    Config, Entra, ModelRoute, Provider, ProviderAuth, StaticPool, Strategy, Target,
+    Config, Entra, ModelRoute, OAuth, Provider, ProviderAuth, StaticPool, Strategy, Target,
 };
 use fleet_gateway::keys::{KeyStore, new_key};
 use fleet_gateway::{App, public_router};
@@ -93,9 +93,7 @@ impl Issuer {
     }
 
     async fn jwks_url(&self) -> String {
-        let public = aws_lc_rs::rsa::PublicKeyComponents::<Vec<u8>>::from(self.key.public_key());
-        let jwks = json!({"keys": [{"kty": "RSA", "kid": "k1",
-            "n": URL_SAFE_NO_PAD.encode(&public.n), "e": URL_SAFE_NO_PAD.encode(&public.e)}]});
+        let jwks = self.jwks();
         let addr = serve(axum::Router::new().route(
             "/keys",
             axum::routing::get(move || async move { Json(jwks) }),
@@ -106,8 +104,19 @@ impl Issuer {
 
     fn token(&self, aud: &str, oid: &str) -> String {
         let now = fleet_common::util::unix_now() as i64;
-        let claims = json!({"aud": aud, "iss": format!("https://sts.windows.net/{TENANT}/"), "tid": TENANT,
-            "oid": oid, "upn": "dev@example.com", "nbf": now - 5, "exp": now + 600});
+        self.sign(
+            &json!({"aud": aud, "iss": format!("https://sts.windows.net/{TENANT}/"), "tid": TENANT,
+            "oid": oid, "upn": "dev@example.com", "nbf": now - 5, "exp": now + 600}),
+        )
+    }
+
+    fn jwks(&self) -> Value {
+        let public = aws_lc_rs::rsa::PublicKeyComponents::<Vec<u8>>::from(self.key.public_key());
+        json!({"keys": [{"kty": "RSA", "kid": "k1",
+            "n": URL_SAFE_NO_PAD.encode(&public.n), "e": URL_SAFE_NO_PAD.encode(&public.e)}]})
+    }
+
+    fn sign(&self, claims: &Value) -> String {
         let input = format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(json!({"alg": "RS256", "kid": "k1", "typ": "JWT"}).to_string()),
@@ -519,4 +528,141 @@ async fn managed_identity_tokens_are_fetched_once_and_sent() {
         "concurrent requests share one token fetch"
     );
     assert!(seen.lock().unwrap().iter().all(|a| a == "Bearer mi-token"));
+}
+
+#[tokio::test]
+async fn any_oauth_provider_authenticates_by_jwt_or_introspection() {
+    let backend = mock_backend("llama", "a").await;
+    let other_backend = mock_backend("other", "b").await;
+    let issuer = Issuer::new();
+    // An identity provider: OpenID discovery, keys, introspection (only
+    // `opaque-good` is active).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (discovery, jwks) = (
+        json!({"issuer": base, "jwks_uri": format!("{base}/keys")}),
+        issuer.jwks(),
+    );
+    let idp = axum::Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || async move { Json(discovery) }),
+        )
+        .route(
+            "/keys",
+            axum::routing::get(move || async move { Json(jwks) }),
+        )
+        .route(
+            "/introspect",
+            axum::routing::post(|body: String| async move {
+                Json(if body.contains("token=opaque-good") {
+                    json!({"active": true, "sub": "svc-7", "aud": "api://fleet"})
+                } else {
+                    json!({"active": false})
+                })
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, idp).await.unwrap() });
+    let secret = std::env::temp_dir().join(format!("fleet-oauth-secret-{}", fastrand_id()));
+    std::fs::write(&secret, "s3cret").unwrap();
+    let oauth = |text: String| -> OAuth { toml::from_str(&text).unwrap() };
+    let gw = gateway(Config {
+        pools: vec![
+            StaticPool {
+                name: "llama".into(),
+                backends: vec![format!("http://{backend}")],
+            },
+            StaticPool {
+                name: "other".into(),
+                backends: vec![format!("http://{other_backend}")],
+            },
+        ],
+        oauth: vec![
+            oauth(format!(
+                "name = \"okta\"\nissuer = \"{base}\"\naudiences = [\"api://fleet\"]\nmodels = [\"llama\"]\n"
+            )),
+            oauth(format!(
+                "name = \"corp\"\naudiences = [\"api://fleet\"]\n\
+                 introspection = {{ url = \"{base}/introspect\", client_id = \"gw\", client_secret_file = \"{}\" }}\n",
+                secret.display()
+            )),
+        ],
+        ..Config::default()
+    })
+    .await;
+    let chat = |token: String, model: &'static str| {
+        gw.http
+            .post(format!("{}/v1/chat/completions", gw.url))
+            .bearer_auth(token)
+            .json(&json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+    };
+    let now = fleet_common::util::unix_now() as i64;
+    let jwt =
+        issuer.sign(&json!({"iss": base, "aud": "api://fleet", "sub": "user-1", "exp": now + 600}));
+    assert_eq!(chat(jwt.clone(), "llama").await.unwrap().status(), 200);
+    // The provider's model list applies to its callers (other models are
+    // not found, as for API keys).
+    assert_eq!(chat(jwt, "other").await.unwrap().status(), 404);
+    let wrong_aud =
+        issuer.sign(&json!({"iss": base, "aud": "api://else", "sub": "user-1", "exp": now + 600}));
+    let resp = chat(wrong_aud, "llama").await.unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["error"]["code"],
+        "invalid_token"
+    );
+    assert_eq!(
+        chat("opaque-good".into(), "other").await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        chat("opaque-revoked".into(), "llama")
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    // Fleet keys keep working next to OAuth.
+    assert_eq!(gw.chat("llama").await.0, 200);
+    std::fs::remove_file(secret).unwrap();
+}
+
+#[tokio::test]
+async fn unreachable_introspection_is_503_not_a_lockout() {
+    let backend = mock_backend("llama", "a").await;
+    let secret = std::env::temp_dir().join(format!("fleet-oauth-secret-{}", fastrand_id()));
+    std::fs::write(&secret, "s3cret").unwrap();
+    let gw = gateway(Config {
+        pools: vec![StaticPool {
+            name: "llama".into(),
+            backends: vec![format!("http://{backend}")],
+        }],
+        oauth: vec![toml::from_str(&format!(
+            "name = \"corp\"\naudiences = [\"api://fleet\"]\n\
+             introspection = {{ url = \"http://127.0.0.1:1/introspect\", client_id = \"gw\", client_secret_file = \"{}\" }}\n",
+            secret.display()
+        ))
+        .unwrap()],
+        ..Config::default()
+    })
+    .await;
+    for _ in 0..12 {
+        let resp = gw
+            .http
+            .post(format!("{}/v1/chat/completions", gw.url))
+            .bearer_auth("opaque-token")
+            .json(&json!({"model": "llama", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 503);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"]["code"],
+            "auth_unavailable"
+        );
+    }
+    // The client was not locked out for the provider's outage.
+    assert_eq!(gw.chat("llama").await.0, 200);
+    std::fs::remove_file(secret).unwrap();
 }

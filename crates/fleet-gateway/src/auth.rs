@@ -1,40 +1,45 @@
 //! Caller identity for LLM requests: Fleet API keys (`Authorization: Bearer`
-//! or Azure-style `api-key` header) and Microsoft Entra ID bearer tokens.
+//! or Azure-style `api-key` header) and OAuth bearer tokens (`[[oauth]]`
+//! providers and the `[entra]` preset).
 
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, header};
 
 use crate::App;
-use crate::entra::{EntraError, Principal, looks_like_jwt};
-use crate::keys::KeyEntry;
+use crate::keys::{KEY_PREFIX, KeyEntry};
+use crate::oauth::{Principal, TokenError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
     Missing,
     InvalidKey,
-    InvalidToken(EntraError),
+    InvalidToken(TokenError),
+    /// The token could not be checked (introspection endpoint down).
+    Unavailable,
 }
 
-/// Quotas and model access for an Entra principal come from `[entra]`.
+/// Quotas and model access of an OAuth principal come from its provider.
 fn principal_entry(app: &App, principal: &Principal) -> Arc<KeyEntry> {
-    if let Some(entry) = app.principals.get(&principal.object_id) {
+    if let Some(entry) = app.principals.get(&principal.id) {
         return entry.clone();
     }
-    let config = app.entra.as_ref().expect("entra configured").config();
+    let oauth = app.oauth.as_ref().expect("oauth configured");
+    let provider = oauth
+        .provider(&principal.provider)
+        .expect("principal of a configured provider");
     let entry = Arc::new(KeyEntry {
-        id: format!("entra:{}", principal.object_id),
+        id: principal.id.clone(),
         name: principal.name.clone(),
         hash: String::new(),
         enabled: true,
-        models: config.models.clone(),
-        rpm: config.rpm,
-        tpm: config.tpm,
-        max_concurrency: config.max_concurrency,
+        models: provider.models.clone(),
+        rpm: provider.rpm,
+        tpm: provider.tpm,
+        max_concurrency: provider.max_concurrency,
         created_at: fleet_common::util::unix_now(),
     });
-    app.principals
-        .insert(principal.object_id.clone(), entry.clone());
+    app.principals.insert(principal.id.clone(), entry.clone());
     entry
 }
 
@@ -54,14 +59,17 @@ pub async fn authenticate(app: &App, headers: &HeaderMap) -> Result<Arc<KeyEntry
         })
         .map(str::trim)
         .ok_or(AuthError::Missing)?;
-    if let Some(entra) = &app.entra
-        && looks_like_jwt(token)
-    {
-        let principal = entra
-            .validate(token)
-            .await
-            .map_err(AuthError::InvalidToken)?;
-        return Ok(principal_entry(app, &principal));
+    // Fleet keys are recognisable by their prefix; any other bearer token
+    // belongs to an OAuth provider.
+    if token.starts_with(KEY_PREFIX) {
+        return app.keys.authenticate(token).ok_or(AuthError::InvalidKey);
     }
-    app.keys.authenticate(token).ok_or(AuthError::InvalidKey)
+    let Some(oauth) = &app.oauth else {
+        return Err(AuthError::InvalidKey);
+    };
+    match oauth.validate(token).await {
+        Ok(principal) => Ok(principal_entry(app, &principal)),
+        Err(TokenError::Unavailable) => Err(AuthError::Unavailable),
+        Err(e) => Err(AuthError::InvalidToken(e)),
+    }
 }

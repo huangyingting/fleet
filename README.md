@@ -23,6 +23,7 @@ clients ── HTTPS ──▶ gateway VM (on-demand)
 | `crates/fleet-gateway` | OpenAI-compatible gateway |
 | `crates/fleet-controller` | Capacity reconciler and actuator client |
 | `crates/fleet-node-agent` | Eviction notices, readiness, heartbeats |
+| `crates/fleet-guard` | Pure-Rust DeBERTa inference for the gateway's prompt-injection classifier |
 | `crates/fleet-mock-llm` | OpenAI-compatible simulator used until vLLM is deployed |
 | `actuator/` | Per-tenant Azure Function (Python) that owns all VM power actions |
 | `infra/` | Bicep for the gateway, actuators, and Spot node groups |
@@ -35,7 +36,7 @@ Documentation: [architecture](docs/architecture.md),
 [security](docs/security.md), [operations](docs/operations.md), and the
 [gateway guide](docs/gateway.md) — the gateway also runs standalone on any
 Linux VM as a Caddy replacement (automatic HTTPS, WAF, reverse proxy, LLM API
-with Entra ID auth and model routing). Release package:
+with API key, OAuth / OpenID Connect and Entra ID auth, and model routing). Release package:
 `scripts/package-gateway.sh`.
 
 Development:

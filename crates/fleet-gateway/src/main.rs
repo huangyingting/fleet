@@ -35,12 +35,43 @@ enum Command {
         #[command(subcommand)]
         action: WafAction,
     },
+    /// The prompt-injection model.
+    Guard {
+        #[command(subcommand)]
+        action: GuardAction,
+    },
     /// Manage API keys in the keys file (the running gateway reloads it).
     Keys {
         #[arg(long, default_value = "/var/lib/fleet/gateway/keys.json")]
         file: PathBuf,
         #[command(subcommand)]
         action: KeyAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum GuardAction {
+    /// Download protectai/deberta-v3-base-prompt-injection-v2 (pinned
+    /// revision, every file verified by SHA-256).
+    FetchModel {
+        #[arg(
+            long,
+            default_value = "/var/lib/fleet/models/deberta-v3-base-prompt-injection-v2"
+        )]
+        dir: PathBuf,
+    },
+    /// Score text read from stdin (one text per line, or the whole input
+    /// with --whole): injection probability, tokens and time.
+    Score {
+        #[arg(
+            long,
+            default_value = "/var/lib/fleet/models/deberta-v3-base-prompt-injection-v2"
+        )]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        threads: usize,
+        #[arg(long)]
+        whole: bool,
     },
 }
 
@@ -119,7 +150,47 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Keys { file, action } => keys(file, action),
         Command::Waf { action } => waf(action).await,
+        Command::Guard { action } => guard(action).await,
     }
+}
+
+async fn guard(action: GuardAction) -> anyhow::Result<()> {
+    use fleet_gateway::security::llm::injection_model::fetch_model;
+    match action {
+        GuardAction::FetchModel { dir } => {
+            fetch_model(&dir, std::env::var("FLEET_MODEL_MIRROR").ok().as_deref()).await?;
+            println!("model ready in {}", dir.display());
+        }
+        GuardAction::Score {
+            dir,
+            threads,
+            whole,
+        } => {
+            let options = fleet_guard::Options {
+                threads,
+                ..Default::default()
+            };
+            let classifier = fleet_guard::Classifier::load(&dir, "INJECTION", options)?;
+            let texts: Vec<String> = if whole {
+                vec![std::io::read_to_string(std::io::stdin())?]
+            } else {
+                std::io::stdin().lines().collect::<Result<_, _>>()?
+            };
+            for text in texts {
+                let started = std::time::Instant::now();
+                let score = classifier.score(&text)?;
+                println!(
+                    "{:.4}\t{} tokens\t{} window(s)\t{:.0} ms\t{}",
+                    score.probability,
+                    score.tokens,
+                    score.windows,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    text.chars().take(60).collect::<String>().replace('\n', " ")
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn waf(action: WafAction) -> anyhow::Result<()> {
@@ -297,6 +368,20 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
             redis.url.split('@').next_back().unwrap_or(&redis.url)
         );
     }
+    if let Some(model) = policy.llm.as_ref().and_then(|l| l.injection_model()) {
+        println!(
+            "prompt-injection model: {} ({}, threshold {}, {} thread(s){})",
+            model.config.model_dir.display(),
+            model.config.action.as_str(),
+            model.config.threshold,
+            model.config.threads,
+            if model.config.latin_only {
+                ", Latin-script texts"
+            } else {
+                ""
+            }
+        );
+    }
     if !config.edge.trusted_proxies.is_empty() {
         println!(
             "trusted proxies: {} (client address from {})",
@@ -309,6 +394,19 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
             "entra: tenants {}; audiences {}",
             entra.tenants.join(", "),
             entra.audiences.join(", ")
+        );
+    }
+    for o in &config.oauth {
+        let tokens = match (&o.issuer, &o.introspection) {
+            (Some(issuer), Some(i)) => format!("JWTs from {issuer}, opaque tokens via {}", i.url),
+            (Some(issuer), None) => format!("JWTs from {issuer}"),
+            (None, Some(i)) => format!("opaque tokens via {}", i.url),
+            (None, None) => String::new(),
+        };
+        println!(
+            "oauth {}: {tokens}; audiences {}",
+            o.name,
+            o.audiences.join(", ")
         );
     }
     for route in &config.models {

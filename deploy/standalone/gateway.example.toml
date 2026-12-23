@@ -108,6 +108,27 @@ max_body_bytes = 10485760
 # rpm = 600
 # tpm = 1000000
 # max_concurrency = 32
+#
+# Any OAuth 2.0 / OpenID Connect provider (Okta, Auth0, Keycloak, Cognito,
+# Google, ...); as many as needed. Fleet API keys keep working alongside.
+# [[oauth]]
+# name = "okta"                          # principal IDs: okta:<subject>
+# issuer = "https://example.okta.com/oauth2/default"   # keys by OpenID discovery
+# audiences = ["api://fleet"]            # audiences or required_scopes is required
+# required_scopes = ["fleet.invoke"]
+# required_roles = []                    # any of; roles_claim = "realm_access.roles" for Keycloak
+# required_claims = {}                   # e.g. { org = ["acme"] }
+# models = ["chat"]                      # all models when absent
+# rpm = 600
+# tpm = 1000000
+# max_concurrency = 32
+#
+# Opaque access tokens, checked by the provider's introspection endpoint:
+# [[oauth]]
+# name = "corp"
+# audiences = ["https://llm.example.com"]
+# introspection = { url = "https://idp.example.com/oauth2/introspect", client_id = "fleet-gateway",
+#                   client_secret_file = "/etc/fleet/secrets/introspection.secret" }
 
 # ---------------------------------------------------------------- LLM routing
 # Backends you run yourself (vLLM, TGI, Ollama...), without the Fleet controller.

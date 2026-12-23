@@ -154,13 +154,21 @@ async fn authorize(
     }
     match crate::auth::authenticate(app, headers).await {
         Ok(key) => Ok((key, fin)),
+        // Not the caller's failure: no lockout.
+        Err(AuthError::Unavailable) => Err(reject(
+            fin,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_unavailable",
+            "service_unavailable",
+            "the access token could not be checked; try again later",
+        )),
         Err(error) => {
             if app.lockout.record_failure(ip) {
                 tracing::warn!(%ip, "client blocked after repeated authentication failures");
             }
             let (code, message) = match &error {
                 AuthError::InvalidToken(reason) => {
-                    tracing::info!(%ip, ?reason, "Entra token rejected");
+                    tracing::info!(%ip, ?reason, "access token rejected");
                     ("invalid_token", "invalid or unauthorized access token")
                 }
                 _ => ("invalid_api_key", "invalid API key"),

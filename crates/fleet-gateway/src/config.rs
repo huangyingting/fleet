@@ -65,8 +65,13 @@ pub struct Config {
     /// answers every host.
     #[serde(default)]
     pub sites: Vec<Site>,
-    /// Microsoft Entra ID bearer tokens for LLM requests.
+    /// Microsoft Entra ID bearer tokens for LLM requests (a preset of
+    /// `[[oauth]]`).
     pub entra: Option<Entra>,
+    /// OAuth 2.0 / OpenID Connect providers whose bearer tokens are
+    /// accepted for LLM requests, next to Fleet API keys.
+    #[serde(default)]
+    pub oauth: Vec<OAuth>,
     /// Public model names and where requests for them go. Without models,
     /// every pool is exposed under its own name.
     #[serde(default)]
@@ -141,6 +146,92 @@ pub struct Entra {
     pub max_concurrency: u32,
     #[serde(default = "default_jwks_url")]
     pub jwks_url: String,
+}
+
+/// An OAuth 2.0 / OpenID Connect provider (Okta, Auth0, Keycloak, Amazon
+/// Cognito, Google, Authing, ...). JWT access tokens are verified with the
+/// provider's published keys; opaque tokens with its introspection endpoint.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuth {
+    /// Names the provider in principal IDs (`name:subject`), logs and
+    /// metrics.
+    pub name: String,
+    /// The `iss` of its JWT access tokens. Signing keys are found by OpenID
+    /// Connect discovery under it, unless `jwks_url` is set.
+    pub issuer: Option<String>,
+    pub jwks_url: Option<String>,
+    /// For opaque (non-JWT) access tokens.
+    pub introspection: Option<Introspection>,
+    /// Accepted `aud` values (any of them).
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    /// The claim naming the caller (dotted paths reach nested claims).
+    #[serde(default = "default_subject_claim")]
+    pub subject_claim: String,
+    /// Claims tried, in order, for the name shown in logs.
+    #[serde(default = "default_name_claims")]
+    pub name_claims: Vec<String>,
+    /// Scopes the token must all carry (`scope` or `scp`).
+    #[serde(default)]
+    pub required_scopes: Vec<String>,
+    /// When set, the roles claim must contain at least one of these.
+    #[serde(default)]
+    pub required_roles: Vec<String>,
+    /// Where roles are: `roles`, or e.g. `realm_access.roles` (Keycloak),
+    /// `groups`, `cognito:groups`.
+    #[serde(default = "default_roles_claim")]
+    pub roles_claim: String,
+    /// When set, only these subjects are allowed.
+    #[serde(default)]
+    pub allowed_subjects: Vec<String>,
+    /// Claims that must have one of the listed values (e.g. a tenant or
+    /// organisation ID).
+    #[serde(default)]
+    pub required_claims: BTreeMap<String, Vec<String>>,
+    /// Models this provider's callers may use; all when absent.
+    pub models: Option<Vec<String>>,
+    /// Limits per caller.
+    #[serde(default = "default_rpm")]
+    pub rpm: u32,
+    #[serde(default = "default_tpm")]
+    pub tpm: u64,
+    #[serde(default = "default_principal_concurrency")]
+    pub max_concurrency: u32,
+}
+
+/// RFC 7662 token introspection, authenticated with client_secret_basic.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Introspection {
+    pub url: String,
+    pub client_id: String,
+    pub client_secret_file: PathBuf,
+    /// How long an active token's answer is reused (never past its expiry).
+    #[serde(default = "default_introspection_cache")]
+    pub cache_secs: u64,
+}
+
+fn default_subject_claim() -> String {
+    "sub".into()
+}
+fn default_name_claims() -> Vec<String> {
+    [
+        "preferred_username",
+        "email",
+        "upn",
+        "username",
+        "client_id",
+        "azp",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+fn default_roles_claim() -> String {
+    "roles".into()
+}
+fn default_introspection_cache() -> u64 {
+    60
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -472,6 +563,7 @@ impl Default for Config {
             security: SecurityConfig::default(),
             sites: Vec::new(),
             entra: None,
+            oauth: Vec::new(),
             models: Vec::new(),
             providers: Vec::new(),
             pools: Vec::new(),
@@ -601,6 +693,56 @@ impl Config {
                 "entra.audiences must not be empty"
             );
         }
+        let mut names: HashSet<&str> = HashSet::new();
+        if self.entra.is_some() {
+            names.insert("entra");
+        }
+        for o in &self.oauth {
+            ensure!(
+                !o.name.is_empty()
+                    && o.name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "oauth.name {:?}: letters, digits, - and _ only",
+                o.name
+            );
+            ensure!(
+                names.insert(&o.name),
+                "oauth provider {} is defined twice (entra is taken by [entra])",
+                o.name
+            );
+            ensure!(
+                o.issuer.is_some() || o.introspection.is_some(),
+                "oauth {}: set issuer (JWT access tokens) or introspection (opaque tokens)",
+                o.name
+            );
+            ensure!(
+                o.jwks_url.is_none() || o.issuer.is_some(),
+                "oauth {}: jwks_url needs issuer",
+                o.name
+            );
+            // Without an audience or scope, tokens the provider issued for
+            // any other application would be accepted.
+            ensure!(
+                !o.audiences.is_empty() || !o.required_scopes.is_empty(),
+                "oauth {}: set audiences or required_scopes",
+                o.name
+            );
+            for url in o
+                .issuer
+                .iter()
+                .chain(&o.jwks_url)
+                .chain(o.introspection.as_ref().map(|i| &i.url))
+            {
+                ensure!(
+                    url.starts_with("https://")
+                        || url.starts_with("http://127.0.0.1")
+                        || url.starts_with("http://localhost"),
+                    "oauth {}: {url} must be https",
+                    o.name
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -617,5 +759,48 @@ mod tests {
         let config: Config = toml::from_str(&text).unwrap();
         config.validate().unwrap();
         assert!(config.security.policy_file.is_some());
+    }
+
+    #[test]
+    fn oauth_providers_are_checked() {
+        #[derive(Deserialize)]
+        struct Auth {
+            #[serde(default)]
+            oauth: Vec<OAuth>,
+            entra: Option<Entra>,
+        }
+        let check = |text: &str| {
+            let auth: Auth = toml::from_str(text).unwrap();
+            let config = Config {
+                oauth: auth.oauth,
+                entra: auth.entra,
+                ..Config::default()
+            };
+            config.validate().map_err(|e| e.to_string())
+        };
+        let ok = "[[oauth]]\nname = \"okta\"\nissuer = \"https://example.okta.com\"\naudiences = [\"api://fleet\"]\n";
+        assert_eq!(check(ok), Ok(()));
+        assert!(
+            check(&ok.replace("audiences = [\"api://fleet\"]", ""))
+                .unwrap_err()
+                .contains("audiences or required_scopes")
+        );
+        assert!(
+            check(&ok.replace("https://example", "http://example"))
+                .unwrap_err()
+                .contains("https")
+        );
+        assert!(check(&format!("{ok}{ok}")).unwrap_err().contains("twice"));
+        assert!(
+            check("[[oauth]]\nname = \"x\"\naudiences = [\"a\"]\n")
+                .unwrap_err()
+                .contains("issuer")
+        );
+        let entra = "[entra]\ntenants = [\"t\"]\naudiences = [\"a\"]\n";
+        assert!(
+            check(&format!("{entra}{}", ok.replace("okta", "entra")))
+                .unwrap_err()
+                .contains("twice")
+        );
     }
 }

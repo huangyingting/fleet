@@ -4,7 +4,7 @@
 
 | Threat | Controls |
 | --- | --- |
-| Stolen or forged Entra tokens | RS256 signature against Entra's published keys, expiry (5 min skew), tenant allow-list, issuer, audience; optional app roles and object-ID allow-list |
+| Stolen or forged OAuth / Entra tokens | Signature against the provider's published keys (RSA, RSA-PSS, ECDSA, Ed25519; a key only with its own algorithm; HMAC and `none` refused), expiry (5 min skew), issuer, audience or scope (one of them required); optional roles, required claims (e.g. tenant) and subject allow-list; opaque tokens by introspection |
 | Credential guessing | Keys are 192-bit random secrets stored as SHA-256; per-IP lockout after repeated failures; per-IP request budget before authentication |
 | Volumetric / connection floods | Azure platform DDoS protection; global and per-IP connection caps; per-IP request budget; global concurrency cap with fast 503 |
 | Slow-client attacks | TLS handshake, header read and body read timeouts; header size limit |
@@ -15,7 +15,7 @@
 | Data leakage in responses (proxied apps) | CRS response rules (SQL/stack-trace errors, directory listings, web shells), opt-in per site |
 | Malicious uploads, malformed API bodies | ClamAV scanning of uploads; JSON Schema validation per route |
 | Abuse over WebSockets | Message size and rate limits, binary policy, WAF on client messages |
-| Sensitive data or credentials sent to or returned by models; prompt injection | LLM protection: PII and credential detectors (block, redact, log), injection heuristics, Azure AI Content Safety Prompt Shields and harm categories, streamed output filtering |
+| Sensitive data or credentials sent to or returned by models; prompt injection | LLM protection: PII and credential detectors (block, redact, log), injection heuristics, an in-process prompt-injection classifier on prompts and tool results (blocking in the Fleet policy), Azure AI Content Safety Prompt Shields and harm categories, streamed output filtering |
 | Origin reached around a CDN | `require_header` (e.g. X-Azure-FDID) and trusted-proxy client addresses |
 | Oversized or cost-amplifying requests | 1 MiB body limit; bounds on `max_tokens`, `n`, `best_of`, `logprobs`, message count, stop sequences; per-key token rate |
 | Quota abuse by a valid key | Per-key RPM, TPM and concurrency; model allow-lists; revocation takes effect within seconds |
@@ -89,9 +89,28 @@ Streamed completions are filtered as they flow: text is held back only while
 a detector could still match across chunk boundaries, and a blocked span
 ends the stream (and the generation) with `finish_reason: content_filter`.
 
-## Entra ID
+## OAuth and Entra ID
 
-`[entra]` accepts Microsoft Entra access tokens as Azure OpenAI does. Keys
+`[[oauth]]` providers accept access tokens from any OAuth 2.0 / OpenID
+Connect identity provider. The token's issuer selects the provider, but
+nothing in the token is trusted until its signature checks out against that
+provider's keys.
+
+* **Key discovery.** OpenID discovery documents must name the configured
+  issuer, so a look-alike document cannot point key lookups elsewhere.
+* **Audience or scope required.** Every provider needs `audiences` or
+  `required_scopes`, so tokens the provider issued for other applications
+  are refused.
+* **Opaque tokens** are introspected with the gateway's own client
+  credentials.
+* **Introspection caching.** Active answers are cached for at most
+  `cache_secs` and never past the token's expiry, so a revoked token stops
+  working within `cache_secs`.
+* **Provider outages.** An unreachable introspection endpoint refuses
+  requests with 503 and does not lock clients out.
+
+`[entra]` is the Microsoft Entra preset. It accepts Microsoft Entra access
+tokens as Azure OpenAI does. Keys
 are fetched from Entra's JWKS endpoint, cached, refreshed hourly and on demand
 (at most once a minute, single-flight) when a token names an unknown key.
 Accepting the `https://cognitiveservices.azure.com` audience lets stock Azure
