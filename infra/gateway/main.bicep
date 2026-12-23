@@ -25,6 +25,10 @@ param wireguardSourceIps array = []
 param wireguardPort int = 51820
 param vnetPrefix string = '10.76.0.0/24'
 param osDiskSizeGB int = 32
+@description('Azure DDoS IP Protection on the public IP (billed per IP, about US$199 a month): attack-tuned mitigation, telemetry and alerts on top of the free infrastructure protection every public IP has.')
+param ddosIpProtection bool = false
+@description('Open UDP 443 for HTTP/3 (the gateway needs http3 = true).')
+param http3 bool = false
 
 @allowed([
   'StandardSSD_LRS'
@@ -42,6 +46,22 @@ var wireguardSource = empty(wireguardSourceIps) ? {
 } : {
   sourceAddressPrefixes: wireguardSourceIps
 }
+var http3Rule = http3 ? [
+  {
+    name: 'allow-http3'
+    properties: {
+      priority: 101
+      direction: 'Inbound'
+      access: 'Allow'
+      protocol: 'Udp'
+      sourceAddressPrefix: 'Internet'
+      sourcePortRange: '*'
+      destinationAddressPrefix: '*'
+      destinationPortRange: '443'
+    }
+  }
+] : []
+
 var wireguardRule = [
   {
     name: 'allow-wireguard'
@@ -102,7 +122,7 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           destinationPortRange: '*'
         }
       }
-    ], wireguardRule)
+    ], wireguardRule, http3Rule)
   }
 }
 
@@ -144,6 +164,10 @@ resource publicIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = {
     dnsSettings: {
       domainNameLabel: dnsLabel
     }
+    // Only set when enabled (the API refuses ddosSettings otherwise).
+    ddosSettings: ddosIpProtection ? {
+      protectionMode: 'Enabled'
+    } : null
   }
 }
 

@@ -628,7 +628,9 @@ For that, traffic has to be absorbed before it reaches the VM:
 
 * Azure's free DDoS infrastructure protection covers every public IP;
 * Azure DDoS IP Protection adapts that protection to your traffic, about
-  US$199 per IP a month;
+  US$199 per IP a month. In Fleet, set `"ddos_ip_protection": true` in the
+  environment's `gateway` and run `deploy.py ... infra`. (`"http3": true`
+  likewise opens UDP 443 and turns HTTP/3 on.)
 * a CDN or proxy in front (Azure Front Door, Cloudflare), with
   `trusted_proxies` and `require_header` so the origin cannot be reached
   around it.

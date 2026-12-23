@@ -10,6 +10,8 @@
     "location": "japaneast",
     "vm_size": "Standard_B2als_v2",
     "dns_label": "fleet-example-gw",
+    "ddos_ip_protection": false,
+    "http3": false,
     "acme_contact": null,
     "acme_production": true
   },

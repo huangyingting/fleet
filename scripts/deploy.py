@@ -165,20 +165,29 @@ def deploy_template(env: Env, *, subscription: str, resource_group: str, locatio
     return {k: v["value"] for k, v in (result["properties"].get("outputs") or {}).items()}
 
 
+def gateway_params(env: Env) -> dict:
+    gw = env.gateway
+    return {
+        "location": gw["location"],
+        "dnsLabel": gw["dns_label"],
+        "vmSize": gw.get("vm_size", "Standard_B2als_v2"),
+        "osDiskSizeGB": gw.get("os_disk_gb", 32),
+        "osDiskType": gw.get("os_disk_type", "StandardSSD_LRS"),
+        "sshPublicKey": env.ssh_key().with_suffix(".pub").read_text().strip(),
+        "adminSourceCidrs": env.cfg["deployer_cidrs"],
+        # Azure DDoS IP Protection (about US$199 a month) and HTTP/3: off
+        # unless the environment asks.
+        "ddosIpProtection": bool(gw.get("ddos_ip_protection", False)),
+        "http3": bool(gw.get("http3", False)),
+    }
+
+
 def deploy_gateway(env: Env) -> None:
     gw = env.gateway
     log(f"gateway VM in {gw['location']}")
     outputs = deploy_template(env, subscription=gw["subscription"], resource_group=gw["resource_group"],
                               location=gw["location"], template="infra/gateway/main.bicep",
-                              name="fleet-gateway", params={
-                                  "location": gw["location"],
-                                  "dnsLabel": gw["dns_label"],
-                                  "vmSize": gw.get("vm_size", "Standard_B2als_v2"),
-                                  "osDiskSizeGB": gw.get("os_disk_gb", 32),
-                                  "osDiskType": gw.get("os_disk_type", "StandardSSD_LRS"),
-                                  "sshPublicKey": env.ssh_key().with_suffix(".pub").read_text().strip(),
-                                  "adminSourceCidrs": env.cfg["deployer_cidrs"],
-                              })
+                              name="fleet-gateway", params=gateway_params(env))
     env.state["gateway_ip"] = outputs["publicIp"]
     env.state["gateway_fqdn"] = outputs["fqdn"]
     # Grant roles to this principal for managed-identity integrations.
@@ -382,8 +391,10 @@ def render_gateway_toml(env: Env) -> str:
             f"allowed_object_ids = [{quoted(e.get('allowed_object_ids', []))}]\n"
             f"required_roles = [{quoted(e.get('required_roles', []))}]\n"
         )
+    http3 = "http3 = true\n" if gw.get("http3") else ""
     return f"""# Rendered by scripts/deploy.py
 listen = "0.0.0.0:443"
+{http3}
 admin_listen = "127.0.0.1:9101"
 admin_token_file = "/etc/fleet/secrets/gateway-admin.token"
 keys_file = "/var/lib/fleet/gateway/keys.json"
