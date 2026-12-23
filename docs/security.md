@@ -11,7 +11,9 @@
 | Connection exhaustion | Global and per-IP connection caps; idle connections closed (5 s when the listener is 80% full), including HTTP/2 connections kept alive by PINGs; per-IP request budget; global concurrency cap with fast 503 |
 | Slow-client attacks | TLS handshake, header read and body read timeouts; clients that stop reading a response (including HTTP/2 zero-window) cut off; silent WebSockets closed; header size limit |
 | Address rotation within IPv6 | Connection caps, request budgets, lockouts, bans and IP rate limits count an IPv6 /64 as one client |
-| Protocol abuse (HTTP/1, HTTP/2) | Request smuggling refused (conflicting framing, obs-fold, NUL); one Host per request, matching the target; concurrent stream limit; Rapid Reset, CONTINUATION-flood and MadeYouReset fixes |
+| Protocol abuse (HTTP/1, HTTP/2, HTTP/3) | Request smuggling refused (conflicting framing, obs-fold, NUL); one Host per request, matching the target; concurrent stream limit; Rapid Reset, CONTINUATION-flood and MadeYouReset fixes; HTTP/2 control-frame floods (PING, SETTINGS, PRIORITY, empty DATA) disconnected; HTTP/3 without 0-RTT, with address validation under load and the same caps, bans and idle limits as TCP |
+| Path traversal (static files) | Percent-decoding and `..`, encoded-slash and backslash handling by the file server; nothing outside `root` is served |
+| Outage during changes | Reloads and upgrades hand the listening sockets to a new process (no refused connection); a configuration that fails to start leaves the running gateway serving |
 | WAF denial of service | Linear-time regex engine (no catastrophic backtracking); no request decompression (no zip bombs) |
 | Log flooding | Bounded log queues (dropped and counted, never blocking requests); logs rotated at 512 MB, checked hourly |
 | Injection / scanners / known exploits in headers, URI, query | Embedded OWASP CRS 4.32 (zentinel-modsec), anomaly scoring, early blocking; per-site tuning |

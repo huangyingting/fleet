@@ -278,7 +278,7 @@ pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
         .flat_map(|s| s.hosts.clone())
         .collect();
     for site in &config.sites {
-        if site.kind != SiteKind::Proxy {
+        if site.kind == SiteKind::Llm {
             continue;
         }
         let defaults = CrsTuning::default();
@@ -322,6 +322,7 @@ mod tests {
             routes: vec![],
             waf: None,
             max_body_bytes: None,
+            ..Default::default()
         }
     }
 

@@ -97,6 +97,7 @@ impl Gateway {
                     routes: vec![],
                     waf: None,
                     max_body_bytes: None,
+                    ..Default::default()
                 },
                 Site {
                     hosts: vec!["llm.test".into()],
@@ -105,6 +106,7 @@ impl Gateway {
                     routes: vec![],
                     waf: None,
                     max_body_bytes: None,
+                    ..Default::default()
                 },
             ],
             waf: Some(WafConfig {
@@ -776,6 +778,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
             routes: vec![],
             waf: None,
             max_body_bytes: None,
+            ..Default::default()
         }],
         security: SecurityConfig {
             policy_file: Some(dir.join("policy.toml")),
@@ -787,14 +790,23 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
         ..Config::default()
     };
     let app = App::new(config, KeyStore::from_entries(vec![]), None, "admin".into()).unwrap();
-    let handle = axum_server::Handle::new();
-    let serve = (app.clone(), handle.clone());
+    let listener = std::net::TcpListener::bind(app.config.listen).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    let serve = app.clone();
     tokio::spawn(async move {
-        fleet_gateway::edge::serve_public(serve.0.clone(), public_router(serve.0), serve.1)
-            .await
-            .unwrap()
+        fleet_gateway::edge::serve_public(
+            serve.clone(),
+            public_router(serve.clone()),
+            listener,
+            fleet_gateway::edge::tls_config(&serve).unwrap(),
+            stopped,
+        )
+        .await
+        .unwrap()
     });
-    let addr = handle.listening().await.unwrap();
     let client = || {
         reqwest::Client::builder()
             .add_root_certificate(reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap())

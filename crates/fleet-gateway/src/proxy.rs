@@ -869,9 +869,10 @@ pub async fn edge_guard(
     let ip = client_ip(&app, peer, req.headers());
     let host = crate::sites::request_host(&req);
     let site = app.sites.find(host.as_deref());
+    // Web sites (proxied or files) get pages, the LLM API JSON.
     let proxy_site = site
         .as_ref()
-        .is_some_and(|s| s.kind == crate::config::SiteKind::Proxy);
+        .is_some_and(|s| s.kind != crate::config::SiteKind::Llm);
     let policy = app.security.policy.load_full();
     let mut ctx = RequestContext {
         request_id: request_id(),

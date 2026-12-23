@@ -28,6 +28,14 @@ enum Command {
         #[arg(long, default_value = "/etc/fleet/gateway.toml")]
         config: PathBuf,
     },
+    /// Check the configuration, then have the running gateway (`--pid`)
+    /// hand over to a new process with it, without dropping connections.
+    Reload {
+        #[arg(long, default_value = "/etc/fleet/gateway.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        pid: i32,
+    },
     /// Print the version.
     Version,
     /// Manage the OWASP Core Rule Set.
@@ -158,6 +166,12 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Serve { config } => serve(config).await,
         Command::Check { config } => check(config),
+        Command::Reload { config, pid } => {
+            check(config)?;
+            let outcome = fleet_gateway::handoff::request_reload(pid)?;
+            println!("{outcome}");
+            Ok(())
+        }
         Command::Version => {
             println!("fleet-gateway {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -386,8 +400,24 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
             SiteKind::Llm => println!("site: {hosts} -> LLM API"),
             SiteKind::Proxy => {
                 let routes = site.routes.len() + usize::from(!site.upstreams.is_empty());
-                println!("site: {hosts} -> reverse proxy ({routes} route(s))");
+                println!(
+                    "site: {hosts} -> reverse proxy ({routes} route(s){}{})",
+                    if site.health_check.is_some() {
+                        ", health checks"
+                    } else {
+                        ""
+                    },
+                    if site.compress { ", compressed" } else { "" }
+                );
             }
+            SiteKind::Static => println!(
+                "site: {hosts} -> files in {}{}{}",
+                site.root
+                    .as_ref()
+                    .map_or("?".into(), |r| r.display().to_string()),
+                if site.spa { " (single-page app)" } else { "" },
+                if site.compress { ", compressed" } else { "" }
+            ),
         }
     }
     match &waf {
@@ -485,6 +515,7 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
 }
 
 async fn serve(path: PathBuf) -> anyhow::Result<()> {
+    use fleet_gateway::handoff;
     fleet_common::util::init_logging();
     let config = Config::load(&path)?;
     let keys = KeyStore::open(config.keys_file.clone())?;
@@ -498,19 +529,55 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     let app = App::new(config.clone(), keys, backend_key, admin_token)?;
     app.spawn_maintenance();
 
-    let admin = tokio::net::TcpListener::bind(config.admin_listen).await?;
+    // Listening sockets: taken over from a predecessor when there is one.
+    // Copies of their descriptors stay here for a successor.
+    let public = handoff::listener("public", config.listen)?;
+    let admin = handoff::listener("admin", config.admin_listen)?;
+    let redirect = config
+        .http_redirect_listen
+        .map(|addr| handoff::listener("redirect", addr))
+        .transpose()?;
+    let http3 = config
+        .http3
+        .then(|| handoff::udp_socket("http3", config.listen))
+        .transpose()?;
+    let mut sockets: Vec<(&str, std::os::fd::OwnedFd)> = vec![
+        ("public", public.try_clone()?.into()),
+        ("admin", admin.try_clone()?.into()),
+    ];
+    if let Some(r) = &redirect {
+        sockets.push(("redirect", r.try_clone()?.into()));
+    }
+    if let Some(u) = &http3 {
+        sockets.push(("http3", u.try_clone()?.into()));
+    }
+    let tls = fleet_gateway::edge::tls_config(&app)?;
+
+    // Stopping: SIGTERM, or a successor having taken over.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let public_stop = stop_rx.clone();
+    let stopped = move || {
+        let mut rx = stop_rx.clone();
+        async move {
+            let _ = rx.wait_for(|stop| *stop).await;
+        }
+    };
+
     tracing::info!(listen = %config.listen, admin = %config.admin_listen, "gateway started");
     let admin_app = admin_router(app.clone());
-    let admin_task = tokio::spawn(async move {
-        axum::serve(admin, admin_app.into_make_service())
-            .with_graceful_shutdown(shutdown())
-            .await
-    });
-
-    if let Some(redirect) = config.http_redirect_listen {
+    let admin_task = tokio::spawn(
+        axum::serve(
+            tokio::net::TcpListener::from_std(admin)?,
+            admin_app.into_make_service(),
+        )
+        .with_graceful_shutdown(stopped())
+        .into_future(),
+    );
+    if let Some(redirect) = redirect {
         let https_port = config.listen.port();
+        let stop = stopped();
         tokio::spawn(async move {
-            if let Err(e) = fleet_gateway::edge::serve_redirect(redirect, https_port).await {
+            if let Err(e) = fleet_gateway::edge::serve_redirect(redirect, https_port, stop).await {
                 tracing::error!(error = %format!("{e:#}"), "HTTP redirect listener failed");
             }
         });
@@ -529,14 +596,82 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         }
     });
 
-    let handle = axum_server::Handle::new();
-    let drain = handle.clone();
-    tokio::spawn(async move {
-        shutdown().await;
-        // Let in-flight generations finish before the process exits.
-        drain.graceful_shutdown(Some(std::time::Duration::from_secs(60)));
-    });
-    fleet_gateway::edge::serve_public(app.clone(), public_router(app), handle).await?;
+    // SIGUSR2: hand over to a successor (new configuration or binary).
+    {
+        let (app, stop_tx) = (app.clone(), stop_tx.clone());
+        tokio::spawn(async move {
+            let Ok(mut usr2) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
+            else {
+                return;
+            };
+            while usr2.recv().await.is_some() {
+                tracing::info!("SIGUSR2: starting a successor process");
+                handoff::notify("RELOADING=1");
+                // The successor starts from the latest bans.
+                app.security.state.persist().await;
+                let fds: Vec<(&str, std::os::fd::RawFd)> = sockets
+                    .iter()
+                    .map(|(name, l)| (*name, std::os::fd::AsRawFd::as_raw_fd(l)))
+                    .collect();
+                let fds: Vec<(String, std::os::fd::RawFd)> =
+                    fds.into_iter().map(|(n, f)| (n.to_string(), f)).collect();
+                let started = tokio::task::spawn_blocking(move || {
+                    let fds: Vec<(&str, std::os::fd::RawFd)> =
+                        fds.iter().map(|(n, f)| (n.as_str(), *f)).collect();
+                    handoff::start_successor(&fds)
+                })
+                .await;
+                match started {
+                    Ok(Ok(pid)) => {
+                        tracing::info!(
+                            successor = pid,
+                            "successor serving; draining and handing over"
+                        );
+                        handoff::notify(&format!("MAINPID={pid}"));
+                        handoff::record(&format!("ok: process {pid} took over"));
+                        app.security.state.retire();
+                        // Stop accepting and drain (serve_public).
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                    outcome => {
+                        let reason = match outcome {
+                            Ok(Err(e)) => format!("{e:#}"),
+                            Err(e) => e.to_string(),
+                            Ok(Ok(_)) => unreachable!(),
+                        };
+                        tracing::error!(%reason, "reload failed; this process keeps serving");
+                        handoff::record(&format!("failed: {reason}"));
+                        handoff::notify("READY=1");
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let stop_tx = stop_tx.clone();
+        tokio::spawn(async move {
+            shutdown().await;
+            // In-flight generations get 60 s to finish (serve_public).
+            let _ = stop_tx.send(true);
+        });
+    }
+    if let (Some(socket), Some(tls)) = (http3, tls.clone()) {
+        let (app, stop) = (app.clone(), public_stop.clone());
+        tokio::spawn(async move {
+            if let Err(e) =
+                fleet_gateway::http3::serve(app.clone(), public_router(app), socket, tls, stop)
+                    .await
+            {
+                tracing::error!(error = %format!("{e:#}"), "HTTP/3 listener failed");
+            }
+        });
+    }
+    handoff::announce_ready();
+    fleet_gateway::edge::serve_public(app.clone(), public_router(app), public, tls, public_stop)
+        .await?;
     admin_task.await??;
     Ok(())
 }

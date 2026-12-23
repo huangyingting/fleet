@@ -60,6 +60,7 @@ pub struct Metrics {
     pub log_dropped: prometheus::IntCounter,
     pub node_inflight: IntGaugeVec,
     pub node_ready: IntGaugeVec,
+    pub upstream_healthy: IntGaugeVec,
     pub table_version: IntGauge,
     pub connections_rejected: prometheus::IntCounter,
     pub connections_closed: IntCounterVec,
@@ -138,6 +139,14 @@ impl Metrics {
             &["node", "region", "model"],
         )
         .unwrap();
+        let upstream_healthy = IntGaugeVec::new(
+            Opts::new(
+                "upstream_healthy",
+                "1 when a proxy upstream passes its health checks",
+            ),
+            &["site", "upstream"],
+        )
+        .unwrap();
         let table_version =
             IntGauge::new("node_table_version", "Version of the node table in use").unwrap();
         let connections_rejected = prometheus::IntCounter::new(
@@ -148,7 +157,7 @@ impl Metrics {
         let connections_closed = IntCounterVec::new(
             Opts::new(
                 "connections_closed_total",
-                "Connections closed by the gateway: idle, send_stall, websocket_idle, banned (refused before TLS)",
+                "Connections closed by the gateway: idle, send_stall, websocket_idle, banned (refused before TLS), h2_flood",
             ),
             &["reason"],
         )
@@ -240,6 +249,7 @@ impl Metrics {
             Box::new(log_dropped.clone()),
             Box::new(node_inflight.clone()),
             Box::new(node_ready.clone()),
+            Box::new(upstream_healthy.clone()),
             Box::new(table_version.clone()),
         ] {
             registry.register(collector).unwrap();
@@ -257,6 +267,7 @@ impl Metrics {
             log_dropped,
             node_inflight,
             node_ready,
+            upstream_healthy,
             table_version,
             connections_rejected,
             connections_closed,

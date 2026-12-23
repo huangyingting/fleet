@@ -46,6 +46,7 @@ async fn instance(
             routes: vec![],
             waf: None,
             max_body_bytes: None,
+            ..Default::default()
         }],
         edge: Edge {
             trusted_proxies: vec!["127.0.0.1".into()],

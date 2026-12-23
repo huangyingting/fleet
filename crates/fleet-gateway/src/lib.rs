@@ -6,6 +6,9 @@ pub mod config;
 pub mod crs;
 pub mod edge;
 pub mod error;
+#[cfg(unix)]
+pub mod handoff;
+pub mod http3;
 pub mod keys;
 pub mod limits;
 pub mod metrics;
@@ -170,6 +173,15 @@ impl App {
     /// policy reloads and feeds).
     pub fn spawn_maintenance(self: &Arc<Self>) {
         self.security.spawn_tasks(self.client.clone());
+        for site in self.sites.all() {
+            if site.health_check.is_some() {
+                tokio::spawn(sites::health_checks(
+                    self.proxy_client.clone(),
+                    site,
+                    self.metrics.upstream_healthy.clone(),
+                ));
+            }
+        }
         if let Some(oauth) = &self.oauth {
             oauth.spawn_refresher();
         }
@@ -232,11 +244,56 @@ pub fn public_router(app: Arc<App>) -> Router {
             proxy::edge_guard,
         ))
         .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::map_response({
+            // HTTP/3 offered on the same port, for a day.
+            let alt_svc = app
+                .config
+                .http3
+                .then(|| {
+                    axum::http::HeaderValue::from_str(&format!(
+                        "h3=\":{}\"; ma=86400",
+                        app.config.listen.port()
+                    ))
+                    .ok()
+                })
+                .flatten();
+            move |mut response: axum::response::Response| {
+                let alt_svc = alt_svc.clone();
+                async move {
+                    if let Some(value) = alt_svc {
+                        response
+                            .headers_mut()
+                            .insert(axum::http::header::ALT_SVC, value);
+                    }
+                    response
+                }
+            }
+        }))
+        .layer(
+            // Responses of sites with `compress`, when the client accepts it;
+            // not event streams, images or tiny bodies (the default
+            // predicate), nor what the upstream already compressed.
+            tower_http::compression::CompressionLayer::new()
+                .no_deflate()
+                .compress_when(tower_http::compression::Predicate::and(
+                    tower_http::compression::predicate::DefaultPredicate::new(),
+                    |_: StatusCode,
+                     _: axum::http::Version,
+                     _: &axum::http::HeaderMap,
+                     extensions: &axum::http::Extensions| {
+                        extensions.get::<Compress>().is_some()
+                    },
+                )),
+        )
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             edge::track_requests,
         ))
 }
+
+/// Marks a response the site wants compressed.
+#[derive(Clone, Copy)]
+struct Compress;
 
 async fn dispatch(
     app: Arc<App>,
@@ -249,8 +306,14 @@ async fn dispatch(
     let host = sites::request_host(&req);
     match app.sites.find(host.as_deref()) {
         None => (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response(),
-        Some(site) if site.kind == config::SiteKind::Proxy => {
-            site_proxy::handle(app, site, peer, host.unwrap_or_default(), req).await
+        Some(site) if site.kind != config::SiteKind::Llm => {
+            let compress = site.compress;
+            let mut response =
+                site_proxy::handle(app, site, peer, host.unwrap_or_default(), req).await;
+            if compress {
+                response.extensions_mut().insert(Compress);
+            }
+            response
         }
         Some(_) => match llm.oneshot(req).await {
             Ok(response) => response,

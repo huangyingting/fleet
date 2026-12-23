@@ -36,6 +36,8 @@ pub struct State {
     bans: DashMap<IpAddr, Ban>,
     bans_file: Option<PathBuf>,
     dirty: AtomicBool,
+    /// Handed over to a successor process: it owns the state file now.
+    retired: AtomicBool,
     /// Redis, when several instances share counters and bans.
     pub shared: Option<std::sync::Arc<super::shared::Shared>>,
 }
@@ -75,6 +77,7 @@ impl State {
             bans,
             bans_file,
             dirty: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             shared,
         }
     }
@@ -202,10 +205,18 @@ impl State {
     }
 
     /// Write the bans file if bans changed.
+    /// Stop writing the state file (a successor process has taken over).
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+    }
+
     pub async fn persist(&self) {
         let Some(path) = self.bans_file.clone() else {
             return;
         };
+        if self.retired.load(Ordering::Relaxed) {
+            return;
+        }
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return;
         }

@@ -1,4 +1,5 @@
-//! Sites: which hostnames are served and how (LLM API or reverse proxy).
+//! Sites: which hostnames are served and how (LLM API, reverse proxy or
+//! files).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,11 +11,14 @@ use axum::http::{Request, header};
 use crate::config::{Config, SiteKind};
 use crate::waf::WafMode;
 
-/// One upstream server of a proxy route, with passive health.
+/// One upstream server of a proxy route, with passive health (failed
+/// requests) and active health (probes).
 pub struct Upstream {
     pub base: String,
     circuit_open_until: AtomicU64,
     epoch: Instant,
+    /// Failed its health checks.
+    down: std::sync::atomic::AtomicBool,
 }
 
 impl Upstream {
@@ -23,11 +27,23 @@ impl Upstream {
             base: base.trim_end_matches('/').to_string(),
             circuit_open_until: AtomicU64::new(0),
             epoch: Instant::now(),
+            down: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn healthy(&self) -> bool {
-        (self.epoch.elapsed().as_millis() as u64) >= self.circuit_open_until.load(Ordering::Relaxed)
+        !self.down.load(Ordering::Relaxed)
+            && (self.epoch.elapsed().as_millis() as u64)
+                >= self.circuit_open_until.load(Ordering::Relaxed)
+    }
+
+    /// Set by health checks.
+    pub fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::Relaxed);
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down.load(Ordering::Relaxed)
     }
 
     pub fn trip(&self, duration: Duration) {
@@ -40,9 +56,38 @@ impl Upstream {
     }
 }
 
+/// A directory served as files.
+pub type Files = tower::util::BoxCloneSyncService<
+    Request<axum::body::Body>,
+    axum::response::Response,
+    std::convert::Infallible,
+>;
+
+fn files(root: &std::path::Path, spa: bool) -> Files {
+    use tower::ServiceExt;
+    // Percent-decoding and `..` handling are ServeDir's; pre-compressed
+    // `.br`/`.gz` siblings are served when the client accepts them.
+    let dir = tower_http::services::ServeDir::new(root)
+        .precompressed_br()
+        .precompressed_gzip();
+    type Body = tower_http::services::fs::ServeFileSystemResponseBody;
+    let map = |r: axum::http::Response<Body>| r.map(axum::body::Body::new);
+    if spa {
+        let index = tower_http::services::ServeFile::new(root.join("index.html"));
+        let service =
+            ServiceExt::<Request<axum::body::Body>>::map_response(dir.fallback(index), map);
+        tower::util::BoxCloneSyncService::new(service)
+    } else {
+        let service = ServiceExt::<Request<axum::body::Body>>::map_response(dir, map);
+        tower::util::BoxCloneSyncService::new(service)
+    }
+}
+
 pub struct ProxyRoute {
     pub prefix: String,
     pub upstreams: Vec<Arc<Upstream>>,
+    /// Instead of upstreams: files.
+    pub files: Option<Files>,
     next: AtomicUsize,
 }
 
@@ -70,6 +115,8 @@ pub struct Site {
     pub max_body_bytes: usize,
     /// Longest prefix first.
     pub routes: Vec<ProxyRoute>,
+    pub compress: bool,
+    pub health_check: Option<crate::config::HealthCheck>,
 }
 
 impl Site {
@@ -99,6 +146,7 @@ impl Sites {
                 routes: vec![],
                 waf: None,
                 max_body_bytes: None,
+                ..Default::default()
             }]
         } else {
             config.sites.clone()
@@ -110,6 +158,7 @@ impl Sites {
                 .map(|r| ProxyRoute {
                     prefix: r.path.clone(),
                     upstreams: r.upstreams.iter().map(|u| Upstream::new(u)).collect(),
+                    files: r.root.as_deref().map(|root| files(root, site.spa)),
                     next: AtomicUsize::new(0),
                 })
                 .collect();
@@ -117,6 +166,15 @@ impl Sites {
                 routes.push(ProxyRoute {
                     prefix: "/".into(),
                     upstreams: site.upstreams.iter().map(|u| Upstream::new(u)).collect(),
+                    files: None,
+                    next: AtomicUsize::new(0),
+                });
+            }
+            if let Some(root) = &site.root {
+                routes.push(ProxyRoute {
+                    prefix: "/".into(),
+                    upstreams: Vec::new(),
+                    files: Some(files(root, site.spa)),
                     next: AtomicUsize::new(0),
                 });
             }
@@ -131,6 +189,8 @@ impl Sites {
                 waf: site.waf,
                 max_body_bytes: site.max_body_bytes.unwrap_or(config.max_body_bytes),
                 routes,
+                compress: site.compress,
+                health_check: site.health_check.clone(),
             });
             if site.hosts.is_empty() {
                 default = Some(runtime.clone());
@@ -142,10 +202,83 @@ impl Sites {
         Self { by_host, default }
     }
 
+    /// Every site once.
+    pub fn all(&self) -> Vec<Arc<Site>> {
+        let mut all: Vec<Arc<Site>> = Vec::new();
+        for site in self.by_host.values().chain(self.default.iter()) {
+            if !all.iter().any(|s| Arc::ptr_eq(s, site)) {
+                all.push(site.clone());
+            }
+        }
+        all
+    }
+
     pub fn find(&self, host: Option<&str>) -> Option<Arc<Site>> {
         host.and_then(|h| self.by_host.get(h))
             .or(self.default.as_ref())
             .cloned()
+    }
+}
+
+/// Active health checks of one proxy site: every upstream is probed each
+/// `interval_secs`; `fails` failures in a row take it out of rotation,
+/// `passes` successes bring it back. When every upstream is out, requests
+/// still try them (in rotation order): checks never take a site down by
+/// themselves.
+pub async fn health_checks(
+    client: reqwest::Client,
+    site: Arc<Site>,
+    gauge: prometheus::IntGaugeVec,
+) {
+    let Some(check) = site.health_check.clone() else {
+        return;
+    };
+    let upstreams: Vec<Arc<Upstream>> = site
+        .routes
+        .iter()
+        .flat_map(|r| r.upstreams.iter().cloned())
+        .collect();
+    let mut fails = vec![0u32; upstreams.len()];
+    let mut passes = vec![0u32; upstreams.len()];
+    let host = site.name.clone();
+    let mut tick = tokio::time::interval(Duration::from_secs(check.interval_secs));
+    loop {
+        tick.tick().await;
+        let probes = upstreams.iter().map(|u| {
+            let request = client
+                .get(format!("{}{}", u.base, check.path))
+                .header(header::HOST, host.as_str())
+                .header(header::USER_AGENT, "fleet-gateway-health-check")
+                .timeout(Duration::from_millis(check.timeout_ms));
+            async move {
+                request
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success() || r.status().is_redirection())
+            }
+        });
+        let results = futures_util::future::join_all(probes).await;
+        for (i, ok) in results.into_iter().enumerate() {
+            let upstream = &upstreams[i];
+            if ok {
+                fails[i] = 0;
+                passes[i] += 1;
+                if upstream.is_down() && passes[i] >= check.passes {
+                    upstream.set_down(false);
+                    tracing::info!(site = %site.name, upstream = %upstream.base, "upstream passes its health checks again");
+                }
+            } else {
+                passes[i] = 0;
+                fails[i] += 1;
+                if !upstream.is_down() && fails[i] >= check.fails {
+                    upstream.set_down(true);
+                    tracing::warn!(site = %site.name, upstream = %upstream.base, "upstream fails its health checks: out of rotation");
+                }
+            }
+            gauge
+                .with_label_values(&[site.name.as_str(), upstream.base.as_str()])
+                .set(i64::from(!upstream.is_down()));
+        }
     }
 }
 
@@ -185,6 +318,7 @@ mod tests {
                     routes: vec![],
                     waf: None,
                     max_body_bytes: None,
+                    ..Default::default()
                 },
                 SiteConfig {
                     hosts: vec!["app.example.com".into()],
@@ -193,9 +327,11 @@ mod tests {
                     routes: vec![SiteRoute {
                         path: "/api/".into(),
                         upstreams: vec!["http://api1".into(), "http://api2".into()],
+                        ..Default::default()
                     }],
                     waf: Some(WafMode::Detect),
                     max_body_bytes: Some(10),
+                    ..Default::default()
                 },
             ],
             ..Config::default()

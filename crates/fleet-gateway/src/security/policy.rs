@@ -938,8 +938,8 @@ impl Policy {
                 bail!("sites.\"{key}\" is not a hostname of a configured site");
             };
             ensure!(
-                site.kind == crate::config::SiteKind::Proxy,
-                "sites.\"{key}\": deep inspection applies to reverse-proxy sites"
+                site.kind != crate::config::SiteKind::Llm,
+                "sites.\"{key}\": deep inspection applies to web (proxy or static) sites"
             );
             let name = site.hosts[0].clone();
             ensure!(!sites.contains_key(&name), "sites names {name} twice");

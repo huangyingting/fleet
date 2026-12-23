@@ -75,6 +75,10 @@ pub struct Config {
     /// The kernel packet filter run by `fleet-gateway xdp run` (a separate,
     /// privileged process).
     pub xdp: Option<Xdp>,
+    /// Also serve HTTP/3 (QUIC) on UDP at the `listen` address; needs
+    /// `[tls]` and the UDP port open. Responses advertise it (Alt-Svc).
+    #[serde(default)]
+    pub http3: bool,
     /// Public model names and where requests for them go. Without models,
     /// every pool is exposed under its own name.
     #[serde(default)]
@@ -96,9 +100,11 @@ pub enum SiteKind {
     Llm,
     /// Plain reverse proxy to upstream servers.
     Proxy,
+    /// Files from a directory (`root`).
+    Static,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Site {
     /// Hostnames (exact, lower case). Empty: the default site.
@@ -109,20 +115,70 @@ pub struct Site {
     /// Proxy sites: upstreams for paths without a more specific route.
     #[serde(default)]
     pub upstreams: Vec<String>,
-    /// Proxy sites: path-prefix routes (longest prefix wins).
+    /// Proxy and static sites: path-prefix routes (longest prefix wins).
     #[serde(default)]
     pub routes: Vec<SiteRoute>,
     /// Overrides the global WAF mode for this site.
     pub waf: Option<WafMode>,
     /// Overrides the global body limit for this site.
     pub max_body_bytes: Option<usize>,
+    /// Static sites: the directory served (and for paths without a more
+    /// specific route).
+    pub root: Option<PathBuf>,
+    /// Static files: unknown paths get `index.html` (single-page apps).
+    #[serde(default)]
+    pub spa: bool,
+    /// Compress responses (zstd, br, gzip, as the client accepts) that
+    /// arrive uncompressed. Off by default, as in Caddy and nginx: a page
+    /// mixing secrets with reflected input can leak through compressed
+    /// sizes (BREACH).
+    #[serde(default)]
+    pub compress: bool,
+    /// Proxy sites: probe every upstream; failing ones get no traffic.
+    pub health_check: Option<HealthCheck>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteRoute {
     pub path: String,
+    /// Upstream servers, or
+    #[serde(default)]
     pub upstreams: Vec<String>,
+    /// a directory of files.
+    pub root: Option<PathBuf>,
+}
+
+/// Active health checks of a proxy site's upstreams.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheck {
+    /// Requested with GET on every upstream.
+    #[serde(default = "default_health_path")]
+    pub path: String,
+    #[serde(default = "default_health_interval")]
+    pub interval_secs: u64,
+    #[serde(default = "default_health_timeout")]
+    pub timeout_ms: u64,
+    /// Consecutive failures that take an upstream out.
+    #[serde(default = "default_health_count")]
+    pub fails: u32,
+    /// Consecutive successes that bring it back.
+    #[serde(default = "default_health_count")]
+    pub passes: u32,
+}
+
+fn default_health_path() -> String {
+    "/".into()
+}
+fn default_health_interval() -> u64 {
+    10
+}
+fn default_health_timeout() -> u64 {
+    2_000
+}
+fn default_health_count() -> u32 {
+    2
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -630,6 +686,7 @@ impl Default for Config {
             entra: None,
             oauth: Vec::new(),
             xdp: None,
+            http3: false,
             models: Vec::new(),
             providers: Vec::new(),
             pools: Vec::new(),
@@ -668,6 +725,56 @@ impl Config {
                 ensure!(
                     hosts.insert(host.as_str()),
                     "host {host} appears in two sites"
+                );
+            }
+            if site.kind == SiteKind::Static {
+                ensure!(
+                    site.root.is_some(),
+                    "static site {:?} has no root",
+                    site.hosts
+                );
+                ensure!(
+                    site.upstreams.is_empty(),
+                    "static site {:?} has upstreams",
+                    site.hosts
+                );
+            } else {
+                ensure!(
+                    site.root.is_none() && !site.spa,
+                    "site {:?}: root and spa are for static sites (or routes with root)",
+                    site.hosts
+                );
+            }
+            for route in &site.routes {
+                ensure!(
+                    route.upstreams.is_empty() != route.root.is_none(),
+                    "route {} needs either upstreams or root",
+                    route.path
+                );
+            }
+            for root in site
+                .root
+                .iter()
+                .chain(site.routes.iter().filter_map(|r| r.root.as_ref()))
+            {
+                ensure!(root.is_dir(), "root {} is not a directory", root.display());
+            }
+            if let Some(check) = &site.health_check {
+                ensure!(
+                    site.kind == SiteKind::Proxy,
+                    "health_check is for proxy sites"
+                );
+                ensure!(
+                    check.path.starts_with('/'),
+                    "health_check.path must start with /"
+                );
+                ensure!(
+                    check.interval_secs >= 1,
+                    "health_check.interval_secs must be at least 1"
+                );
+                ensure!(
+                    check.fails >= 1 && check.passes >= 1,
+                    "health_check fails and passes must be at least 1"
                 );
             }
             if site.kind == SiteKind::Proxy {
@@ -759,6 +866,7 @@ impl Config {
                 "entra.audiences must not be empty"
             );
         }
+        ensure!(!self.http3 || self.tls.is_some(), "http3 needs [tls]");
         if let Some(xdp) = &self.xdp {
             ensure!(!xdp.interface.is_empty(), "xdp.interface must be set");
             ensure!(

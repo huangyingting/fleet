@@ -495,7 +495,15 @@ else
   systemctl enable --now wg-quick@wg0
 fi
 systemctl enable fleet-gateway fleet-controller fleet-xdp
-systemctl restart fleet-gateway fleet-controller
+# A gateway started by the current unit hands over to the new binary and
+# configuration without dropping a connection; one started by an older unit
+# (no /run/fleet-gateway) cannot, and restarts once.
+if systemctl is-active --quiet fleet-gateway && [ -d /run/fleet-gateway ]; then
+  systemctl reload fleet-gateway || systemctl restart fleet-gateway
+else
+  systemctl restart fleet-gateway
+fi
+systemctl restart fleet-controller
 systemctl restart fleet-xdp || echo "fleet-xdp did not start; the gateway runs without the kernel filter"
 sleep 2
 systemctl --no-pager --lines=0 status fleet-gateway fleet-controller wg-quick@wg0 | grep -E "Active:|●" || true

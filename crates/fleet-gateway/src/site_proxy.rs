@@ -183,6 +183,9 @@ pub async fn handle(
         log.finish(404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
+    if let Some(files) = &route.files {
+        return serve_files(files, &route.prefix, req, log).await;
+    }
     let policy = app.security.policy.load_full();
     let inspection = policy.sites.get(&site.name).cloned();
     if is_websocket(&req) {
@@ -473,6 +476,64 @@ pub async fn handle(
 }
 
 /// Validate a JSON body against a schema; up to five readable errors.
+/// A request for files: GET and HEAD only; the route's prefix is taken
+/// off the path (a route for /static/ with root /srv/static serves
+/// /static/app.js from /srv/static/app.js).
+async fn serve_files(
+    files: &crate::sites::Files,
+    prefix: &str,
+    req: Request,
+    log: Logged,
+) -> Response {
+    use tower::ServiceExt;
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        log.finish(405, None, "rejected:method");
+        let mut response = status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        response.headers_mut().insert(
+            header::ALLOW,
+            axum::http::HeaderValue::from_static("GET, HEAD"),
+        );
+        return response;
+    }
+    let (mut parts, body) = req.into_parts();
+    if prefix != "/" {
+        let rest = parts
+            .uri
+            .path()
+            .strip_prefix(prefix.trim_end_matches('/'))
+            .unwrap_or("/");
+        let rest = if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        };
+        let target = match parts.uri.query() {
+            Some(q) => format!("{rest}?{q}"),
+            None => rest,
+        };
+        match target.parse() {
+            Ok(uri) => parts.uri = uri,
+            Err(_) => {
+                log.finish(400, None, "rejected:path");
+                return status(StatusCode::BAD_REQUEST, "bad path");
+            }
+        }
+    }
+    let response = match files
+        .clone()
+        .oneshot(Request::from_parts(parts, body))
+        .await
+    {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    log.finish(response.status().as_u16(), None, "file");
+    response
+}
+
 fn check_schema(
     schema: &crate::security::policy::SchemaCheck,
     content_type: Option<&str>,

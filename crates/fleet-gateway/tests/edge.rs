@@ -98,15 +98,24 @@ async fn start(config: Config) -> Running {
             }],
         })
         .unwrap();
-    let handle = axum_server::Handle::new();
-    let serve_handle = handle.clone();
+    let listener = std::net::TcpListener::bind(app.config.listen).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Never stopped: the sender lives for the test.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
     let serve_app = app.clone();
     tokio::spawn(async move {
-        fleet_gateway::edge::serve_public(serve_app.clone(), public_router(serve_app), serve_handle)
-            .await
-            .unwrap()
+        fleet_gateway::edge::serve_public(
+            serve_app.clone(),
+            public_router(serve_app.clone()),
+            listener,
+            fleet_gateway::edge::tls_config(&serve_app).unwrap(),
+            stopped,
+        )
+        .await
+        .unwrap()
     });
-    let addr = handle.listening().await.expect("listening");
     Running {
         addr,
         secret,
@@ -380,6 +389,7 @@ async fn start_slots() -> Running {
             routes: vec![],
             waf: None,
             max_body_bytes: None,
+            ..Default::default()
         }],
         ..config(edge, None, None)
     })
@@ -505,4 +515,172 @@ async fn banned_clients_are_refused_before_any_handshake() {
         .await
         .unwrap();
     assert!(matches!(read, Ok(0) | Err(_)), "banned client got {read:?}");
+}
+
+/// An HTTP/3 client trusting `cert`.
+async fn h3_client(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    server: SocketAddr,
+) -> Result<h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        endpoint.connect(server, "localhost").unwrap(),
+    )
+    .await
+    .map_err(|_| "handshake timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        drop(endpoint);
+    });
+    Ok(send)
+}
+
+async fn h3_request(
+    send: &mut h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    request: axum::http::Request<()>,
+    body: Option<&str>,
+) -> (u16, axum::http::HeaderMap, String) {
+    use bytes::Buf;
+    let mut stream = send.send_request(request).await.unwrap();
+    if let Some(body) = body {
+        stream
+            .send_data(bytes::Bytes::from(body.to_string()))
+            .await
+            .unwrap();
+    }
+    stream.finish().await.unwrap();
+    let response = stream.recv_response().await.unwrap();
+    let mut text = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+        text.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    (
+        response.status().as_u16(),
+        response.headers().clone(),
+        String::from_utf8_lossy(&text).into(),
+    )
+}
+
+#[tokio::test]
+async fn http3_serves_the_same_router() {
+    let dir = std::env::temp_dir().join(format!("fleet-h3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = generated.cert.pem();
+    std::fs::write(dir.join("cert.pem"), &cert_pem).unwrap();
+    std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
+    let mut cfg = config(
+        Edge {
+            idle_timeout_ms: 1_500,
+            ..Edge::default()
+        },
+        Some(Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        }),
+        Some(waf_config()),
+    );
+    cfg.http3 = true;
+    let running = start(cfg).await;
+    let app = running._app.clone();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = socket.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    let tls = fleet_gateway::edge::tls_config(&app).unwrap().unwrap();
+    tokio::spawn(fleet_gateway::http3::serve(
+        app.clone(),
+        public_router(app.clone()),
+        socket,
+        tls,
+        stopped,
+    ));
+
+    // TCP responses advertise HTTP/3.
+    let tcp = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap())
+        .resolve("localhost", running.addr)
+        .build()
+        .unwrap();
+    let resp = tcp
+        .get(format!("https://localhost:{}/healthz", running.addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.headers()["alt-svc"]
+            .to_str()
+            .unwrap()
+            .starts_with("h3=")
+    );
+
+    let cert = generated.cert.der().clone();
+    let mut h3 = h3_client(cert.clone(), udp).await.unwrap();
+    let base = format!("https://localhost:{}", udp.port());
+    let get = |path: &str| {
+        axum::http::Request::get(format!("{base}{path}"))
+            .body(())
+            .unwrap()
+    };
+    let (status, headers, body) = h3_request(&mut h3, get("/healthz"), None).await;
+    assert_eq!((status, body.as_str()), (200, "ok"));
+    assert!(headers.contains_key("strict-transport-security"));
+    // A request body through the LLM API.
+    let chat = axum::http::Request::post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {}", running.secret))
+        .header("content-type", "application/json")
+        .body(())
+        .unwrap();
+    let (status, _, body) = h3_request(&mut h3, chat, Some(&chat_body().to_string())).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("choices"));
+    // The WAF applies over HTTP/3 too.
+    let attack =
+        "/v1/models?id=1%27%20OR%20%271%27%3D%271%20UNION%20SELECT%20password%20FROM%20users--";
+    let over_tcp = tcp
+        .get(format!("https://localhost:{}{attack}", running.addr.port()))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    let (status, _, _) = h3_request(&mut h3, get(attack), None).await;
+    assert_eq!((over_tcp.as_u16(), status), (403, 403));
+
+    // An idle connection is closed (QUIC PINGs do not keep it).
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    let mut stream = h3.send_request(get("/healthz")).await;
+    if let Ok(stream) = stream.as_mut() {
+        assert!(
+            stream.finish().await.is_err() || stream.recv_response().await.is_err(),
+            "idle HTTP/3 connection kept"
+        );
+    }
+
+    // A banned client gets no QUIC handshake.
+    app.security
+        .state
+        .ban("127.0.0.1".parse().unwrap(), 60, "test")
+        .await;
+    assert!(
+        h3_client(cert, udp).await.is_err(),
+        "banned client got a connection"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

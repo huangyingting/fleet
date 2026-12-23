@@ -116,6 +116,7 @@ fn proxy_site(
         routes,
         waf,
         max_body_bytes: Some(4096),
+        ..Default::default()
     }
 }
 
@@ -143,6 +144,7 @@ async fn dispatches_by_host() {
                 routes: vec![],
                 waf: None,
                 max_body_bytes: None,
+                ..Default::default()
             },
             proxy_site("app.test", vec![format!("http://{up}")], vec![], None),
         ],
@@ -253,6 +255,7 @@ async fn routes_by_path_and_fails_over() {
             vec![SiteRoute {
                 path: "/api/".into(),
                 upstreams: vec![format!("http://{dead}"), format!("http://{api}")],
+                ..Default::default()
             }],
             None,
         )],
@@ -412,10 +415,14 @@ async fn proxies_websockets() {
 
 #[tokio::test]
 async fn redirects_http_to_https() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
-    tokio::spawn(fleet_gateway::edge::serve_redirect(addr, 443));
+    tokio::spawn(fleet_gateway::edge::serve_redirect(
+        listener,
+        443,
+        std::future::pending(),
+    ));
     tokio::time::sleep(Duration::from_millis(200)).await;
     let resp = client()
         .get(format!("http://{addr}/a/b?c=d"))
@@ -478,4 +485,255 @@ async fn http2_clients_keep_body_and_host_on_proxy_sites() {
     let echo: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(echo["body"], "streamed body");
     assert_eq!(echo["headers"]["host"], "app.test");
+}
+
+#[tokio::test]
+async fn serves_static_files() {
+    let dir = std::env::temp_dir().join(format!("fleet-static-{}", std::process::id()));
+    let root = dir.join("www");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("index.html"), "<h1>home</h1>").unwrap();
+    std::fs::write(root.join("app.js"), "console.log('fleet');").unwrap();
+    std::fs::write(root.join("sub/page.html"), "<p>sub</p>").unwrap();
+    std::fs::write(dir.join("secret.txt"), "TOP-SECRET").unwrap();
+    let up = upstream("app").await;
+    let gw = gateway(Config {
+        sites: vec![
+            Site {
+                hosts: vec!["spa.test".into()],
+                kind: SiteKind::Static,
+                root: Some(root.clone()),
+                spa: true,
+                ..Default::default()
+            },
+            Site {
+                hosts: vec!["mix.test".into()],
+                kind: SiteKind::Proxy,
+                upstreams: vec![format!("http://{up}")],
+                routes: vec![SiteRoute {
+                    path: "/static/".into(),
+                    root: Some(root.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Config::default()
+    })
+    .await;
+    let get = |host: &'static str, path: &str| {
+        client()
+            .get(format!("http://{gw}{path}"))
+            .header("host", host)
+            .send()
+    };
+    let r = get("spa.test", "/").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "<h1>home</h1>");
+    let r = get("spa.test", "/app.js").await.unwrap();
+    assert!(
+        r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    assert_eq!(
+        get("spa.test", "/sub/page.html")
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "<p>sub</p>"
+    );
+    // Single-page app: unknown paths get the index.
+    assert_eq!(
+        get("spa.test", "/orders/42")
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "<h1>home</h1>"
+    );
+    // Nothing outside the root, however the path is spelled.
+    for path in [
+        "/../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/sub/..%2f..%2fsecret.txt",
+        "/%2e%2e%5csecret.txt",
+    ] {
+        let body = get("spa.test", path).await.unwrap().text().await.unwrap();
+        assert!(!body.contains("TOP-SECRET"), "{path} escaped the root");
+    }
+    let post = client()
+        .post(format!("http://{gw}/"))
+        .header("host", "spa.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), 405);
+    let range = client()
+        .get(format!("http://{gw}/app.js"))
+        .header("host", "spa.test")
+        .header("range", "bytes=0-6")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range.status(), 206);
+    assert_eq!(range.text().await.unwrap(), "console");
+    // A route of files next to proxied paths, prefix taken off.
+    assert_eq!(
+        get("mix.test", "/static/app.js")
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "console.log('fleet');"
+    );
+    let proxied: Value = get("mix.test", "/api/x")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(proxied["upstream"], "app");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn compresses_responses_when_asked() {
+    use std::io::Read;
+    let up = upstream("app").await;
+    let mut compressed = proxy_site("zip.test", vec![format!("http://{up}")], vec![], None);
+    compressed.compress = true;
+    let plain = proxy_site("plain.test", vec![format!("http://{up}")], vec![], None);
+    let gw = gateway(Config {
+        sites: vec![compressed, plain],
+        ..Config::default()
+    })
+    .await;
+    let get = |host: &'static str, path: &'static str, encoding: Option<&'static str>| {
+        let mut request = client()
+            .get(format!("http://{gw}{path}"))
+            .header("host", host);
+        if let Some(e) = encoding {
+            request = request.header("accept-encoding", e);
+        }
+        request.send()
+    };
+    let r = get("zip.test", "/echo", Some("gzip")).await.unwrap();
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    let mut json = String::new();
+    flate2::read::GzDecoder::new(&r.bytes().await.unwrap()[..])
+        .read_to_string(&mut json)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap()["upstream"],
+        "app"
+    );
+    let r = get("zip.test", "/echo", Some("br, zstd")).await.unwrap();
+    assert!(matches!(
+        r.headers()["content-encoding"].to_str().unwrap(),
+        "br" | "zstd"
+    ));
+    // Not without asking, not on other sites, not event streams.
+    assert!(
+        !get("zip.test", "/echo", None)
+            .await
+            .unwrap()
+            .headers()
+            .contains_key("content-encoding")
+    );
+    assert!(
+        !get("plain.test", "/echo", Some("gzip"))
+            .await
+            .unwrap()
+            .headers()
+            .contains_key("content-encoding")
+    );
+    let stream = get("zip.test", "/stream", Some("gzip")).await.unwrap();
+    assert!(!stream.headers().contains_key("content-encoding"));
+    assert!(stream.text().await.unwrap().contains("data: 2"));
+}
+
+#[tokio::test]
+async fn health_checks_take_failing_upstreams_out() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let good = upstream("good").await;
+    let healthy = Arc::new(AtomicBool::new(false));
+    let flag = healthy.clone();
+    let flaky = serve(
+        axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(move || {
+                    let ok = flag.load(Ordering::SeqCst);
+                    async move {
+                        if ok {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    }
+                }),
+            )
+            .fallback(|| async { axum::Json(json!({"upstream": "flaky"})) }),
+    )
+    .await;
+    let mut site = proxy_site(
+        "hc.test",
+        vec![format!("http://{good}"), format!("http://{flaky}")],
+        vec![],
+        None,
+    );
+    site.health_check = Some(
+        toml::from_str("path = \"/health\"\ninterval_secs = 1\nfails = 1\npasses = 1\n").unwrap(),
+    );
+    let app = App::new(
+        Config {
+            sites: vec![site],
+            ..Config::default()
+        },
+        KeyStore::from_entries(vec![]),
+        None,
+        "admin".into(),
+    )
+    .unwrap();
+    for site in app.sites.all() {
+        tokio::spawn(fleet_gateway::sites::health_checks(
+            reqwest::Client::new(),
+            site,
+            app.metrics.upstream_healthy.clone(),
+        ));
+    }
+    let gw = serve(public_router(app)).await;
+    let who = || async {
+        let r: Value = client()
+            .get(format!("http://{gw}/x"))
+            .header("host", "hc.test")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        r["upstream"].as_str().unwrap().to_string()
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..6 {
+        assert_eq!(who().await, "good", "a failing upstream got traffic");
+    }
+    healthy.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..6 {
+        seen.insert(who().await);
+    }
+    assert!(
+        seen.contains("flaky"),
+        "a recovered upstream got no traffic: {seen:?}"
+    );
 }

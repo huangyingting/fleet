@@ -20,8 +20,10 @@ in place of Caddy.
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
 | LLM auth | Fleet API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
-| Reverse proxy | Host and path routing, round-robin with passive health, streaming, WebSockets, `X-Forwarded-*` |
-| Operations | `fleet-gateway check`, Prometheus metrics, JSON request log, graceful shutdown |
+| Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, `X-Forwarded-*`, response compression (zstd, br, gzip) |
+| Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
+| HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
+| Operations | `fleet-gateway check`; zero-downtime reloads and upgrades (`systemctl reload`: a new process takes over the sockets, bad configurations leave the old one serving); Prometheus metrics; JSON request log |
 
 ## Install
 
@@ -73,9 +75,23 @@ upstreams = ["http://127.0.0.1:3000"]
 waf = "detect"                 # overrides [waf] mode for this site
 max_body_bytes = 10485760
 
+compress = true               # zstd/br/gzip for clients that accept it (off by default)
+health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails = 2, passes = 2 }
+
   [[sites.routes]]             # longest path prefix wins
   path = "/api/"
   upstreams = ["http://10.0.0.5:8080", "http://10.0.0.6:8080"]
+
+  [[sites.routes]]             # files next to proxied paths
+  path = "/assets/"            # /assets/app.js -> /srv/assets/app.js
+  root = "/srv/assets"
+
+[[sites]]
+hosts = ["www.example.com"]
+kind = "static"                # files only
+root = "/srv/www"
+spa = true                     # unknown paths get index.html (single-page apps)
+compress = true
 ```
 
 Requests for hosts that match no site get `421 Misdirected Request` (a site
@@ -89,8 +105,42 @@ without `hosts` is the catch-all). Proxy behaviour:
   answers 502–504 is avoided for `circuit.open_ms` (10 s). Requests whose
   body was buffered (no body, or inspected by the WAF) retry on the next
   upstream; streamed bodies are sent once.
+* With `health_check`, every upstream is probed (GET, any 2xx/3xx passes);
+  after `fails` failures in a row it gets no traffic until `passes`
+  successes (`fleet_gateway_upstream_healthy{site,upstream}`). If every
+  upstream fails, requests still try them: checks never take a site down by
+  themselves.
 * WebSocket upgrades are forwarded to `http://` upstreams.
 * Responses stream; nothing is buffered or time-limited after the first byte.
+* `compress` compresses what the upstream sent uncompressed, for clients
+  that accept it. Event streams, images and tiny bodies are left as they
+  are. It is off by default, as in Caddy and nginx: compressing pages that
+  mix secrets with reflected input can leak them through response sizes
+  (BREACH).
+
+Files (`kind = "static"`, or a route with `root`):
+
+* GET and HEAD only.
+* Paths are percent-decoded, and nothing outside `root` is reachable (`..`,
+  encoded slashes and backslashes are refused).
+* Range and conditional requests are supported.
+* `file.br` or `file.gz` is sent instead of `file` when present and the
+  client accepts it.
+* A route's prefix is taken off the path.
+
+**HTTP/3.** Set `http3 = true` (with `[tls]`) and open UDP on the `listen`
+port. Responses then advertise HTTP/3 (`Alt-Svc`), and browsers switch to
+it. The router, edge guard, WAF and policy are the same as on TCP.
+
+At the connection level, HTTP/3 has the same protections as TCP:
+
+* banned sources are refused before the QUIC handshake;
+* connection caps apply per client;
+* idle connections are closed (QUIC PINGs do not keep them);
+* stream and header limits are those of `[edge]`;
+* 0-RTT is off, so requests cannot be replayed;
+* under load, new clients must first prove their address (a stateless
+  Retry), so spoofed sources cannot use the gateway to amplify traffic.
 
 ### WAF
 
@@ -518,6 +568,10 @@ http2_max_concurrent_streams = 128
   and per-address limits mean nothing to someone holding 2^64 addresses.
   This applies to the connection cap, the request budget, the
   authentication lockout, bans and `by = ["ip"]` rate limits.
+* **HTTP/2 control-frame floods.** A client sending more than 500 PING,
+  SETTINGS, PRIORITY or empty DATA frames at once (50 a second after that)
+  is disconnected. These frames each cost the server work but carry no
+  request.
 * **One host per request.** Requests with more than one `Host` header are
   refused. Absolute-form targets set `Host`, so routing, the WAF and the
   upstream all see the same host.
@@ -622,9 +676,10 @@ The Azure Monitor table needs the event's columns (`TimeGenerated`,
 | Task | Command |
 | --- | --- |
 | Validate a change | `fleet-gateway check --config /etc/fleet/gateway.toml` |
-| Apply | `systemctl restart fleet-gateway` (in-flight requests get 60 s to finish) |
+| Apply a configuration change or a new binary | `systemctl reload fleet-gateway`: checks the configuration, then a new process takes over the listening sockets; the old one finishes its requests (up to 60 s). No connection is refused, and a configuration that fails to start leaves the old process serving. HTTP/3 clients reconnect. |
+| Restart | `systemctl restart fleet-gateway` (in-flight requests get 60 s to finish, but new connections are refused while it restarts) |
 | Logs | `journalctl -u fleet-gateway`; requests in `/var/log/fleet/requests.jsonl`; security decisions in `/var/log/fleet/security.jsonl` |
-| Reload policy and WAF | automatic on file change; `systemctl reload fleet-gateway` |
+| Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value fleet-gateway)` |
 | Update the CRS | `sudo fleet-gateway waf update-crs` (verify, test, switch, reload); `waf rollback`; weekly: `systemctl enable --now fleet-crs-update.timer` |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/fleet/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |
 
@@ -632,7 +687,7 @@ Key metrics: `fleet_gateway_requests_total`, `..._time_to_first_byte_seconds`,
 `..._tokens_total`, `..._rejected_total{reason}`, `..._waf_matches_total`,
 `..._site_requests_total{site,status}`, `..._connections_rejected_total`,
 `..._connections_closed_total{reason}` (idle, send_stall, websocket_idle,
-banned),
+banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 `..._security_decisions_total{source,action}`,
 `..._security_rule_matches_total{rule,action}`, `..._security_reloads_total`,
 `..._security_exported_total{exporter,result}`, `..._security_redis_errors_total`.
@@ -651,6 +706,12 @@ banned),
 | caddy-ratelimit | `rate_limit` rules |
 | `@blocked remote_ip ...` / geo plugins | `ip`, `ip_set`, `country` conditions |
 | `tls cert.pem key.pem` | `[tls] mode = "files"` |
+| `file_server` / `root * /srv` | `kind = "static"`, `root = "/srv"`; or a route with `root` |
+| `try_files {path} /index.html` | `spa = true` |
+| `encode zstd gzip` | `compress = true` |
+| `reverse_proxy { health_uri /healthz }` | `health_check = { path = "/healthz" }` |
+| HTTP/3 (on by default in Caddy) | `http3 = true` |
+| `caddy reload` | `systemctl reload fleet-gateway` |
 
-Not supported: static file serving, HTTP/3, on-demand TLS, DNS-01 challenges,
-path stripping, Caddy plugins.
+Not supported: on-demand TLS, DNS-01 challenges, path stripping for proxied
+routes, Caddy plugins.

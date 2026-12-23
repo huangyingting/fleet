@@ -37,13 +37,21 @@ tracing.workspace = true
 rustls-acme = { version = "0.15", default-features = false, features = ["axum", "tokio", "aws-lc-rs", "tls12", "webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service", "http1", "http2"] }
 fleet-modsec = { path = "../fleet-modsec" }
 aws-lc-rs = "1"
+# Descriptor passing to a successor process (handoff.rs).
+libc = "0.2"
+# HTTP/3 (QUIC).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 base64 = "0.22"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+# Static files (ServeDir) and response compression.
+tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-br", "compression-zstd"] }
 mimalloc = { version = "0.1", default-features = false }
 ipnet = "2"
 maxminddb = "0.34"

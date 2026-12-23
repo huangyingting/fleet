@@ -90,7 +90,12 @@ fi
 
 echo "validating $CONFIG"
 runuser -u fleet -- /usr/local/bin/fleet-gateway check --config "$CONFIG"
-if systemctl is-active --quiet fleet-gateway; then
+if systemctl is-active --quiet fleet-gateway && [ -d /run/fleet-gateway ]; then
+  # The running gateway hands over to the new binary without dropping a
+  # connection.
+  systemctl reload fleet-gateway && echo "fleet-gateway reloaded (no connection dropped)"
+elif systemctl is-active --quiet fleet-gateway; then
+  # Started by an older unit, which cannot hand over: restart once.
   systemctl restart fleet-gateway
   echo "fleet-gateway restarted"
 else
