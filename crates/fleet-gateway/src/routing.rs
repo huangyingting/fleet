@@ -7,8 +7,8 @@
 //! published under its own name.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -23,7 +23,8 @@ pub enum Auth {
     ManagedIdentity {
         resource: String,
         client_id: Option<String>,
-        cached: Mutex<Option<(String, Instant)>>,
+        /// Held across the fetch: concurrent requests wait for one token.
+        cached: tokio::sync::Mutex<Option<(String, Instant)>>,
     },
 }
 
@@ -60,7 +61,7 @@ impl ProviderRuntime {
             } => Auth::ManagedIdentity {
                 resource: resource.clone(),
                 client_id: client_id.clone(),
-                cached: Mutex::new(None),
+                cached: tokio::sync::Mutex::new(None),
             },
         };
         let headers = p
@@ -128,9 +129,11 @@ async fn managed_identity_token(
     imds: &reqwest::Client,
     resource: &str,
     client_id: Option<&str>,
-    cached: &Mutex<Option<(String, Instant)>>,
+    cached: &tokio::sync::Mutex<Option<(String, Instant)>>,
 ) -> anyhow::Result<String> {
-    if let Some((token, expires)) = cached.lock().unwrap().as_ref()
+    // IMDS throttles around 5 requests/s per VM: only one caller fetches.
+    let mut cached = cached.lock().await;
+    if let Some((token, expires)) = cached.as_ref()
         && Instant::now() + Duration::from_secs(300) < *expires
     {
         return Ok(token.clone());
@@ -139,10 +142,10 @@ async fn managed_identity_token(
     if let Some(id) = client_id {
         query.push(("client_id", id));
     }
-    let url = reqwest::Url::parse_with_params(
-        "http://169.254.169.254/metadata/identity/oauth2/token",
-        &query,
-    )?;
+    // Overridable for tests; the default is the Azure Instance Metadata Service.
+    let endpoint = std::env::var("FLEET_IMDS_ENDPOINT")
+        .unwrap_or_else(|_| "http://169.254.169.254/metadata/identity/oauth2/token".into());
+    let url = reqwest::Url::parse_with_params(&endpoint, &query)?;
     let body: serde_json::Value = imds
         .get(url)
         .header("Metadata", "true")
@@ -161,7 +164,7 @@ async fn managed_identity_token(
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| body["expires_in"].as_u64())
         .unwrap_or(3600);
-    *cached.lock().unwrap() = Some((
+    *cached = Some((
         token.clone(),
         Instant::now() + Duration::from_secs(lifetime),
     ));

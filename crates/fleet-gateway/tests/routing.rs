@@ -449,3 +449,74 @@ async fn entra_tokens_authenticate_like_azure_openai() {
     // Fleet keys keep working next to Entra.
     assert_eq!(gw.chat("llama").await.0, 200);
 }
+
+#[tokio::test]
+async fn managed_identity_tokens_are_fetched_once_and_sent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Fake instance metadata service: counts token requests.
+    let imds_calls = Arc::new(AtomicUsize::new(0));
+    let calls = imds_calls.clone();
+    let imds = serve(axum::Router::new().route(
+        "/token",
+        axum::routing::get(move |headers: HeaderMap| {
+            let calls = calls.clone();
+            async move {
+                assert_eq!(headers.get("metadata").unwrap(), "true");
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Json(json!({"access_token": "mi-token", "expires_in": "3600"}))
+            }
+        }),
+    ))
+    .await;
+    // SAFETY: set before any gateway in this test binary reads it.
+    unsafe { std::env::set_var("FLEET_IMDS_ENDPOINT", format!("http://{imds}/token")) };
+    // Provider that only accepts the managed identity token.
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    let provider_addr = serve(axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |headers: HeaderMap| {
+            let seen = seen2.clone();
+            async move {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                seen.lock().unwrap().push(auth.clone());
+                if auth != "Bearer mi-token" {
+                    return (StatusCode::UNAUTHORIZED, "no").into_response();
+                }
+                Json(json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}})).into_response()
+            }
+        }),
+    ))
+    .await;
+    let gw = gateway(Config {
+        providers: vec![Provider {
+            name: "aoai".into(),
+            base_url: format!("http://{provider_addr}/v1"),
+            auth: ProviderAuth::ManagedIdentity {
+                resource: AUDIENCE.into(),
+                client_id: None,
+            },
+            headers: Default::default(),
+        }],
+        models: vec![ModelRoute {
+            name: "chat".into(),
+            strategy: Strategy::Priority,
+            targets: vec![target_provider("gpt")],
+        }],
+        ..Config::default()
+    })
+    .await;
+    let results = futures_util::future::join_all((0..20).map(|_| gw.chat("chat"))).await;
+    assert!(
+        results.iter().all(|(status, _)| *status == 200),
+        "{results:?}"
+    );
+    assert_eq!(
+        imds_calls.load(Ordering::SeqCst),
+        1,
+        "concurrent requests share one token fetch"
+    );
+    assert!(seen.lock().unwrap().iter().all(|a| a == "Bearer mi-token"));
+}
