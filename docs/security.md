@@ -4,6 +4,7 @@
 
 | Threat | Controls |
 | --- | --- |
+| Stolen or forged Entra tokens | RS256 signature against Entra's published keys, expiry (5 min skew), tenant allow-list, issuer, audience; optional app roles and object-ID allow-list |
 | Credential guessing | Keys are 192-bit random secrets stored as SHA-256; per-IP lockout after repeated failures; per-IP request budget before authentication |
 | Volumetric / connection floods | Azure platform DDoS protection; global and per-IP connection caps; per-IP request budget; global concurrency cap with fast 503 |
 | Slow-client attacks | TLS handshake, header read and body read timeouts; header size limit |
@@ -49,11 +50,24 @@ The engine is young; the CRS regression suite passes 97.7% of runnable cases
 upstream. A managed WAF/DDoS layer in front of the gateway is tracked in
 issue #25.
 
+## Entra ID
+
+`[entra]` accepts Microsoft Entra access tokens as Azure OpenAI does. Keys
+are fetched from Entra's JWKS endpoint, cached, refreshed hourly and on demand
+(at most once a minute, single-flight) when a token names an unknown key.
+Accepting the `https://cognitiveservices.azure.com` audience lets stock Azure
+OpenAI SDKs work unchanged, but it also means any token a principal in the
+allowed tenants obtains for Azure OpenAI is accepted here: restrict with
+`allowed_object_ids`, or use a dedicated app registration audience with
+`required_roles`. Entra principals get their own rate and token limits.
+
 ## TLS
 
 rustls with TLS 1.2/1.3 and AEAD suites only. Certificates come from Let's
-Encrypt through TLS-ALPN-01 on port 443 (no port 80) and are cached in
-`/var/lib/fleet/gateway/acme`. HSTS and restrictive security headers are set
+Encrypt (or a configured private ACME CA) through TLS-ALPN-01 on port 443,
+one certificate per site selected by SNI, cached in
+`/var/lib/fleet/gateway/acme` and renewed automatically. An optional :80
+listener only redirects to HTTPS. HSTS and restrictive security headers are set
 on every response.
 
 ## Secrets

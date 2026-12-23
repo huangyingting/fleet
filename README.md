@@ -32,7 +32,11 @@ clients ── HTTPS ──▶ gateway VM (on-demand)
 | `third_party/coreruleset` | OWASP CRS v4.25.0 rules (Apache-2.0) |
 
 Documentation: [architecture](docs/architecture.md),
-[security](docs/security.md), [operations](docs/operations.md).
+[security](docs/security.md), [operations](docs/operations.md), and the
+[gateway guide](docs/gateway.md) — the gateway also runs standalone on any
+Linux VM as a Caddy replacement (automatic HTTPS, WAF, reverse proxy, LLM API
+with Entra ID auth and model routing). Release package:
+`scripts/package-gateway.sh`.
 
 Development:
 
