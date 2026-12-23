@@ -11,6 +11,8 @@ use axum::http::{HeaderMap, HeaderName};
 use regex::Regex;
 use serde::Deserialize;
 
+use super::bots::{Bot, BotConfig, Lookups, compile_bots};
+use super::challenge::ChallengeConfig;
 use super::feeds::{Feed, Feeds};
 use super::geo::{Geo, GeoInfo};
 use super::ipset::IpSet;
@@ -31,6 +33,12 @@ pub struct PolicyFile {
     pub rules: Vec<RuleConfig>,
     #[serde(default)]
     pub waf: WafTuning,
+    /// Proof-of-work settings for challenge rules.
+    pub challenge: Option<ChallengeConfig>,
+    /// Crawlers verified by reverse DNS, in addition to the built-in ones
+    /// (Googlebot, Bingbot, Applebot, Yandex, Baidu, Petal, Naver, Sogou).
+    #[serde(default)]
+    pub bots: Vec<BotConfig>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -146,6 +154,20 @@ pub struct Conditions {
     pub headers: BTreeMap<String, String>,
     /// Regex over the raw query string.
     pub query: Option<String>,
+    /// JA4 TLS client fingerprints.
+    #[serde(default)]
+    pub ja4: Vec<String>,
+    /// The client is (true) or is not (false) a crawler verified through
+    /// reverse and forward DNS.
+    pub verified_bot: Option<bool>,
+    /// The User-Agent claims to be a known crawler (verified or not).
+    pub claimed_bot: Option<bool>,
+    /// Verified crawlers by name (googlebot, bingbot, ...).
+    #[serde(default)]
+    pub bot: Vec<String>,
+    /// DNS blocklist zones (e.g. zen.spamhaus.org); matches when listed in any.
+    #[serde(default)]
+    pub dnsbl: Vec<String>,
 }
 
 /// CRS settings for all sites and per site.
@@ -219,6 +241,17 @@ pub struct Facts<'a> {
     pub path: &'a str,
     pub query: &'a str,
     pub headers: &'a HeaderMap,
+    pub ja4: Option<&'a str>,
+    /// DNS answers (verified bots, blocklists), looked up on demand.
+    pub lookups: &'a Lookups,
+}
+
+impl Facts<'_> {
+    pub fn user_agent(&self) -> Option<&str> {
+        self.headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+    }
 }
 
 /// Percent-decode, use `/` for `\`, collapse repeated slashes and resolve
@@ -289,6 +322,7 @@ pub enum LimitPart {
     Method,
     Country,
     Asn,
+    Ja4,
     Header(HeaderName),
 }
 
@@ -337,10 +371,54 @@ struct Matcher {
     user_agent: Option<Regex>,
     headers: Vec<(HeaderName, Regex)>,
     query: Option<Regex>,
+    ja4: HashSet<String>,
+    verified_bot: Option<bool>,
+    claimed_bot: Option<bool>,
+    bot: Vec<String>,
+    dnsbl: Vec<String>,
 }
 
 impl Matcher {
-    fn matches(&self, f: &Facts<'_>) -> bool {
+    fn needs_dns(&self) -> bool {
+        self.verified_bot.is_some() || !self.bot.is_empty() || !self.dnsbl.is_empty()
+    }
+
+    async fn matches(&self, f: &Facts<'_>, bots: &[Bot]) -> bool {
+        if !self.matches_local(f, bots) {
+            return false;
+        }
+        if !self.needs_dns() {
+            return true;
+        }
+        if self.verified_bot.is_some() || !self.bot.is_empty() {
+            let verified = f.lookups.verified_bot(bots, f.ip, f.user_agent()).await;
+            if self
+                .verified_bot
+                .is_some_and(|want| want != verified.is_some())
+            {
+                return false;
+            }
+            if !self.bot.is_empty() && !verified.is_some_and(|name| self.bot.contains(&name)) {
+                return false;
+            }
+        }
+        if !self.dnsbl.is_empty() {
+            let mut listed = false;
+            for zone in &self.dnsbl {
+                if f.lookups.listed(f.ip, zone).await {
+                    listed = true;
+                    break;
+                }
+            }
+            if !listed {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Conditions that need no network lookups.
+    fn matches_local(&self, f: &Facts<'_>, bots: &[Bot]) -> bool {
         (self.ip.is_empty() || self.ip.iter().any(|s| s.contains(f.ip)))
             && (self.country.is_empty()
                 || f.geo
@@ -370,6 +448,13 @@ impl Matcher {
                     .any(|v| v.to_str().is_ok_and(|v| r.is_match(v)))
             })
             && self.query.as_ref().is_none_or(|r| r.is_match(f.query))
+            && (self.ja4.is_empty() || f.ja4.is_some_and(|j| self.ja4.contains(j)))
+            && self.claimed_bot.is_none_or(|want| {
+                want == f
+                    .user_agent()
+                    .and_then(|ua| super::bots::claimed(bots, ua))
+                    .is_some()
+            })
     }
 }
 
@@ -382,8 +467,14 @@ pub struct Rule {
 }
 
 impl Rule {
-    pub fn matches(&self, facts: &Facts<'_>) -> bool {
-        self.when.matches(facts) && !self.unless.as_ref().is_some_and(|u| u.matches(facts))
+    pub async fn matches(&self, facts: &Facts<'_>, bots: &[Bot]) -> bool {
+        if !self.when.matches(facts, bots).await {
+            return false;
+        }
+        match &self.unless {
+            Some(unless) => !unless.matches(facts, bots).await,
+            None => true,
+        }
     }
 
     /// The rate-limit counter this request belongs to.
@@ -401,6 +492,7 @@ impl Rule {
                 LimitPart::Method => key.push_str(f.method),
                 LimitPart::Country => key.push_str(f.geo.country.as_deref().unwrap_or("-")),
                 LimitPart::Asn => key.push_str(&f.geo.asn.unwrap_or(0).to_string()),
+                LimitPart::Ja4 => key.push_str(f.ja4.unwrap_or("-")),
                 LimitPart::Header(name) => key.push_str(
                     f.headers
                         .get(name)
@@ -423,6 +515,8 @@ pub struct Policy {
     pub watched: Vec<PathBuf>,
     /// Feed URLs in use.
     pub feed_urls: HashSet<String>,
+    pub bots: Vec<Bot>,
+    pub challenge: ChallengeConfig,
 }
 
 fn regex(field: &str, rule: &str, pattern: &str) -> anyhow::Result<Regex> {
@@ -488,6 +582,7 @@ impl Policy {
         watched.extend(file.geo.country_database.iter().cloned());
         watched.extend(file.geo.asn_database.iter().cloned());
 
+        let bots = compile_bots(&file.bots)?;
         let compile_matcher = |rule: &str, c: &Conditions| -> anyhow::Result<Matcher> {
             let mut m = Matcher::default();
             if !c.ip.is_empty() {
@@ -559,6 +654,32 @@ impl Policy {
                 .as_deref()
                 .map(|p| regex("query", rule, p))
                 .transpose()?;
+            for fp in &c.ja4 {
+                ensure!(
+                    fp.len() == 36 && fp.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    "rule {rule}: {fp:?} is not a JA4 fingerprint"
+                );
+                m.ja4.insert(fp.to_ascii_lowercase());
+            }
+            m.verified_bot = c.verified_bot;
+            m.claimed_bot = c.claimed_bot;
+            for name in &c.bot {
+                ensure!(
+                    bots.iter().any(|b| &b.name == name),
+                    "rule {rule}: unknown bot {name}"
+                );
+            }
+            m.bot = c.bot.clone();
+            for zone in &c.dnsbl {
+                ensure!(
+                    zone.contains('.')
+                        && zone
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-'),
+                    "rule {rule}: {zone:?} is not a DNS zone"
+                );
+            }
+            m.dnsbl = c.dnsbl.iter().map(|z| z.to_ascii_lowercase()).collect();
             Ok(m)
         };
 
@@ -610,6 +731,7 @@ impl Policy {
                                 "method" => LimitPart::Method,
                                 "country" => LimitPart::Country,
                                 "asn" => LimitPart::Asn,
+                                "ja4" => LimitPart::Ja4,
                                 other => match other.strip_prefix("header:") {
                                     Some(h) => LimitPart::Header(
                                         HeaderName::try_from(h.to_ascii_lowercase()).with_context(
@@ -662,6 +784,14 @@ impl Policy {
             );
         }
 
+        let challenge = file.challenge;
+        if let Some(c) = &challenge {
+            ensure!(
+                (1..=24).contains(&c.difficulty),
+                "challenge.difficulty must be 1-24"
+            );
+            ensure!(c.ttl_secs >= 60, "challenge.ttl_secs must be at least 60");
+        }
         Ok(Self {
             rules,
             auto_ban: file.auto_ban,
@@ -669,6 +799,8 @@ impl Policy {
             waf: file.waf,
             watched,
             feed_urls,
+            bots,
+            challenge: challenge.unwrap_or_default(),
         })
     }
 
@@ -681,6 +813,15 @@ impl Policy {
 mod tests {
     use super::*;
 
+    fn lookups() -> &'static Lookups {
+        static LOOKUPS: std::sync::OnceLock<Lookups> = std::sync::OnceLock::new();
+        LOOKUPS.get_or_init(|| {
+            Lookups::new(Arc::new(super::super::bots::DnsChecks::new(
+                super::super::bots::Dns::Unavailable,
+            )))
+        })
+    }
+
     fn facts<'a>(ip: &str, path: &'a str, headers: &'a HeaderMap, geo: &'a GeoInfo) -> Facts<'a> {
         Facts {
             ip: ip.parse().unwrap(),
@@ -690,6 +831,8 @@ mod tests {
             path,
             query: "",
             headers,
+            ja4: None,
+            lookups: lookups(),
         }
     }
 
@@ -709,8 +852,8 @@ mod tests {
         assert_eq!(normalize_path("/a%2"), "/a%2");
     }
 
-    #[test]
-    fn conditions_combine_with_and_lists_with_or() {
+    #[tokio::test]
+    async fn conditions_combine_with_and_lists_with_or() {
         let policy = compile(
             r#"
             [ip_sets.office]
@@ -738,22 +881,50 @@ mod tests {
         let geo = GeoInfo::default();
         let h = HeaderMap::new();
         let rule = |i: usize| &policy.rules[i];
-        assert!(rule(0).matches(&facts("198.51.100.1", "/admin/users", &h, &geo)));
-        assert!(!rule(0).matches(&facts("203.0.113.5", "/admin/users", &h, &geo)));
-        assert!(!rule(0).matches(&facts("198.51.100.1", "/public", &h, &geo)));
+        assert!(
+            rule(0)
+                .matches(&facts("198.51.100.1", "/admin/users", &h, &geo), &[])
+                .await
+        );
+        assert!(
+            !rule(0)
+                .matches(&facts("203.0.113.5", "/admin/users", &h, &geo), &[])
+                .await
+        );
+        assert!(
+            !rule(0)
+                .matches(&facts("198.51.100.1", "/public", &h, &geo), &[])
+                .await
+        );
         let mut ua = HeaderMap::new();
         ua.insert("user-agent", "Mozilla/5.0 Nikto/2.5".parse().unwrap());
-        assert!(rule(1).matches(&facts("198.51.100.1", "/", &ua, &geo)));
+        assert!(
+            rule(1)
+                .matches(&facts("198.51.100.1", "/", &ua, &geo), &[])
+                .await
+        );
         assert_eq!(rule(1).action, Action::Block { status: 404 });
-        assert!(!rule(1).matches(&facts("198.51.100.1", "/", &h, &geo)));
+        assert!(
+            !rule(1)
+                .matches(&facts("198.51.100.1", "/", &h, &geo), &[])
+                .await
+        );
         let mut debug = HeaderMap::new();
         debug.insert("x-debug", "1".parse().unwrap());
-        assert!(rule(2).matches(&facts("198.51.100.1", "/", &debug, &geo)));
-        assert!(!rule(2).matches(&facts("198.51.100.1", "/", &h, &geo)));
+        assert!(
+            rule(2)
+                .matches(&facts("198.51.100.1", "/", &debug, &geo), &[])
+                .await
+        );
+        assert!(
+            !rule(2)
+                .matches(&facts("198.51.100.1", "/", &h, &geo), &[])
+                .await
+        );
     }
 
-    #[test]
-    fn geo_conditions_and_rate_limit_keys() {
+    #[tokio::test]
+    async fn geo_conditions_and_rate_limit_keys() {
         let dir = std::env::temp_dir().join(format!("fleet-policy-{}", fastrand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("geo.mmdb");
@@ -784,8 +955,16 @@ mod tests {
         let kp = policy.geo.lookup("198.51.100.7".parse().unwrap());
         let other = policy.geo.lookup("192.0.2.1".parse().unwrap());
         let h = HeaderMap::new();
-        assert!(policy.rules[0].matches(&facts("198.51.100.7", "/", &h, &kp)));
-        assert!(!policy.rules[0].matches(&facts("192.0.2.1", "/", &h, &other)));
+        assert!(
+            policy.rules[0]
+                .matches(&facts("198.51.100.7", "/", &h, &kp), &[])
+                .await
+        );
+        assert!(
+            !policy.rules[0]
+                .matches(&facts("192.0.2.1", "/", &h, &other), &[])
+                .await
+        );
         let mut tenant = HeaderMap::new();
         tenant.insert("x-tenant", "acme".parse().unwrap());
         assert_eq!(

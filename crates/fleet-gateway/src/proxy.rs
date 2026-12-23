@@ -25,7 +25,7 @@ use crate::reqlog::RequestRecord;
 use crate::routing::{ProviderRuntime, TargetKind};
 use crate::security::audit::SecurityEvent;
 use crate::security::policy::{Facts, normalize_path};
-use crate::security::{Decision, Denial, Notes, RequestContext};
+use crate::security::{Decision, Denial, Notes, RequestContext, challenge};
 use crate::sse::{SseProcessor, Usage};
 use crate::validate::{Endpoint, Invalid, validate};
 use crate::waf::{RequestHead, Verdict, WafMode};
@@ -189,6 +189,7 @@ pub async fn list_models(
         request_id: ctx.request_id.clone(),
         endpoint: "/v1/models".into(),
         client_ip: ip.to_string(),
+        ja4: ctx.ja4.as_deref().map(str::to_string),
         ..Default::default()
     };
     let fin = Finalizer::new(app.clone(), record, started);
@@ -225,6 +226,7 @@ pub async fn completions(
         request_id: ctx.request_id.clone(),
         endpoint: path.clone(),
         client_ip: ip.to_string(),
+        ja4: ctx.ja4.as_deref().map(str::to_string),
         user_agent: headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
@@ -568,6 +570,171 @@ fn finish_denial(mut fin: Finalizer, denial: &Denial, response: Response) -> Res
     response
 }
 
+/// A challenge rule matched and the client holds no clearance: browsers get
+/// the proof-of-work page, other clients a plain refusal.
+fn challenge_response(
+    app: &App,
+    ctx: &RequestContext,
+    req: &Request,
+    rule: &str,
+    proxy_site: bool,
+) -> Response {
+    let event = SecurityEvent::new(
+        ctx,
+        req.method().as_str(),
+        req.uri(),
+        req.headers(),
+        "challenge",
+        "rule",
+        403,
+    );
+    app.security.audit.record(event.rule(rule));
+    app.metrics.rejected.with_label_values(&["challenge"]).inc();
+    let browser = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"));
+    if !browser {
+        let denial = Denial {
+            status: 403,
+            source: "rule",
+            rule: Some(rule.to_string()),
+            action: "challenge",
+            retry_after: None,
+        };
+        let mut response = denial_response(&denial, proxy_site);
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    let policy = app.security.policy.load();
+    let difficulty = policy.challenge.difficulty;
+    let user_agent = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = app.security.challenger.issue(
+        ctx.ip,
+        user_agent,
+        difficulty,
+        crate::security::state::now(),
+    );
+    let script_nonce = format!("{:016x}", fastrand::u64(..));
+    let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    let html = challenge::page(
+        &token,
+        difficulty,
+        challenge::safe_return(target),
+        &script_nonce,
+    );
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{script_nonce}'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    let mut response = (
+        StatusCode::FORBIDDEN,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&csp) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    response
+}
+
+#[derive(serde::Deserialize)]
+struct Solution {
+    token: String,
+    nonce: String,
+    #[serde(rename = "return", default)]
+    return_to: String,
+}
+
+/// `POST /.fleet/challenge`: check the proof of work and issue a clearance.
+async fn solve_challenge(app: &App, ctx: &RequestContext, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = if parts.method == axum::http::Method::POST {
+        timeout(
+            std::time::Duration::from_secs(10),
+            axum::body::to_bytes(body, 4096),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    } else {
+        None
+    };
+    let solution = body.and_then(|b| serde_urlencoded::from_bytes::<Solution>(&b).ok());
+    let now = crate::security::state::now();
+    let solved = solution.as_ref().is_some_and(|s| {
+        app.security
+            .challenger
+            .verify_solution(&s.token, &s.nonce, ctx.ip, &user_agent, now)
+    });
+    if !solved {
+        let event = SecurityEvent::new(
+            ctx,
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            "block",
+            "challenge",
+            403,
+        );
+        app.security
+            .refused(event.detail("invalid challenge solution"), ctx.ip, true)
+            .await;
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "challenge failed; reload the page to try again",
+        )
+            .into_response();
+    }
+    let ttl = app.security.policy.load().challenge.ttl_secs;
+    let cookie = app
+        .security
+        .challenger
+        .clearance(ctx.ip, &user_agent, ttl, now);
+    let secure = if app.config.tls.is_some() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let target = solution
+        .as_ref()
+        .map_or("/", |s| challenge::safe_return(&s.return_to));
+    let mut response = (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, target.to_string())],
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "{}={cookie}; Path=/; Max-Age={ttl}; HttpOnly; SameSite=Lax{secure}",
+        challenge::COOKIE
+    )) {
+        response.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 /// The request context set by [`edge_guard`] (or a minimal one).
 pub(crate) fn context(app: &App, peer: SocketAddr, req: &Request) -> RequestContext {
     req.extensions()
@@ -607,11 +774,18 @@ pub async fn edge_guard(
         host: host.unwrap_or_default(),
         site: site.as_ref().map(|s| s.name.clone()),
         skip_waf: false,
+        ja4: app.security.ja4.get(&peer),
     };
 
+    let origin_ok = app.security.client_ip.origin_ok(req.headers());
+    if req.uri().path() == challenge::PATH && origin_ok && app.security.state.banned(ip).is_none() {
+        return solve_challenge(&app, &ctx, req).await;
+    }
+
     let mut notes = Notes::new();
-    let mut decision = if app.security.client_ip.origin_ok(req.headers()) {
+    let mut decision = if origin_ok {
         let path = normalize_path(req.uri().path());
+        let lookups = app.security.lookups();
         let facts = Facts {
             ip,
             geo: &ctx.geo,
@@ -620,6 +794,8 @@ pub async fn edge_guard(
             path: &path,
             query: req.uri().query().unwrap_or(""),
             headers: req.headers(),
+            ja4: ctx.ja4.as_deref(),
+            lookups: &lookups,
         };
         app.security.evaluate(&policy, &facts, &mut notes).await
     } else {
@@ -710,6 +886,9 @@ pub async fn edge_guard(
     }
 
     let (denial, waf_tag) = match (decision, waf_denial) {
+        (Decision::Challenge { rule }, _) => {
+            return challenge_response(&app, &ctx, &req, &rule, proxy_site);
+        }
         (Decision::Deny(denial), _) => {
             let event = SecurityEvent::new(
                 &ctx,
@@ -748,6 +927,7 @@ pub async fn edge_guard(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.chars().take(200).collect()),
         waf: waf_tag,
+        ja4: ctx.ja4.as_deref().map(str::to_string),
         ..Default::default()
     };
     let fin = Finalizer::new(app.clone(), record, Instant::now());

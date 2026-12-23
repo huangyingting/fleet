@@ -512,3 +512,274 @@ async fn origin_requires_the_front_door_header() {
     assert_eq!(through_front_door.status(), 200);
     assert!(gw.audit().await.iter().any(|e| e["source"] == "origin"));
 }
+
+fn solve(token: &str) -> String {
+    let bits: u32 = token.split('.').nth(2).unwrap().parse().unwrap();
+    (0u64..)
+        .find(|n| fleet_gateway::security::challenge::work(&format!("{token}{n}")) >= bits)
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn browsers_solve_the_challenge_and_get_a_clearance() {
+    let gw = Gateway::start(
+        r#"
+        [challenge]
+        difficulty = 8
+        ttl_secs = 600
+
+        [[rules]]
+        name = "shop"
+        action = "challenge"
+        when = { path = ["/shop"] }
+        "#,
+        |_| {},
+    )
+    .await;
+    let browser = |extra: Option<&str>| {
+        let mut r = gw
+            .http
+            .get(format!("{}/shop/cart?item=7", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.20")
+            .header("user-agent", "Mozilla/5.0 Firefox/130")
+            .header("accept", "text/html,application/xhtml+xml");
+        if let Some(cookie) = extra {
+            r = r.header("cookie", cookie);
+        }
+        r.send()
+    };
+    let page = browser(None).await.unwrap();
+    assert_eq!(page.status(), 403);
+    assert_eq!(page.headers()["cache-control"], "no-store");
+    let csp = page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let html = page.text().await.unwrap();
+    let token = html
+        .split("name=\"token\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_string();
+    let nonce = csp
+        .split("'nonce-")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap();
+    assert!(html.contains(&format!("<script nonce=\"{nonce}\">")));
+    assert!(html.contains("value=\"/shop/cart?item=7\""));
+
+    // API clients get a plain refusal instead of a page.
+    assert_eq!(gw.status("app.test", "/shop", "198.51.100.20").await, 403);
+
+    let no_redirects = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let post = |token: String, nonce: String, ua: &'static str| {
+        no_redirects
+            .post(format!("{}/.fleet/challenge", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.20")
+            .header("user-agent", ua)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(
+                serde_urlencoded::to_string([
+                    ("token", token),
+                    ("nonce", nonce),
+                    ("return", "/shop/cart?item=7".into()),
+                ])
+                .unwrap(),
+            )
+            .send()
+    };
+    let wrong = post(token.clone(), "0".repeat(3), "Mozilla/5.0 Firefox/130")
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 403);
+    let solved = post(token.clone(), solve(&token), "Mozilla/5.0 Firefox/130")
+        .await
+        .unwrap();
+    assert_eq!(solved.status(), 303);
+    assert_eq!(solved.headers()["location"], "/shop/cart?item=7");
+    let set_cookie = solved.headers()["set-cookie"].to_str().unwrap().to_string();
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Max-Age=600"));
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+
+    let through = browser(Some(&cookie)).await.unwrap();
+    assert_eq!(through.status(), 200);
+    assert!(
+        through
+            .text()
+            .await
+            .unwrap()
+            .starts_with("/shop/cart?item=7")
+    );
+    // A clearance does not transfer to another browser.
+    let stolen = gw
+        .http
+        .get(format!("{}/shop", gw.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", "198.51.100.20")
+        .header("user-agent", "python-requests/2.32")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stolen.status(), 403);
+
+    let audit = gw.audit().await;
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["action"] == "challenge" && e["rule"] == "shop")
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["source"] == "challenge" && e["detail"] == "invalid challenge solution")
+    );
+}
+
+#[tokio::test]
+async fn crawlers_are_verified_through_dns_and_blocklists_apply() {
+    use fleet_gateway::security::bots::{Dns, StaticDns};
+    let gw = Gateway::start(
+        r#"
+        [[rules]]
+        name = "fake-crawlers"
+        action = "block"
+        when = { claimed_bot = true }
+        unless = { verified_bot = true }
+
+        [[rules]]
+        name = "crawlers-skip-limits"
+        action = "allow"
+        when = { bot = ["googlebot", "bingbot"] }
+
+        [[rules]]
+        name = "listed"
+        action = "block"
+        when = { dnsbl = ["zen.example"] }
+        "#,
+        |_| {},
+    )
+    .await;
+    let mut dns = StaticDns::default();
+    let google: std::net::IpAddr = "66.249.66.1".parse().unwrap();
+    dns.ptr
+        .insert(google, vec!["crawl-66-249-66-1.googlebot.com.".into()]);
+    dns.ip
+        .insert("crawl-66-249-66-1.googlebot.com".into(), vec![google]);
+    dns.ip.insert(
+        "77.100.51.198.zen.example".into(),
+        vec!["127.0.0.2".parse().unwrap()],
+    );
+    gw.app.security.set_dns(Dns::Static(dns));
+
+    let crawl = |ip: &'static str| {
+        gw.http
+            .get(format!("{}{SQLI}", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            )
+            .send()
+    };
+    // The real Googlebot is allow-listed (even past the WAF); impostors are blocked.
+    assert_eq!(crawl("66.249.66.1").await.unwrap().status(), 200);
+    assert_eq!(crawl("198.51.100.66").await.unwrap().status(), 403);
+    assert_eq!(gw.status("app.test", "/", "198.51.100.77").await, 403);
+    assert_eq!(gw.status("app.test", "/", "198.51.100.78").await, 200);
+    let audit = gw.audit().await;
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["rule"] == "fake-crawlers" && e["client_ip"] == "198.51.100.66")
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["rule"] == "listed" && e["client_ip"] == "198.51.100.77")
+    );
+}
+
+#[tokio::test]
+async fn ja4_fingerprints_are_recorded_and_matchable() {
+    let dir = std::env::temp_dir().join(format!("fleet-ja4-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = generated.cert.pem();
+    std::fs::write(dir.join("cert.pem"), &cert_pem).unwrap();
+    std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
+    std::fs::write(
+        dir.join("policy.toml"),
+        "[[rules]]\nname = \"all\"\naction = \"log\"\n",
+    )
+    .unwrap();
+    let up = upstream().await;
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        tls: Some(fleet_gateway::config::Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        }),
+        sites: vec![Site {
+            hosts: vec![],
+            kind: SiteKind::Proxy,
+            upstreams: vec![format!("http://{up}")],
+            routes: vec![],
+            waf: None,
+            max_body_bytes: None,
+        }],
+        security: SecurityConfig {
+            policy_file: Some(dir.join("policy.toml")),
+            audit_log: Some(dir.join("audit.jsonl")),
+            state_dir: None,
+        },
+        ..Config::default()
+    };
+    let app = App::new(config, KeyStore::from_entries(vec![]), None, "admin".into()).unwrap();
+    let handle = axum_server::Handle::new();
+    let serve = (app.clone(), handle.clone());
+    tokio::spawn(async move {
+        fleet_gateway::edge::serve_public(serve.0.clone(), public_router(serve.0), serve.1)
+            .await
+            .unwrap()
+    });
+    let addr = handle.listening().await.unwrap();
+    let client = || {
+        reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap())
+            .resolve("localhost", addr)
+            .build()
+            .unwrap()
+    };
+    let url = format!("https://localhost:{}/", addr.port());
+    assert_eq!(client().get(&url).send().await.unwrap().status(), 200);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    let event: Value = serde_json::from_str(audit.lines().next().unwrap()).unwrap();
+    let ja4 = event["ja4"]
+        .as_str()
+        .expect("fingerprint recorded")
+        .to_string();
+    assert!(ja4.starts_with("t13d") && ja4.len() == 36, "{ja4}");
+
+    // Block that client fingerprint; a fresh connection is refused.
+    std::fs::write(
+        dir.join("policy.toml"),
+        format!("[[rules]]\nname = \"tool\"\naction = \"block\"\nwhen = {{ ja4 = [\"{ja4}\"] }}\n"),
+    )
+    .unwrap();
+    app.security.reload(false).await.unwrap();
+    assert_eq!(client().get(&url).send().await.unwrap().status(), 403);
+    std::fs::remove_dir_all(dir).unwrap();
+}

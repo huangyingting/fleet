@@ -54,6 +54,8 @@ pub struct SecurityEvent {
     pub query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,6 +114,7 @@ impl SecurityEvent {
                 .get(axum::http::header::USER_AGENT)
                 .map(|v| clip(&String::from_utf8_lossy(v.as_bytes()))),
             headers: redacted,
+            ja4: ctx.ja4.as_deref().map(str::to_string),
             ..Default::default()
         }
     }

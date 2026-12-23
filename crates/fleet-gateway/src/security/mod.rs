@@ -4,9 +4,12 @@
 //! while the gateway runs.
 
 pub mod audit;
+pub mod bots;
+pub mod challenge;
 pub mod feeds;
 pub mod geo;
 pub mod ipset;
+pub mod ja4;
 pub mod policy;
 pub mod state;
 pub mod waf_tuning;
@@ -21,9 +24,12 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::http::{HeaderMap, HeaderName};
 
 use self::audit::{AuditLog, SecurityEvent};
+use self::bots::{Dns, DnsChecks};
+use self::challenge::Challenger;
 use self::feeds::Feeds;
 use self::geo::GeoInfo;
 use self::ipset::IpSet;
+use self::ja4::Ja4Registry;
 use self::policy::{Action, Facts, Policy, PolicyFile};
 use self::state::State;
 use crate::config::Config;
@@ -41,6 +47,8 @@ pub struct RequestContext {
     pub site: Option<String>,
     /// An allow rule matched: no WAF inspection.
     pub skip_waf: bool,
+    /// JA4 fingerprint of the TLS connection.
+    pub ja4: Option<Arc<str>>,
 }
 
 impl Default for RequestContext {
@@ -52,6 +60,7 @@ impl Default for RequestContext {
             host: String::new(),
             site: None,
             skip_waf: false,
+            ja4: None,
         }
     }
 }
@@ -70,8 +79,14 @@ pub struct Denial {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
-    Pass { skip_waf: bool },
+    Pass {
+        skip_waf: bool,
+    },
     Deny(Denial),
+    /// Serve the browser challenge (the request has no valid clearance).
+    Challenge {
+        rule: String,
+    },
 }
 
 /// Rule matches recorded without a decision (log actions, dry runs).
@@ -198,6 +213,10 @@ pub struct Security {
     pub state: State,
     pub audit: AuditLog,
     pub client_ip: ClientIp,
+    pub challenger: Challenger,
+    /// JA4 fingerprints of open TLS connections.
+    pub ja4: Ja4Registry,
+    dns: ArcSwap<DnsChecks>,
     metrics: SecurityMetrics,
 }
 
@@ -220,6 +239,9 @@ impl Security {
         };
         let security = Self {
             client_ip: ClientIp::from_config(&config)?,
+            challenger: Challenger::open(state_dir.as_deref())?,
+            ja4: Ja4Registry::default(),
+            dns: ArcSwap::from_pointee(DnsChecks::new(Dns::system())),
             policy: ArcSwap::from_pointee(loaded.policy),
             waf: ArcSwapOption::new(loaded.waf.flatten().map(Arc::new)),
             tuning: Mutex::new(loaded.tuning),
@@ -324,6 +346,16 @@ impl Security {
         self.waf.load_full()
     }
 
+    /// DNS checks (bot verification, blocklists) for a request.
+    pub fn lookups(&self) -> bots::Lookups {
+        bots::Lookups::new(self.dns.load_full())
+    }
+
+    /// Replace the resolver used for bot verification and blocklists.
+    pub fn set_dns(&self, dns: Dns) {
+        self.dns.store(Arc::new(DnsChecks::new(dns)));
+    }
+
     /// Background work: reload on file changes, refresh feeds, expire state,
     /// persist bans.
     pub fn spawn_tasks(self: &Arc<Self>, client: reqwest::Client) {
@@ -349,6 +381,7 @@ impl Security {
                     let _ = this.reload(false).await;
                 }
                 if n.is_multiple_of(5) {
+                    this.dns.load().sweep();
                     this.state.sweep();
                     this.state.persist().await;
                 }
@@ -385,7 +418,7 @@ impl Security {
             });
         }
         for rule in &policy.rules {
-            if !rule.matches(facts) {
+            if !rule.matches(facts, &policy.bots).await {
                 continue;
             }
             let action = rule.action.name();
@@ -435,7 +468,30 @@ impl Security {
                         retry_after: Some(hit.retry_after),
                     })
                 }
-                Action::Challenge => None,
+                Action::Challenge => {
+                    let cleared = challenge::cookie_value(facts.headers).is_some_and(|cookie| {
+                        self.challenger.cleared(
+                            cookie,
+                            facts.ip,
+                            facts.user_agent().unwrap_or(""),
+                            state::now(),
+                        )
+                    });
+                    if rule.dry_run {
+                        if !cleared {
+                            notes.push((rule.name.clone(), "dry_run"));
+                        }
+                    } else if !cleared {
+                        self.metrics
+                            .decisions
+                            .with_label_values(&["rule", "challenge"])
+                            .inc();
+                        return Decision::Challenge {
+                            rule: rule.name.clone(),
+                        };
+                    }
+                    continue;
+                }
             };
             match denial {
                 Some(_) if rule.dry_run => notes.push((rule.name.clone(), "dry_run")),

@@ -99,10 +99,12 @@ impl Drop for ConnectionGuard {
     }
 }
 
-/// A connection stream that releases its limiter slot when closed.
+/// A connection stream that releases its limiter slot (and forgets its
+/// TLS fingerprint) when closed.
 pub struct GuardedStream<S> {
     inner: S,
     _guard: ConnectionGuard,
+    _ja4: Option<crate::security::ja4::Ja4Guard>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
@@ -147,6 +149,8 @@ pub struct EdgeAcceptor<A> {
     inner: A,
     limiter: Arc<ConnectionLimiter>,
     handshake_timeout: Duration,
+    /// TLS listeners record each connection's JA4 fingerprint here.
+    ja4: Option<crate::security::ja4::Ja4Registry>,
 }
 
 impl<A, S> Accept<TcpStream, S> for EdgeAcceptor<A>
@@ -164,22 +168,36 @@ where
         let limiter = self.limiter.clone();
         let inner = self.inner.clone();
         let handshake_timeout = self.handshake_timeout;
+        let ja4 = self.ja4.clone();
         Box::pin(async move {
-            let ip = stream.peer_addr()?.ip().to_canonical();
-            let guard = limiter.try_acquire(ip).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::ConnectionRefused, "connection limit reached")
-            })?;
+            let peer = stream.peer_addr()?;
+            let guard = limiter
+                .try_acquire(peer.ip().to_canonical())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::ConnectionRefused, "connection limit reached")
+                })?;
             stream.set_nodelay(true)?;
-            let (stream, service) =
-                tokio::time::timeout(handshake_timeout, inner.accept(stream, service))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")
-                    })??;
+            let handshake = async {
+                // Fingerprint the ClientHello before the TLS library reads it.
+                let fingerprint = match &ja4 {
+                    Some(registry) => crate::security::ja4::peek(&stream)
+                        .await
+                        .map(|fp| registry.insert(peer, fp)),
+                    None => None,
+                };
+                let (stream, service) = inner.accept(stream, service).await?;
+                Ok::<_, io::Error>((stream, service, fingerprint))
+            };
+            let (stream, service, fingerprint) = tokio::time::timeout(handshake_timeout, handshake)
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")
+                })??;
             Ok((
                 GuardedStream {
                     inner: stream,
                     _guard: guard,
+                    _ja4: fingerprint,
                 },
                 service,
             ))
@@ -429,12 +447,13 @@ pub async fn serve_public(
     let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
     let listen = app.config.listen;
     macro_rules! serve_with {
-        ($inner:expr) => {{
+        ($inner:expr, $ja4:expr) => {{
             let mut server = axum_server::bind(listen)
                 .acceptor(EdgeAcceptor {
                     inner: $inner,
                     limiter,
                     handshake_timeout,
+                    ja4: $ja4,
                 })
                 .handle(handle);
             harden(server.http_builder(), &edge);
@@ -444,7 +463,7 @@ pub async fn serve_public(
     match app.config.tls.clone() {
         None => {
             tracing::warn!(%listen, "serving plain HTTP; configure [tls] for production");
-            serve_with!(DefaultAcceptor);
+            serve_with!(DefaultAcceptor, None);
         }
         Some(Tls::Files {
             cert_file,
@@ -452,12 +471,18 @@ pub async fn serve_public(
         }) => {
             let config = rustls_config(file_resolver(&cert_file, &key_file)?)?;
             tracing::info!(%listen, cert = %cert_file.display(), "serving HTTPS with certificate files");
-            serve_with!(RustlsAcceptor::new(RustlsConfig::from_config(config)));
+            serve_with!(
+                RustlsAcceptor::new(RustlsConfig::from_config(config)),
+                Some(app.security.ja4.clone())
+            );
         }
         Some(tls @ Tls::Acme { .. }) => {
             let config = rustls_config(start_acme(&app, &tls)?)?;
             tracing::info!(%listen, "serving HTTPS with automatic certificates");
-            serve_with!(RustlsAcceptor::new(RustlsConfig::from_config(config)));
+            serve_with!(
+                RustlsAcceptor::new(RustlsConfig::from_config(config)),
+                Some(app.security.ja4.clone())
+            );
         }
     }
     Ok(())

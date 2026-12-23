@@ -164,6 +164,7 @@ pub async fn handle(
         record: RequestRecord {
             ts: fleet_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
+            ja4: ctx.ja4.as_deref().map(str::to_string),
             endpoint: format!("{host}{}", path.chars().take(200).collect::<String>()),
             client_ip: ip.to_string(),
             user_agent: req

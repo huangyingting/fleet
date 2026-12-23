@@ -30,6 +30,9 @@ pub struct RequestRecord {
     pub user_agent: Option<String>,
     /// WAF match: `<mode>:<rule ids>`.
     pub waf: Option<String>,
+    /// JA4 TLS client fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
     /// Security rule or ban that refused the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<String>,
