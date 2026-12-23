@@ -9,9 +9,9 @@
 //! value, where PCRE's does not; every shape here that can match empty there
 //! does so through `^`, so such a match counts as none.
 
-use regex::bytes::{Regex, RegexBuilder};
 use fleet_modsec::operators::{Operator, RxOperator};
 use fleet_modsec::ModSecurity;
+use regex::bytes::{Regex, RegexBuilder};
 
 /// The plain regex for `pattern`, compiled as `@rx` compiles it.
 fn compile(pattern: &str) -> Regex {

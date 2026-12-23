@@ -1,5 +1,5 @@
-use std::{path::Path, process::Command};
 use fleet_modsec::{engine::Transaction, ModSecurity};
+use std::{path::Path, process::Command};
 
 const CRS_COMMIT: &str = "aabf675fcfc5e489b424b844e6c9f1b39802df69";
 

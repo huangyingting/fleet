@@ -7,8 +7,8 @@
 //! to. Nothing here changes what a transformation returns; the pipeline test
 //! also passes without the check.
 
-use std::borrow::Cow;
 use fleet_modsec::transformations::{create_transformation, TransformationPipeline};
+use std::borrow::Cow;
 
 /// Every name `create_transformation` accepts.
 const NAMES: &[&str] = &[

@@ -1,9 +1,9 @@
 //! zentinel-modsec CLI tool.
 
 use clap::{Parser, Subcommand};
+use fleet_modsec::{Intervention, ModSecurity, Result};
 use std::path::PathBuf;
 use tracing::info;
-use fleet_modsec::{Intervention, ModSecurity, Result};
 
 #[derive(Parser)]
 #[command(name = "fleet-modsec")]

@@ -1,8 +1,8 @@
 #[cfg(unix)]
 mod common;
 
-use std::fs;
 use fleet_modsec::ModSecurity;
+use std::fs;
 
 #[test]
 fn continued_loading_after_comments_and_indented_lines() {

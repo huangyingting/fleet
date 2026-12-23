@@ -7,8 +7,8 @@
 mod full_crs;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use std::time::Duration;
 use fleet_modsec::ModSecurity;
+use std::time::Duration;
 
 // ============================================================================
 // Test Data

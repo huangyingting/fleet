@@ -5,9 +5,9 @@
 //! transaction has taken so far.
 
 use chrono::{Datelike, Local};
-use std::time::{SystemTime, UNIX_EPOCH};
 use fleet_modsec::parser::VariableName;
 use fleet_modsec::{ModSecurity, Transaction};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn headers(rules: &str) -> Transaction {
     let engine = ModSecurity::from_string(&format!("SecRuleEngine DetectionOnly\n{rules}"))

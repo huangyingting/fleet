@@ -50,10 +50,10 @@
 //! instructions — these tests previously existed in a form that returned early
 //! when the fixture was missing, and went years without running.
 
+use fleet_modsec::ModSecurity;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use fleet_modsec::ModSecurity;
 
 /// Cases the corpus passes — exactly. A change in either direction fails the
 /// gate, so every gain and every loss is acknowledged in the commit that causes

@@ -6,11 +6,11 @@
 //! with the embedder having touched `TX` before phase 1, and behind a leading
 //! rule that reads the request and never matches.
 
-use std::sync::Arc;
-use std::thread;
 use fleet_modsec::engine::{SetVarChange, SetVarEffect, Transaction};
 use fleet_modsec::variables::MutableCollection;
 use fleet_modsec::ModSecurity;
+use std::sync::Arc;
+use std::thread;
 
 /// A rule that reads the request, never matches and leaves no trace.
 const REQUEST_READER: &str =

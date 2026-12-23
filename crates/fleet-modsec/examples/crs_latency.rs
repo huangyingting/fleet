@@ -1,6 +1,6 @@
 //! Train a release profile or time three full CRS request lifecycles.
-use std::{hint::black_box, path::Path};
 use fleet_modsec::ModSecurity;
+use std::{hint::black_box, path::Path};
 #[path = "../benches/modsec_bench/crs_workload.rs"]
 mod workload;
 use workload::inspect;

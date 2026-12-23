@@ -5,9 +5,9 @@
 //! block are the ones with a positive `Increment` of an `*anomaly_score_pl*`
 //! key.
 
-use std::path::PathBuf;
 use fleet_modsec::engine::{SetVarChange, SetVarEffect, Transaction};
 use fleet_modsec::ModSecurity;
+use std::path::PathBuf;
 
 fn run(rules: &str, uri: &str) -> Transaction {
     let msc = ModSecurity::from_string(rules).expect("rules should load");

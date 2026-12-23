@@ -1,7 +1,7 @@
 //! Skipped rule blocks must not allocate copies of their immutable metadata.
+use fleet_modsec::ModSecurity;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use fleet_modsec::ModSecurity;
 
 thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };

@@ -5,8 +5,8 @@
 
 mod common;
 
-use std::path::Path;
 use fleet_modsec::ModSecurity;
+use std::path::Path;
 
 /// Two code pages in the format of ModSecurity's `unicode.mapping`: a
 /// section starts with the code page number and its name, and lists

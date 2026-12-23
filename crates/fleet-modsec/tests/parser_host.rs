@@ -1,11 +1,11 @@
 //! An application that loads a configuration resolves the files it names
 //! and takes the directives the parser does not know (`ParserHost`).
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use fleet_modsec::error::SourceLocation;
 use fleet_modsec::parser::{Directive, Parser, ParserHost};
 use fleet_modsec::{Error, Result};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Files {
