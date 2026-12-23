@@ -108,10 +108,14 @@ deallocates, so an abandoned fleet stops costing money.
 
 ## Networking
 
-* Gateway NSG: 443 from the internet; UDP 51820 only from node-group NAT
-  egress IPs; SSH only from operator CIDRs; everything else denied. Host
-  nftables mirror these rules.
-* Nodes: no public IP, NSG denies all inbound, egress through a NAT gateway.
+* Gateway NSG: 443 from the internet; UDP 51820 (WireGuard) from the
+  internet; SSH only from operator CIDRs; everything else denied. Host
+  nftables mirror these rules. WireGuard does not answer packets without a
+  valid peer key, so the open port is not discoverable; it cannot be
+  restricted by source because node egress IPs change.
+* Nodes: no public IP, NSG denies all inbound, egress through Azure default
+  outbound access (no cost, no inbound path). A per-node public IP mode
+  (`outbound_mode: "publicIp"`, NSG still deny-all) exists as a fallback.
   WireGuard is dialled from the node; the node firewall admits only the hub
   (10.77.0.1) to ports 8000 and 9100. The hub does not forward, so nodes
   cannot reach each other.

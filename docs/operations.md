@@ -17,8 +17,8 @@ WireGuard tools (`wg`), OpenSSH, Python 3.12.
    scripts/deploy.py deploy/environments/<env>.local.json up
    ```
 
-   This deploys the gateway VM, node groups, re-deploys the gateway NSG with
-   the node groups' NAT IPs, deploys and publishes each tenant's actuator,
+   This deploys the gateway VM, the node groups, and each tenant's actuator
+   (published with its code),
    builds release binaries and installs the gateway host. It is idempotent;
    re-run after any change. `infra` and `configure` run the halves.
 3. Create an API key:
@@ -80,7 +80,7 @@ so node VMs are re-created).
 | --- | --- | --- |
 | `fleet_controller_actuator_errors_total{op="desired"}` rising, log says *fenced* | Another controller with a newer epoch exists | Stop the stale controller |
 | Model `ready < target` with nodes `backed_off` | Capacity or quota exhausted in candidate regions | Add node groups in other regions/tenants or raise quota |
-| Node stuck `booting` | VM running but agent not heartbeating | Check node boot diagnostics; WireGuard reachability (NAT IP in gateway NSG) |
+| Node stuck `booting` | VM running but agent not heartbeating | Check node boot diagnostics and serial log; WireGuard handshake (`sudo wg show` on the gateway) |
 | Gateway returns 503 `no_capacity` | No ready node for the model | See controller status |
 
 ## Tear down

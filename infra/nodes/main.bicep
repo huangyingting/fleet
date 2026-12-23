@@ -1,6 +1,8 @@
 // A Spot node group: Spot VMs of one tenant in one region.
-// Nodes have no public IP and accept no inbound traffic; they reach the
-// internet (and the gateway's WireGuard endpoint) through a NAT gateway.
+// Nodes accept no inbound traffic. They reach the internet (and the
+// gateway's WireGuard endpoint) through Azure default outbound access, which
+// costs nothing and has no inbound path. `publicIp` mode is a fallback that
+// gives each node a public IP while the NSG still denies all inbound.
 
 param location string = resourceGroup().location
 
@@ -19,6 +21,13 @@ param sshPublicKey string
 @description('Rendered cloud-init per node name, base64-encoded (holds WireGuard keys).')
 @secure()
 param nodeCustomData object
+
+@description('default: Azure default outbound access (free). publicIp: one Standard public IP per node.')
+@allowed([
+  'default'
+  'publicIp'
+])
+param outboundMode string = 'default'
 
 param vnetPrefix string = '10.79.0.0/24'
 param osDiskSizeGB int = 64
@@ -52,8 +61,8 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   }
 }
 
-resource natIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = {
-  name: 'fleet-${groupName}-nat-pip'
+resource nodeIps 'Microsoft.Network/publicIPAddresses@2024-05-01' = [for node in nodeNames: if (outboundMode == 'publicIp') {
+  name: 'fleet-${node}-pip'
   location: location
   tags: tags
   sku: {
@@ -63,24 +72,7 @@ resource natIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = {
     publicIPAllocationMethod: 'Static'
     publicIPAddressVersion: 'IPv4'
   }
-}
-
-resource nat 'Microsoft.Network/natGateways@2024-05-01' = {
-  name: 'fleet-${groupName}-nat'
-  location: location
-  tags: tags
-  sku: {
-    name: 'Standard'
-  }
-  properties: {
-    idleTimeoutInMinutes: 4
-    publicIpAddresses: [
-      {
-        id: natIp.id
-      }
-    ]
-  }
-}
+}]
 
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   name: 'fleet-${groupName}-vnet'
@@ -100,17 +92,15 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
           networkSecurityGroup: {
             id: nsg.id
           }
-          natGateway: {
-            id: nat.id
-          }
-          defaultOutboundAccess: false
+          // Explicit: new subnets default to private (no outbound).
+          defaultOutboundAccess: outboundMode == 'default'
         }
       }
     ]
   }
 }
 
-resource nics 'Microsoft.Network/networkInterfaces@2024-05-01' = [for node in nodeNames: {
+resource nics 'Microsoft.Network/networkInterfaces@2024-05-01' = [for (node, i) in nodeNames: {
   name: 'fleet-${node}-nic'
   location: location
   tags: tags
@@ -123,6 +113,9 @@ resource nics 'Microsoft.Network/networkInterfaces@2024-05-01' = [for node in no
             id: vnet.properties.subnets[0].id
           }
           privateIPAllocationMethod: 'Dynamic'
+          publicIPAddress: outboundMode == 'publicIp' ? {
+            id: nodeIps[i].id
+          } : null
         }
       }
     ]
@@ -200,5 +193,4 @@ resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [for (node, i) in 
   }
 }]
 
-output natPublicIp string = natIp.properties.ipAddress
 output vmNames array = [for (node, i) in nodeNames: vms[i].name]

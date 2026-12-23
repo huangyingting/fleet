@@ -1,6 +1,7 @@
 // Fleet gateway VM: on-demand (never Spot), the only public entry point.
-// Inbound: 443 from the internet; WireGuard only from node-group NAT
-// egress IPs; SSH only from operator CIDRs. Everything else is denied.
+// Inbound: 443 from the internet; WireGuard (key-authenticated, silent to
+// unauthenticated packets); SSH only from operator CIDRs. Everything else is
+// denied.
 
 param location string = resourceGroup().location
 param name string = 'fleet-gw'
@@ -17,7 +18,7 @@ param sshPublicKey string
 @description('CIDRs allowed to SSH (operators/deployment host).')
 param adminSourceCidrs array
 
-@description('NAT egress IPs of the node groups, allowed to reach WireGuard.')
+@description('Sources allowed to reach WireGuard. Empty means the internet: nodes use default outbound access with changing IPs, and WireGuard ignores packets without a valid key.')
 param wireguardSourceIps array = []
 
 param wireguardPort int = 51820
@@ -29,19 +30,23 @@ param tags object = {
   component: 'gateway'
 }
 
-var wireguardRule = empty(wireguardSourceIps) ? [] : [
+var wireguardSource = empty(wireguardSourceIps) ? {
+  sourceAddressPrefix: 'Internet'
+} : {
+  sourceAddressPrefixes: wireguardSourceIps
+}
+var wireguardRule = [
   {
-    name: 'allow-wireguard-from-nodes'
-    properties: {
+    name: 'allow-wireguard'
+    properties: union({
       priority: 110
       direction: 'Inbound'
       access: 'Allow'
       protocol: 'Udp'
-      sourceAddressPrefixes: wireguardSourceIps
       sourcePortRange: '*'
       destinationAddressPrefix: '*'
       destinationPortRange: string(wireguardPort)
-    }
+    }, wireguardSource)
   }
 ]
 

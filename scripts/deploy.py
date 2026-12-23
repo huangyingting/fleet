@@ -167,8 +167,7 @@ def deploy_template(env: Env, *, subscription: str, resource_group: str, locatio
 
 def deploy_gateway(env: Env) -> None:
     gw = env.gateway
-    nat_ips = sorted(env.state.get("nat_ips", {}).values())
-    log(f"gateway VM in {gw['location']} ({len(nat_ips)} node egress IPs allowed for WireGuard)")
+    log(f"gateway VM in {gw['location']}")
     outputs = deploy_template(env, subscription=gw["subscription"], resource_group=gw["resource_group"],
                               location=gw["location"], template="infra/gateway/main.bicep",
                               name="fleet-gateway", params={
@@ -177,11 +176,9 @@ def deploy_gateway(env: Env) -> None:
                                   "vmSize": gw.get("vm_size", "Standard_D2as_v5"),
                                   "sshPublicKey": env.ssh_key().with_suffix(".pub").read_text().strip(),
                                   "adminSourceCidrs": env.cfg["deployer_cidrs"],
-                                  "wireguardSourceIps": nat_ips,
                               })
     env.state["gateway_ip"] = outputs["publicIp"]
     env.state["gateway_fqdn"] = outputs["fqdn"]
-    env.state["gateway_nat_ips"] = nat_ips
     env.save_state()
     log(f"gateway {outputs['fqdn']} ({outputs['publicIp']})")
 
@@ -206,13 +203,12 @@ def render_node_cloud_init(env: Env, node: Node) -> str:
 def deploy_node_groups(env: Env) -> None:
     import base64
 
-    nat_ips = env.state.setdefault("nat_ips", {})
     for tenant in env.cfg["tenants"]:
         for group in tenant["node_groups"]:
             nodes = [n for n in env.nodes() if n.tenant == tenant["name"] and n.group == group["name"]]
             log(f"node group {group['name']}: {len(nodes)} Spot VMs in {group['location']} ({tenant['name']})")
             custom = {n.id: base64.b64encode(render_node_cloud_init(env, n).encode()).decode() for n in nodes}
-            outputs = deploy_template(env, subscription=tenant["subscription"], resource_group=group["resource_group"],
+            deploy_template(env, subscription=tenant["subscription"], resource_group=group["resource_group"],
                                       location=group["location"], template="infra/nodes/main.bicep",
                                       name=f"fleet-nodes-{group['name']}", params={
                                           "location": group["location"],
@@ -221,9 +217,8 @@ def deploy_node_groups(env: Env) -> None:
                                           "vmSize": group.get("vm_size", "Standard_D2as_v5"),
                                           "sshPublicKey": env.ssh_key().with_suffix(".pub").read_text().strip(),
                                           "nodeCustomData": custom,
+                                          "outboundMode": group.get("outbound_mode", "default"),
                                       })
-            nat_ips[group["name"]] = outputs["natPublicIp"]
-            env.save_state()
 
 
 def actuator_package(env: Env) -> Path:
@@ -300,8 +295,6 @@ def infra(env: Env) -> None:
     env.ssh_key()
     deploy_gateway(env)
     deploy_node_groups(env)
-    if sorted(env.state["nat_ips"].values()) != env.state.get("gateway_nat_ips"):
-        deploy_gateway(env)  # admit the node groups' egress IPs to WireGuard
     deploy_actuators(env)
 
 

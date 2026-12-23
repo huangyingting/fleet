@@ -11,7 +11,8 @@
 | Injection / scanners / known exploits in headers, URI, query | Embedded OWASP CRS 4.25 (zentinel-modsec), anomaly scoring, early blocking |
 | Oversized or cost-amplifying requests | 1 MiB body limit; bounds on `max_tokens`, `n`, `best_of`, `logprobs`, message count, stop sequences; per-key token rate |
 | Quota abuse by a valid key | Per-key RPM, TPM and concurrency; model allow-lists; revocation takes effect within seconds |
-| Backend exposure | Backends have no public address; only the hub reaches them through WireGuard; backend API key |
+| Backend exposure | Backends have no inbound path from the internet; only the hub reaches them through WireGuard; backend API key |
+| WireGuard port open to the internet | Silent to unauthenticated packets (no handshake response without a valid peer key); only configured peers' tunnel addresses are accepted |
 | Lateral movement between nodes | Node firewalls admit only the hub; the hub does not forward |
 | Rogue or stale controller | Epoch/generation fencing at every actuator |
 | Leaked actuator key | Actuator accepts calls only from the gateway IP; its identity can only power VMs in its node resource groups |
