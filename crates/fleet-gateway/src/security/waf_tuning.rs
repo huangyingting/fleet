@@ -15,7 +15,7 @@ use crate::config::{Config, SiteKind};
 
 /// CRS defaults, restored for reverse-proxy sites (Fleet's base tuning
 /// narrows them to what the LLM API uses).
-/// Pipe-delimited as CRS 4.26+ requires (earlier releases match by
+/// Pipe-delimited as CRS 4.31+ requires (earlier releases match by
 /// substring and accept it too).
 const CRS_METHODS: &str = "|GET| |HEAD| |POST| |OPTIONS|";
 const CRS_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|";

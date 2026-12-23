@@ -34,6 +34,7 @@ scripts/deploy.py ENV status                       # controller view
 scripts/deploy.py ENV ssh 'curl -s -H "Authorization: Bearer $(sudo cat /etc/fleet/secrets/gateway-admin.token)" localhost:9101/metrics'
 scripts/deploy.py ENV ssh sudo journalctl -u fleet-controller -f
 scripts/deploy.py ENV ssh sudo tail -f /var/log/fleet/requests.jsonl
+scripts/deploy.py ENV ssh sudo tail -f /var/log/fleet/security.jsonl   # blocks, bans, challenges, LLM findings
 ```
 
 Controller status lists every node (`ready`, `booting`, `draining`,
@@ -41,7 +42,8 @@ Controller status lists every node (`ready`, `booting`, `draining`,
 actuator action, and active region/quota backoffs. Metrics:
 
 * gateway (`127.0.0.1:9101/metrics`, admin token): requests, latency, TTFB,
-  tokens, rejections by reason, WAF matches, per-node in-flight;
+  tokens, rejections by reason, WAF matches, security decisions and rule
+  matches, policy reloads, per-node in-flight;
 * controller (`127.0.0.1:9102/metrics`): node status, ready/selected/target
   replicas, evictions, start failures by class, backoffs, recovery time.
 
@@ -61,9 +63,34 @@ one at a time.
 `sudo -u fleet fleet-gateway keys --file /var/lib/fleet/gateway/keys.json revoke <id>`.
 The gateway reloads the file within two seconds.
 
-**WAF false positive.** Switch `waf_mode` to `detect`, run `configure`, find
-the rule IDs in the request log (`waf` field), add a targeted exclusion to
-`deploy/gateway/waf/fleet-before-crs.conf`, and switch back to `block`.
+**WAF false positive.** Find the rule IDs in the security audit log
+(`waf_rules`) or the request log (`waf` field) and add a targeted exclusion
+to `[waf]` in `deploy/gateway/security.toml` (for example
+`exclusions = [{ rules = ["942100"], target = "ARGS:json.input" }]`), then
+run `configure`. For a quick stop-gap, set `waf_mode = "detect"`.
+
+**Change the security policy.** Edit `deploy/gateway/security.toml` and run
+`configure`, or edit `/etc/fleet/security.toml` on the gateway for an
+immediate change (it is reloaded within two seconds; a broken file is
+refused and the previous policy stays in force — check
+`journalctl -u fleet-gateway`). The repository copy wins at the next
+`configure`.
+
+**Ban or unban an address.**
+
+```bash
+TOKEN=$(sudo cat /etc/fleet/secrets/gateway-admin.token)
+curl -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/security/bans
+curl -X PUT -H "Authorization: Bearer $TOKEN" -d '{"secs":86400,"reason":"abuse report"}' \
+  -H 'content-type: application/json' 127.0.0.1:9101/admin/v1/security/bans/203.0.113.9
+curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/security/bans/203.0.113.9
+```
+
+**Update the OWASP Core Rule Set.** On the gateway:
+`sudo fleet-gateway waf update-crs` (verifies, tests, switches and reloads;
+`sudo fleet-gateway waf rollback` returns to the previous release). For
+weekly updates: `sudo systemctl enable --now fleet-crs-update.timer`. A
+`configure` never downgrades a newer CRS installed this way.
 
 **Eviction drill.** `az vm simulate-eviction -g <node rg> -n fleet-<node>`
 sends a real `Preempt` notice ~30 s before eviction. Watch `status`: the node

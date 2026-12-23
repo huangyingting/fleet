@@ -9,8 +9,13 @@ in place of Caddy.
 | Capability | How |
 | --- | --- |
 | Automatic HTTPS | Let's Encrypt (TLS-ALPN-01 on :443), one certificate per site, renewal, cache; optional :80 → HTTPS redirect; or your own certificate files |
-| WAF | OWASP CRS 4.25 in-process; `block`, `detect` or `off` per site |
-| Edge protection | Connection caps (global, per IP), TLS/header/body timeouts, per-IP request budget, HTTP/2 stream limits, size limits |
+| WAF | OWASP CRS 4.32 in-process; `block`, `detect` or `off` per site; per-site paranoia, thresholds and exclusions; verified, tested, hot-swapped CRS updates |
+| Security policy | Rules on IP sets and feeds, country/ASN, paths, headers, JA4, verified crawlers, DNS blocklists; allow / block / rate-limit / ban / challenge; automatic bans; reloaded live |
+| Bot defence | Browser proof-of-work challenge, crawler verification (reverse + forward DNS), JA4 TLS fingerprints |
+| Deep inspection | Response inspection, JSON Schema validation, ClamAV upload scanning, WebSocket message inspection |
+| LLM protection | PII (incl. Asian national IDs) and credential detection with block / redact / log, prompt-injection heuristics, Azure AI Content Safety, streamed output filtering |
+| Audit and SIEM | Security audit log; export to Azure Monitor / Sentinel, Splunk, HTTP; shared bans and limits across instances via Redis |
+| Edge protection | Connection caps (global, per IP), TLS/header/body timeouts, per-IP request budget, HTTP/2 stream limits, size limits, trusted proxies / CDN origin lock |
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
 | LLM auth | Fleet API keys (`Authorization: Bearer` or `api-key`) and Microsoft Entra ID tokens, like Azure OpenAI |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
@@ -98,8 +103,7 @@ rules = ["/etc/fleet/waf/fleet-engine.conf", "/usr/share/fleet/coreruleset/crs-s
 Requests without a body are inspected before routing; bodies are inspected
 after authentication (LLM) or after being read (proxy). LLM prompt fields are
 excluded from injection rules because prompts legitimately contain code and
-SQL. Add site-specific exclusions to `/etc/fleet/waf/fleet-before-crs.conf`
-(CRS `ctl:ruleRemoveTargetById` / `ruleRemoveById`). Matches are logged with
+SQL. Tune per site in the security policy (below). Matches are logged with
 rule IDs and counted in `fleet_gateway_waf_rule_matches_total`.
 
 ### LLM authentication
@@ -181,18 +185,204 @@ client: no capacity, connection failure, timeout, 5xx or 429. If every target
 is rate limited the client gets 429; otherwise 502/503 with `Retry-After`.
 Without `[[models]]`, every pool is published under its own name.
 
+## Security policy
+
+`[security]` in gateway.toml points at the policy and where state and the
+audit log go:
+
+```toml
+[security]
+policy_file = "/etc/fleet/security.toml"      # reloaded when it changes
+audit_log = "/var/log/fleet/security.jsonl"   # one JSON line per decision
+state_dir = "/var/lib/fleet/gateway/security" # bans, feed cache, challenge key
+```
+
+`deploy/standalone/security.example.toml` (installed as
+`/etc/fleet/security.toml`) is annotated. Every request goes through: origin
+check (`[edge] require_header`), bans, the rules top to bottom (the first
+allow, block, rate-limit, ban or challenge decides), the per-IP request
+budget, then the WAF. The file reloads within two seconds of a change (also
+on `systemctl reload fleet-gateway` and `POST /admin/v1/security/reload`); a
+broken file is refused and the previous policy stays.
+
+### Rules
+
+```toml
+[ip_sets.office]
+addresses = ["203.0.113.0/24"]
+
+[ip_sets.spamhaus_drop]                     # also: file = "/etc/fleet/blocklist.txt"
+url = "https://www.spamhaus.org/drop/drop.txt"
+refresh_secs = 43200
+
+[geo]                                        # MaxMind GeoLite2 or DB-IP Lite
+country_database = "/var/lib/fleet/geo/dbip-country-lite.mmdb"
+
+[[rules]]
+name = "admin-office-only"
+action = "block"
+when = { host = ["app.example.com"], path = ["/admin"] }
+unless = { ip_set = ["office"] }
+
+[[rules]]
+name = "login-rate"
+action = "rate_limit"
+limit = { requests = 10, window_secs = 60, by = ["ip"] }
+when = { path = ["/login"], method = ["POST"] }
+
+[auto_ban]
+threshold = 20        # blocked requests within window_secs ban the address
+window_secs = 60
+ban_secs = 3600
+```
+
+Conditions: `ip`, `ip_set`, `country`, `asn`, `host` (`*.example.com`),
+`path` (prefixes, matched after percent-decoding and `..` removal),
+`path_regex`, `method`, `user_agent`, `headers = { name = "regex" }`,
+`query`, `ja4`, `verified_bot`, `claimed_bot`, `bot`, `dnsbl`. All given
+conditions must hold; lists match any entry; `unless` excludes. Actions:
+`allow` (skips remaining rules, the per-IP budget and the WAF), `block`
+(`status`), `log`, `rate_limit` (`limit.by`: ip, host, path, method, country,
+asn, ja4, `header:<name>`), `ban` (`ban_secs`), `challenge`. `dry_run = true`
+records what a rule would do.
+
+Bans (automatic, `ban` rules, or yours) apply everywhere and survive
+restarts:
+
+```bash
+TOKEN=$(sudo cat /etc/fleet/secrets/gateway-admin.token)
+curl -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/security/bans
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"secs": 86400, "reason": "abuse"}' 127.0.0.1:9101/admin/v1/security/bans/203.0.113.9
+curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/security/bans/203.0.113.9
+```
+
+### Bots
+
+* **Challenge** (`action = "challenge"`): browsers get a page that solves a
+  SHA-256 proof of work (difficulty 16 ≈ 65k hashes, well under a second)
+  and receive an HttpOnly clearance cookie bound to their network and
+  User-Agent for `[challenge] ttl_secs`. Other clients get a plain 403, so
+  scope challenges to browser sites.
+* **Crawler verification**: `verified_bot = true` holds when the
+  User-Agent claims Googlebot, Bingbot, Applebot, Yandex, Baidu, Petal,
+  Naver or Sogou (or a `[[bots]]` entry) and reverse DNS ends in the
+  operator's domain and resolves back to the address. Use
+  `when = { claimed_bot = true }, unless = { verified_bot = true }` to block
+  impostors.
+* **DNS blocklists**: `dnsbl = ["zen.spamhaus.org"]` (needs a resolver the
+  list answers; public resolvers are often refused).
+* **JA4**: TLS client fingerprints, in the request and audit logs, usable in
+  `ja4` conditions and as a rate-limit key.
+
+DNS lookups run only when a rule's other conditions already matched, and
+are cached.
+
+### CRS tuning
+
+```toml
+[waf]                                   # all sites
+anomaly_threshold = 5
+
+[waf.sites."app.example.com"]           # any hostname of the site
+paranoia = 2
+disable_rules = ["920350", "942100-942199"]
+allowed_methods = ["GET", "HEAD", "POST", "PUT", "DELETE"]
+exclusions = [
+  { rules = ["942100"], target = "ARGS:search" },
+  { tags = ["attack-xss"], target = "ARGS:html", path = "/cms/" },
+]
+```
+
+### Deep inspection (proxy sites)
+
+```toml
+[sites."app.example.com"]
+inspect_responses = true      # CRS data-leakage, error-page and web-shell rules; asks upstreams for identity encoding
+scan_uploads = true           # multipart files and binary bodies to ClamAV
+schemas = [{ path = "/api/orders", methods = ["POST"], schema_file = "/etc/fleet/schemas/order.json" }]
+websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
+
+[antivirus]
+clamd = "unix:/run/clamav/clamd.ctl"   # the fleet user must be allowed to use the socket
+fail_open = false                      # uploads are refused (503) while clamd is down
+```
+
+Schema failures return 400 with the first errors; WebSocket violations
+close the connection with 1008 (policy), 1003 (binary) or 1009 (size).
+
+### LLM protection
+
+```toml
+[llm]
+input = { pii = "redact", secrets = "block", injection = "log" }   # off | log | redact | block
+output = { pii = "redact", secrets = "redact" }
+
+[llm.content_safety]                    # Azure AI Content Safety
+endpoint = "https://my-safety.cognitiveservices.azure.com"
+auth = { kind = "managed_identity" }    # Cognitive Services User on the resource
+prompt_shields = "block"
+harm = "block"
+harm_threshold = 4
+```
+
+Personal data detectors: email, phone, payment card (Luhn), IBAN and
+national IDs of China, Hong Kong, Taiwan, Japan (My Number), Korea, Singapore,
+Malaysia, India (Aadhaar, PAN), Thailand and Indonesia, validated by checksum
+or date; IP addresses opt-in. Credentials: private keys, cloud and SaaS API
+keys and tokens, JWTs, Azure storage keys and SAS, connection-string
+passwords; plus your own `[[llm.patterns]]`. Blocked prompts get
+`400 content_filter` and never reach the model; blocked completions are
+withheld with `finish_reason: "content_filter"`, as Azure OpenAI does.
+Streams are filtered in flight.
+
+### Several instances, SIEM, CDNs
+
+```toml
+[security.redis]                        # shared rate limits and bans
+url = "rediss://my-cache.redis.cache.windows.net:6380"
+password_file = "/etc/fleet/secrets/redis.key"   # or managed_identity_object_id = "<principal id>"
+
+[[security.exporters]]                  # Azure Monitor Logs Ingestion (Sentinel)
+kind = "azure_monitor"
+endpoint = "https://my-dce.japaneast-1.ingest.monitor.azure.com"
+dcr_immutable_id = "dcr-0123456789abcdef0123456789abcdef"
+stream = "Custom-FleetSecurity_CL"      # managed identity needs Monitoring Metrics Publisher on the DCR
+
+[[security.exporters]]
+kind = "http"                           # or format = "splunk_hec" / "ndjson"
+url = "https://siem.example.com/ingest"
+token_file = "/etc/fleet/secrets/siem.token"
+actions = ["block", "ban", "challenge"]
+
+[edge]
+trusted_proxies = ["147.243.0.0/16"]    # e.g. Azure Front Door back-end ranges
+client_ip_header = "x-forwarded-for"
+require_header = { name = "x-azure-fdid", values = ["<Front Door ID>"] }
+```
+
+The Azure Monitor table needs the event's columns (`TimeGenerated`,
+`action`, `source`, `rule`, `waf_rules`, `status`, `client_ip`, `country`,
+`asn`, `site`, `host`, `method`, `path`, `query`, `user_agent`, `ja4`,
+`headers`, `detail`, `request_id`) in the DCR stream declaration.
+
 ## Operations
 
 | Task | Command |
 | --- | --- |
 | Validate a change | `fleet-gateway check --config /etc/fleet/gateway.toml` |
 | Apply | `systemctl restart fleet-gateway` (in-flight requests get 60 s to finish) |
-| Logs | `journalctl -u fleet-gateway`; requests in `/var/log/fleet/requests.jsonl` |
+| Logs | `journalctl -u fleet-gateway`; requests in `/var/log/fleet/requests.jsonl`; security decisions in `/var/log/fleet/security.jsonl` |
+| Reload policy and WAF | automatic on file change; `systemctl reload fleet-gateway` |
+| Update the CRS | `sudo fleet-gateway waf update-crs` (verify, test, switch, reload); `waf rollback`; weekly: `systemctl enable --now fleet-crs-update.timer` |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/fleet/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |
 
 Key metrics: `fleet_gateway_requests_total`, `..._time_to_first_byte_seconds`,
 `..._tokens_total`, `..._rejected_total{reason}`, `..._waf_matches_total`,
-`..._site_requests_total{site,status}`, `..._connections_rejected_total`.
+`..._site_requests_total{site,status}`, `..._connections_rejected_total`,
+`..._security_decisions_total{source,action}`,
+`..._security_rule_matches_total{rule,action}`, `..._security_reloads_total`,
+`..._security_exported_total{exporter,result}`, `..._security_redis_errors_total`.
 
 ## Migrating from Caddy
 
@@ -204,7 +394,9 @@ Key metrics: `fleet_gateway_requests_total`, `..._time_to_first_byte_seconds`,
 | `handle_path /api/* { reverse_proxy ... }` | `[[sites.routes]] path = "/api/"` (path is kept, not stripped) |
 | `reverse_proxy a b { lb_policy round_robin }` | several `upstreams` |
 | `request_body { max_size 10MB }` | `max_body_bytes` |
-| coraza-caddy | `[waf]` + per-site `waf` |
+| coraza-caddy | `[waf]` + per-site `waf`; tuning in the security policy |
+| caddy-ratelimit | `rate_limit` rules |
+| `@blocked remote_ip ...` / geo plugins | `ip`, `ip_set`, `country` conditions |
 | `tls cert.pem key.pem` | `[tls] mode = "files"` |
 
 Not supported: static file serving, HTTP/3, on-demand TLS, DNS-01 challenges,

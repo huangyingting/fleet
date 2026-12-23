@@ -7,7 +7,7 @@ keeps capacity available by restarting or replacing evicted Spot VMs.
 
 ```
 clients ── HTTPS ──▶ gateway VM (on-demand)
-                     ├─ fleet-gateway      (Rust: TLS, OWASP CRS WAF, auth, quotas, routing, SSE)
+                     ├─ fleet-gateway      (Rust: TLS, WAF, security policy, auth, quotas, routing, SSE)
                      ├─ fleet-controller   (Rust control plane: replica targets, failover)
                      └─ WireGuard hub      (nodes dial out; no inbound on nodes)
                                │                         │ HTTPS + function key
@@ -29,7 +29,7 @@ clients ── HTTPS ──▶ gateway VM (on-demand)
 | `deploy/` | WAF tuning, systemd units, node cloud-init, environments |
 | `scripts/` | Build and deployment orchestration |
 | `docs/` | Architecture, security, and operations |
-| `third_party/coreruleset` | OWASP CRS v4.25.0 rules (Apache-2.0) |
+| `third_party/coreruleset` | OWASP CRS v4.32.0 rules (Apache-2.0) |
 
 Documentation: [architecture](docs/architecture.md),
 [security](docs/security.md), [operations](docs/operations.md), and the

@@ -9,7 +9,14 @@
 | Volumetric / connection floods | Azure platform DDoS protection; global and per-IP connection caps; per-IP request budget; global concurrency cap with fast 503 |
 | Slow-client attacks | TLS handshake, header read and body read timeouts; header size limit |
 | Protocol abuse (HTTP/2) | Concurrent stream limit; hyper's reset-flood mitigations |
-| Injection / scanners / known exploits in headers, URI, query | Embedded OWASP CRS 4.25 (zentinel-modsec), anomaly scoring, early blocking |
+| Injection / scanners / known exploits in headers, URI, query | Embedded OWASP CRS 4.32 (zentinel-modsec), anomaly scoring, early blocking; per-site tuning |
+| Known-bad networks, unwanted regions, abusive sources | Policy rules on IP sets (inline, files, refreshed feeds such as Spamhaus DROP), country and ASN, DNS blocklists; automatic bans after repeated blocks; operator bans |
+| Bots, credential stuffing, scraping | Per-route rate limits (by IP, header, JA4, ...), browser proof-of-work challenge, crawler verification by reverse+forward DNS, JA4 TLS fingerprints |
+| Data leakage in responses (proxied apps) | CRS response rules (SQL/stack-trace errors, directory listings, web shells), opt-in per site |
+| Malicious uploads, malformed API bodies | ClamAV scanning of uploads; JSON Schema validation per route |
+| Abuse over WebSockets | Message size and rate limits, binary policy, WAF on client messages |
+| Sensitive data or credentials sent to or returned by models; prompt injection | LLM protection: PII and credential detectors (block, redact, log), injection heuristics, Azure AI Content Safety Prompt Shields and harm categories, streamed output filtering |
+| Origin reached around a CDN | `require_header` (e.g. X-Azure-FDID) and trusted-proxy client addresses |
 | Oversized or cost-amplifying requests | 1 MiB body limit; bounds on `max_tokens`, `n`, `best_of`, `logprobs`, message count, stop sequences; per-key token rate |
 | Quota abuse by a valid key | Per-key RPM, TPM and concurrency; model allow-lists; revocation takes effect within seconds |
 | Backend exposure | Backends have no inbound path from the internet; only the hub reaches them through WireGuard; backend API key |
@@ -22,33 +29,65 @@
 
 The gateway embeds [zentinel-modsec](https://github.com/zentinelproxy/zentinel-modsec),
 a pure-Rust ModSecurity engine, with the OWASP Core Rule Set vendored in
-`third_party/coreruleset` (v4.25.0). Rules load in this order:
+`third_party/coreruleset` (v4.32.0). Rules load in this order:
 
 1. `deploy/gateway/waf/fleet-engine.conf` — engine settings, JSON body parsing.
 2. `crs-setup.conf.example` — CRS defaults (paranoia level 1, threshold 5).
 3. `deploy/gateway/waf/fleet-before-crs.conf` — Fleet tuning.
-4. CRS rules.
+4. Tuning generated from the security policy (paranoia, thresholds,
+   disabled rules, exclusions, methods and content types, globally and per
+   site, scoped by Host in phase 1 as CRS documents).
+5. CRS rules.
 
 Fleet tuning:
 
-* Methods `GET POST`; content type `application/json` only.
+* Methods `GET POST`; content type `application/json` only, for the LLM API.
+  Reverse-proxy sites get the CRS defaults (forms, uploads, XML) instead.
 * Early blocking, so phase-1 rules stop a request before authentication.
 * Prompt bodies of `/v1/chat/completions` and `/v1/completions` are excluded
   from injection rule families (SQLi, XSS, RCE, PHP, LFI/RFI, Java, generic,
   protocol). Prompts legitimately contain code, SQL and markup that the
   backend never executes; inspecting them would block normal use. Headers,
   URI and query strings are still inspected, and the gateway validates the
-  body's structure itself.
+  body's structure itself. Prompt risks are handled by LLM protection below.
 
 `[waf] mode` is `block` (reject with 403), `detect` (record only) or `off`.
-Matches are logged with the rule IDs, counted in
+Matches are logged with the rule IDs that detected something, counted in
 `fleet_gateway_waf_matches_total{mode}` and
 `fleet_gateway_waf_rule_matches_total{rule}`, and recorded in the request log
-(`waf` field). Use `detect` when introducing new rules or clients.
+(`waf` field) and the security audit log. Use `detect` when introducing new
+rules or clients.
+
+The rules are updated with `fleet-gateway waf update-crs`: the release's
+SHA-256 digest is verified, the new rules must load with the live tuning,
+block a known attack and pass an ordinary request before the CRS symlink is
+switched, and the gateway is reloaded (and switched back if it refuses). The
+smoke test is what caught CRS 4.31's change to `allowed_methods`, which would
+otherwise have blocked every request.
 
 The engine is young; the CRS regression suite passes 97.7% of runnable cases
 upstream. A managed WAF/DDoS layer in front of the gateway is tracked in
-issue #25.
+issue #25; when one is used, configure `[edge] trusted_proxies` and
+`require_header`.
+
+## Security policy
+
+`/etc/fleet/security.toml` (reloaded on change, on SIGHUP and through the
+admin API; a broken file is refused and the previous policy stays) holds
+everything above the CRS: IP sets and feeds, geography, ordered rules with
+allow, block, log, rate-limit, ban and challenge actions, automatic bans,
+bot verification, CRS tuning, deep inspection for proxied sites and LLM
+protection. Every decision is written to the security audit log
+(`/var/log/fleet/security.jsonl`) with credentials redacted, and can be sent
+to Azure Monitor / Microsoft Sentinel, Splunk or an HTTP collector. With
+`[security.redis]`, several gateways share rate-limit counters and bans;
+when Redis is unavailable each falls back to local state.
+
+LLM protection never logs matched values, only their kinds. Prompts that
+are redacted reach the model redacted; blocked prompts never reach it.
+Streamed completions are filtered as they flow: text is held back only while
+a detector could still match across chunk boundaries, and a blocked span
+ends the stream (and the generation) with `finish_reason: content_filter`.
 
 ## Entra ID
 
