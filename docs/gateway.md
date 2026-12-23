@@ -688,9 +688,19 @@ http2_max_concurrent_streams = 128
   refused. Absolute-form targets set `Host`, so routing, the WAF and the
   upstream all see the same host.
 
-The HTTP/1 and HTTP/2 parsers (hyper, h2) refuse request smuggling
-(conflicting `Content-Length` / `Transfer-Encoding`, obs-fold, bare CR, NUL)
-and include the Rapid Reset, CONTINUATION-flood and MadeYouReset fixes. WAF
+The HTTP/1 and HTTP/2 parsers (hyper, h2) close off request smuggling:
+
+* conflicting `Content-Length` values, invalid lengths, a final encoding
+  other than chunked, `Transfer-Encoding` on HTTP/1.0, obs-fold, bare CR and
+  NUL are refused;
+* with both `Transfer-Encoding: chunked` and `Content-Length`, the chunked
+  framing is used and `Content-Length` dropped (RFC 9112 §6.3);
+* requests to upstreams are framed anew, so the gateway and its upstreams
+  cannot disagree on where a request ends.
+
+A proxy that trusts `Content-Length` should not be put in front of the
+gateway. The parsers also include the Rapid Reset, CONTINUATION-flood and
+MadeYouReset fixes. WAF
 rules run on Rust's linear-time regex engine, so the WAF cannot be made to
 backtrack (no ReDoS).
 
