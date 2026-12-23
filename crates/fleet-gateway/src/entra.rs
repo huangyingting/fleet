@@ -124,6 +124,24 @@ impl EntraValidator {
         Ok(count)
     }
 
+    async fn refresh_if_due(&self) {
+        {
+            // Whoever waited behind a refresh in progress sees it as recent.
+            let _turn = self.refresh_lock.lock().await;
+            let due = self
+                .last_refresh
+                .lock()
+                .unwrap()
+                .is_none_or(|t| t.elapsed() > REFRESH_COOLDOWN);
+            if !due {
+                return;
+            }
+        }
+        if let Err(e) = self.refresh().await {
+            tracing::warn!(error = %format!("{e:#}"), "Entra signing key refresh failed");
+        }
+    }
+
     pub fn spawn_refresher(self: &Arc<Self>) {
         let validator = self.clone();
         tokio::spawn(async move {
@@ -180,17 +198,10 @@ impl EntraValidator {
         let input = &token.as_bytes()[..h.len() + 1 + p.len()];
         match self.verify_signature(&kid, input, &signature) {
             Err(EntraError::UnknownKey) => {
-                // Keys rotate; refresh at most once a minute on demand.
-                let due = self
-                    .last_refresh
-                    .lock()
-                    .unwrap()
-                    .is_none_or(|t| t.elapsed() > REFRESH_COOLDOWN);
-                if due && self.refresh().await.is_ok() {
-                    self.verify_signature(&kid, input, &signature)?;
-                } else {
-                    return Err(EntraError::UnknownKey);
-                }
+                // Keys rotate; refresh on demand at most once a minute, even
+                // when many requests see the new key at the same time.
+                self.refresh_if_due().await;
+                self.verify_signature(&kid, input, &signature)?;
             }
             other => other?,
         }

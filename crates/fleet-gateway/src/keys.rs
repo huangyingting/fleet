@@ -170,7 +170,8 @@ impl KeyStore {
     pub fn spawn_watcher(self: &Arc<Self>) {
         let store = self.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            // A stat call; new and revoked keys apply within half a second.
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
             loop {
                 tick.tick().await;
                 store.reload_if_changed();

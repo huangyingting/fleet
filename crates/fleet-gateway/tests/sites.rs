@@ -433,3 +433,49 @@ async fn redirects_http_to_https() {
         .unwrap();
     assert_eq!(bad.status(), 400);
 }
+
+#[tokio::test]
+async fn http2_clients_keep_body_and_host_on_proxy_sites() {
+    // HTTP/2 needs neither Content-Length nor Host; the body must still be
+    // forwarded and upstreams must still see the site's name.
+    let up = upstream("app").await;
+    let gw = gateway(Config {
+        sites: vec![proxy_site(
+            "app.test",
+            vec![format!("http://{up}")],
+            vec![],
+            None,
+        )],
+        ..Config::default()
+    })
+    .await;
+    let stream = tokio::net::TcpStream::connect(gw).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let body = http_body_util::StreamBody::new(futures_util::stream::iter(vec![
+        Ok::<_, std::io::Error>(hyper::body::Frame::data(bytes::Bytes::from_static(
+            b"streamed ",
+        ))),
+        Ok(hyper::body::Frame::data(bytes::Bytes::from_static(b"body"))),
+    ]));
+    let request = hyper::Request::builder()
+        .method("POST")
+        .uri("http://app.test/echo")
+        .body(body)
+        .unwrap();
+    assert!(request.headers().get("content-length").is_none());
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let echo: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(echo["body"], "streamed body");
+    assert_eq!(echo["headers"]["host"], "app.test");
+}

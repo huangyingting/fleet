@@ -76,6 +76,13 @@ fn upstream_headers(
         }
         out.append(name.clone(), value.clone());
     }
+    // HTTP/2 clients send :authority instead of Host; upstreams still get
+    // the site's name, as HTTP/1.1 clients would send it.
+    if !out.contains_key(header::HOST)
+        && let Ok(v) = HeaderValue::from_str(host)
+    {
+        out.insert(header::HOST, v);
+    }
     let ip = client.to_string();
     if let Ok(v) = HeaderValue::from_str(&ip) {
         out.insert(HeaderName::from_static("x-forwarded-for"), v.clone());
@@ -185,8 +192,10 @@ pub async fn handle(
         log.finish(413, None, "rejected:body_too_large");
         return status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     }
-    let has_body = declared.map_or(
-        req.headers().contains_key(header::TRANSFER_ENCODING),
+    // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
+    // body stream itself knows whether anything follows the headers.
+    let has_body = declared.map_or_else(
+        || !axum::body::HttpBody::is_end_stream(req.body()),
         |len| len > 0,
     );
     let mode = site.waf_mode(app.waf.as_ref().map(|w| w.mode));

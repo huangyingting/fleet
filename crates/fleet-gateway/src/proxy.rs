@@ -538,11 +538,10 @@ pub async fn edge_guard(
         // Requests without a body are evaluated completely here (CRS checks
         // query arguments in phase 2); bodies are inspected after
         // authentication by the handler.
-        let has_body = req.headers().contains_key(header::TRANSFER_ENCODING)
-            || req
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .is_some_and(|v| v.as_bytes() != b"0");
+        let has_body = match req.headers().get(header::CONTENT_LENGTH) {
+            Some(len) => len.as_bytes() != b"0",
+            None => !axum::body::HttpBody::is_end_stream(req.body()),
+        };
         let verdict = if has_body {
             waf.check_head(&head)
         } else {
