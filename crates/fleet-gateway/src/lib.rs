@@ -1,10 +1,11 @@
 //! The Fleet gateway: the gateway core (reverse proxy, WAF, edge
-//! protection) with authentication and the OpenAI-compatible LLM API.
+//! protection) with authentication, proxy-wasm plugins and the
+//! OpenAI-compatible LLM API.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use {fleet_auth, fleet_core, fleet_llm};
+pub use {fleet_auth, fleet_core, fleet_llm, fleet_wasm};
 
 use fleet_auth::config::{AuthConfig, SiteAuth};
 use fleet_auth::keys::KeyStore;
@@ -17,7 +18,7 @@ pub fn product() -> Product {
     Product {
         name: "fleet-gateway",
         about: "Fleet gateway: reverse proxy and WAF with an OpenAI-compatible LLM API",
-        modules: vec![&fleet_auth::MODULE, &fleet_llm::MODULE],
+        modules: vec![&fleet_auth::MODULE, &fleet_llm::MODULE, &fleet_wasm::MODULE],
         default_kind: fleet_llm::KIND,
         implicit_site: true,
     }
@@ -36,6 +37,7 @@ pub struct Settings {
     pub auth: AuthConfig,
     pub keys: Arc<KeyStore>,
     pub llm: LlmConfig,
+    pub wasm: fleet_wasm::WasmConfig,
     pub backend_key: Option<String>,
     pub admin_token: String,
 }
@@ -47,6 +49,7 @@ impl Settings {
             auth: AuthConfig::default(),
             keys,
             llm: LlmConfig::default(),
+            wasm: fleet_wasm::WasmConfig::default(),
             backend_key: None,
             admin_token: "admin".into(),
         }
@@ -59,6 +62,7 @@ impl Settings {
         Ok(Self {
             auth: core.section(fleet_auth::config::CONFIG_KEYS)?,
             llm: core.section(fleet_llm::config::CONFIG_KEYS)?,
+            wasm: core.section(fleet_wasm::CONFIG_KEYS)?,
             ..Self::new(core, keys)
         })
     }
@@ -98,6 +102,19 @@ pub fn build_parts(settings: Settings) -> anyhow::Result<Running> {
     }
     let auth = fleet_auth::Auth::new(app.clone(), settings.auth, settings.keys, sites)?;
     let llm = fleet_llm::Llm::new(app.clone(), settings.llm, settings.backend_key)?;
-    let gateway = Gateway::new(app, vec![auth.clone(), llm.clone()])?;
+    let mut plugins = HashMap::new();
+    for site in &app.config.sites {
+        if let Some(names) = app.config.site_section::<Vec<String>>(site, "plugins")? {
+            plugins.insert(
+                site.hosts
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "default".into()),
+                names,
+            );
+        }
+    }
+    let wasm = fleet_wasm::Wasm::new(&app, settings.wasm, plugins)?;
+    let gateway = Gateway::new(app, vec![auth.clone(), llm.clone(), wasm])?;
     Ok(Running { gateway, auth, llm })
 }

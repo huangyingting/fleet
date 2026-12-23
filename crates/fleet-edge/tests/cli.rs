@@ -74,7 +74,10 @@ fn checks_what_the_edge_serves() {
     let version = Command::new(BIN).arg("version").output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&version.stdout).trim(),
-        format!("fleet-edge {} (core, auth)", env!("CARGO_PKG_VERSION"))
+        format!(
+            "fleet-edge {} (core, auth, wasm)",
+            env!("CARGO_PKG_VERSION")
+        )
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

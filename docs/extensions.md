@@ -94,6 +94,33 @@ so they keep the `fleet_gateway_` prefix.
 **The request log** is the core's `RequestRecord`. Module fields go in
 `record.ext`, and `reqlog.set_defaults` gives every record the same keys.
 
+## WebAssembly plugins (fleet-wasm)
+
+`fleet-wasm` is itself a module: it implements the `Filter` API by running
+proxy-wasm plugins (ABI 0.2.1) in Wasmtime. Operators configure them as
+described in [gateway.md](gateway.md#sites) (`[[plugins]]`); no Rust is
+needed to write one.
+
+What the host provides:
+
+| Area | Supported |
+| --- | --- |
+| Lifecycle | `_initialize`/`_start`, then `main` (as Envoy); `proxy_on_vm_start`, `proxy_on_configure`, `proxy_on_context_create`, `proxy_on_log`, `proxy_on_done`, `proxy_on_delete`, `proxy_on_tick` |
+| HTTP | request and response headers (pseudo-headers `:method`, `:path`, `:authority`, `:scheme`, `:status`), bodies (buffered when the plugin asks), `send_local_response`, `continue_stream`, `close_stream` |
+| Calls | `proxy_http_call` to configured upstreams; the request pauses until the plugin resumes or answers |
+| State | properties (request, source, response, plugin, `fleet.*`), shared data with CAS, shared queues, metrics (counter, gauge, histogram) |
+| Logging | `proxy_log` and WASI stdout/stderr go to the gateway's log |
+| Not supported | gRPC calls and streams, foreign functions, TCP stream filters: they trap when called |
+
+Each plugin runs several instances (Envoy runs one per worker). A request
+stays on one instance, and its contexts share that instance's memory. An
+instance that traps is replaced, with a new generation, so requests it was
+serving cannot touch its successor. `crates/fleet-wasm/tests` runs a plugin
+built with the official Rust SDK (`tests/plugin`) and hand-written ones
+that loop, exhaust memory or refuse their configuration. Coraza's
+proxy-wasm build (TinyGo, OWASP CRS) was also run in the gateway: it blocks
+SQL injection, XSS and scanners, and lets normal traffic through.
+
 ## A product
 
 A product is a `main` that lists its modules:

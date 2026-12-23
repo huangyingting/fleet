@@ -1,0 +1,22 @@
+# A proxy-wasm plugin built with the official Rust SDK, for fleet-wasm's
+# tests (scripts/build-test-plugin.sh). Its own workspace: not part of the
+# gateway's.
+[package]
+name = "fleet-test-plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+proxy-wasm = "0.2.7"
+log = "0.4"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+[workspace]

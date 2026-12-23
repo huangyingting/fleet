@@ -22,6 +22,7 @@ in place of Caddy.
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
 | Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
+| Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site |
 | HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
 | Operations | `fleet-gateway check`; zero-downtime reloads and upgrades (`systemctl reload`: a new process takes over the sockets, bad configurations leave the old one serving); Prometheus metrics; JSON request log |
 
@@ -34,13 +35,14 @@ The gateway is a core (reverse proxy and WAF) with modules compiled in:
 | `fleet-core` | Listeners (HTTP/1, 2, 3), TLS and certificates, XDP, the edge guard (bans, policy, rate limits, WAF), `proxy` and `static` sites, `forward_auth`, metrics, admin API, zero-downtime reloads |
 | `fleet-auth` | API keys, OAuth / OpenID Connect, Entra ID; lockout; `[sites.auth]` |
 | `fleet-llm` | `llm` sites (the OpenAI-compatible API), model routing, quotas, the `[llm]` policy section, `guard` command |
+| `fleet-wasm` | proxy-wasm plugins (`[[plugins]]`, per-site `plugins`) |
 
 Two products are built from them, from the same configuration format:
 
-* **`fleet-gateway`**: core, auth and LLM. Sites without a `kind` are LLM
+* **`fleet-gateway`**: core, auth, plugins and LLM. Sites without a `kind` are LLM
   sites; without any `[[sites]]`, one LLM site answers every host. Fleet uses
   this one.
-* **`fleet-edge`**: core and auth only. A reverse proxy and WAF for any web
+* **`fleet-edge`**: core, auth and plugins. A reverse proxy and WAF for any web
   application. Sites default to `proxy`, LLM settings are refused, and there
   is no prompt-injection model in the binary.
 
@@ -275,6 +277,55 @@ Security details:
   and only on whole path segments. `/public/../admin` and
   `/public/%2e%2e/admin` still need authentication. Paths containing `;`
   always need it, because `/public/..;/admin` is `/admin` to some servers.
+
+**Plugins.** Filters written for Envoy and Istio, in the proxy-wasm ABI
+(0.2.1), run on any site, in WebAssembly. They can be written with the Rust,
+Go (TinyGo) or C++ SDKs, or be existing plugins such as Coraza (OWASP CRS),
+header rewriting or authentication filters.
+
+```toml
+[[plugins]]
+name = "coraza"
+file = "/etc/fleet/plugins/coraza-proxy-wasm.wasm"
+sha256 = "f36e7105…"             # any other file is refused
+configuration = { directives_map = { default = ["Include @demo-conf", "SecRuleEngine On",
+                  "Include @crs-setup-conf", "Include @owasp_crs/*.conf"] }, default_directives = "default" }
+request_body = true              # show it request bodies (buffered up to max_body_bytes)
+# response_body = false          # response bodies (buffered: streams arrive whole)
+# upstreams = { auth = "http://127.0.0.1:9000" }   # what it may reach with dispatch_http_call
+# instances = 8                  # parallel instances (default: CPUs, at most 8)
+# max_memory_mb = 64
+# timeout_ms = 100               # per callback
+# fail_open = false              # on failure: refuse the request (default) or let it through
+
+[[sites]]
+hosts = ["app.example.com"]
+upstreams = ["http://127.0.0.1:3000"]
+plugins = ["coraza"]             # in order; responses pass them in reverse
+```
+
+* **Where plugins run.** After the edge guard, authentication, the WAF on
+  headers and `forward_auth`; before the site. A plugin can:
+  * rewrite the request (headers, `:path`, `:method`, body);
+  * answer it itself (`send_http_response`);
+  * pause it while it calls an upstream (`dispatch_http_call`);
+  * rewrite the response.
+* **What plugins get.** Request properties (`source.address`,
+  `request.path`, `request.id`, ...; `fleet.site` and `fleet.principal` for
+  the authenticated caller), shared data with compare-and-swap, shared
+  queues, ticks, and metrics, exported as `fleet_gateway_plugin_*{plugin,name}`.
+* **The sandbox.**
+  * No files, environment or sockets: WASI with nothing granted, and output
+    goes to the log.
+  * Network only to the `upstreams` the configuration names, and only on
+    paths: the plugin chooses the path, never the host.
+  * Memory capped, and each callback interrupted after `timeout_ms`.
+* **Failures.** A plugin that traps (timeout, memory, a panic) fails its
+  request with 500 unless `fail_open`, and its instance is replaced.
+* **Checks.** `check` loads and configures every plugin as `serve` would, so
+  a plugin that refuses its configuration fails the check, not the reload.
+* **Not supported.** gRPC calls and foreign functions, Envoy-specific
+  extensions. A plugin that calls them fails, it is not given a fake answer.
 
 **HTTP/3.** Set `http3 = true` (with `[tls]`) and open UDP on the `listen`
 port. Responses then advertise HTTP/3 (`Alt-Svc`), and browsers switch to
@@ -916,6 +967,8 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 | HTTP/3 (on by default in Caddy) | `http3 = true` |
 | `caddy reload` | `systemctl reload fleet-gateway` |
 
-Caddy plugins have no equivalent: the gateway has no plugin mechanism. What
-they are most used for is built in: WAF, rate limits, geo, forward auth, DNS
-providers. Other DNS providers can be added through `exec`.
+Caddy plugins are Go modules compiled into Caddy, so they cannot be
+loaded here. What they are most used for is built in: WAF, rate limits,
+geo, forward auth, DNS providers (others through `exec`). Request and
+response filters can be proxy-wasm plugins (`[[plugins]]`), the format
+Envoy and Istio use.

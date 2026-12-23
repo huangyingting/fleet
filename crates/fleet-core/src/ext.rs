@@ -270,6 +270,8 @@ pub struct FilterContext {
     pub principal: Option<String>,
     /// The site's body limit.
     pub max_body_bytes: usize,
+    /// `https` or `http`.
+    pub scheme: &'static str,
 }
 
 /// A filter's view of one request; dropped when the request ends.
@@ -280,12 +282,12 @@ pub trait FilterStream: Send {
         parts: &'a mut axum::http::request::Parts,
         body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>>;
-    /// After the site: may change the response.
+    /// After the site: may change the response, or replace it.
     fn response<'a>(
         &'a mut self,
         parts: &'a mut axum::http::response::Parts,
         body: Option<&'a mut Bytes>,
-    ) -> BoxFuture<'a, anyhow::Result<()>>;
+    ) -> BoxFuture<'a, anyhow::Result<Option<Response>>>;
 }
 
 /// The product: its modules and defaults.

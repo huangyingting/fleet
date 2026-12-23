@@ -38,6 +38,11 @@ where
         site: site.name.clone(),
         principal: req.extensions().get::<Principal>().map(|p| p.id.clone()),
         max_body_bytes: site.max_body_bytes,
+        scheme: if app.config.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        },
     };
     let mut streams = Vec::with_capacity(filters.len());
     for filter in filters {
@@ -111,8 +116,10 @@ where
         } else {
             None
         };
-        if let Err(e) = stream.response(&mut parts, view).await {
-            return failed(filter.name(), &ctx.request_id, e);
+        match stream.response(&mut parts, view).await {
+            Ok(None) => {}
+            Ok(Some(response)) => return response,
+            Err(e) => return failed(filter.name(), &ctx.request_id, e),
         }
     }
     let body = match buffered {

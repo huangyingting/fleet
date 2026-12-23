@@ -1,0 +1,946 @@
+//! Plugins for the gateway core: proxy-wasm modules (ABI 0.2.1, as written
+//! for Envoy and Istio with the Rust, Go or C++ SDKs) run in Wasmtime as
+//! request and response filters of the sites that list them.
+//!
+//! ```toml
+//! [[plugins]]
+//! name = "headers"
+//! file = "/etc/fleet/plugins/headers.wasm"
+//! sha256 = "…"                  # refuse any other file
+//! configuration = "…"           # a string, or a table passed as JSON
+//! upstreams = { auth = "http://127.0.0.1:9000" }   # what proxy_http_call may reach
+//!
+//! [[sites]]
+//! plugins = ["headers"]
+//! ```
+
+pub mod abi;
+mod vm;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, bail, ensure};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::response::Response;
+use fleet_core::App;
+use fleet_core::config::Config;
+use fleet_core::ext::{Extension, Filter, FilterContext, FilterStream, Module};
+use fleet_core::security::policy::Policy;
+use fleet_core::sites::Site;
+use futures_util::future::BoxFuture;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use wasmtime::{Engine, InstancePre};
+
+use crate::abi::Pairs;
+use crate::vm::{Call, CallResponse, Host, Props, Shared, Vm};
+
+/// The top-level key this module owns.
+pub const CONFIG_KEYS: &[&str] = &["plugins"];
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasmConfig {
+    #[serde(default)]
+    pub plugins: Vec<PluginConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginConfig {
+    pub name: String,
+    /// The compiled module (`.wasm`).
+    pub file: PathBuf,
+    /// Its SHA-256: any other file is refused.
+    pub sha256: Option<String>,
+    /// Given to `proxy_on_configure`: a string as is, anything else as JSON.
+    pub configuration: Option<toml::Value>,
+    /// Given to `proxy_on_vm_start`.
+    pub vm_configuration: Option<toml::Value>,
+    /// Show it request bodies (buffered up to the site's limit).
+    #[serde(default)]
+    pub request_body: bool,
+    /// Show it response bodies (buffered: streams reach the client whole).
+    #[serde(default)]
+    pub response_body: bool,
+    /// Upstreams it may call (`proxy_http_call`), by the name it uses.
+    #[serde(default)]
+    pub upstreams: BTreeMap<String, String>,
+    /// Instances serving requests in parallel (default: CPUs, at most 8).
+    pub instances: Option<usize>,
+    #[serde(default = "default_memory")]
+    pub max_memory_mb: usize,
+    /// Per callback.
+    #[serde(default = "default_timeout")]
+    pub timeout_ms: u64,
+    /// When the plugin fails (trap, timeout), let the request through
+    /// rather than refuse it.
+    #[serde(default)]
+    pub fail_open: bool,
+}
+
+fn default_memory() -> usize {
+    64
+}
+fn default_timeout() -> u64 {
+    100
+}
+
+impl PluginConfig {
+    fn bytes(value: &Option<toml::Value>) -> Vec<u8> {
+        match value {
+            None => Vec::new(),
+            Some(toml::Value::String(s)) => s.as_bytes().to_vec(),
+            Some(other) => serde_json::to_vec(other).unwrap_or_default(),
+        }
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.name.is_empty()
+                && self
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "plugin name {:?}: letters, digits, - and _ only",
+            self.name
+        );
+        for (name, url) in &self.upstreams {
+            ensure!(
+                url.starts_with("http://") || url.starts_with("https://"),
+                "plugin {}: upstream {name} must be an http(s) URL",
+                self.name
+            );
+        }
+        ensure!(
+            (1..=4096).contains(&self.max_memory_mb),
+            "plugin {}: max_memory_mb out of range",
+            self.name
+        );
+        ensure!(
+            (1..=10_000).contains(&self.timeout_ms),
+            "plugin {}: timeout_ms out of range",
+            self.name
+        );
+        ensure!(
+            self.instances.is_none_or(|n| (1..=256).contains(&n)),
+            "plugin {}: instances out of range",
+            self.name
+        );
+        Ok(())
+    }
+
+    /// The module's bytes, checked against `sha256`.
+    fn read(&self) -> anyhow::Result<Vec<u8>> {
+        let bytes = std::fs::read(&self.file)
+            .with_context(|| format!("plugin {}: reading {}", self.name, self.file.display()))?;
+        if let Some(expected) = &self.sha256 {
+            let actual = hex::encode(Sha256::digest(&bytes));
+            ensure!(
+                actual.eq_ignore_ascii_case(expected.trim()),
+                "plugin {}: {} has SHA-256 {actual}, not {expected}",
+                self.name,
+                self.file.display()
+            );
+        }
+        Ok(bytes)
+    }
+}
+
+/// The module, for a product's list.
+pub static MODULE: WasmModule = WasmModule;
+
+pub struct WasmModule;
+
+fn site_plugins(config: &Config) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    let mut by_site = HashMap::new();
+    for site in &config.sites {
+        if let Some(names) = config.site_section::<Vec<String>>(site, "plugins")? {
+            let name = site
+                .hosts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".into());
+            by_site.insert(name, names);
+        }
+    }
+    Ok(by_site)
+}
+
+impl Module for WasmModule {
+    fn name(&self) -> &'static str {
+        "wasm"
+    }
+
+    fn config_keys(&self) -> &'static [&'static str] {
+        CONFIG_KEYS
+    }
+
+    fn site_keys(&self) -> &'static [&'static str] {
+        &["plugins"]
+    }
+
+    fn validate(&self, config: &Config) -> anyhow::Result<()> {
+        let wasm: WasmConfig = config.section(CONFIG_KEYS)?;
+        let mut names = std::collections::HashSet::new();
+        for plugin in &wasm.plugins {
+            plugin.validate()?;
+            ensure!(
+                names.insert(plugin.name.as_str()),
+                "plugin {} is defined twice",
+                plugin.name
+            );
+        }
+        for (site, list) in site_plugins(config)? {
+            for name in list {
+                ensure!(
+                    names.contains(name.as_str()),
+                    "site {site}: no plugin named {name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self, config: &Config, _policy: &Policy) -> anyhow::Result<Vec<String>> {
+        let wasm: WasmConfig = config.section(CONFIG_KEYS)?;
+        let engine = engine()?;
+        let mut lines = Vec::new();
+        for plugin in &wasm.plugins {
+            // Loaded and started as when serving: a plugin that refuses its
+            // configuration fails here.
+            let loaded = Plugin::load(&engine, plugin, metrics_for_check(), 1)?;
+            lines.push(format!(
+                "plugin {}: {} ({} bytes{}{})",
+                plugin.name,
+                plugin.file.display(),
+                loaded.size,
+                if plugin.sha256.is_some() {
+                    ", SHA-256 pinned"
+                } else {
+                    ""
+                },
+                if plugin.fail_open { ", fails open" } else { "" }
+            ));
+        }
+        Ok(lines)
+    }
+
+    fn start(&self, app: &Arc<App>) -> anyhow::Result<Arc<dyn Extension>> {
+        let config: WasmConfig = app.config.section(CONFIG_KEYS)?;
+        Ok(Wasm::new(app, config, site_plugins(&app.config)?)?)
+    }
+}
+
+/// Wasmtime, with time limits by epochs: one tick a millisecond, from one
+/// thread for the process.
+fn engine() -> anyhow::Result<Engine> {
+    static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
+    if let Some(engine) = ENGINE.get() {
+        return Ok(engine.clone());
+    }
+    let mut config = wasmtime::Config::new();
+    config.epoch_interruption(true);
+    let engine = Engine::new(&config).map_err(|e| anyhow!("{e:#}"))?;
+    let engine = ENGINE.get_or_init(|| engine).clone();
+    let ticker = engine.clone();
+    std::thread::Builder::new()
+        .name("wasm-epoch".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(1));
+                ticker.increment_epoch();
+            }
+        })?;
+    Ok(engine)
+}
+
+fn metrics_for_check() -> vm::PluginMetrics {
+    plugin_metrics(&prometheus::Registry::new())
+}
+
+fn plugin_metrics(registry: &prometheus::Registry) -> vm::PluginMetrics {
+    let labels = &["plugin", "name"];
+    let metrics = vm::PluginMetrics {
+        counters: prometheus::IntCounterVec::new(
+            prometheus::Opts::new("plugin_counter_total", "Counters defined by plugins"),
+            labels,
+        )
+        .unwrap(),
+        gauges: prometheus::IntGaugeVec::new(
+            prometheus::Opts::new("plugin_gauge", "Gauges defined by plugins"),
+            labels,
+        )
+        .unwrap(),
+        histograms: prometheus::HistogramVec::new(
+            prometheus::HistogramOpts::new("plugin_histogram", "Histograms defined by plugins"),
+            labels,
+        )
+        .unwrap(),
+    };
+    let _ = registry.register(Box::new(metrics.counters.clone()));
+    let _ = registry.register(Box::new(metrics.gauges.clone()));
+    let _ = registry.register(Box::new(metrics.histograms.clone()));
+    metrics
+}
+
+/// The running extension.
+pub struct Wasm {
+    plugins: HashMap<String, Arc<Plugin>>,
+    by_site: HashMap<String, Vec<String>>,
+}
+
+impl Wasm {
+    pub fn new(
+        app: &Arc<App>,
+        config: WasmConfig,
+        by_site: HashMap<String, Vec<String>>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let engine = engine()?;
+        let metrics = plugin_metrics(&app.metrics.registry);
+        let mut plugins = HashMap::new();
+        for plugin in &config.plugins {
+            plugin.validate()?;
+            let instances = plugin.instances.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map_or(2, |n| n.get())
+                    .min(8)
+            });
+            let loaded = Plugin::load(&engine, plugin, metrics.clone(), instances)?;
+            tracing::info!(plugin = %plugin.name, instances, "plugin loaded");
+            plugins.insert(plugin.name.clone(), Arc::new(loaded));
+        }
+        Ok(Arc::new(Self { plugins, by_site }))
+    }
+}
+
+impl Extension for Wasm {
+    fn name(&self) -> &'static str {
+        "wasm"
+    }
+
+    fn filters(&self, site: &Site) -> anyhow::Result<Vec<Arc<dyn Filter>>> {
+        let Some(names) = self.by_site.get(&site.name) else {
+            return Ok(Vec::new());
+        };
+        names
+            .iter()
+            .map(|name| {
+                let plugin = self
+                    .plugins
+                    .get(name)
+                    .ok_or_else(|| anyhow!("site {}: no plugin named {name}", site.name))?;
+                Ok(Arc::new(WasmFilter(plugin.clone())) as Arc<dyn Filter>)
+            })
+            .collect()
+    }
+
+    fn spawn_tasks(&self) {
+        // Ticks for plugins that asked for them (proxy_set_tick_period).
+        let plugins: Vec<Arc<Plugin>> = self.plugins.values().cloned().collect();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(50));
+            let mut last: HashMap<(String, usize), Instant> = HashMap::new();
+            loop {
+                interval.tick().await;
+                for plugin in &plugins {
+                    for (i, slot) in plugin.slots.iter().enumerate() {
+                        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(period) = slot.vm.store.data().tick else {
+                            continue;
+                        };
+                        let key = (plugin.shared.name.clone(), i);
+                        let due = last.get(&key).is_none_or(|t| t.elapsed() >= period);
+                        if due {
+                            last.insert(key, Instant::now());
+                            if let Err(e) = slot.vm.tick() {
+                                tracing::warn!(plugin = %plugin.shared.name, error = %format!("{e:#}"), "plugin tick failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// An instance, and how many times it was replaced (a request's context
+/// belongs to one generation).
+struct Slot {
+    vm: Vm,
+    generation: u64,
+}
+
+pub struct Plugin {
+    config: PluginConfig,
+    shared: Arc<Shared>,
+    pre: InstancePre<Host>,
+    slots: Vec<Mutex<Slot>>,
+    next: AtomicUsize,
+    generations: AtomicU64,
+    client: reqwest::Client,
+    size: usize,
+}
+
+impl Plugin {
+    fn load(
+        engine: &Engine,
+        config: &PluginConfig,
+        metrics: vm::PluginMetrics,
+        instances: usize,
+    ) -> anyhow::Result<Self> {
+        let bytes = config.read()?;
+        let module = wasmtime::Module::new(engine, &bytes)
+            .map_err(|e| anyhow!("{e:#}"))
+            .with_context(|| {
+                format!(
+                    "plugin {}: compiling {}",
+                    config.name,
+                    config.file.display()
+                )
+            })?;
+        let mut linker = vm::linker(engine)?;
+        // gRPC and anything newer than the ABI: a trap if ever called.
+        linker
+            .define_unknown_imports_as_traps(&module)
+            .map_err(|e| anyhow!("{e:#}"))?;
+        let pre = linker
+            .instantiate_pre(&module)
+            .map_err(|e| anyhow!("{e:#}"))
+            .with_context(|| format!("plugin {}", config.name))?;
+        let shared = Shared::new(
+            config.name.clone(),
+            PluginConfig::bytes(&config.configuration),
+            PluginConfig::bytes(&config.vm_configuration),
+            config.upstreams.clone().into_iter().collect(),
+            config.max_memory_mb * 1024 * 1024,
+            Duration::from_millis(config.timeout_ms),
+            metrics,
+        );
+        let mut slots = Vec::with_capacity(instances);
+        for _ in 0..instances {
+            let vm = Vm::new(&pre, shared.clone())
+                .with_context(|| format!("plugin {}: starting", config.name))?;
+            slots.push(Mutex::new(Slot { vm, generation: 0 }));
+        }
+        Ok(Self {
+            config: config.clone(),
+            shared,
+            pre,
+            slots,
+            next: AtomicUsize::new(0),
+            generations: AtomicU64::new(0),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()?,
+            size: bytes.len(),
+        })
+    }
+
+    /// Run `f` on slot `i` if it is still `generation`; a poisoned instance
+    /// is replaced first (its requests then fail).
+    fn with<R>(
+        &self,
+        i: usize,
+        generation: u64,
+        f: impl FnOnce(&mut Vm) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        let mut slot = self.slots[i].lock().unwrap_or_else(|e| e.into_inner());
+        if slot.vm.poisoned {
+            let vm = Vm::new(&self.pre, self.shared.clone())?;
+            slot.vm = vm;
+            slot.generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(plugin = %self.shared.name, "plugin instance replaced after a failure");
+        }
+        ensure!(
+            slot.generation == generation,
+            "the plugin instance serving this request failed"
+        );
+        f(&mut slot.vm)
+    }
+}
+
+struct WasmFilter(Arc<Plugin>);
+
+impl Filter for WasmFilter {
+    fn name(&self) -> &str {
+        &self.0.shared.name
+    }
+
+    fn wants_request_body(&self) -> bool {
+        self.0.config.request_body
+    }
+
+    fn wants_response_body(&self) -> bool {
+        self.0.config.response_body
+    }
+
+    fn begin(&self, ctx: &FilterContext) -> anyhow::Result<Box<dyn FilterStream>> {
+        let plugin = self.0.clone();
+        let slot = plugin.next.fetch_add(1, Ordering::Relaxed) % plugin.slots.len();
+        let generation = {
+            let mut s = plugin.slots[slot].lock().unwrap_or_else(|e| e.into_inner());
+            if s.vm.poisoned {
+                s.vm = Vm::new(&plugin.pre, plugin.shared.clone())?;
+                s.generation = plugin.generations.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            s.generation
+        };
+        let props = Props {
+            request_id: ctx.request_id.clone(),
+            source: ctx.client,
+            site: ctx.site.clone(),
+            principal: ctx.principal.clone(),
+            protocol: String::new(),
+        };
+        let context = plugin.with(slot, generation, |vm| vm.begin(props))?;
+        Ok(Box::new(WasmStream {
+            plugin,
+            slot,
+            generation,
+            context,
+            scheme: ctx.scheme,
+            open: true,
+            failed: false,
+        }))
+    }
+}
+
+struct WasmStream {
+    plugin: Arc<Plugin>,
+    slot: usize,
+    generation: u64,
+    context: u32,
+    scheme: &'static str,
+    open: bool,
+    /// Failed with `fail_open`: out of the way for the rest of the request.
+    failed: bool,
+}
+
+/// What a phase came to.
+enum Outcome {
+    Continue,
+    Respond(Response),
+}
+
+impl WasmStream {
+    fn with<R>(&self, f: impl FnOnce(&mut Vm, u32) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        let context = self.context;
+        self.plugin
+            .with(self.slot, self.generation, |vm| f(vm, context))
+    }
+
+    /// Call `callback`, then serve the HTTP calls it (and the callbacks of
+    /// their answers) dispatched. A plugin that pauses must answer or
+    /// resume once its calls are done.
+    async fn phase(&self, callback: &'static str, args: [i32; 2]) -> anyhow::Result<Outcome> {
+        let context = self.context as i32;
+        let paused = self.with(|vm, ctx| {
+            if let Some(c) = vm.ctx(ctx) {
+                c.resumed = false;
+            }
+            Ok(vm::paused(vm.callback(
+                ctx,
+                callback,
+                &[context, args[0], args[1]],
+            )?))
+        })?;
+        let mut called = false;
+        loop {
+            let calls: Vec<Call> = self.with(|vm, ctx| {
+                Ok(vm
+                    .ctx(ctx)
+                    .map(|c| std::mem::take(&mut c.calls))
+                    .unwrap_or_default())
+            })?;
+            if calls.is_empty() {
+                break;
+            }
+            called = true;
+            for call in calls {
+                let token = call.token;
+                let answer = execute(&self.plugin.client, call).await;
+                self.with(|vm, ctx| {
+                    let (headers, body) = (answer.headers.len() as i32, answer.body.len() as i32);
+                    if let Some(c) = vm.ctx(ctx) {
+                        c.call_response = Some(answer);
+                    }
+                    vm.callback(
+                        ctx,
+                        "proxy_on_http_call_response",
+                        &[context, token as i32, headers, body, 0],
+                    )?;
+                    if let Some(c) = vm.ctx(ctx) {
+                        c.call_response = None;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        self.with(|vm, ctx| {
+            let c = vm.ctx(ctx).ok_or_else(|| anyhow!("request context lost"))?;
+            if let Some(local) = c.local.take() {
+                return Ok(Outcome::Respond(local_response(local)));
+            }
+            ensure!(!c.closed, "the plugin reset the request");
+            // Pausing to wait for a body we deliver whole is fine; pausing
+            // after calls without resuming would hang the request.
+            ensure!(
+                !(paused && called && !c.resumed),
+                "the plugin left the request paused"
+            );
+            Ok(Outcome::Continue)
+        })
+    }
+
+    /// With `fail_open`, a failed plugin steps aside for the rest of the
+    /// request (`None`); otherwise the request fails.
+    fn fail(&mut self, error: anyhow::Error) -> anyhow::Result<Option<Response>> {
+        if self.plugin.config.fail_open {
+            tracing::warn!(plugin = %self.plugin.shared.name, error = %format!("{error:#}"), "plugin failed; request let through (fail_open)");
+            self.failed = true;
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
+}
+
+impl FilterStream for WasmStream {
+    fn request<'a>(
+        &'a mut self,
+        parts: &'a mut axum::http::request::Parts,
+        body: Option<&'a mut Bytes>,
+    ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
+        Box::pin(async move {
+            if self.failed {
+                return Ok(None);
+            }
+            match self.request_phases(parts, body).await {
+                Ok(outcome) => Ok(outcome),
+                Err(e) => self.fail(e),
+            }
+        })
+    }
+
+    fn response<'a>(
+        &'a mut self,
+        parts: &'a mut axum::http::response::Parts,
+        body: Option<&'a mut Bytes>,
+    ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
+        Box::pin(async move {
+            if self.failed {
+                return Ok(None);
+            }
+            match self.response_phases(parts, body).await {
+                Ok(outcome) => Ok(outcome),
+                Err(e) => self.fail(e),
+            }
+        })
+    }
+}
+
+impl WasmStream {
+    async fn request_phases(
+        &mut self,
+        parts: &mut axum::http::request::Parts,
+        body: Option<&mut Bytes>,
+    ) -> anyhow::Result<Option<Response>> {
+        let pairs = request_pairs(parts, self.scheme);
+        let count = pairs.len() as i32;
+        let has_body = body.as_ref().is_some_and(|b| !b.is_empty())
+            || (body.is_none() && declares_body(&parts.headers));
+        let protocol = format!("{:?}", parts.version);
+        self.with(|vm, ctx| {
+            if let Some(c) = vm.ctx(ctx) {
+                c.request_headers = pairs;
+                c.props.protocol = protocol;
+            }
+            Ok(())
+        })?;
+        let headers_phase = self
+            .phase("proxy_on_request_headers", [count, i32::from(!has_body)])
+            .await?;
+        if let Outcome::Respond(response) = headers_phase {
+            return Ok(Some(response));
+        }
+        if let Some(body) = body {
+            let (len, bytes) = (body.len() as i32, body.to_vec());
+            self.with(|vm, ctx| {
+                if let Some(c) = vm.ctx(ctx) {
+                    c.request_body = Some(bytes);
+                }
+                Ok(())
+            })?;
+            if let Outcome::Respond(response) =
+                self.phase("proxy_on_request_body", [len, 1]).await?
+            {
+                return Ok(Some(response));
+            }
+            if let Some(new) =
+                self.with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.request_body.take())))?
+            {
+                *body = Bytes::from(new);
+            }
+        }
+        let pairs = self.with(|vm, ctx| {
+            Ok(vm
+                .ctx(ctx)
+                .map(|c| std::mem::take(&mut c.request_headers))
+                .unwrap_or_default())
+        })?;
+        apply_request(parts, &pairs)?;
+        Ok(None)
+    }
+
+    async fn response_phases(
+        &mut self,
+        parts: &mut axum::http::response::Parts,
+        body: Option<&mut Bytes>,
+    ) -> anyhow::Result<Option<Response>> {
+        let mut pairs: Pairs = vec![(":status".into(), parts.status.as_str().as_bytes().to_vec())];
+        pairs.extend(header_pairs(&parts.headers));
+        let count = pairs.len() as i32;
+        let end_of_stream = body.as_ref().is_some_and(|b| b.is_empty());
+        self.with(|vm, ctx| {
+            if let Some(c) = vm.ctx(ctx) {
+                c.response_headers = pairs;
+            }
+            Ok(())
+        })?;
+        let headers_phase = self
+            .phase(
+                "proxy_on_response_headers",
+                [count, i32::from(end_of_stream)],
+            )
+            .await?;
+        if let Outcome::Respond(response) = headers_phase {
+            return Ok(Some(response));
+        }
+        if let Some(body) = body {
+            let (len, bytes) = (body.len() as i32, body.to_vec());
+            self.with(|vm, ctx| {
+                if let Some(c) = vm.ctx(ctx) {
+                    c.response_body = Some(bytes);
+                }
+                Ok(())
+            })?;
+            if let Outcome::Respond(response) =
+                self.phase("proxy_on_response_body", [len, 1]).await?
+            {
+                return Ok(Some(response));
+            }
+            if let Some(new) =
+                self.with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.response_body.take())))?
+            {
+                *body = Bytes::from(new);
+            }
+        }
+        let pairs = self.with(|vm, ctx| {
+            Ok(vm
+                .ctx(ctx)
+                .map(|c| std::mem::take(&mut c.response_headers))
+                .unwrap_or_default())
+        })?;
+        apply_response(parts, &pairs)?;
+        Ok(None)
+    }
+}
+
+impl Drop for WasmStream {
+    fn drop(&mut self) {
+        if self.open {
+            self.open = false;
+            let _ = self.with(|vm, ctx| {
+                vm.end(ctx);
+                Ok(())
+            });
+        }
+    }
+}
+
+fn declares_body(headers: &HeaderMap) -> bool {
+    headers.contains_key(axum::http::header::TRANSFER_ENCODING)
+        || headers
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+}
+
+fn header_pairs(headers: &HeaderMap) -> Pairs {
+    headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
+        .collect()
+}
+
+/// Headers as plugins expect them: pseudo-headers first.
+fn request_pairs(parts: &axum::http::request::Parts, scheme: &str) -> Pairs {
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .as_bytes()
+        .to_vec();
+    let authority = parts
+        .uri
+        .authority()
+        .map(|a| a.as_str().as_bytes().to_vec())
+        .or_else(|| {
+            parts
+                .headers
+                .get(axum::http::header::HOST)
+                .map(|h| h.as_bytes().to_vec())
+        })
+        .unwrap_or_default();
+    let mut pairs: Pairs = vec![
+        (":method".into(), parts.method.as_str().as_bytes().to_vec()),
+        (":path".into(), path),
+        (":authority".into(), authority),
+        (":scheme".into(), scheme.as_bytes().to_vec()),
+    ];
+    pairs.extend(header_pairs(&parts.headers));
+    pairs
+}
+
+fn build_headers(pairs: &Pairs) -> anyhow::Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for (k, v) in pairs.iter().filter(|(k, _)| !k.starts_with(':')) {
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| anyhow!("the plugin set an invalid header name {k:?}"))?;
+        let value = HeaderValue::from_bytes(v)
+            .map_err(|_| anyhow!("the plugin set an invalid value for {k}"))?;
+        headers.append(name, value);
+    }
+    Ok(headers)
+}
+
+fn pseudo<'a>(pairs: &'a Pairs, name: &str) -> Option<&'a [u8]> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_slice())
+}
+
+fn apply_request(parts: &mut axum::http::request::Parts, pairs: &Pairs) -> anyhow::Result<()> {
+    if let Some(method) = pseudo(pairs, ":method") {
+        parts.method = Method::from_bytes(method).context("the plugin set an invalid :method")?;
+    }
+    if let Some(path) = pseudo(pairs, ":path") {
+        let path = std::str::from_utf8(path).context(":path")?;
+        if parts.uri.path_and_query().map(|p| p.as_str()) != Some(path) {
+            bail_if_not_origin_form(path)?;
+            let mut uri = parts.uri.clone().into_parts();
+            uri.path_and_query = Some(path.parse().context("the plugin set an invalid :path")?);
+            parts.uri = Uri::from_parts(uri).context("the plugin set an invalid :path")?;
+        }
+    }
+    let mut headers = build_headers(pairs)?;
+    if let Some(authority) = pseudo(pairs, ":authority")
+        && !authority.is_empty()
+        && !headers.contains_key(axum::http::header::HOST)
+    {
+        headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_bytes(authority).context(":authority")?,
+        );
+    }
+    parts.headers = headers;
+    Ok(())
+}
+
+fn bail_if_not_origin_form(path: &str) -> anyhow::Result<()> {
+    if !path.starts_with('/') {
+        bail!("the plugin set :path {path:?}, which is not a path");
+    }
+    Ok(())
+}
+
+fn apply_response(parts: &mut axum::http::response::Parts, pairs: &Pairs) -> anyhow::Result<()> {
+    if let Some(code) = pseudo(pairs, ":status") {
+        let code: u16 = std::str::from_utf8(code)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .context("the plugin set an invalid :status")?;
+        parts.status = StatusCode::from_u16(code).context(":status")?;
+    }
+    parts.headers = build_headers(pairs)?;
+    Ok(())
+}
+
+fn local_response(local: vm::Local) -> Response {
+    let mut response = Response::new(Body::from(local.body));
+    *response.status_mut() =
+        StatusCode::from_u16(local.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    for (k, v) in local.headers.iter().filter(|(k, _)| !k.starts_with(':')) {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_bytes(v),
+        ) {
+            response.headers_mut().append(name, value);
+        }
+    }
+    response
+}
+
+/// Make a call a plugin dispatched. Its path must be a path: the plugin
+/// chooses the path, never the host.
+async fn execute(client: &reqwest::Client, call: Call) -> CallResponse {
+    let method = pseudo(&call.headers, ":method").unwrap_or(b"GET").to_vec();
+    let path = pseudo(&call.headers, ":path").unwrap_or(b"/").to_vec();
+    let Ok(path) = String::from_utf8(path) else {
+        return CallResponse::default();
+    };
+    if !path.starts_with('/') || path.starts_with("//") {
+        tracing::warn!(%path, "plugin call refused: not a path");
+        return CallResponse::default();
+    }
+    let Ok(method) = Method::from_bytes(&method) else {
+        return CallResponse::default();
+    };
+    let url = format!("{}{path}", call.base.trim_end_matches('/'));
+    let mut request = client
+        .request(method, url)
+        .timeout(call.timeout)
+        .body(call.body);
+    for (k, v) in call.headers.iter().filter(|(k, _)| !k.starts_with(':')) {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_bytes(v),
+        ) {
+            request = request.header(name, value);
+        }
+    }
+    let Ok(response) = request.send().await else {
+        return CallResponse::default();
+    };
+    let mut headers: Pairs = vec![(
+        ":status".into(),
+        response.status().as_str().as_bytes().to_vec(),
+    )];
+    headers.extend(header_pairs(response.headers()));
+    // Answers are for decisions, not downloads.
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    use futures_util::StreamExt;
+    while let Some(Ok(chunk)) = stream.next().await {
+        if body.len() + chunk.len() > 1024 * 1024 {
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    CallResponse { headers, body }
+}
+
+/// Check that a configured plugin loads (`check`, tests).
+pub fn load_for_check(config: &PluginConfig) -> anyhow::Result<()> {
+    config.validate()?;
+    Plugin::load(&engine()?, config, metrics_for_check(), 1).map(|_| ())
+}

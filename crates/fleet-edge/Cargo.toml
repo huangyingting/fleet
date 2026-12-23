@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 fleet-core = { path = "../fleet-core" }
 fleet-auth = { path = "../fleet-auth" }
+fleet-wasm = { path = "../fleet-wasm" }
 anyhow.workspace = true
 tokio.workspace = true
 mimalloc = { version = "0.1", default-features = false }
