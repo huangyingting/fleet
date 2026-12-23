@@ -1193,6 +1193,23 @@ mod tests {
     }
 
     #[test]
+    fn shipped_policies_compile() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for file in [
+            "deploy/gateway/security.toml",
+            "deploy/standalone/security.example.toml",
+        ] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let policy = compile(&text).unwrap_or_else(|e| panic!("{file}: {e:#}"));
+            assert!(
+                policy.auto_ban.is_some() && !policy.rules.is_empty(),
+                "{file}"
+            );
+            assert_eq!(policy.feed_urls.len(), 2, "{file}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_policies() {
         for (text, needle) in [
             (

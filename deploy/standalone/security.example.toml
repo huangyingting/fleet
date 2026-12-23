@@ -1,0 +1,163 @@
+# Fleet gateway security policy — standalone example, installed as
+# /etc/fleet/security.toml on first install.
+#
+# The gateway reloads this file (and files it references) when they change.
+# Validate:  fleet-gateway check --config /etc/fleet/gateway.toml
+# Reference: docs/gateway.md, "Security policy".
+#
+# Evaluation order for every request: origin check ([edge] require_header),
+# bans, then [[rules]] top to bottom (the first allow / block / rate_limit /
+# ban / challenge decides), the per-IP request budget, then the WAF.
+
+# ------------------------------------------------------------- Automatic bans
+[auto_ban]
+threshold = 20        # blocked requests (WAF or block rules) from one address...
+window_secs = 60      # ...within this window...
+ban_secs = 3600       # ...ban it for an hour
+
+# ------------------------------------------------------------- IP sets
+# Inline addresses, a file (one address/CIDR per line, # or ; comments), or a
+# URL feed (also JSON lines with a "cidr" field), refreshed and cached.
+[ip_sets.spamhaus_drop]
+url = "https://www.spamhaus.org/drop/drop.txt"
+refresh_secs = 43200
+
+[ip_sets.spamhaus_drop_v6]
+url = "https://www.spamhaus.org/drop/drop_v6.json"
+refresh_secs = 43200
+
+# [ip_sets.office]
+# addresses = ["203.0.113.0/24", "2001:db8:1::/48"]
+#
+# [ip_sets.blocklist]
+# file = "/etc/fleet/blocklist.txt"
+
+# ------------------------------------------------------------- Geography
+# MaxMind GeoLite2 or DB-IP Lite databases (free; download them yourself and
+# keep them current). Enables country and asn conditions.
+# [geo]
+# country_database = "/var/lib/fleet/geo/dbip-country-lite.mmdb"
+# asn_database = "/var/lib/fleet/geo/dbip-asn-lite.mmdb"
+
+# ------------------------------------------------------------- Rules
+# Conditions (all must hold; a list matches any entry): ip, ip_set, country,
+# asn, host ("*.example.com" for subdomains), path (prefixes, after decoding),
+# path_regex, method, user_agent, headers = { name = "regex" }, query, ja4,
+# verified_bot, claimed_bot, bot = ["googlebot"], dnsbl = ["zone"].
+# `unless` takes the same conditions. Actions: allow (skip the rest and the
+# WAF), block (status, default 403), log, rate_limit (limit), ban (ban_secs),
+# challenge (browser proof of work). `dry_run = true` records without acting.
+
+# [[rules]]
+# name = "office"
+# action = "allow"
+# when = { ip_set = ["office"] }
+
+[[rules]]
+name = "spamhaus-drop"
+action = "block"
+when = { ip_set = ["spamhaus_drop", "spamhaus_drop_v6"] }
+
+[[rules]]
+name = "probes"
+action = "block"
+status = 404
+when = { path_regex = '^/(?:\.env|\.git/|\.aws/|wp-(?:admin|login|content|includes)|phpmyadmin|xmlrpc\.php|actuator/|cgi-bin/|vendor/phpunit)' }
+
+# Crawlers that claim to be Googlebot, Bingbot, ... but are not (reverse and
+# forward DNS).
+[[rules]]
+name = "fake-crawlers"
+action = "block"
+when = { claimed_bot = true }
+unless = { verified_bot = true }
+
+# [[rules]]
+# name = "admin-office-only"
+# action = "block"
+# when = { host = ["app.example.com"], path = ["/admin"] }
+# unless = { ip_set = ["office"] }
+#
+# [[rules]]
+# name = "login-rate"
+# action = "rate_limit"
+# limit = { requests = 10, window_secs = 60, by = ["ip"] }   # also host, path, method, country, asn, ja4, header:<name>
+# when = { host = ["app.example.com"], path = ["/login"], method = ["POST"] }
+#
+# [[rules]]
+# name = "embargo"
+# action = "block"
+# when = { country = ["KP"] }
+#
+# [[rules]]
+# name = "shop-bots"
+# action = "challenge"
+# when = { host = ["shop.example.com"] }
+# unless = { verified_bot = true }
+#
+# [[rules]]
+# name = "spam-sources"
+# action = "challenge"
+# when = { dnsbl = ["zen.spamhaus.org"] }    # needs a resolver Spamhaus answers
+
+# [challenge]
+# difficulty = 16       # leading zero bits; +1 doubles the work
+# ttl_secs = 3600       # how long a clearance cookie lasts
+
+# Extra crawlers verified by DNS (built in: googlebot, bingbot, applebot,
+# yandexbot, baiduspider, petalbot, naver, sogou).
+# [[bots]]
+# name = "examplebot"
+# user_agent = "(?i)examplebot"
+# domains = [".crawl.example.com"]
+
+# ------------------------------------------------------------- CRS tuning
+# Global and per site (keyed by any hostname of the site).
+# [waf]
+# paranoia = 1
+# anomaly_threshold = 5
+#
+# [waf.sites."app.example.com"]
+# paranoia = 2
+# disable_rules = ["920350"]
+# allowed_methods = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"]
+# exclusions = [
+#   { rules = ["942100"], target = "ARGS:search" },
+#   { tags = ["attack-xss"], target = "ARGS:html", path = "/cms/" },
+# ]
+
+# ------------------------------------------------------------- Deep inspection
+# Reverse-proxy sites only, keyed by any hostname of the site.
+# [sites."app.example.com"]
+# inspect_responses = true              # CRS data-leakage / error-page / web-shell rules
+# scan_uploads = true                   # needs [antivirus]
+# schemas = [{ path = "/api/orders", methods = ["POST"], schema_file = "/etc/fleet/schemas/order.json" }]
+# websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
+#
+# [antivirus]
+# clamd = "unix:/run/clamav/clamd.ctl"  # or "tcp:127.0.0.1:3310"
+# fail_open = false
+
+# ------------------------------------------------------------- LLM protection
+# Kinds of findings are logged, never the values.
+# [llm]
+# input = { pii = "redact", secrets = "block", injection = "log" }   # off | log | redact | block
+# output = { pii = "redact", secrets = "redact" }
+# pii_types = ["email", "phone", "credit_card", "iban", "cn_resident_id", "hk_id", "tw_id",
+#              "jp_my_number", "kr_rrn", "sg_nric", "my_nric", "in_aadhaar", "in_pan",
+#              "th_national_id", "id_nik"]          # default: all but ip_address
+#
+# [[llm.patterns]]
+# name = "project-codename"
+# regex = "(?i)project\\s+falcon"
+# action = "block"
+# scope = "input"                     # input | output | both
+#
+# [llm.content_safety]                # Azure AI Content Safety
+# endpoint = "https://<resource>.cognitiveservices.azure.com"
+# auth = { kind = "managed_identity" }  # or { kind = "api_key", key_file = "/etc/fleet/secrets/content-safety.key" }
+# prompt_shields = "block"
+# harm = "block"
+# harm_threshold = 4
+# check_output = false
+# fail_open = true

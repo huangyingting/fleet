@@ -30,12 +30,55 @@ enum Command {
     },
     /// Print the version.
     Version,
+    /// Manage the OWASP Core Rule Set.
+    Waf {
+        #[command(subcommand)]
+        action: WafAction,
+    },
     /// Manage API keys in the keys file (the running gateway reloads it).
     Keys {
         #[arg(long, default_value = "/var/lib/fleet/gateway/keys.json")]
         file: PathBuf,
         #[command(subcommand)]
         action: KeyAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum WafAction {
+    /// Download a CRS release, verify and test it, switch to it and reload
+    /// the running gateway (rolled back if the reload fails).
+    UpdateCrs {
+        /// "latest" or a version such as 4.32.0.
+        #[arg(long, default_value = "latest")]
+        version: String,
+        #[arg(long, default_value = "/usr/share/fleet/coreruleset")]
+        dir: PathBuf,
+        #[arg(long, default_value = "/etc/fleet/gateway.toml")]
+        config: PathBuf,
+        /// Expected SHA-256 of the release tarball (default: GitHub's digest).
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Install from a downloaded coreruleset-<v>-minimal.tar.gz.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Install without reloading the running gateway.
+        #[arg(long)]
+        no_reload: bool,
+    },
+    /// Switch back to the CRS version used before the last update.
+    Rollback {
+        #[arg(long, default_value = "/usr/share/fleet/coreruleset")]
+        dir: PathBuf,
+        #[arg(long, default_value = "/etc/fleet/gateway.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    /// Print the installed CRS version.
+    Version {
+        #[arg(long, default_value = "/usr/share/fleet/coreruleset")]
+        dir: PathBuf,
     },
 }
 
@@ -75,7 +118,42 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Keys { file, action } => keys(file, action),
+        Command::Waf { action } => waf(action).await,
     }
+}
+
+async fn waf(action: WafAction) -> anyhow::Result<()> {
+    use fleet_gateway::crs;
+    let message = match action {
+        WafAction::UpdateCrs {
+            version,
+            dir,
+            config,
+            sha256,
+            file,
+            no_reload,
+        } => {
+            crs::update(&crs::UpdateOptions {
+                version,
+                dir,
+                config,
+                sha256,
+                file,
+                api: std::env::var("FLEET_CRS_RELEASES_API").ok(),
+                reload: !no_reload,
+            })
+            .await?
+        }
+        WafAction::Rollback {
+            dir,
+            config,
+            no_reload,
+        } => crs::rollback(&dir, &config, !no_reload).await?,
+        WafAction::Version { dir } => crs::installed_version(&dir)
+            .ok_or_else(|| anyhow::anyhow!("no CRS in {}", dir.display()))?,
+    };
+    println!("{message}");
+    Ok(())
 }
 
 fn keys(file: PathBuf, action: KeyAction) -> anyhow::Result<()> {
@@ -185,7 +263,16 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
         }
     }
     match &waf {
-        Some(w) => println!("waf: {} (OWASP CRS loaded)", w.mode.as_str()),
+        Some(w) => {
+            let version = config
+                .waf
+                .iter()
+                .flat_map(|c| &c.rules)
+                .filter_map(|p| p.parent()?.parent())
+                .find_map(fleet_gateway::crs::installed_version)
+                .unwrap_or_else(|| "unknown version".into());
+            println!("waf: {} (OWASP CRS {version})", w.mode.as_str())
+        }
         None => println!("waf: off"),
     }
     if let Some(path) = &config.security.policy_file {

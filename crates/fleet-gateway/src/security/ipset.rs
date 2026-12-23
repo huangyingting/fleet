@@ -83,9 +83,26 @@ impl IpSet {
         })
     }
 
-    /// Parse a downloaded or local list (one entry per line).
+    /// Parse a downloaded or local list: one entry per line, or JSON lines
+    /// with a `cidr` field (Spamhaus `drop_v4.json`/`drop_v6.json`; lines
+    /// without one, such as their metadata, are skipped).
     pub fn parse_text(text: &str) -> anyhow::Result<Self> {
-        Self::parse(text.lines())
+        let mut entries: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{') {
+                let value: serde_json::Value =
+                    serde_json::from_str(trimmed).with_context(|| {
+                        format!("invalid JSON line: {}", &trimmed[..trimmed.len().min(80)])
+                    })?;
+                if let Some(cidr) = value.get("cidr").and_then(|v| v.as_str()) {
+                    entries.push(cidr.to_string());
+                }
+            } else {
+                entries.push(line.to_string());
+            }
+        }
+        Self::parse(entries.iter().map(String::as_str))
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -149,6 +166,11 @@ mod tests {
         assert_eq!(set.ranges(), 1, "overlapping and adjacent ranges merge");
         assert!(set.contains(ip("1.10.40.1")));
         assert!(IpSet::parse(["not-an-ip"]).is_err());
+
+        let json = "{\"cidr\":\"2001:678:254::/48\",\"sblid\":\"SBL1\"}\n{\"type\":\"metadata\",\"timestamp\":1}\n";
+        let set = IpSet::parse_text(json).unwrap();
+        assert!(set.contains(ip("2001:678:254::9")));
+        assert_eq!(set.ranges(), 1);
     }
 
     #[test]

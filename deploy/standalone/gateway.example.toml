@@ -42,6 +42,42 @@ rules = [
   "/usr/share/fleet/coreruleset/rules/*.conf",
 ]
 
+# ---------------------------------------------------------------- Security
+# Rules, IP lists, geography, bans, bot defence, CRS tuning, deep inspection
+# and LLM protection live in the policy file, reloaded while running.
+[security]
+policy_file = "/etc/fleet/security.toml"
+audit_log = "/var/log/fleet/security.jsonl"   # one JSON line per security decision
+state_dir = "/var/lib/fleet/gateway/security" # bans, IP feed cache, challenge key
+
+# Several gateways behind a load balancer: share rate limits and bans.
+# [security.redis]
+# url = "rediss://my-cache.redis.cache.windows.net:6380"
+# password_file = "/etc/fleet/secrets/redis.key"
+# # or Microsoft Entra with the VM's managed identity:
+# # managed_identity_object_id = "<principal id>"
+
+# Send security events to a SIEM.
+# [[security.exporters]]
+# kind = "azure_monitor"                  # Logs Ingestion API (Microsoft Sentinel)
+# endpoint = "https://<dce>.<region>.ingest.monitor.azure.com"
+# dcr_immutable_id = "dcr-..."
+# stream = "Custom-FleetSecurity_CL"
+#
+# [[security.exporters]]
+# kind = "http"
+# url = "https://splunk.example.com:8088/services/collector/event"
+# format = "splunk_hec"                   # or json_array, ndjson
+# token_file = "/etc/fleet/secrets/splunk.token"
+# actions = ["block", "ban", "challenge"]
+
+# Behind a CDN or load balancer (Azure Front Door, Cloudflare, ...): trust
+# its addresses for the client IP, and refuse traffic that bypassed it.
+# [edge]
+# trusted_proxies = ["147.243.0.0/16"]    # AzureFrontDoor.Backend ranges
+# client_ip_header = "x-forwarded-for"    # cf-connecting-ip for Cloudflare
+# require_header = { name = "x-azure-fdid", values = ["<your Front Door ID>"] }
+
 # ---------------------------------------------------------------- Sites
 # An LLM API (OpenAI and Azure OpenAI compatible).
 [[sites]]

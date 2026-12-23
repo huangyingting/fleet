@@ -16,18 +16,30 @@ CONFIG=/etc/fleet/gateway.toml
 id fleet >/dev/null 2>&1 || useradd --system --home-dir /var/lib/fleet --shell /usr/sbin/nologin fleet
 install -d -m 0755 /etc/fleet /etc/fleet/waf /usr/share/fleet
 install -d -m 0750 -o root -g fleet /etc/fleet/secrets
-install -d -m 0750 -o fleet -g fleet /var/lib/fleet /var/lib/fleet/gateway /var/log/fleet
+install -d -m 0750 -o fleet -g fleet /var/lib/fleet /var/lib/fleet/gateway /var/lib/fleet/gateway/security /var/log/fleet
 
 # Binary: atomic replacement, so a running process keeps its old inode.
 install -m 0755 "$HERE/bin/fleet-gateway" /usr/local/bin/fleet-gateway.new
 mv -f /usr/local/bin/fleet-gateway.new /usr/local/bin/fleet-gateway
 
 install -m 0644 "$HERE"/waf/*.conf /etc/fleet/waf/
-rm -rf /usr/share/fleet/coreruleset.new
-cp -r "$HERE/coreruleset" /usr/share/fleet/coreruleset.new
-chmod -R a+rX /usr/share/fleet/coreruleset.new
-rm -rf /usr/share/fleet/coreruleset
-mv /usr/share/fleet/coreruleset.new /usr/share/fleet/coreruleset
+
+# OWASP CRS: versioned directories, /usr/share/fleet/coreruleset a symlink to
+# the one in use (as `fleet-gateway waf update-crs` maintains it). A newer
+# CRS installed by update-crs is kept.
+crs=/usr/share/fleet/coreruleset
+bundled=$(sed -n "s/.*ver:'OWASP_CRS\/\([0-9.]*\)'.*/\1/p" "$HERE/coreruleset/rules/REQUEST-901-INITIALIZATION.conf" | head -1)
+current=$(/usr/local/bin/fleet-gateway waf version --dir "$crs" 2>/dev/null || true)
+if [ -z "$current" ] || { [ "$current" != "$bundled" ] && [ "$(printf '%s\n%s\n' "$current" "$bundled" | sort -V | head -1)" = "$current" ]; }; then
+  rm -rf "$crs-$bundled"
+  cp -r "$HERE/coreruleset" "$crs-$bundled"
+  chmod -R a+rX "$crs-$bundled"
+  [ -d "$crs" ] && [ ! -L "$crs" ] && rm -rf "$crs"
+  ln -sfn "coreruleset-$bundled" "$crs.tmp" && mv -Tf "$crs.tmp" "$crs"
+  echo "OWASP CRS $bundled installed"
+else
+  echo "keeping OWASP CRS $current"
+fi
 
 if [ ! -s /etc/fleet/secrets/gateway-admin.token ]; then
   umask 077
@@ -39,6 +51,8 @@ fi
 
 install -d -m 0755 /etc/systemd/system /etc/logrotate.d
 install -m 0644 "$HERE/systemd/fleet-gateway.service" /etc/systemd/system/fleet-gateway.service
+# Weekly CRS updates: systemctl enable --now fleet-crs-update.timer
+install -m 0644 "$HERE/systemd/fleet-crs-update.service" "$HERE/systemd/fleet-crs-update.timer" /etc/systemd/system/
 install -m 0644 "$HERE/logrotate/fleet" /etc/logrotate.d/fleet
 systemctl daemon-reload
 
@@ -47,16 +61,18 @@ if [ ! -f "$CONFIG" ]; then
   install -m 0640 -o root -g fleet "$HERE/gateway.example.toml" "$CONFIG"
   FIRST=1
 fi
+[ -f /etc/fleet/security.toml ] || install -m 0640 -o root -g fleet "$HERE/security.example.toml" /etc/fleet/security.toml
 
 if [ "$FIRST" = 1 ]; then
   cat <<EOF
 
 Installed fleet-gateway $(/usr/local/bin/fleet-gateway version | awk '{print $2}').
 Next steps:
-  1. Edit $CONFIG (sites, TLS contact, upstreams).
+  1. Edit $CONFIG (sites, TLS contact, upstreams) and /etc/fleet/security.toml.
   2. Validate:  fleet-gateway check --config $CONFIG
   3. Start:     systemctl enable --now fleet-gateway
   4. API keys:  runuser -u fleet -- fleet-gateway keys create --name <client>
+  5. Optional:  systemctl enable --now fleet-crs-update.timer   (weekly CRS updates)
 EOF
   exit 0
 fi

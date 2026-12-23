@@ -403,6 +403,11 @@ rules = [
   "/etc/fleet/waf/fleet-before-crs.conf",
   "/usr/share/fleet/coreruleset/rules/*.conf",
 ]
+
+[security]
+policy_file = "/etc/fleet/security.toml"
+audit_log = "/var/log/fleet/security.jsonl"
+state_dir = "/var/lib/fleet/gateway/security"
 {entra}"""
 
 
@@ -448,12 +453,22 @@ b=/tmp/fleet-bundle
 install -m 0755 "$b"/bin/fleet-gateway "$b"/bin/fleet-controller /usr/local/bin/
 install -m 0644 "$b"/etc/gateway.toml "$b"/etc/controller.toml /etc/fleet/
 install -m 0644 "$b"/waf/*.conf /etc/fleet/waf/
-rm -rf /usr/share/fleet/coreruleset && cp -r "$b"/coreruleset /usr/share/fleet/coreruleset
-chmod -R a+rX /usr/share/fleet/coreruleset
+install -m 0640 -o root -g fleet "$b"/etc/security.toml /etc/fleet/security.toml
+install -d -m 0750 -o fleet -g fleet /var/lib/fleet/gateway/security
+# OWASP CRS in a versioned directory behind a symlink; a newer CRS installed
+# with `fleet-gateway waf update-crs` is kept.
+crs=/usr/share/fleet/coreruleset
+bundled=$(sed -n "s/.*ver:'OWASP_CRS\/\([0-9.]*\)'.*/\1/p" "$b"/coreruleset/rules/REQUEST-901-INITIALIZATION.conf | head -1)
+current=$(/usr/local/bin/fleet-gateway waf version --dir "$crs" 2>/dev/null || true)
+if [ -z "$current" ] || { [ "$current" != "$bundled" ] && [ "$(printf '%s\n%s\n' "$current" "$bundled" | sort -V | head -1)" = "$current" ]; }; then
+  rm -rf "$crs-$bundled" && cp -r "$b"/coreruleset "$crs-$bundled" && chmod -R a+rX "$crs-$bundled"
+  if [ -d "$crs" ] && [ ! -L "$crs" ]; then rm -rf "$crs"; fi
+  ln -sfn "coreruleset-$bundled" "$crs.tmp" && mv -Tf "$crs.tmp" "$crs"
+fi
 for f in "$b"/secrets/*; do install -m 0640 -o root -g fleet "$f" /etc/fleet/secrets/; done
 install -m 0600 -o root -g root "$b"/wg0.conf /etc/wireguard/wg0.conf
 install -m 0644 -o fleet -g fleet "$b"/artifacts/* /var/lib/fleet/artifacts/
-install -m 0644 "$b"/systemd/*.service /etc/systemd/system/
+install -m 0644 "$b"/systemd/*.service "$b"/systemd/*.timer /etc/systemd/system/
 [ -f /var/lib/fleet/gateway/keys.json ] || install -m 0640 -o fleet -g fleet /dev/null /var/lib/fleet/gateway/keys.json
 [ -s /var/lib/fleet/gateway/keys.json ] || echo '{"keys":[]}' > /var/lib/fleet/gateway/keys.json
 systemctl daemon-reload
@@ -511,8 +526,10 @@ def configure(env: Env) -> None:
     for conf in (ROOT / "deploy/gateway/waf").glob("*.conf"):
         shutil.copy2(conf, bundle / "waf" / conf.name)
     shutil.copytree(ROOT / "third_party/coreruleset", bundle / "coreruleset")
-    for unit in (ROOT / "deploy/gateway/systemd").glob("*.service"):
+    for unit in [*(ROOT / "deploy/gateway/systemd").glob("*.service"),
+                 *(ROOT / "deploy/gateway/systemd").glob("*.timer")]:
         shutil.copy2(unit, bundle / "systemd" / unit.name)
+    shutil.copy2(ROOT / "deploy/gateway/security.toml", bundle / "etc" / "security.toml")
     (bundle / "secrets" / "gateway-admin.token").write_text(env.admin_token() + "\n")
     (bundle / "secrets" / "backend.key").write_text(env.backend_key() + "\n")
     for name in env.state["actuators"]:

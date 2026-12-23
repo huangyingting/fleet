@@ -1,0 +1,42 @@
+# Security policy of the Fleet gateway (installed as /etc/fleet/security.toml
+# by scripts/deploy.py). The gateway reloads it when it changes; validate with
+#   fleet-gateway check --config /etc/fleet/gateway.toml
+# Every setting is described in docs/gateway.md ("Security policy").
+
+# Addresses that keep getting blocked (WAF, block rules) are banned for an
+# hour. Lift a ban: curl -X DELETE -H "Authorization: Bearer $(cat
+# /etc/fleet/secrets/gateway-admin.token)" 127.0.0.1:9101/admin/v1/security/bans/<ip>
+[auto_ban]
+threshold = 20
+window_secs = 60
+ban_secs = 3600
+
+# Spamhaus DROP: networks hijacked or operated by criminals. Downloaded twice
+# a day and cached in the state directory.
+[ip_sets.spamhaus_drop]
+url = "https://www.spamhaus.org/drop/drop.txt"
+refresh_secs = 43200
+
+[ip_sets.spamhaus_drop_v6]
+url = "https://www.spamhaus.org/drop/drop_v6.json"
+refresh_secs = 43200
+
+[[rules]]
+name = "spamhaus-drop"
+action = "block"
+when = { ip_set = ["spamhaus_drop", "spamhaus_drop_v6"] }
+
+# Scanners probing for other software's files: refuse quickly (they also
+# count toward auto_ban).
+[[rules]]
+name = "probes"
+action = "block"
+status = 404
+when = { path_regex = '^/(?:\.env|\.git/|\.aws/|wp-(?:admin|login|content|includes)|phpmyadmin|xmlrpc\.php|actuator/|cgi-bin/|vendor/phpunit)' }
+
+# LLM traffic: credentials pasted into prompts are recorded (kinds only,
+# never the values); credentials in completions are redacted; likely prompt
+# injections are recorded.
+[llm]
+input = { secrets = "log", injection = "log" }
+output = { secrets = "redact" }

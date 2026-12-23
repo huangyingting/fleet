@@ -1,0 +1,430 @@
+//! OWASP Core Rule Set updates: download a release, verify its digest,
+//! prove it loads and works with this gateway's configuration and tuning,
+//! switch to it atomically, and reload the running gateway — rolling back
+//! if the reload fails.
+//!
+//! Releases live side by side as `<dir>-<version>`; `<dir>` (e.g.
+//! /usr/share/fleet/coreruleset) is a symlink to the one in use, and
+//! `<dir>.previous` records the one before it.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail, ensure};
+use sha2::{Digest, Sha256};
+
+use crate::config::Config;
+use crate::waf::{RequestHead, Waf, WafConfig, WafMode};
+
+const RELEASES: &str = "https://api.github.com/repos/coreruleset/coreruleset/releases";
+const MAX_DOWNLOAD: usize = 64 * 1024 * 1024;
+
+pub struct UpdateOptions {
+    /// "latest" or a version such as 4.32.0.
+    pub version: String,
+    /// The CRS directory the gateway's [waf] rules point into.
+    pub dir: PathBuf,
+    pub config: PathBuf,
+    /// Expected SHA-256 of the tarball (else GitHub's published digest).
+    pub sha256: Option<String>,
+    /// A local tarball instead of downloading (air-gapped hosts).
+    pub file: Option<PathBuf>,
+    /// Release API base (tests).
+    pub api: Option<String>,
+    pub reload: bool,
+}
+
+/// The CRS version in a directory, from its initialization rules.
+pub fn installed_version(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("rules/REQUEST-901-INITIALIZATION.conf")).ok()?;
+    // The rules' own `ver:` action (comments mention older versions).
+    let start = text.find("ver:'OWASP_CRS/")? + "ver:'OWASP_CRS/".len();
+    let version: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect::<String>()
+        .trim_end_matches('.')
+        .to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+fn versioned(dir: &Path, version: &str) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    dir.with_file_name(format!("{name}-{version}"))
+}
+
+fn previous_marker(dir: &Path) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    dir.with_file_name(format!("{name}.previous"))
+}
+
+/// (download URL, sha256) of a release's minimal tarball.
+async fn resolve(
+    http: &reqwest::Client,
+    api: &str,
+    version: &str,
+) -> anyhow::Result<(String, String, String)> {
+    let url = if version == "latest" {
+        format!("{api}/latest")
+    } else {
+        format!("{api}/tags/v{}", version.trim_start_matches('v'))
+    };
+    let release: serde_json::Value = http
+        .get(&url)
+        .header("user-agent", "fleet-gateway")
+        .header("accept", "application/vnd.github+json")
+        .send()
+        .await?
+        .error_for_status()
+        .with_context(|| format!("looking up CRS release {version}"))?
+        .json()
+        .await?;
+    let tag = release["tag_name"].as_str().context("release has no tag")?;
+    let version = tag.trim_start_matches('v').to_string();
+    let wanted = format!("coreruleset-{version}-minimal.tar.gz");
+    let asset = release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["name"] == wanted.as_str())
+        .with_context(|| format!("release {tag} has no {wanted}"))?;
+    let download = asset["browser_download_url"]
+        .as_str()
+        .context("asset has no URL")?
+        .to_string();
+    let digest = asset["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .context("release does not publish a SHA-256 digest; pass --sha256")?
+        .to_string();
+    Ok((version, download, digest))
+}
+
+async fn download(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
+    use futures_util::StreamExt;
+    let response = http
+        .get(url)
+        .header("user-agent", "fleet-gateway")
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        ensure!(
+            body.len() + chunk.len() <= MAX_DOWNLOAD,
+            "download too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Unpack a release tarball into `<dir>-<version>`; returns that directory.
+fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
+    let parent = dir.parent().context("CRS directory has no parent")?;
+    let staging = parent.join(format!(".crs-staging-{:016x}", fastrand::u64(..)));
+    std::fs::create_dir_all(&staging)?;
+    let result = (|| {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tarball));
+        archive.set_preserve_permissions(false);
+        // `unpack` refuses entries that would land outside `staging`.
+        archive
+            .unpack(&staging)
+            .context("unpacking the CRS release")?;
+        let mut roots = std::fs::read_dir(&staging)?.filter_map(Result::ok);
+        let root = roots.next().context("empty archive")?.path();
+        ensure!(roots.next().is_none(), "unexpected archive layout");
+        ensure!(
+            root.join("crs-setup.conf.example").is_file(),
+            "archive has no crs-setup.conf.example"
+        );
+        let rules = std::fs::read_dir(root.join("rules"))
+            .context("archive has no rules directory")?
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "conf"))
+            .count();
+        ensure!(rules >= 10, "archive has only {rules} rule files");
+        let version = installed_version(&root).context("cannot tell the archive's CRS version")?;
+        let target = versioned(dir, &version);
+        if target.exists() {
+            std::fs::remove_dir_all(&target)?;
+        }
+        std::fs::rename(&root, &target)?;
+        set_readable(&target)?;
+        Ok((target, version))
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
+fn set_readable(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in walk(dir)? {
+        let mode = if entry.is_dir() { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode))?;
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+fn walk(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() && !path.is_symlink() {
+            out.extend(walk(&path)?);
+        }
+        out.push(path);
+    }
+    Ok(out)
+}
+
+/// The gateway's WAF configuration with paths under `dir` moved to `candidate`.
+fn candidate_rules(config: &Config, dir: &Path, candidate: &Path) -> WafConfig {
+    let base = config.waf.clone().unwrap_or(WafConfig {
+        mode: WafMode::Block,
+        rules: vec![dir.join("crs-setup.conf.example"), dir.join("rules/*.conf")],
+    });
+    WafConfig {
+        mode: WafMode::Block,
+        rules: base
+            .rules
+            .iter()
+            .map(|p| match p.strip_prefix(dir) {
+                Ok(rest) => candidate.join(rest),
+                Err(_) => p.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Load the candidate rules with this gateway's tuning and check that they
+/// block an obvious attack and pass an ordinary request.
+pub fn smoke_test(config: &Config, dir: &Path, candidate: &Path) -> anyhow::Result<()> {
+    let mut trial = config.clone();
+    trial.waf = Some(candidate_rules(config, dir, candidate));
+    let (_, waf) = crate::security::Security::check(&trial).context("the new rules do not load")?;
+    let waf: Waf = waf.context("WAF did not load")?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("host", "fleet.example".parse()?);
+    headers.insert("accept", "*/*".parse()?);
+    headers.insert("user-agent", "Mozilla/5.0".parse()?);
+    let head = |uri: &'static str| RequestHead {
+        method: "GET",
+        uri,
+        version: "HTTP/1.1",
+        headers: &headers,
+        authority: None,
+        peer: "203.0.113.1:1".parse().unwrap(),
+    };
+    ensure!(
+        waf.check_body(
+            &head("/v1/models?id=1%27%20UNION%20SELECT%20password%20FROM%20users--"),
+            b""
+        )
+        .is_some(),
+        "the new rules do not block a basic SQL injection"
+    );
+    if let Some(verdict) = waf.check_body(&head("/v1/models"), b"") {
+        bail!(
+            "the new rules block an ordinary request (rules {})",
+            verdict.rules.join(",")
+        );
+    }
+    Ok(())
+}
+
+/// Point `dir` at `target` atomically; returns the previous target.
+fn switch(dir: &Path, target: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let previous = match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Some(std::fs::read_link(dir)?),
+        Ok(meta) if meta.is_dir() => {
+            // A plain directory from an older install: keep it, versioned.
+            let version = installed_version(dir).unwrap_or_else(|| "previous".into());
+            let kept = versioned(dir, &version);
+            if kept.exists() {
+                std::fs::remove_dir_all(&kept)?;
+            }
+            std::fs::rename(dir, &kept)?;
+            Some(kept)
+        }
+        Ok(_) => bail!("{} is neither a directory nor a symlink", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let relative = target
+        .file_name()
+        .map(PathBuf::from)
+        .context("bad target")?;
+    let temp = dir.with_file_name(format!(".crs-link-{:016x}", fastrand::u64(..)));
+    std::os::unix::fs::symlink(&relative, &temp)?;
+    std::fs::rename(&temp, dir).context("switching the CRS symlink")?;
+    Ok(previous)
+}
+
+/// Ask the running gateway to reload; Ok(false) when it is not running.
+async fn reload(config: &Config) -> anyhow::Result<bool> {
+    let token = fleet_common::util::read_secret(&config.admin_token_file)?;
+    let url = format!("http://{}/admin/v1/security/reload", config.admin_listen);
+    let response = match reqwest::Client::new()
+        .post(url)
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(120))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let status = response.status();
+    ensure!(
+        status.is_success(),
+        "gateway refused the new rules ({status}): {}",
+        response.text().await.unwrap_or_default()
+    );
+    Ok(true)
+}
+
+fn prune(dir: &Path, keep: &[&Path]) {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let file = entry.file_name().to_string_lossy().to_string();
+        if file.starts_with(&prefix) && path.is_dir() && !keep.iter().any(|k| *k == path) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Download, verify, test, switch, reload. Returns a summary line.
+pub async fn update(opts: &UpdateOptions) -> anyhow::Result<String> {
+    let config = Config::load(&opts.config)?;
+    let current = installed_version(&opts.dir);
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let (tarball, expected) = match &opts.file {
+        Some(file) => (
+            std::fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+            opts.sha256.clone(),
+        ),
+        None => {
+            let api = opts.api.as_deref().unwrap_or(RELEASES);
+            let (version, url, digest) = resolve(&http, api, &opts.version).await?;
+            if current.as_deref() == Some(version.as_str()) {
+                return Ok(format!("CRS {version} is already installed"));
+            }
+            (
+                download(&http, &url).await?,
+                Some(opts.sha256.clone().unwrap_or(digest)),
+            )
+        }
+    };
+    if let Some(expected) = expected {
+        let actual = hex::encode(Sha256::digest(&tarball));
+        ensure!(
+            actual.eq_ignore_ascii_case(expected.trim()),
+            "SHA-256 mismatch: expected {expected}, got {actual}"
+        );
+    }
+    let (candidate, version) = unpack(&tarball, &opts.dir)?;
+    if let Err(e) = smoke_test(&config, &opts.dir, &candidate) {
+        if current.as_deref() != Some(version.as_str()) {
+            let _ = std::fs::remove_dir_all(&candidate);
+        }
+        return Err(e.context(format!("CRS {version} rejected; nothing changed")));
+    }
+    let previous = switch(&opts.dir, &candidate)?;
+    if let Some(previous) = &previous {
+        let absolute = if previous.is_absolute() {
+            previous.clone()
+        } else {
+            opts.dir.with_file_name(previous)
+        };
+        std::fs::write(
+            previous_marker(&opts.dir),
+            absolute.to_string_lossy().as_bytes(),
+        )?;
+    }
+    if opts.reload {
+        match reload(&config).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(format!(
+                    "CRS {version} installed (gateway not running; it applies at the next start)"
+                ));
+            }
+            Err(e) => {
+                if let Some(previous) = &previous {
+                    let back = opts
+                        .dir
+                        .with_file_name(previous.file_name().unwrap_or_default());
+                    switch(&opts.dir, &back)?;
+                    let _ = reload(&config).await;
+                }
+                return Err(e.context(format!("CRS {version} rolled back")));
+            }
+        }
+    }
+    let previous_path =
+        previous.map(|p| opts.dir.with_file_name(p.file_name().unwrap_or_default()));
+    let mut keep = vec![candidate.as_path()];
+    if let Some(p) = &previous_path {
+        keep.push(p.as_path());
+    }
+    prune(&opts.dir, &keep);
+    Ok(format!(
+        "CRS {} -> {version}{}",
+        current.unwrap_or_else(|| "none".into()),
+        if opts.reload {
+            " (gateway reloaded)"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// Switch back to the version in use before the last update.
+pub async fn rollback(
+    dir: &Path,
+    config_path: &Path,
+    reload_gateway: bool,
+) -> anyhow::Result<String> {
+    let config = Config::load(config_path)?;
+    let marker = previous_marker(dir);
+    let previous = PathBuf::from(
+        std::fs::read_to_string(&marker)
+            .with_context(|| format!("no previous version recorded ({})", marker.display()))?
+            .trim(),
+    );
+    ensure!(previous.is_dir(), "{} no longer exists", previous.display());
+    smoke_test(&config, dir, &previous)?;
+    let replaced = switch(dir, &previous)?;
+    if let Some(replaced) = replaced {
+        std::fs::write(
+            &marker,
+            dir.with_file_name(replaced).to_string_lossy().as_bytes(),
+        )?;
+    }
+    if reload_gateway {
+        reload(&config).await?;
+    }
+    Ok(format!(
+        "CRS rolled back to {}",
+        installed_version(dir).unwrap_or_else(|| "unknown".into())
+    ))
+}

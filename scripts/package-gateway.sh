@@ -27,9 +27,9 @@ mkdir -p "$STAGE"/{bin,waf,systemd,logrotate}
 install -m 0755 "$BIN" "$STAGE/bin/fleet-gateway"
 cp "$ROOT"/deploy/gateway/waf/*.conf "$STAGE/waf/"
 cp -r "$ROOT/third_party/coreruleset" "$STAGE/coreruleset"
-cp "$ROOT/deploy/gateway/systemd/fleet-gateway.service" "$STAGE/systemd/"
+cp "$ROOT"/deploy/gateway/systemd/{fleet-gateway.service,fleet-crs-update.service,fleet-crs-update.timer} "$STAGE/systemd/"
 cp "$ROOT/deploy/standalone/logrotate-fleet" "$STAGE/logrotate/fleet"
-cp "$ROOT/deploy/standalone/gateway.example.toml" "$STAGE/"
+cp "$ROOT"/deploy/standalone/{gateway.example.toml,security.example.toml} "$STAGE/"
 install -m 0755 "$ROOT/deploy/standalone/install.sh" "$STAGE/install.sh"
 cp "$ROOT/docs/gateway.md" "$STAGE/README.md"
 

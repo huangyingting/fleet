@@ -15,7 +15,9 @@ use crate::config::{Config, SiteKind};
 
 /// CRS defaults, restored for reverse-proxy sites (Fleet's base tuning
 /// narrows them to what the LLM API uses).
-const CRS_METHODS: &str = "GET HEAD POST OPTIONS";
+/// Pipe-delimited as CRS 4.26+ requires (earlier releases match by
+/// substring and accept it too).
+const CRS_METHODS: &str = "|GET| |HEAD| |POST| |OPTIONS|";
 const CRS_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|";
 
 const FIRST_ID: u32 = 9_000_100;
@@ -138,7 +140,11 @@ impl Gen {
         match &tuning.allowed_methods {
             Some(methods) => {
                 token_list(methods, "allowed_methods")?;
-                actions.push(format!("setvar:'tx.allowed_methods={}'", methods.join(" ")));
+                let list: Vec<String> = methods
+                    .iter()
+                    .map(|m| format!("|{}|", m.to_ascii_uppercase()))
+                    .collect();
+                actions.push(format!("setvar:'tx.allowed_methods={}'", list.join(" ")));
             }
             None if proxy_defaults => {
                 actions.push(format!("setvar:'tx.allowed_methods={CRS_METHODS}'"))

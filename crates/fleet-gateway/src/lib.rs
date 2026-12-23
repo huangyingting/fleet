@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod auth;
 pub mod config;
+pub mod crs;
 pub mod edge;
 pub mod entra;
 pub mod error;
