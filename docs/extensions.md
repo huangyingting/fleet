@@ -82,7 +82,8 @@ The site handler finds the compiled section with `policy.part::<T>("mine")`.
 * `filters(site)`: request and response filters for a site, run in order.
   Each request gets its own `FilterStream` from `Filter::begin`.
   * A filter can change the request, answer it, or change the response.
-  * Bodies are buffered only for filters that ask for them.
+  * Request bodies are buffered for filters that ask for them; response
+    bodies stream through `response_body`, chunk by chunk.
   * A failing filter stops the request: filters may be security controls.
 * `admin_routes()`: routes on the admin listener, behind its token.
 * `spawn_tasks()` and `before_metrics()`: background work, and refreshing

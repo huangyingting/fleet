@@ -291,7 +291,7 @@ sha256 = "f36e7105…"             # any other file is refused
 configuration = { directives_map = { default = ["Include @demo-conf", "SecRuleEngine On",
                   "Include @crs-setup-conf", "Include @owasp_crs/*.conf"] }, default_directives = "default" }
 request_body = true              # show it request bodies (buffered up to max_body_bytes)
-# response_body = false          # response bodies (buffered: streams arrive whole)
+# response_body = false          # response bodies, chunk by chunk as they stream
 # upstreams = { auth = "http://127.0.0.1:9000" }   # what it may reach with dispatch_http_call
 # instances = 8                  # parallel instances (default: CPUs, at most 8)
 # max_memory_mb = 64
@@ -310,6 +310,15 @@ plugins = ["coraza"]             # in order; responses pass them in reverse
   * answer it itself (`send_http_response`);
   * pause it while it calls an upstream (`dispatch_http_call`);
   * rewrite the response.
+* **Bodies.**
+  * Request bodies are handed over whole, up to `max_body_bytes`: the WAF
+    reads them whole anyway.
+  * Response bodies stream: the plugin gets each chunk as it arrives and
+    may change it, so event streams and LLM completions keep streaming.
+  * A plugin that needs the whole body pauses until the last chunk, as in
+    Envoy. The data held back is capped at 16 MiB.
+  * Once the response has started, a plugin can no longer replace it: an
+    error aborts it.
 * **What plugins get.** Request properties (`source.address`,
   `request.path`, `request.id`, ...; `fleet.site` and `fleet.principal` for
   the authenticated caller), shared data with compare-and-swap, shared

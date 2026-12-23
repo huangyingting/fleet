@@ -252,8 +252,8 @@ pub trait Filter: Send + Sync + 'static {
     fn wants_request_body(&self) -> bool {
         false
     }
-    /// Wants the response body (buffered; streams then reach the client
-    /// only once complete).
+    /// Wants the response body, chunk by chunk as it streams
+    /// ([`FilterStream::response_body`]).
     fn wants_response_body(&self) -> bool {
         false
     }
@@ -282,12 +282,19 @@ pub trait FilterStream: Send {
         parts: &'a mut axum::http::request::Parts,
         body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>>;
-    /// After the site: may change the response, or replace it.
+    /// After the site, its status and headers: may change them, or
+    /// replace the response.
     fn response<'a>(
         &'a mut self,
         parts: &'a mut axum::http::response::Parts,
-        body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>>;
+    /// The response body as it streams (filters that want it): a chunk in,
+    /// what to send on now out. A filter holding data back returns nothing
+    /// and everything it held by the call with `end` (whose chunk may be
+    /// empty). An error aborts the response: its headers are already sent.
+    fn response_body(&mut self, chunk: Bytes, _end: bool) -> BoxFuture<'_, anyhow::Result<Bytes>> {
+        Box::pin(async move { Ok(chunk) })
+    }
 }
 
 /// The product: its modules and defaults.

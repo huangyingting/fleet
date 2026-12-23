@@ -7,10 +7,13 @@
 //!   to that upstream (`GET /check?ticket=...`); 200 lets them through with
 //!   `x-ticket-user` set to the answer, anything else gets 401.
 //!
+//! * `stream=upper`: response bodies are upper-cased chunk by chunk as they
+//!   stream, instead of being held until complete.
+//!
 //! Every request gets `x-plugin-request` and `x-plugin-client` (its source
 //! address); request bodies have `secret` replaced; responses get
 //! `x-plugin-response` and `x-plugin-count` (requests seen, from shared
-//! data), and `upstream` in their body upper-cased.
+//! data), and `upstream` in their body upper-cased (once complete).
 
 use std::time::Duration;
 
@@ -28,6 +31,7 @@ proxy_wasm::main! {{
 struct Config {
     deny: Option<String>,
     auth: Option<String>,
+    stream_upper: bool,
 }
 
 struct Root {
@@ -53,6 +57,7 @@ impl RootContext for Root {
             match line.split_once('=') {
                 Some(("deny", v)) => self.config.deny = Some(v.trim().to_string()),
                 Some(("auth", v)) => self.config.auth = Some(v.trim().to_string()),
+                Some(("stream", "upper")) => self.config.stream_upper = true,
                 _ => {}
             }
         }
@@ -179,6 +184,13 @@ impl HttpContext for Request {
     }
 
     fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+        if self.config.stream_upper {
+            if let Some(chunk) = self.get_http_response_body(0, body_size) {
+                let upper = String::from_utf8_lossy(&chunk).to_uppercase();
+                self.set_http_response_body(0, body_size, upper.as_bytes());
+            }
+            return Action::Continue;
+        }
         if !end_of_stream {
             return Action::Pause;
         }

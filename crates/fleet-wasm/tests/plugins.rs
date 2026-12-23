@@ -213,6 +213,72 @@ async fn sdk_plugin_filters_requests_and_responses() {
     );
 }
 
+/// Sends `data: n` three times, 300 ms apart.
+async fn streaming_upstream() -> SocketAddr {
+    let events = || async {
+        let s = futures_util::stream::unfold(0, |i| async move {
+            if i == 3 {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Some((
+                Ok::<_, std::io::Error>(bytes::Bytes::from(format!("data: event {i}\n\n"))),
+                i + 1,
+            ))
+        });
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(s),
+        )
+    };
+    serve(axum::Router::new().fallback(events)).await
+}
+
+#[tokio::test]
+async fn response_bodies_stream_through_plugins() {
+    use futures_util::StreamExt;
+    let section = |mode: &str| {
+        format!(
+            "[[plugins]]\nname = \"test\"\nfile = \"{}\"\nresponse_body = true\nconfiguration = \"{mode}\"\n",
+            sdk_plugin().display()
+        )
+    };
+    let up = streaming_upstream().await;
+
+    // Changed chunk by chunk: the first event arrives long before the last
+    // is sent.
+    let gw = gateway(&section("stream=upper"), "[\"test\"]", up).await;
+    let started = std::time::Instant::now();
+    let resp = gw.get("/events").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut body = resp.bytes_stream();
+    let first = body.next().await.unwrap().unwrap();
+    let first_at = started.elapsed();
+    assert_eq!(&first[..], b"DATA: EVENT 0\n\n");
+    let mut rest = Vec::new();
+    while let Some(chunk) = body.next().await {
+        rest.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(rest, b"DATA: EVENT 1\n\nDATA: EVENT 2\n\n");
+    assert!(
+        first_at < std::time::Duration::from_millis(600),
+        "first event after {first_at:?}: the stream was held"
+    );
+
+    // A plugin that needs the whole body holds it (it pauses until the
+    // end), as in Envoy.
+    let gw = gateway(&section(""), "[\"test\"]", up).await;
+    let started = std::time::Instant::now();
+    let resp = gw.get("/events").send().await.unwrap();
+    let mut body = resp.bytes_stream();
+    let first = body.next().await.unwrap().unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(850));
+    assert_eq!(
+        &first[..],
+        b"data: event 0\n\ndata: event 1\n\ndata: event 2\n\n"
+    );
+}
+
 #[tokio::test]
 async fn plugins_reach_only_declared_upstreams() {
     let seen = Arc::new(Mutex::new(Vec::new()));

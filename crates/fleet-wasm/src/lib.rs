@@ -65,7 +65,8 @@ pub struct PluginConfig {
     /// Show it request bodies (buffered up to the site's limit).
     #[serde(default)]
     pub request_body: bool,
-    /// Show it response bodies (buffered: streams reach the client whole).
+    /// Show it response bodies, chunk by chunk as they stream (it pauses to
+    /// hold data back, e.g. until the end).
     #[serde(default)]
     pub response_body: bool,
     /// Upstreams it may call (`proxy_http_call`), by the name it uses.
@@ -508,6 +509,7 @@ impl Filter for WasmFilter {
             scheme: ctx.scheme,
             open: true,
             failed: false,
+            held: Vec::new(),
         }))
     }
 }
@@ -521,6 +523,8 @@ struct WasmStream {
     open: bool,
     /// Failed with `fail_open`: out of the way for the rest of the request.
     failed: bool,
+    /// Response data the plugin holds back (it paused).
+    held: Vec<u8>,
 }
 
 /// What a phase came to.
@@ -540,6 +544,18 @@ impl WasmStream {
     /// their answers) dispatched. A plugin that pauses must answer or
     /// resume once its calls are done.
     async fn phase(&self, callback: &'static str, args: [i32; 2]) -> anyhow::Result<Outcome> {
+        self.phase_paused(callback, args)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::phase`], and whether the plugin paused (for bodies: hold the
+    /// data back).
+    async fn phase_paused(
+        &self,
+        callback: &'static str,
+        args: [i32; 2],
+    ) -> anyhow::Result<(Outcome, bool)> {
         let context = self.context as i32;
         let paused = self.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
@@ -586,16 +602,16 @@ impl WasmStream {
         self.with(|vm, ctx| {
             let c = vm.ctx(ctx).ok_or_else(|| anyhow!("request context lost"))?;
             if let Some(local) = c.local.take() {
-                return Ok(Outcome::Respond(local_response(local)));
+                return Ok((Outcome::Respond(local_response(local)), paused));
             }
             ensure!(!c.closed, "the plugin reset the request");
-            // Pausing to wait for a body we deliver whole is fine; pausing
-            // after calls without resuming would hang the request.
+            // Pausing for more of a body is fine; pausing after calls
+            // without resuming would hang the request.
             ensure!(
                 !(paused && called && !c.resumed),
                 "the plugin left the request paused"
             );
-            Ok(Outcome::Continue)
+            Ok((Outcome::Continue, paused && !called))
         })
     }
 
@@ -632,15 +648,35 @@ impl FilterStream for WasmStream {
     fn response<'a>(
         &'a mut self,
         parts: &'a mut axum::http::response::Parts,
-        body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
         Box::pin(async move {
             if self.failed {
                 return Ok(None);
             }
-            match self.response_phases(parts, body).await {
+            match self.response_headers(parts).await {
                 Ok(outcome) => Ok(outcome),
                 Err(e) => self.fail(e),
+            }
+        })
+    }
+
+    fn response_body(&mut self, chunk: Bytes, end: bool) -> BoxFuture<'_, anyhow::Result<Bytes>> {
+        Box::pin(async move {
+            if self.failed {
+                let mut out = std::mem::take(&mut self.held);
+                out.extend_from_slice(&chunk);
+                return Ok(Bytes::from(out));
+            }
+            self.held.extend_from_slice(&chunk);
+            let before = self.held.clone();
+            match self.response_chunk(end).await {
+                Ok(out) => Ok(out),
+                Err(e) => {
+                    // With fail_open the data goes on as it came.
+                    self.fail(e)?;
+                    self.held.clear();
+                    Ok(Bytes::from(before))
+                }
             }
         })
     }
@@ -699,15 +735,19 @@ impl WasmStream {
         Ok(None)
     }
 
-    async fn response_phases(
+    async fn response_headers(
         &mut self,
         parts: &mut axum::http::response::Parts,
-        body: Option<&mut Bytes>,
     ) -> anyhow::Result<Option<Response>> {
         let mut pairs: Pairs = vec![(":status".into(), parts.status.as_str().as_bytes().to_vec())];
         pairs.extend(header_pairs(&parts.headers));
         let count = pairs.len() as i32;
-        let end_of_stream = body.as_ref().is_some_and(|b| b.is_empty());
+        // Without a body to follow, the headers end the response.
+        let end_of_stream = !self.plugin.config.response_body
+            && parts
+                .headers
+                .get(axum::http::header::CONTENT_LENGTH)
+                .is_some_and(|v| v.as_bytes() == b"0");
         self.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
                 c.response_headers = pairs;
@@ -723,25 +763,6 @@ impl WasmStream {
         if let Outcome::Respond(response) = headers_phase {
             return Ok(Some(response));
         }
-        if let Some(body) = body {
-            let (len, bytes) = (body.len() as i32, body.to_vec());
-            self.with(|vm, ctx| {
-                if let Some(c) = vm.ctx(ctx) {
-                    c.response_body = Some(bytes);
-                }
-                Ok(())
-            })?;
-            if let Outcome::Respond(response) =
-                self.phase("proxy_on_response_body", [len, 1]).await?
-            {
-                return Ok(Some(response));
-            }
-            if let Some(new) =
-                self.with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.response_body.take())))?
-            {
-                *body = Bytes::from(new);
-            }
-        }
         let pairs = self.with(|vm, ctx| {
             Ok(vm
                 .ctx(ctx)
@@ -751,7 +772,41 @@ impl WasmStream {
         apply_response(parts, &pairs)?;
         Ok(None)
     }
+
+    /// The held data (with the new chunk) to the plugin: it lets it go on,
+    /// possibly changed, or pauses to hold it until more arrives.
+    async fn response_chunk(&mut self, end: bool) -> anyhow::Result<Bytes> {
+        ensure!(
+            self.held.len() <= MAX_HELD,
+            "the plugin held back more than {MAX_HELD} bytes of the response"
+        );
+        let data = std::mem::take(&mut self.held);
+        let len = data.len() as i32;
+        self.with(|vm, ctx| {
+            if let Some(c) = vm.ctx(ctx) {
+                c.response_body = Some(data);
+            }
+            Ok(())
+        })?;
+        let (outcome, paused) = self
+            .phase_paused("proxy_on_response_body", [len, i32::from(end)])
+            .await?;
+        if let Outcome::Respond(_) = outcome {
+            bail!("the plugin answered after the response had started");
+        }
+        let data = self
+            .with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.response_body.take())))?
+            .unwrap_or_default();
+        if paused && !end {
+            self.held = data;
+            return Ok(Bytes::new());
+        }
+        Ok(Bytes::from(data))
+    }
 }
+
+/// Response data a plugin may hold back while it waits for more.
+const MAX_HELD: usize = 16 * 1024 * 1024;
 
 impl Drop for WasmStream {
     fn drop(&mut self) {

@@ -27,6 +27,7 @@ wasmtime = { version = "52", default-features = false, features = ["cranelift", 
 getrandom.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 fleet-common.workspace = true
 fastrand = "2"
 wat = "1"
