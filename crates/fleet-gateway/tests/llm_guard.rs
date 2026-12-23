@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::response::IntoResponse;
-use fleet_gateway::config::{Config, SecurityConfig, StaticPool};
-use fleet_gateway::keys::{KeyStore, new_key};
-use fleet_gateway::{App, public_router};
+use fleet_auth::keys::{KeyStore, new_key};
+use fleet_core::config::{Config, SecurityConfig};
+use fleet_core::public_router;
+use fleet_gateway::{Settings, build};
+use fleet_llm::config::{LlmConfig, StaticPool};
 use serde_json::{Value, json};
 
 /// A model that records prompts and replies with what follows "say:".
@@ -106,10 +108,6 @@ async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
     let backend = scripted_backend(seen.clone()).await;
     let (entry, secret) = new_key("t", 10_000, 10_000_000, 64, None);
     let config = Config {
-        pools: vec![StaticPool {
-            name: "m".into(),
-            backends: vec![format!("http://{backend}")],
-        }],
         security: SecurityConfig {
             policy_file: Some(dir.join("policy.toml")),
             audit_log: Some(dir.join("audit.jsonl")),
@@ -119,12 +117,16 @@ async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
         },
         ..Config::default()
     };
-    let app = App::new(
-        config,
-        KeyStore::from_entries(vec![entry]),
-        None,
-        "admin".into(),
-    )
+    let app = build(Settings {
+        llm: LlmConfig {
+            pools: vec![StaticPool {
+                name: "m".into(),
+                backends: vec![format!("http://{backend}")],
+            }],
+            ..Default::default()
+        },
+        ..Settings::new(config, KeyStore::from_entries(vec![entry]))
+    })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -288,7 +290,7 @@ async fn completions_are_filtered_whole_and_streamed() {
 
 #[tokio::test]
 async fn content_safety_shields_and_harm_checks() {
-    let service = fleet_gateway::security::llm::content_safety::fake_service().await;
+    let service = fleet_llm::guard::content_safety::fake_service().await;
     let section = format!(
         "[llm.content_safety]\nendpoint = \"http://{service}\"\nauth = {{ kind = \"api_key\", key_file = \"{{dir}}/cs.key\" }}\nfail_open = false\n"
     );
@@ -338,7 +340,7 @@ fn guard_model() -> Option<String> {
 }
 
 fn guard_count(result: &str) -> u64 {
-    fleet_gateway::metrics::GUARD_RESULTS
+    fleet_llm::metrics::GUARD_RESULTS
         .with_label_values(&[result])
         .get()
 }
@@ -479,7 +481,7 @@ async fn concurrent_requests_share_model_batches() {
 /// (batches of one text, all batches) so far.
 fn batch_counts() -> (u64, u64) {
     use prometheus::core::Collector;
-    let families = fleet_gateway::metrics::GUARD_BATCH.collect();
+    let families = fleet_llm::metrics::GUARD_BATCH.collect();
     let h = families[0].get_metric()[0].get_histogram();
     (h.get_bucket()[0].cumulative_count(), h.get_sample_count())
 }

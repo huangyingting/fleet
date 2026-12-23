@@ -20,7 +20,11 @@ clients ── HTTPS ──▶ gateway VM (on-demand)
 | Path | Contents |
 | --- | --- |
 | `crates/fleet-common` | Shared protocol types between gateway, controller, and node agent |
-| `crates/fleet-gateway` | OpenAI-compatible gateway |
+| `crates/fleet-core` | Gateway core: reverse proxy and WAF, TLS and certificates, edge protection, XDP, extension API |
+| `crates/fleet-auth` | Gateway module: API keys, OAuth / OpenID Connect, Entra ID |
+| `crates/fleet-llm` | Gateway module: OpenAI-compatible LLM API, model routing, quotas, prompt protection |
+| `crates/fleet-gateway` | The Fleet gateway: core + auth + LLM (`fleet-gateway` binary, integration tests) |
+| `crates/fleet-edge` | Reverse proxy and WAF without the LLM API (`fleet-edge` binary) |
 | `crates/fleet-controller` | Capacity reconciler and actuator client |
 | `crates/fleet-node-agent` | Eviction notices, readiness, heartbeats |
 | `crates/fleet-guard` | Pure-Rust DeBERTa inference for the gateway's prompt-injection classifier |

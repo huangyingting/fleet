@@ -20,8 +20,11 @@ install -d -m 0750 -o fleet -g fleet /var/lib/fleet /var/lib/fleet/gateway /var/
 install -d -m 0755 -o fleet -g fleet /var/lib/fleet/models
 
 # Binary: atomic replacement, so a running process keeps its old inode.
-install -m 0755 "$HERE/bin/fleet-gateway" /usr/local/bin/fleet-gateway.new
-mv -f /usr/local/bin/fleet-gateway.new /usr/local/bin/fleet-gateway
+for bin in fleet-gateway fleet-edge; do
+  [ -f "$HERE/bin/$bin" ] || continue
+  install -m 0755 "$HERE/bin/$bin" "/usr/local/bin/$bin.new"
+  mv -f "/usr/local/bin/$bin.new" "/usr/local/bin/$bin"
+done
 
 install -m 0644 "$HERE"/waf/*.conf /etc/fleet/waf/
 

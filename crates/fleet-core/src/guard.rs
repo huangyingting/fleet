@@ -1,0 +1,634 @@
+//! The edge guard: what every public request passes before its site sees
+//! it. Host checks, the browser challenge, bans and policy rules, the
+//! per-address budget, authentication (extensions), and the WAF on the
+//! request line and headers. Refusals are audited and counted toward
+//! automatic bans.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use tokio::time::timeout;
+
+use crate::App;
+use crate::ext::{
+    AuthOutcome, Category, ErrorInfo, Gateway, PRINCIPAL_HEADER, PRINCIPAL_NAME_HEADER,
+    SiteHandler, render_error,
+};
+use crate::reqlog::RequestRecord;
+use crate::security::audit::SecurityEvent;
+use crate::security::policy::{Facts, normalize_path};
+use crate::security::{Decision, Denial, Notes, RequestContext, challenge};
+use crate::waf::{RequestHead, Verdict, WafMode};
+
+/// The client's address: the peer, or behind trusted proxies the address
+/// they report.
+pub fn client_ip(app: &App, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    app.security.client_ip.resolve(peer, headers)
+}
+
+pub fn request_id() -> String {
+    format!("req_{:016x}", fastrand::u64(..))
+}
+
+pub fn http_version(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_2 => "HTTP/2.0",
+        Version::HTTP_10 => "HTTP/1.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// Marks a request the WAF matched in detect mode.
+#[derive(Clone, Debug)]
+pub struct WafDetected(pub String);
+
+/// How a site renders a refusal of the security layer.
+pub fn denial_error(denial: &Denial) -> ErrorInfo<'static> {
+    let status = StatusCode::from_u16(denial.status).unwrap_or(StatusCode::FORBIDDEN);
+    let (category, code, message) = match (denial.source, denial.action) {
+        ("ip_rate", _) => (
+            Category::RateLimited,
+            "ip_rate_limit",
+            "too many requests from this address",
+        ),
+        (_, "rate_limit") => (
+            Category::RateLimited,
+            "rate_limited",
+            "too many requests; retry later",
+        ),
+        _ => (
+            Category::Blocked,
+            "blocked",
+            "request blocked by security policy",
+        ),
+    };
+    let retry_after = match denial.retry_after {
+        Some(seconds) if denial.action == "rate_limit" || denial.source == "ban" => Some(seconds),
+        _ => None,
+    };
+    ErrorInfo {
+        status,
+        category,
+        code,
+        message,
+        retry_after,
+    }
+}
+
+/// A refusal of the security layer, in the site's format.
+pub fn denial_response(denial: &Denial, handler: Option<&dyn SiteHandler>) -> Response {
+    render_error(handler, &denial_error(denial))
+}
+
+/// Count, log and audit a WAF verdict. Returns the request log tag and, in
+/// block mode, the denial (already audited and counted toward auto-ban).
+pub async fn waf_verdict(
+    app: &App,
+    ctx: &RequestContext,
+    mode: WafMode,
+    verdict: &Verdict,
+    request: (&str, &Uri, &HeaderMap),
+    source: &'static str,
+) -> (String, Option<Denial>) {
+    let (method, uri, headers) = request;
+    let rules = verdict.rules.join(",");
+    app.metrics.waf.with_label_values(&[mode.as_str()]).inc();
+    for rule in &verdict.rules {
+        app.metrics
+            .waf_rules
+            .with_label_values(&[rule.as_str()])
+            .inc();
+    }
+    let ip = ctx.ip;
+    tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %truncate(uri.path(), 200), request_id = %ctx.request_id, "WAF match");
+    let block = mode == WafMode::Block;
+    let mut event = SecurityEvent::new(
+        ctx,
+        method,
+        uri,
+        headers,
+        if block { "block" } else { "detect" },
+        source,
+        if block { verdict.status } else { 0 },
+    );
+    event.waf_rules = verdict.rules.clone();
+    app.security.refused(event, ip, block).await;
+    let denial = block.then_some(Denial {
+        status: verdict.status,
+        source: "waf",
+        rule: None,
+        action: "block",
+        retry_after: None,
+    });
+    (format!("{}:{rules}", mode.as_str()), denial)
+}
+
+/// A challenge rule matched and the client holds no clearance: browsers get
+/// the proof-of-work page, other clients a plain refusal.
+fn challenge_response(
+    app: &App,
+    ctx: &RequestContext,
+    req: &Request,
+    rule: &str,
+    handler: Option<&dyn SiteHandler>,
+) -> Response {
+    let event = SecurityEvent::new(
+        ctx,
+        req.method().as_str(),
+        req.uri(),
+        req.headers(),
+        "challenge",
+        "rule",
+        403,
+    );
+    app.security.audit.record(event.rule(rule));
+    app.metrics.rejected.with_label_values(&["challenge"]).inc();
+    let browser = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"));
+    if !browser {
+        let denial = Denial {
+            status: 403,
+            source: "rule",
+            rule: Some(rule.to_string()),
+            action: "challenge",
+            retry_after: None,
+        };
+        let mut response = denial_response(&denial, handler);
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    let policy = app.security.policy.load();
+    let difficulty = policy.challenge.difficulty;
+    let user_agent = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = app.security.challenger.issue(
+        ctx.ip,
+        user_agent,
+        difficulty,
+        crate::security::state::now(),
+    );
+    let script_nonce = format!("{:016x}", fastrand::u64(..));
+    let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    let html = challenge::page(
+        &token,
+        difficulty,
+        challenge::safe_return(target),
+        &script_nonce,
+    );
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{script_nonce}'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    let mut response = (
+        StatusCode::FORBIDDEN,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&csp) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    response
+}
+
+#[derive(serde::Deserialize)]
+struct Solution {
+    token: String,
+    nonce: String,
+    #[serde(rename = "return", default)]
+    return_to: String,
+}
+
+/// `POST /.fleet/challenge`: check the proof of work and issue a clearance.
+async fn solve_challenge(app: &App, ctx: &RequestContext, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = if parts.method == axum::http::Method::POST {
+        timeout(
+            std::time::Duration::from_secs(10),
+            axum::body::to_bytes(body, 4096),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    } else {
+        None
+    };
+    let solution = body.and_then(|b| serde_urlencoded::from_bytes::<Solution>(&b).ok());
+    let now = crate::security::state::now();
+    let solved = solution.as_ref().is_some_and(|s| {
+        app.security
+            .challenger
+            .verify_solution(&s.token, &s.nonce, ctx.ip, &user_agent, now)
+    });
+    if !solved {
+        let event = SecurityEvent::new(
+            ctx,
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            "block",
+            "challenge",
+            403,
+        );
+        app.security
+            .refused(event.detail("invalid challenge solution"), ctx.ip, true)
+            .await;
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "challenge failed; reload the page to try again",
+        )
+            .into_response();
+    }
+    let ttl = app.security.policy.load().challenge.ttl_secs;
+    let cookie = app
+        .security
+        .challenger
+        .clearance(ctx.ip, &user_agent, ttl, now);
+    let secure = if app.config.tls.is_some() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let target = solution
+        .as_ref()
+        .map_or("/", |s| challenge::safe_return(&s.return_to));
+    let mut response = (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, target.to_string())],
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "{}={cookie}; Path=/; Max-Age={ttl}; HttpOnly; SameSite=Lax{secure}",
+        challenge::COOKIE
+    )) {
+        response.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The request context set by [`edge_guard`] (or a minimal one).
+pub fn context(app: &App, peer: SocketAddr, req: &Request) -> RequestContext {
+    req.extensions()
+        .get::<RequestContext>()
+        .cloned()
+        .unwrap_or_else(|| RequestContext {
+            request_id: request_id(),
+            ip: client_ip(app, peer, req.headers()),
+            ..Default::default()
+        })
+}
+
+/// Runs before routing for every public request: origin check, bans and
+/// policy rules, per-IP request budget, then WAF evaluation of the request
+/// line and headers. Refusals are audited; blocks count toward auto-ban.
+pub async fn edge_guard(
+    State(gw): State<Arc<Gateway>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let started = Instant::now();
+    let app = gw.app.clone();
+    // Only the gateway names the caller to upstreams.
+    req.headers_mut().remove(PRINCIPAL_HEADER);
+    req.headers_mut().remove(PRINCIPAL_NAME_HEADER);
+    // Routing, the WAF, the policy and the upstream must all see the same
+    // host: one Host header (RFC 9112 §3.2), and for absolute-form targets
+    // and HTTP/2 the target's authority, which takes precedence over Host
+    // (RFC 9112 §3.2.2).
+    if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
+        return (StatusCode::BAD_REQUEST, "more than one Host header").into_response();
+    }
+    if let Some(host) = req.uri().host() {
+        // Without any userinfo the authority may carry.
+        let authority = match req.uri().port_u16() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        if let Ok(value) = HeaderValue::from_str(&authority) {
+            req.headers_mut().insert(header::HOST, value);
+        }
+    }
+    let ip = client_ip(&app, peer, req.headers());
+    let host = crate::sites::request_host(&req);
+    let site = app.sites.find(host.as_deref());
+    // Refusals in the site's format (JSON for an API, text for web sites).
+    let handler = site.as_ref().and_then(|s| gw.handler(s)).cloned();
+    let handler = handler.as_deref();
+    let policy = app.security.policy.load_full();
+    let mut ctx = RequestContext {
+        request_id: request_id(),
+        ip,
+        geo: if policy.uses_geo() {
+            policy.geo.lookup(ip)
+        } else {
+            Default::default()
+        },
+        host: host.unwrap_or_default(),
+        site: site.as_ref().map(|s| s.name.clone()),
+        skip_waf: false,
+        ja4: app.security.ja4.get(&peer),
+    };
+
+    let origin_ok = app.security.client_ip.origin_ok(req.headers());
+    if req.uri().path() == challenge::PATH && origin_ok && app.security.state.banned(ip).is_none() {
+        return solve_challenge(&app, &ctx, req).await;
+    }
+
+    let mut notes = Notes::new();
+    let mut decision = if origin_ok {
+        let path = normalize_path(req.uri().path());
+        let lookups = app.security.lookups();
+        let facts = Facts {
+            ip,
+            geo: &ctx.geo,
+            host: &ctx.host,
+            method: req.method().as_str(),
+            path: &path,
+            query: req.uri().query().unwrap_or(""),
+            headers: req.headers(),
+            ja4: ctx.ja4.as_deref(),
+            lookups: &lookups,
+        };
+        app.security.evaluate(&policy, &facts, &mut notes).await
+    } else {
+        Decision::Deny(Denial {
+            status: 403,
+            source: "origin",
+            rule: None,
+            action: "block",
+            retry_after: None,
+        })
+    };
+    drop(policy);
+    for (rule, action) in notes {
+        let event = SecurityEvent::new(
+            &ctx,
+            req.method().as_str(),
+            req.uri(),
+            req.headers(),
+            action,
+            "rule",
+            0,
+        );
+        app.security.audit.record(event.rule(rule));
+    }
+
+    if let Decision::Pass { skip_waf } = decision {
+        ctx.skip_waf = skip_waf;
+        // Allow-listed sources are exempt from the per-IP budget too.
+        if !skip_waf && let Err(retry_after) = app.ip_limiter.check(ip) {
+            decision = Decision::Deny(Denial {
+                status: 429,
+                source: "ip_rate",
+                rule: None,
+                action: "rate_limit",
+                retry_after: Some(retry_after),
+            });
+        }
+    }
+
+    // Authentication, before the WAF: requests without valid credentials
+    // are refused at the cost of a key lookup or a signature check.
+    if let (Decision::Pass { .. }, Some(site), Some(auth)) = (&decision, &site, gw.authenticator())
+    {
+        let normalized = normalize_path(req.uri().path());
+        let required = handler.is_some_and(|h| {
+            h.requires_auth() && !h.public_paths().iter().any(|p| *p == normalized)
+        });
+        match auth.authenticate(site, required, &ctx, &mut req).await {
+            AuthOutcome::Skip => {}
+            AuthOutcome::Allow(principal) => {
+                req.extensions_mut().insert(principal);
+            }
+            AuthOutcome::Deny(denial) => {
+                let event = SecurityEvent::new(
+                    &ctx,
+                    req.method().as_str(),
+                    req.uri(),
+                    req.headers(),
+                    "block",
+                    "auth",
+                    denial.status.as_u16(),
+                )
+                .detail(denial.code);
+                app.security.refused(event, ip, denial.strike).await;
+                let error = ErrorInfo {
+                    status: denial.status,
+                    category: denial.category,
+                    code: denial.code,
+                    message: denial.message,
+                    retry_after: denial.retry_after,
+                };
+                let response = render_error(handler, &error);
+                return refused(
+                    &gw,
+                    handler,
+                    &ctx,
+                    &req,
+                    response,
+                    denial.code,
+                    None,
+                    None,
+                    started,
+                );
+            }
+        }
+    }
+
+    let mut waf_denial = None;
+    let mode = site.as_ref().map_or(WafMode::Off, |s| {
+        s.waf_mode(app.waf().as_ref().map(|w| w.mode))
+    });
+    if let (Decision::Pass { skip_waf: false }, Some(waf), true) =
+        (&decision, app.waf(), mode != WafMode::Off)
+    {
+        let uri = req
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/");
+        let head = RequestHead {
+            method: req.method().as_str(),
+            uri,
+            version: http_version(req.version()),
+            headers: req.headers(),
+            authority: req.uri().authority().map(|a| a.as_str()),
+            peer: SocketAddr::new(ip, peer.port()),
+        };
+        // Requests without a body are evaluated completely here (CRS checks
+        // query arguments in phase 2); bodies are inspected after
+        // authentication by the handler.
+        let has_body = declares_body(req.headers(), req.body());
+        let verdict = if has_body {
+            waf.check_head(&head)
+        } else {
+            waf.check_body(&head, b"")
+        };
+        if let Some(verdict) = verdict {
+            let (tag, denial) = waf_verdict(
+                &app,
+                &ctx,
+                mode,
+                &verdict,
+                (req.method().as_str(), req.uri(), req.headers()),
+                "waf",
+            )
+            .await;
+            match denial {
+                Some(denial) => waf_denial = Some((tag, denial)),
+                None => {
+                    req.extensions_mut().insert(WafDetected(tag));
+                }
+            }
+        }
+        if has_body {
+            // Only the head was inspected: the handler owes the body phase.
+            req.extensions_mut().insert(WafBodyPending);
+        }
+    }
+
+    let (denial, waf_tag) = match (decision, waf_denial) {
+        (Decision::Challenge { rule }, _) => {
+            return challenge_response(&app, &ctx, &req, &rule, handler);
+        }
+        (Decision::Deny(denial), _) => {
+            let event = SecurityEvent::new(
+                &ctx,
+                req.method().as_str(),
+                req.uri(),
+                req.headers(),
+                denial.action,
+                denial.source,
+                denial.status,
+            );
+            let event = match &denial.rule {
+                Some(rule) => event.rule(rule.clone()),
+                None => event,
+            };
+            let strike = denial.source == "rule" && denial.action == "block";
+            app.security.refused(event, ip, strike).await;
+            (denial, None)
+        }
+        (Decision::Pass { .. }, Some((tag, denial))) => (denial, Some(tag)),
+        (Decision::Pass { .. }, None) => {
+            if let Some(site) = site {
+                req.extensions_mut().insert(site);
+            }
+            req.extensions_mut().insert(ctx);
+            return next.run(req).await;
+        }
+    };
+    let reason = match (denial.source, denial.action) {
+        ("waf", _) => "waf",
+        ("ip_rate", _) => "ip_rate_limit",
+        ("ban", _) => "banned",
+        ("origin", _) => "origin",
+        (_, "rate_limit") => "rule_rate_limit",
+        _ => "rule",
+    };
+    let response = denial_response(&denial, handler);
+    refused(
+        &gw,
+        handler,
+        &ctx,
+        &req,
+        response,
+        reason,
+        denial.rule.clone(),
+        waf_tag,
+        started,
+    )
+}
+
+/// Count and log a request refused before its site served it.
+#[allow(clippy::too_many_arguments)]
+fn refused(
+    gw: &Gateway,
+    handler: Option<&dyn SiteHandler>,
+    ctx: &RequestContext,
+    req: &Request,
+    response: Response,
+    reason: &str,
+    security: Option<String>,
+    waf: Option<String>,
+    started: Instant,
+) -> Response {
+    let app = &gw.app;
+    app.metrics.rejected.with_label_values(&[reason]).inc();
+    let record = RequestRecord {
+        ts: fleet_common::util::unix_now(),
+        request_id: ctx.request_id.clone(),
+        endpoint: truncate(req.uri().path(), 200),
+        client_ip: ctx.ip.to_string(),
+        user_agent: req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().take(200).collect()),
+        waf,
+        ja4: ctx.ja4.as_deref().map(str::to_string),
+        status: response.status().as_u16(),
+        outcome: format!("rejected:{reason}"),
+        security,
+        duration_ms: started.elapsed().as_millis() as u64,
+        ..Default::default()
+    };
+    if let Some(handler) = handler {
+        handler.refused(&record);
+    }
+    app.reqlog.record(record);
+    response
+}
+
+/// Whether a request carries a body: a Content-Length above zero, however
+/// written (`00` is zero; an unparsable one counts as a body), or without
+/// one, a body stream not ended with the headers (chunked, HTTP/2, HTTP/3).
+/// The edge guard and the handlers must agree on this, or a request could
+/// fall between their WAF phases.
+pub fn declares_body(headers: &HeaderMap, body: &axum::body::Body) -> bool {
+    match headers.get(header::CONTENT_LENGTH) {
+        Some(len) => len
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_none_or(|n| n > 0),
+        None => !axum::body::HttpBody::is_end_stream(body),
+    }
+}
+
+/// Set by the edge guard when it inspected only the head of a request: the
+/// body phase (where CRS checks arguments) is the handler's to run.
+#[derive(Clone, Copy)]
+pub struct WafBodyPending;
+
+pub fn truncate(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}

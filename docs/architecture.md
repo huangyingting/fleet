@@ -21,7 +21,7 @@ clients ── HTTPS :443 ──▶ gateway VM (on-demand, fixed public IP)
 
 | Component | Runs on | Responsibility |
 | --- | --- | --- |
-| `fleet-gateway` | gateway VM | TLS (ACME), WAF (OWASP CRS), API keys, per-key and per-IP limits, request validation, backend selection, streaming, metrics, request log |
+| `fleet-gateway` | gateway VM | TLS (ACME), WAF (OWASP CRS), API keys, per-key and per-IP limits, request validation, backend selection, streaming, metrics, request log. Built from `fleet-core` (proxy, WAF, edge) with the `fleet-auth` and `fleet-llm` modules ([extensions.md](extensions.md)) |
 | `fleet-controller` | gateway VM | Desired capacity per model, eviction handling, region/quota backoff, replacement, node table for the gateway, desired power state for actuators |
 | `fleet-actuator` | Azure Function, one per tenant | The only principal that changes VM power state in its tenant, using the Function's managed identity |
 | `fleet-node-agent` | every node | Watches Azure Scheduled Events, probes the local backend, heartbeats to the controller |

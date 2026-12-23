@@ -18,12 +18,48 @@ in place of Caddy.
 | Edge protection | Connection caps (global, per IP), TLS/header/body timeouts, idle and slow-read cut-offs (sooner when nearly full), bans enforced before the TLS handshake, IPv6 clients counted per /64, per-IP request budget, HTTP/2 stream limits, size limits, trusted proxies / CDN origin lock |
 | Kernel packet filter | Optional XDP program in the network driver: bans and block lists dropped, per-source SYN rate cap; a separate privileged service, detached (fail-open) whenever it stops |
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
-| LLM auth | Fleet API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients |
+| Authentication | Fleet API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
 | Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
 | HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
 | Operations | `fleet-gateway check`; zero-downtime reloads and upgrades (`systemctl reload`: a new process takes over the sockets, bad configurations leave the old one serving); Prometheus metrics; JSON request log |
+
+## Products and modules
+
+The gateway is a core (reverse proxy and WAF) with modules compiled in:
+
+| Crate | What it adds |
+| --- | --- |
+| `fleet-core` | Listeners (HTTP/1, 2, 3), TLS and certificates, XDP, the edge guard (bans, policy, rate limits, WAF), `proxy` and `static` sites, `forward_auth`, metrics, admin API, zero-downtime reloads |
+| `fleet-auth` | API keys, OAuth / OpenID Connect, Entra ID; lockout; `[sites.auth]` |
+| `fleet-llm` | `llm` sites (the OpenAI-compatible API), model routing, quotas, the `[llm]` policy section, `guard` command |
+
+Two products are built from them, from the same configuration format:
+
+* **`fleet-gateway`**: core, auth and LLM. Sites without a `kind` are LLM
+  sites; without any `[[sites]]`, one LLM site answers every host. Fleet uses
+  this one.
+* **`fleet-edge`**: core and auth only. A reverse proxy and WAF for any web
+  application. Sites default to `proxy`, LLM settings are refused, and there
+  is no prompt-injection model in the binary.
+
+Each module owns its configuration keys (`keys_file`, `[[models]]`, ...),
+`[[sites]]` keys (`auth`) and security policy sections (`[llm]`). A key no
+included module owns is an error, reported with its line and column. The
+release package contains both binaries. To run `fleet-edge` as the service,
+add a systemd drop-in:
+
+```ini
+# /etc/systemd/system/fleet-gateway.service.d/edge.conf
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/fleet-edge serve --config /etc/fleet/gateway.toml
+ExecReload=
+ExecReload=/usr/local/bin/fleet-edge reload --config /etc/fleet/gateway.toml --pid $MAINPID
+```
+
+`docs/extensions.md` describes the extension API for writing modules.
 
 ## Install
 
@@ -269,7 +305,46 @@ excluded from injection rules because prompts legitimately contain code and
 SQL. Tune per site in the security policy (below). Matches are logged with
 rule IDs and counted in `fleet_gateway_waf_rule_matches_total`.
 
-### LLM authentication
+### Authentication
+
+LLM sites always authenticate. Proxy and static sites do with
+`[sites.auth]`:
+
+```toml
+[[sites]]
+hosts = ["api.example.com"]
+kind = "proxy"
+upstreams = ["http://127.0.0.1:8000"]
+
+  [sites.auth]
+  api_keys = true                      # keys from keys_file (default)
+  oauth = ["okta"]                     # [[oauth]] providers accepted; all when absent, none when []
+  exclude_paths = ["/health", "/public/"]
+  identity_headers = true              # X-Fleet-Principal, X-Fleet-Principal-Name (default)
+```
+
+* **Order.** Authentication runs after bans, policy rules and the
+  per-address budget, and before the WAF. A request without valid credentials
+  is refused at the cost of a key lookup or a signature check: it never
+  reaches the WAF, the upstream, or a plugin.
+* **Failures.**
+  * Each failure is audited (`source = "auth"`) and counts toward the
+    policy's automatic ban, like a WAF block.
+  * After `auth_lockout.max_failures` failures in `window_secs`, the address
+    gets 429 for `block_secs`.
+  * An identity provider that is down (503 `auth_unavailable`) counts for
+    neither.
+* **Identity headers.** The upstream learns the caller from
+  `X-Fleet-Principal` (an API key's ID, or `<provider>:<subject>`) and
+  `X-Fleet-Principal-Name`.
+  * Clients cannot set these headers: they are removed from every request, on
+    every site.
+  * The caller is also the `key_id` of the request log.
+* **`exclude_paths`.** Paths are compared like `forward_auth`'s: decoded and
+  normalized, and `;` parameters never match.
+* **Browser sign-in.** This checks credentials sent by API clients. For
+  browser sign-in (login pages, sessions), put Authelia, Authentik or
+  oauth2-proxy behind `forward_auth`.
 
 API keys (stored as SHA-256 hashes; the gateway reloads the file within two
 seconds of a change):

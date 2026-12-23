@@ -1146,6 +1146,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "dashmap",
+ "fastrand",
+ "fleet-common",
+ "fleet-core",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hex",
+ "prometheus",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "fleet-common"
 version = "0.1.0"
 dependencies = [
@@ -1176,7 +1206,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fleet-gateway"
+name = "fleet-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1192,8 +1222,6 @@ dependencies = [
  "fastrand",
  "flate2",
  "fleet-common",
- "fleet-guard",
- "fleet-mock-llm",
  "fleet-modsec",
  "futures-util",
  "getrandom 0.3.4",
@@ -1209,7 +1237,6 @@ dependencies = [
  "jsonschema",
  "libc",
  "maxminddb 0.34.1",
- "mimalloc",
  "multer",
  "prometheus",
  "quinn",
@@ -1235,6 +1262,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-edge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "fastrand",
+ "fleet-auth",
+ "fleet-core",
+ "mimalloc",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "fleet-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "dashmap",
+ "fastrand",
+ "flate2",
+ "fleet-auth",
+ "fleet-common",
+ "fleet-core",
+ "fleet-llm",
+ "fleet-mock-llm",
+ "futures-util",
+ "h3",
+ "h3-quinn",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mimalloc",
+ "prometheus",
+ "quinn",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tar",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "toml",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "fleet-guard"
 version = "0.1.0"
 dependencies = [
@@ -1247,6 +1331,39 @@ dependencies = [
  "safetensors",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "fleet-llm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "dashmap",
+ "fastrand",
+ "fleet-auth",
+ "fleet-common",
+ "fleet-core",
+ "fleet-guard",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hex",
+ "http-body-util",
+ "prometheus",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tower",
+ "tracing",
 ]
 
 [[package]]

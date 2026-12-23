@@ -6,9 +6,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use fleet_gateway::crs::{UpdateOptions, installed_version, rollback, update};
-use fleet_gateway::keys::KeyStore;
-use fleet_gateway::{App, admin_router};
+use fleet_auth::keys::KeyStore;
+use fleet_core::admin_router;
+use fleet_core::crs::{UpdateOptions, installed_version, rollback, update};
+use fleet_gateway::{Settings, build};
 use serde_json::json;
 use sha2::Digest;
 
@@ -143,8 +144,9 @@ async fn install() -> Install {
         ),
     )
     .unwrap();
-    let parsed = fleet_gateway::config::Config::load(&config).unwrap();
-    let app = App::new(parsed, KeyStore::from_entries(vec![]), None, "admin".into()).unwrap();
+    fleet_gateway::install();
+    let parsed = fleet_core::config::Config::load(&config).unwrap();
+    let app = build(Settings::new(parsed, KeyStore::from_entries(vec![]))).unwrap();
     let reloads = Arc::new(Mutex::new(0));
     let counter = reloads.clone();
     let router = admin_router(app).layer(axum::middleware::from_fn(

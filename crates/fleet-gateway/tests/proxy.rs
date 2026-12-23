@@ -4,10 +4,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fleet_auth::config::{AuthConfig, AuthLockout};
+use fleet_auth::keys::{KeyStore, new_key};
 use fleet_common::gateway::{GatewayNode, NodeTable, RouteState};
-use fleet_gateway::config::{AuthLockout, Circuit, Config, Edge, RequestLimits, Timeouts};
-use fleet_gateway::keys::{KeyStore, new_key};
-use fleet_gateway::{App, admin_router, public_router};
+use fleet_core::config::{Circuit, Config, Edge, Timeouts};
+use fleet_core::{admin_router, public_router};
+use fleet_gateway::{Settings, build_parts};
+use fleet_llm::config::{LlmConfig, RequestLimits};
 use fleet_mock_llm::{AppState as MockState, Args as MockArgs};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -48,7 +51,8 @@ struct Gateway {
     url: String,
     admin_url: String,
     secret: String,
-    app: Arc<App>,
+    llm: Arc<fleet_llm::Llm>,
+    settings: Settings,
     http: reqwest::Client,
 }
 
@@ -59,32 +63,42 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
         listen: "127.0.0.1:0".parse().unwrap(),
         admin_listen: "127.0.0.1:0".parse().unwrap(),
         admin_token_file: "unused".into(),
-        keys_file: "unused".into(),
-        backend_api_key_file: None,
         request_log: None,
         trust_loopback_forwarded_for: true,
         max_body_bytes: 64 * 1024,
-        max_concurrent_requests: 128,
-        max_attempts: 2,
         timeouts: Timeouts {
             connect_ms: 500,
             first_byte_ms: 2_000,
             idle_ms: 2_000,
             total_ms: 20_000,
         },
-        auth_lockout: AuthLockout {
-            max_failures: lockout_failures,
-            window_secs: 60,
-            block_secs: 60,
-        },
         circuit: Circuit { open_ms: 5_000 },
         tls: None,
         edge: Edge::default(),
-        request_limits: RequestLimits::default(),
         waf: None,
         ..Config::default()
     };
-    let app = App::new(config, keys, Some(BACKEND_KEY.into()), ADMIN_TOKEN.into()).unwrap();
+    let settings = Settings {
+        auth: AuthConfig {
+            auth_lockout: AuthLockout {
+                max_failures: lockout_failures,
+                window_secs: 60,
+                block_secs: 60,
+            },
+            ..Default::default()
+        },
+        llm: LlmConfig {
+            max_concurrent_requests: 128,
+            max_attempts: 2,
+            request_limits: RequestLimits::default(),
+            ..Default::default()
+        },
+        backend_key: Some(BACKEND_KEY.into()),
+        admin_token: ADMIN_TOKEN.into(),
+        ..Settings::new(config, keys)
+    };
+    let running = build_parts(settings.clone()).unwrap();
+    let app = running.gateway;
     let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", public.local_addr().unwrap());
@@ -104,7 +118,8 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
         url,
         admin_url,
         secret,
-        app,
+        llm: running.llm,
+        settings,
         http: reqwest::Client::new(),
     }
 }
@@ -395,7 +410,7 @@ async fn client_disconnect_aborts_backend_generation() {
         1,
         "backend kept generating after the client left"
     );
-    assert_eq!(gw.app.nodes.nodes()[0].inflight(), 0);
+    assert_eq!(gw.llm.nodes.nodes()[0].inflight(), 0);
 }
 
 #[tokio::test]
@@ -403,17 +418,15 @@ async fn restarted_gateway_restores_the_last_node_table() {
     let (addr, _) = spawn_mock("n1", "m", 1000).await;
     let file = std::env::temp_dir().join(format!("fleet-table-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&file);
-    let config = Config {
-        node_table_file: Some(file.clone()),
-        ..Config::default()
+    let settings = Settings {
+        llm: LlmConfig {
+            node_table_file: Some(file.clone()),
+            ..Default::default()
+        },
+        admin_token: ADMIN_TOKEN.into(),
+        ..Settings::new(Config::default(), KeyStore::from_entries(vec![]))
     };
-    let first = App::new(
-        config.clone(),
-        KeyStore::from_entries(vec![]),
-        None,
-        ADMIN_TOKEN.into(),
-    )
-    .unwrap();
+    let first = build_parts(settings.clone()).unwrap().gateway;
     let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_url = format!("http://{}", admin.local_addr().unwrap());
     let router = admin_router(first);
@@ -437,13 +450,7 @@ async fn restarted_gateway_restores_the_last_node_table() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // A new process with the same config routes immediately.
-    let second = App::new(
-        config,
-        KeyStore::from_entries(vec![]),
-        None,
-        ADMIN_TOKEN.into(),
-    )
-    .unwrap();
+    let second = build_parts(settings).unwrap().llm;
     assert_eq!(second.nodes.version(), 7);
     assert_eq!(second.nodes.select("m", &[]).unwrap().id, "n1");
     std::fs::remove_file(file).unwrap();
@@ -469,15 +476,16 @@ async fn backend_auth_failure_is_not_reported_as_client_401() {
     let (entry, secret) = new_key("test", 1000, 1_000_000, 8, None);
     let gw = spawn_gateway(20).await;
     // Same gateway, but a separate App whose backend key is wrong.
-    let config = gw.app.config.clone();
-    let app = App::new(
-        config,
-        KeyStore::from_entries(vec![entry]),
-        Some("wrong".into()),
-        ADMIN_TOKEN.into(),
-    )
+    let running = build_parts(Settings {
+        keys: KeyStore::from_entries(vec![entry]),
+        backend_key: Some("wrong".into()),
+        ..gw.settings.clone()
+    })
     .unwrap();
-    app.nodes
+    let app = running.gateway;
+    running
+        .llm
+        .nodes
         .update(NodeTable {
             version: 1,
             nodes: vec![node("a", a, "m", RouteState::Ready)],

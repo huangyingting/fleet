@@ -6,10 +6,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fleet_gateway::config::{Config, Edge, SecurityConfig, Site, SiteKind};
-use fleet_gateway::keys::KeyStore;
-use fleet_gateway::security::shared::RedisConfig;
-use fleet_gateway::{App, admin_router, public_router};
+use fleet_auth::keys::KeyStore;
+use fleet_core::config::{Config, Edge, SecurityConfig, Site, SiteKind};
+use fleet_core::security::shared::RedisConfig;
+use fleet_core::{App, admin_router, public_router};
+use fleet_gateway::{Settings, build};
 
 async fn serve(router: axum::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -41,7 +42,7 @@ async fn instance(
     let config = Config {
         sites: vec![Site {
             hosts: vec![],
-            kind: SiteKind::Proxy,
+            kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],
             routes: vec![],
             waf: None,
@@ -61,12 +62,12 @@ async fn instance(
         },
         ..Config::default()
     };
-    let app = App::new(config, KeyStore::from_entries(vec![]), None, "admin".into()).unwrap();
-    app.spawn_maintenance();
+    let gw = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+    gw.spawn_tasks();
     Instance {
-        url: format!("http://{}", serve(public_router(app.clone())).await),
-        admin: format!("http://{}", serve(admin_router(app.clone())).await),
-        app,
+        url: format!("http://{}", serve(public_router(gw.clone())).await),
+        admin: format!("http://{}", serve(admin_router(gw.clone())).await),
+        app: gw.app.clone(),
     }
 }
 

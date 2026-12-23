@@ -1,0 +1,1008 @@
+//! Gateway configuration (`/etc/fleet/gateway.toml`).
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use std::collections::{BTreeMap, HashSet};
+
+use anyhow::{Context, ensure};
+use serde::Deserialize;
+use toml::Spanned;
+use toml::de::{DeTable, DeValue};
+
+use crate::waf::WafMode;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Public listener (HTTPS when `[tls]` is configured).
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    /// TLS termination; plain HTTP when absent (local development only).
+    pub tls: Option<Tls>,
+    /// Optional plain-HTTP listener (usually :80) that redirects to HTTPS.
+    pub http_redirect_listen: Option<SocketAddr>,
+    /// Admin API and Prometheus metrics; keep on loopback.
+    #[serde(default = "default_admin_listen")]
+    pub admin_listen: SocketAddr,
+    pub admin_token_file: PathBuf,
+    /// JSON-lines request log; disabled when absent.
+    pub request_log: Option<PathBuf>,
+    /// Trust `X-Forwarded-For` from loopback peers (a local proxy). Off
+    /// when the gateway terminates client connections itself.
+    #[serde(default)]
+    pub trust_loopback_forwarded_for: bool,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default)]
+    pub timeouts: Timeouts,
+    #[serde(default)]
+    pub circuit: Circuit,
+    #[serde(default)]
+    pub edge: Edge,
+    /// Embedded OWASP CRS evaluation; disabled when absent.
+    pub waf: Option<crate::waf::WafConfig>,
+    /// Security policy (rules, IP sets, geography, bans, CRS tuning), audit
+    /// log and state.
+    #[serde(default)]
+    pub security: SecurityConfig,
+    /// Hostnames served and what each serves. Without sites, one LLM site
+    /// answers every host.
+    #[serde(default)]
+    pub sites: Vec<Site>,
+    /// The kernel packet filter run by `fleet-gateway xdp run` (a separate,
+    /// privileged process).
+    pub xdp: Option<Xdp>,
+    /// Also serve HTTP/3 (QUIC) on UDP at the `listen` address; needs
+    /// `[tls]` and the UDP port open. Responses advertise it (Alt-Svc).
+    #[serde(default)]
+    pub http3: bool,
+    /// Top-level settings of extension modules (`keys_file`, `models`,
+    /// ...), by key; each module reads its own (see [`Config::section`]).
+    #[serde(skip)]
+    pub ext: Sections,
+}
+
+/// What a site serves: `proxy` (upstream servers), `static` (files), or a
+/// kind an extension adds (`llm`). Sites that name none get the product's
+/// default kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(transparent)]
+pub struct SiteKind(pub String);
+
+impl SiteKind {
+    pub const PROXY: &'static str = "proxy";
+    pub const STATIC: &'static str = "static";
+
+    pub fn new(kind: &str) -> Self {
+        Self(kind.to_string())
+    }
+    pub fn proxy() -> Self {
+        Self::new(Self::PROXY)
+    }
+    pub fn static_files() -> Self {
+        Self::new(Self::STATIC)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    /// Served by the core (proxy or files), as opposed to an extension.
+    /// A site naming no kind has the product's default.
+    pub fn is_web(&self) -> bool {
+        let kind = if self.0.is_empty() {
+            crate::ext::product().default_kind
+        } else {
+            &self.0
+        };
+        kind == Self::PROXY || kind == Self::STATIC
+    }
+}
+
+impl PartialEq<&str> for SiteKind {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl std::fmt::Display for SiteKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    /// Hostnames (exact, lower case). Empty: the default site.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub kind: SiteKind,
+    /// Proxy sites: upstreams for paths without a more specific route.
+    #[serde(default)]
+    pub upstreams: Vec<String>,
+    /// Proxy and static sites: path-prefix routes (longest prefix wins).
+    #[serde(default)]
+    pub routes: Vec<SiteRoute>,
+    /// Overrides the global WAF mode for this site.
+    pub waf: Option<WafMode>,
+    /// Overrides the global body limit for this site.
+    pub max_body_bytes: Option<usize>,
+    /// Static sites: the directory served (and for paths without a more
+    /// specific route).
+    pub root: Option<PathBuf>,
+    /// Static files: unknown paths get `index.html` (single-page apps).
+    #[serde(default)]
+    pub spa: bool,
+    /// Compress responses (zstd, br, gzip, as the client accepts) that
+    /// arrive uncompressed. Off by default, as in Caddy and nginx: a page
+    /// mixing secrets with reflected input can leak through compressed
+    /// sizes (BREACH).
+    #[serde(default)]
+    pub compress: bool,
+    /// Proxy sites: probe every upstream; failing ones get no traffic.
+    pub health_check: Option<HealthCheck>,
+    /// Proxy and static sites: an external service authorizes every
+    /// request first.
+    pub forward_auth: Option<ForwardAuth>,
+    /// Settings of extension modules in this site (`auth`, `plugins`, ...);
+    /// read with [`Config::site_section`].
+    #[serde(skip)]
+    pub ext: BTreeMap<String, Spanned<DeValue<'static>>>,
+}
+
+/// An authentication service (Authelia, Authentik, oauth2-proxy, ...)
+/// asked about every request, as Caddy's `forward_auth`, Traefik's
+/// ForwardAuth or nginx's `auth_request`: it gets a GET with the request's
+/// headers plus `X-Forwarded-Method`, `-Uri`, `-Host`, `-Proto`, `-For`. A
+/// 2xx lets the request through, with `copy_headers` from its answer; any
+/// other answer (a login redirect, 401, 403) goes to the client as is.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardAuth {
+    pub url: String,
+    /// Headers of the service's answer passed to the upstream (the
+    /// signed-in user, say). Clients cannot send them themselves.
+    #[serde(default)]
+    pub copy_headers: Vec<String>,
+    /// Paths that need no authentication (and their subpaths).
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    #[serde(default = "default_forward_auth_timeout")]
+    pub timeout_ms: u64,
+}
+
+fn default_forward_auth_timeout() -> u64 {
+    5_000
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteRoute {
+    pub path: String,
+    /// Upstream servers, or
+    #[serde(default)]
+    pub upstreams: Vec<String>,
+    /// a directory of files.
+    pub root: Option<PathBuf>,
+    /// Take `path` off the request path before proxying (`/api/users` ->
+    /// `/users`), as Caddy's `handle_path`; the upstream gets the prefix in
+    /// `X-Forwarded-Prefix`. Files routes always strip it.
+    #[serde(default)]
+    pub strip_prefix: bool,
+}
+
+/// Active health checks of a proxy site's upstreams.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheck {
+    /// Requested with GET on every upstream.
+    #[serde(default = "default_health_path")]
+    pub path: String,
+    #[serde(default = "default_health_interval")]
+    pub interval_secs: u64,
+    #[serde(default = "default_health_timeout")]
+    pub timeout_ms: u64,
+    /// Consecutive failures that take an upstream out.
+    #[serde(default = "default_health_count")]
+    pub fails: u32,
+    /// Consecutive successes that bring it back.
+    #[serde(default = "default_health_count")]
+    pub passes: u32,
+}
+
+fn default_health_path() -> String {
+    "/".into()
+}
+fn default_health_interval() -> u64 {
+    10
+}
+fn default_health_timeout() -> u64 {
+    2_000
+}
+fn default_health_count() -> u32 {
+    2
+}
+
+/// XDP guard: drops banned and block-listed sources and SYN floods in the
+/// network driver, before the kernel's TCP stack or the gateway see them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Xdp {
+    /// Network interface carrying the public traffic (e.g. eth0).
+    pub interface: String,
+    /// native (in the driver), generic (in the kernel stack; any device),
+    /// or auto: native when the driver supports it.
+    #[serde(default)]
+    pub mode: XdpAttach,
+    /// New TCP connections (SYNs) per second per source (IPv6: per /64);
+    /// 0 turns the limit off.
+    #[serde(default = "default_syn_per_second")]
+    pub syn_per_second: u32,
+    /// SYNs a source may send at once beyond the rate.
+    #[serde(default = "default_syn_burst")]
+    pub syn_burst: u32,
+    /// `[ip_sets]` of the security policy dropped outright (e.g. Spamhaus
+    /// DROP). The gateway's bans always are.
+    #[serde(default)]
+    pub deny_ip_sets: Vec<String>,
+    /// Sources never dropped (operators, monitoring); `edge.trusted_proxies`
+    /// are added.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// How often bans and IP sets are copied into the kernel.
+    #[serde(default = "default_xdp_sync")]
+    pub sync_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XdpAttach {
+    #[default]
+    Auto,
+    Native,
+    Generic,
+}
+
+fn default_syn_per_second() -> u32 {
+    50
+}
+fn default_syn_burst() -> u32 {
+    100
+}
+fn default_xdp_sync() -> u64 {
+    2
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, tag = "mode", rename_all = "snake_case")]
+pub enum Tls {
+    /// Certificates from an ACME CA (Let's Encrypt by default). Every
+    /// site's hostnames get their own certificate; `domains` adds one more
+    /// (for the default site; `*.example.com` needs DNS-01).
+    Acme {
+        #[serde(default)]
+        domains: Vec<String>,
+        contact: Option<String>,
+        cache_dir: PathBuf,
+        /// false uses the Let's Encrypt staging directory.
+        #[serde(default = "default_true")]
+        production: bool,
+        /// A different ACME CA (e.g. a private one); overrides `production`.
+        directory_url: Option<String>,
+        /// PEM CA bundle trusted for `directory_url` (private CAs).
+        directory_ca_file: Option<PathBuf>,
+        /// How the CA checks control of a name: tls-alpn-01 (on the HTTPS
+        /// port), http-01 (needs `http_redirect_listen` on port 80) or
+        /// dns-01 (a TXT record through `dns`; wildcards, and hosts the CA
+        /// cannot reach).
+        #[serde(default)]
+        challenge: AcmeChallenge,
+        /// The DNS provider for dns-01.
+        dns: Option<Box<DnsProvider>>,
+        /// Resolvers that must see the TXT record before the CA is asked to
+        /// check it (host:port); the system's by default.
+        #[serde(default)]
+        dns_resolvers: Vec<String>,
+        #[serde(default = "default_dns_propagation")]
+        dns_propagation_timeout_secs: u64,
+        /// Certificates issued during the TLS handshake for names not known
+        /// in advance (customers' own domains, say), as Caddy's on-demand
+        /// TLS.
+        on_demand: Option<OnDemandTls>,
+    },
+    /// Certificate and key from PEM files.
+    Files {
+        cert_file: PathBuf,
+        key_file: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub enum AcmeChallenge {
+    #[default]
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+    #[serde(rename = "http-01")]
+    Http01,
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+/// Where dns-01 TXT records are written.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, tag = "provider", rename_all = "snake_case")]
+pub enum DnsProvider {
+    /// An Azure DNS zone, with the VM's managed identity (DNS Zone
+    /// Contributor on the zone) or a bearer token file.
+    Azure {
+        subscription: String,
+        resource_group: String,
+        zone: String,
+        /// A user-assigned identity's client ID.
+        managed_identity_client_id: Option<String>,
+        /// A bearer token instead of the managed identity.
+        token_file: Option<PathBuf>,
+        /// Overridable for tests and sovereign clouds.
+        management_url: Option<String>,
+    },
+    /// A Cloudflare zone, with an API token allowed Zone.DNS:Edit.
+    Cloudflare {
+        zone_id: String,
+        api_token_file: PathBuf,
+        api_url: Option<String>,
+    },
+    /// Any other DNS: a command run as `<command...> present|cleanup <fqdn>
+    /// <value>` (an RFC 2136 nsupdate script, a lego or acme.sh hook, ...).
+    Exec { command: Vec<String> },
+}
+
+/// Who may get a certificate on demand: names matching `allow`
+/// (`*.example.com` matches one label), or names a service at `ask`
+/// approves (GET `ask?domain=<name>` answering 2xx), as in Caddy.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnDemandTls {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    pub ask: Option<String>,
+    /// New certificates per minute at most (a CA's rate limits are the
+    /// operator's to keep).
+    #[serde(default = "default_on_demand_rate")]
+    pub per_minute: u32,
+}
+
+fn default_dns_propagation() -> u64 {
+    180
+}
+fn default_on_demand_rate() -> u32 {
+    10
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Policy file, reloaded when it (or a file it references) changes.
+    pub policy_file: Option<PathBuf>,
+    /// JSON lines, one per security decision.
+    pub audit_log: Option<PathBuf>,
+    /// Bans and downloaded IP lists survive restarts here.
+    pub state_dir: Option<PathBuf>,
+    /// Share rate-limit counters and bans between gateway instances.
+    pub redis: Option<crate::security::shared::RedisConfig>,
+    /// Send security events to SIEMs (Azure Monitor / Sentinel, Splunk,
+    /// any HTTP collector).
+    #[serde(default)]
+    pub exporters: Vec<crate::security::export::ExporterConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequiredHeader {
+    pub name: String,
+    /// Accepted values (exact match).
+    pub values: Vec<String>,
+}
+
+/// Connection-level protections applied before any request is parsed.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Edge {
+    pub max_connections: usize,
+    pub max_connections_per_ip: usize,
+    /// Pre-authentication request budget per client IP.
+    pub requests_per_minute_per_ip: u32,
+    pub tls_handshake_timeout_ms: u64,
+    /// Slow-header (slowloris) protection.
+    pub header_read_timeout_ms: u64,
+    /// Slow-body protection.
+    pub body_read_timeout_ms: u64,
+    /// Limits request line plus headers for HTTP/1.
+    pub max_header_bytes: usize,
+    pub http2_max_concurrent_streams: u32,
+    /// Close connections without a request in flight for this long (HTTP/2
+    /// clients otherwise keep them forever by answering PINGs). 5 s while
+    /// the listener is at 80% of `max_connections`.
+    pub idle_timeout_ms: u64,
+    /// Close connections whose client has not taken response data for this
+    /// long (slow-read attacks hold upstream connections otherwise).
+    pub send_timeout_ms: u64,
+    /// Close WebSockets with no traffic either way for this long.
+    pub websocket_idle_timeout_ms: u64,
+    /// Proxies or CDNs in front of the gateway (addresses or CIDRs). For
+    /// their connections the client address comes from `client_ip_header`
+    /// and the per-IP connection cap does not apply.
+    pub trusted_proxies: Vec<String>,
+    /// e.g. x-forwarded-for, cf-connecting-ip, x-azure-clientip.
+    pub client_ip_header: String,
+    /// Refuse requests without this header value (e.g. Azure Front Door's
+    /// X-Azure-FDID), so the origin cannot be reached around the proxy.
+    pub require_header: Option<RequiredHeader>,
+}
+
+impl Default for Edge {
+    fn default() -> Self {
+        Self {
+            max_connections: 20_000,
+            max_connections_per_ip: 256,
+            requests_per_minute_per_ip: 1_200,
+            tls_handshake_timeout_ms: 10_000,
+            header_read_timeout_ms: 10_000,
+            body_read_timeout_ms: 30_000,
+            max_header_bytes: 32 * 1024,
+            http2_max_concurrent_streams: 128,
+            idle_timeout_ms: 60_000,
+            send_timeout_ms: 60_000,
+            websocket_idle_timeout_ms: 600_000,
+            trusted_proxies: Vec::new(),
+            client_ip_header: "x-forwarded-for".into(),
+            require_header: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Timeouts {
+    pub connect_ms: u64,
+    /// Until response headers and, for streams, the first chunk arrive.
+    pub first_byte_ms: u64,
+    /// Longest silence between stream chunks.
+    pub idle_ms: u64,
+    pub total_ms: u64,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect_ms: 3_000,
+            first_byte_ms: 60_000,
+            idle_ms: 60_000,
+            total_ms: 1_800_000,
+        }
+    }
+}
+
+impl Timeouts {
+    pub fn connect(&self) -> Duration {
+        Duration::from_millis(self.connect_ms)
+    }
+    pub fn first_byte(&self) -> Duration {
+        Duration::from_millis(self.first_byte_ms)
+    }
+    pub fn idle(&self) -> Duration {
+        Duration::from_millis(self.idle_ms)
+    }
+    pub fn total(&self) -> Duration {
+        Duration::from_millis(self.total_ms)
+    }
+}
+
+/// Passive circuit breaking on connection failures and 502/503/504.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Circuit {
+    pub open_ms: u64,
+}
+
+impl Default for Circuit {
+    fn default() -> Self {
+        Self { open_ms: 10_000 }
+    }
+}
+
+fn default_listen() -> SocketAddr {
+    "127.0.0.1:8080".parse().unwrap()
+}
+fn default_admin_listen() -> SocketAddr {
+    "127.0.0.1:9101".parse().unwrap()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_body_bytes() -> usize {
+    1024 * 1024
+}
+
+impl Default for Config {
+    /// Development defaults; production values come from the config file.
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+            tls: None,
+            http_redirect_listen: None,
+            admin_listen: default_admin_listen(),
+            admin_token_file: PathBuf::new(),
+            request_log: None,
+            trust_loopback_forwarded_for: false,
+            max_body_bytes: default_max_body_bytes(),
+            timeouts: Timeouts::default(),
+            circuit: Circuit::default(),
+            edge: Edge::default(),
+            waf: None,
+            security: SecurityConfig::default(),
+            sites: Vec::new(),
+            xdp: None,
+            http3: false,
+            ext: Sections::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Read the configuration file: the core's settings and those of the
+    /// installed modules ([`crate::ext::install`]), all checked.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let config = Self::parse(&raw).with_context(|| format!("parsing {}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Parse configuration text (not checked). Keys of installed modules
+    /// are set aside for them, in `ext` and each site's `ext`; any other
+    /// unknown key is an error.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        // Module settings are read later, from the parsed values: they keep
+        // borrowing the text, which a process loads once or twice.
+        let text: &'static str = Box::leak(text.to_owned().into_boxed_str());
+        let modules = crate::ext::modules();
+        let mut root = DeTable::parse(text).map_err(|e| with_input(e, text))?;
+        let mut sections = BTreeMap::new();
+        for key in modules.iter().flat_map(|m| m.config_keys()) {
+            if let Some(value) = root.get_mut().remove(*key) {
+                sections.insert(key.to_string(), value);
+            }
+        }
+        let site_keys: Vec<&str> = modules
+            .iter()
+            .flat_map(|m| m.site_keys())
+            .copied()
+            .collect();
+        let mut site_sections = Vec::new();
+        if let Some(sites) = root.get_mut().get_mut("sites")
+            && let DeValue::Array(sites) = sites.get_mut()
+        {
+            for site in sites.iter_mut() {
+                let mut own = BTreeMap::new();
+                if let DeValue::Table(table) = site.get_mut() {
+                    for key in &site_keys {
+                        if let Some(value) = table.remove(*key) {
+                            own.insert(key.to_string(), value);
+                        }
+                    }
+                }
+                site_sections.push(own);
+            }
+        }
+        let mut config = Config::deserialize(toml::de::Deserializer::from(root))
+            .map_err(|e| with_input(e, text))?;
+        config.ext = Sections {
+            source: text,
+            values: sections,
+        };
+        for (site, own) in config.sites.iter_mut().zip(site_sections) {
+            site.ext = own;
+        }
+        config.resolve_kinds();
+        Ok(config)
+    }
+
+    /// Sites that name no kind get the product's default.
+    pub fn resolve_kinds(&mut self) {
+        for site in &mut self.sites {
+            if site.kind.0.is_empty() {
+                site.kind = SiteKind::new(crate::ext::product().default_kind);
+            }
+        }
+    }
+
+    /// A module's settings: its top-level keys, read together as `T`.
+    pub fn section<T: serde::de::DeserializeOwned>(&self, keys: &[&str]) -> anyhow::Result<T> {
+        let mut table = DeTable::new();
+        for key in keys {
+            if let Some(value) = self.ext.values.get(*key) {
+                table.insert(
+                    Spanned::new(0..0, std::borrow::Cow::Owned(key.to_string())),
+                    value.clone(),
+                );
+            }
+        }
+        T::deserialize(toml::de::Deserializer::from(Spanned::new(0..0, table)))
+            .map_err(|e| with_input(e, self.ext.source))
+    }
+
+    /// A module's setting in a site (`[sites.auth]`, say), if present.
+    pub fn site_section<T: serde::de::DeserializeOwned>(
+        &self,
+        site: &Site,
+        key: &str,
+    ) -> anyhow::Result<Option<T>> {
+        let Some(value) = site.ext.get(key) else {
+            return Ok(None);
+        };
+        T::deserialize(toml::de::ValueDeserializer::from(value.clone()))
+            .map(Some)
+            .map_err(|e| with_input(e, self.ext.source))
+            .with_context(|| format!("sites.{key}"))
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.max_body_bytes >= 1024,
+            "max_body_bytes is unreasonably small"
+        );
+
+        let kinds = crate::ext::known_kinds();
+        let mut hosts = HashSet::new();
+        let mut default_sites = 0;
+        for site in &self.sites {
+            let kind = if site.kind.0.is_empty() {
+                crate::ext::product().default_kind
+            } else {
+                site.kind.as_str()
+            };
+            ensure!(
+                kinds.contains(&kind),
+                "site {:?}: kind {kind} is not served by {} (kinds: {})",
+                site.hosts,
+                crate::ext::product().name,
+                kinds.join(", ")
+            );
+            let web = kind == SiteKind::PROXY || kind == SiteKind::STATIC;
+            if site.hosts.is_empty() {
+                default_sites += 1;
+            }
+            for host in &site.hosts {
+                ensure!(
+                    host == &host.to_ascii_lowercase(),
+                    "site host {host} must be lower case"
+                );
+                ensure!(
+                    hosts.insert(host.as_str()),
+                    "host {host} appears in two sites"
+                );
+            }
+            if kind == SiteKind::STATIC {
+                ensure!(
+                    site.root.is_some(),
+                    "static site {:?} has no root",
+                    site.hosts
+                );
+                ensure!(
+                    site.upstreams.is_empty(),
+                    "static site {:?} has upstreams",
+                    site.hosts
+                );
+            } else {
+                ensure!(
+                    site.root.is_none() && !site.spa,
+                    "site {:?}: root and spa are for static sites (or routes with root)",
+                    site.hosts
+                );
+            }
+            for route in &site.routes {
+                ensure!(
+                    route.upstreams.is_empty() != route.root.is_none(),
+                    "route {} needs either upstreams or root",
+                    route.path
+                );
+            }
+            for root in site
+                .root
+                .iter()
+                .chain(site.routes.iter().filter_map(|r| r.root.as_ref()))
+            {
+                ensure!(root.is_dir(), "root {} is not a directory", root.display());
+            }
+            if let Some(check) = &site.health_check {
+                ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
+                ensure!(
+                    check.path.starts_with('/'),
+                    "health_check.path must start with /"
+                );
+                ensure!(
+                    check.interval_secs >= 1,
+                    "health_check.interval_secs must be at least 1"
+                );
+                ensure!(
+                    check.fails >= 1 && check.passes >= 1,
+                    "health_check fails and passes must be at least 1"
+                );
+            }
+            if let Some(auth) = &site.forward_auth {
+                ensure!(
+                    web,
+                    "forward_auth is for proxy and static sites ({kind} sites have their own authentication)"
+                );
+                ensure!(
+                    auth.url.starts_with("http://") || auth.url.starts_with("https://"),
+                    "forward_auth.url must be an http(s) URL"
+                );
+                for name in &auth.copy_headers {
+                    ensure!(
+                        axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                        "forward_auth.copy_headers: {name} is not a header name"
+                    );
+                }
+                for path in &auth.exclude_paths {
+                    ensure!(
+                        path.starts_with('/') && !path.trim_end_matches('/').is_empty(),
+                        "forward_auth.exclude_paths: {path} must be a path below /"
+                    );
+                }
+                ensure!(
+                    auth.timeout_ms >= 1,
+                    "forward_auth.timeout_ms must be at least 1"
+                );
+            }
+            if kind == SiteKind::PROXY {
+                ensure!(
+                    !site.upstreams.is_empty() || !site.routes.is_empty(),
+                    "proxy site {:?} has no upstreams",
+                    site.hosts
+                );
+                for upstream in site
+                    .upstreams
+                    .iter()
+                    .chain(site.routes.iter().flat_map(|r| &r.upstreams))
+                {
+                    ensure!(
+                        upstream.starts_with("http://") || upstream.starts_with("https://"),
+                        "upstream {upstream} must be an http(s) URL"
+                    );
+                }
+                for route in &site.routes {
+                    ensure!(
+                        route.path.starts_with('/'),
+                        "route path {} must start with /",
+                        route.path
+                    );
+                    ensure!(
+                        !route.strip_prefix || route.path != "/",
+                        "route /: strip_prefix has nothing to strip"
+                    );
+                }
+            }
+        }
+        ensure!(default_sites <= 1, "only one site may omit hosts");
+        if self.waf.is_none() {
+            ensure!(
+                self.sites
+                    .iter()
+                    .all(|s| matches!(s.waf, None | Some(WafMode::Off))),
+                "a site enables the WAF but [waf] (rules) is not configured"
+            );
+        }
+
+        crate::security::ClientIp::from_config(self)?;
+        if let Some(redis) = &self.security.redis {
+            redis.validate()?;
+        }
+        for exporter in &self.security.exporters {
+            exporter.validate()?;
+        }
+        if let Some(required) = &self.edge.require_header {
+            ensure!(
+                !required.values.is_empty(),
+                "edge.require_header.values must not be empty"
+            );
+        }
+        ensure!(!self.http3 || self.tls.is_some(), "http3 needs [tls]");
+        if let Some(Tls::Acme {
+            domains,
+            challenge,
+            dns,
+            on_demand,
+            ..
+        }) = &self.tls
+        {
+            for name in domains {
+                ensure!(
+                    crate::acme::valid_hostname(&name.to_ascii_lowercase()),
+                    "tls.domains: {name} is not a host name"
+                );
+                ensure!(
+                    !name.starts_with("*.") || dns.is_some(),
+                    "tls.domains: {name} is a wildcard, which needs dns-01 ([tls] dns)"
+                );
+            }
+            match challenge {
+                AcmeChallenge::Dns01 => ensure!(dns.is_some(), "challenge dns-01 needs [tls] dns"),
+                AcmeChallenge::Http01 => ensure!(
+                    self.http_redirect_listen.is_some(),
+                    "challenge http-01 needs http_redirect_listen (port 80)"
+                ),
+                AcmeChallenge::TlsAlpn01 => {}
+            }
+            match dns.as_deref() {
+                Some(DnsProvider::Exec { command }) => {
+                    ensure!(!command.is_empty(), "tls.dns: command must not be empty")
+                }
+                Some(DnsProvider::Azure { zone, .. }) => {
+                    ensure!(!zone.is_empty(), "tls.dns: zone must be set")
+                }
+                Some(DnsProvider::Cloudflare { zone_id, .. }) => {
+                    ensure!(!zone_id.is_empty(), "tls.dns: zone_id must be set")
+                }
+                None => {}
+            }
+            if let Some(od) = on_demand {
+                ensure!(
+                    !od.allow.is_empty() || od.ask.is_some(),
+                    "tls.on_demand needs allow or ask: otherwise anyone could make the gateway request certificates"
+                );
+                for pattern in &od.allow {
+                    ensure!(
+                        crate::acme::valid_hostname(pattern),
+                        "tls.on_demand.allow: {pattern} is not a host name or *.domain"
+                    );
+                }
+                if let Some(ask) = &od.ask {
+                    ensure!(
+                        ask.starts_with("http://") || ask.starts_with("https://"),
+                        "tls.on_demand.ask must be an http(s) URL"
+                    );
+                }
+                ensure!(
+                    od.per_minute >= 1,
+                    "tls.on_demand.per_minute must be at least 1"
+                );
+            }
+        }
+        if let Some(xdp) = &self.xdp {
+            ensure!(!xdp.interface.is_empty(), "xdp.interface must be set");
+            ensure!(
+                xdp.syn_per_second == 0 || xdp.syn_burst >= 1,
+                "xdp.syn_burst must be at least 1"
+            );
+            ensure!(xdp.sync_secs >= 1, "xdp.sync_secs must be at least 1");
+            crate::security::ipset::IpSet::parse(xdp.allow.iter().map(String::as_str))
+                .context("xdp.allow")?;
+        }
+        for module in crate::ext::modules() {
+            module
+                .validate(self)
+                .with_context(|| format!("{} settings", module.name()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Settings of extension modules, with the text they came from (for error
+/// positions).
+#[derive(Clone, Debug, Default)]
+pub struct Sections {
+    pub source: &'static str,
+    pub values: BTreeMap<String, Spanned<DeValue<'static>>>,
+}
+
+impl Sections {
+    pub fn contains(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    /// Settings given as TOML text (tests, embedding).
+    pub fn from_toml(text: &str) -> anyhow::Result<Self> {
+        let text: &'static str = Box::leak(text.to_owned().into_boxed_str());
+        let root = DeTable::parse(text).map_err(|e| with_input(e, text))?;
+        let values = root
+            .into_inner()
+            .into_iter()
+            .map(|(k, v)| (k.into_inner().into_owned(), v))
+            .collect();
+        Ok(Self {
+            source: text,
+            values,
+        })
+    }
+}
+
+/// A TOML error rendered with its line and column.
+fn with_input(mut e: toml::de::Error, text: &str) -> anyhow::Error {
+    e.set_input(Some(text));
+    anyhow::anyhow!("{e}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acme_settings_are_checked() {
+        let check = |redirect: &str, tls: &str| {
+            let text = format!("mode = \"acme\"\ncache_dir = \"/tmp\"\n{tls}");
+            let config = Config {
+                tls: Some(toml::from_str(&text).map_err(|e| e.to_string())?),
+                http_redirect_listen: (!redirect.is_empty()).then(|| redirect.parse().unwrap()),
+                ..Config::default()
+            };
+            config.validate().map_err(|e| e.to_string())
+        };
+        assert_eq!(check("", "domains = [\"a.example.com\"]"), Ok(()));
+        assert!(
+            check("", "domains = [\"*.example.com\"]")
+                .unwrap_err()
+                .contains("wildcard")
+        );
+        assert!(
+            check("", "domains = [\"bad name\"]")
+                .unwrap_err()
+                .contains("not a host name")
+        );
+        let dns = "dns = { provider = \"exec\", command = [\"/bin/hook\"] }";
+        assert_eq!(
+            check(
+                "",
+                &format!("challenge = \"dns-01\"\ndomains = [\"*.example.com\"]\n{dns}")
+            ),
+            Ok(())
+        );
+        assert!(
+            check("", "challenge = \"dns-01\"")
+                .unwrap_err()
+                .contains("needs [tls] dns")
+        );
+        assert!(
+            check("", "dns = { provider = \"exec\", command = [] }")
+                .unwrap_err()
+                .contains("command")
+        );
+        assert!(
+            check(
+                "",
+                "dns = { provider = \"azure\", subscription = \"s\", resource_group = \"g\", zone = \"\" }"
+            )
+            .unwrap_err()
+            .contains("zone")
+        );
+        assert!(
+            check("", "challenge = \"http-01\"")
+                .unwrap_err()
+                .contains("http_redirect_listen")
+        );
+        assert_eq!(check("0.0.0.0:80", "challenge = \"http-01\""), Ok(()));
+        // On demand: an open door unless restricted.
+        assert!(
+            check("", "on_demand = {}")
+                .unwrap_err()
+                .contains("allow or ask")
+        );
+        assert_eq!(
+            check("", "on_demand = { allow = [\"*.customers.example.com\"] }"),
+            Ok(())
+        );
+        assert!(
+            check("", "on_demand = { ask = \"file:///etc/passwd\" }")
+                .unwrap_err()
+                .contains("http(s)")
+        );
+        assert!(
+            check("", "on_demand = { allow = [\"a.com\"], per_minute = 0 }")
+                .unwrap_err()
+                .contains("per_minute")
+        );
+    }
+}

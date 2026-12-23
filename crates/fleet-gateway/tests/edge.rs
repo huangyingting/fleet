@@ -6,11 +6,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fleet_auth::keys::{KeyStore, new_key};
 use fleet_common::gateway::{GatewayNode, NodeTable, RouteState};
-use fleet_gateway::config::{AuthLockout, Circuit, Config, Edge, RequestLimits, Timeouts, Tls};
-use fleet_gateway::keys::{KeyStore, new_key};
-use fleet_gateway::waf::{WafConfig, WafMode};
-use fleet_gateway::{App, public_router};
+use fleet_core::App;
+use fleet_core::config::{Circuit, Config, Edge, Timeouts, Tls};
+use fleet_core::ext::Gateway;
+use fleet_core::public_router;
+use fleet_core::waf::{WafConfig, WafMode};
+use fleet_gateway::{Settings, build_parts};
 use fleet_mock_llm::{AppState as MockState, Args as MockArgs};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,18 +42,12 @@ fn config(edge: Edge, tls: Option<Tls>, waf: Option<WafConfig>) -> Config {
         tls,
         admin_listen: "127.0.0.1:0".parse().unwrap(),
         admin_token_file: "unused".into(),
-        keys_file: "unused".into(),
-        backend_api_key_file: None,
         request_log: None,
         trust_loopback_forwarded_for: false,
         max_body_bytes: 64 * 1024,
-        max_concurrent_requests: 128,
-        max_attempts: 2,
         timeouts: Timeouts::default(),
-        auth_lockout: AuthLockout::default(),
         circuit: Circuit::default(),
         edge,
-        request_limits: RequestLimits::default(),
         waf,
         ..Config::default()
     }
@@ -60,17 +57,13 @@ struct Running {
     addr: SocketAddr,
     secret: String,
     _app: Arc<App>,
+    gw: Arc<Gateway>,
 }
 
 async fn start(config: Config) -> Running {
     let (entry, secret) = new_key("edge", 10_000, 10_000_000, 64, None);
-    let app = App::new(
-        config,
-        KeyStore::from_entries(vec![entry]),
-        None,
-        "admin".into(),
-    )
-    .unwrap();
+    let running = build_parts(Settings::new(config, KeyStore::from_entries(vec![entry]))).unwrap();
+    let (gw, app) = (running.gateway.clone(), running.gateway.app.clone());
     // One mock backend so allowed requests can complete.
     let args = MockArgs {
         listen: "127.0.0.1:0".parse().unwrap(),
@@ -86,7 +79,9 @@ async fn start(config: Config) -> Running {
     let backend = listener.local_addr().unwrap();
     let mock = fleet_mock_llm::router(MockState::new(args, None));
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    app.nodes
+    running
+        .llm
+        .nodes
         .update(NodeTable {
             version: 1,
             nodes: vec![GatewayNode {
@@ -104,13 +99,13 @@ async fn start(config: Config) -> Running {
     // Never stopped: the sender lives for the test.
     let (stop, stopped) = tokio::sync::watch::channel(false);
     std::mem::forget(stop);
-    let serve_app = app.clone();
+    let (serve_app, serve_gw) = (app.clone(), gw.clone());
     tokio::spawn(async move {
-        fleet_gateway::edge::serve_public(
+        fleet_core::edge::serve_public(
             serve_app.clone(),
-            public_router(serve_app.clone()),
+            public_router(serve_gw),
             listener,
-            fleet_gateway::edge::tls_config(&serve_app).unwrap(),
+            fleet_core::edge::tls_config(&serve_app).unwrap(),
             stopped,
         )
         .await
@@ -120,6 +115,7 @@ async fn start(config: Config) -> Running {
         addr,
         secret,
         _app: app,
+        gw,
     }
 }
 
@@ -382,9 +378,9 @@ async fn start_slots() -> Running {
     };
     let upstream = slot_upstream().await;
     start(Config {
-        sites: vec![fleet_gateway::config::Site {
+        sites: vec![fleet_core::config::Site {
             hosts: vec!["app.test".into()],
-            kind: fleet_gateway::config::SiteKind::Proxy,
+            kind: fleet_core::config::SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],
             routes: vec![],
             waf: None,
@@ -604,10 +600,10 @@ async fn http3_serves_the_same_router() {
     let udp = socket.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     std::mem::forget(stop);
-    let tls = fleet_gateway::edge::tls_config(&app).unwrap().unwrap();
-    tokio::spawn(fleet_gateway::http3::serve(
+    let tls = fleet_core::edge::tls_config(&app).unwrap().unwrap();
+    tokio::spawn(fleet_core::http3::serve(
         app.clone(),
-        public_router(app.clone()),
+        public_router(running.gw.clone()),
         socket,
         tls.config,
         stopped,
@@ -651,17 +647,27 @@ async fn http3_serves_the_same_router() {
     let (status, _, body) = h3_request(&mut h3, chat, Some(&chat_body().to_string())).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("choices"));
-    // The WAF applies over HTTP/3 too.
+    // The WAF applies over HTTP/3 too (to authenticated callers: the LLM
+    // API refuses others first, as over TCP).
     let attack =
         "/v1/models?id=1%27%20OR%20%271%27%3D%271%20UNION%20SELECT%20password%20FROM%20users--";
     let over_tcp = tcp
         .get(format!("https://localhost:{}{attack}", running.addr.port()))
+        .bearer_auth(&running.secret)
         .send()
         .await
         .unwrap()
         .status();
-    let (status, _, _) = h3_request(&mut h3, get(attack), None).await;
+    let signed = |path: &str| {
+        axum::http::Request::get(format!("{base}{path}"))
+            .header("authorization", format!("Bearer {}", running.secret))
+            .body(())
+            .unwrap()
+    };
+    let (status, _, _) = h3_request(&mut h3, signed(attack), None).await;
     assert_eq!((over_tcp.as_u16(), status), (403, 403));
+    let (status, _, _) = h3_request(&mut h3, get(attack), None).await;
+    assert_eq!(status, 401, "unauthenticated: refused before the WAF");
 
     // An idle connection is closed (QUIC PINGs do not keep it).
     tokio::time::sleep(Duration::from_millis(3_500)).await;

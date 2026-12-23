@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::HeaderMap;
-use fleet_gateway::config::{Config, Edge, SecurityConfig, Site, SiteKind};
-use fleet_gateway::keys::KeyStore;
-use fleet_gateway::security::export::{ExporterConfig, HttpFormat};
-use fleet_gateway::{App, public_router};
+use fleet_auth::keys::KeyStore;
+use fleet_core::config::{Config, Edge, SecurityConfig, Site, SiteKind};
+use fleet_core::public_router;
+use fleet_core::security::export::{ExporterConfig, HttpFormat};
+use fleet_gateway::{Settings, build};
 use serde_json::Value;
 
 type Seen = Arc<Mutex<Vec<(String, HeaderMap, String)>>>;
@@ -61,7 +62,7 @@ async fn gateway(dir: &std::path::Path, exporters: Vec<ExporterConfig>) -> Strin
     let config = Config {
         sites: vec![Site {
             hosts: vec![],
-            kind: SiteKind::Proxy,
+            kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],
             routes: vec![],
             waf: None,
@@ -81,7 +82,7 @@ async fn gateway(dir: &std::path::Path, exporters: Vec<ExporterConfig>) -> Strin
         },
         ..Config::default()
     };
-    let app = App::new(config, KeyStore::from_entries(vec![]), None, "admin".into()).unwrap();
+    let app = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
     format!("http://{}", serve(public_router(app)).await)
 }
 

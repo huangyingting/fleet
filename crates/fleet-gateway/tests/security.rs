@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::HeaderMap;
-use fleet_gateway::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
-use fleet_gateway::keys::KeyStore;
-use fleet_gateway::waf::{WafConfig, WafMode};
-use fleet_gateway::{App, admin_router, public_router};
+use fleet_auth::keys::{KeyStore, new_key};
+use fleet_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
+use fleet_core::waf::{WafConfig, WafMode};
+use fleet_core::{App, admin_router, public_router};
+use fleet_gateway::{Settings, build};
 use serde_json::Value;
 
 async fn serve(router: axum::Router) -> SocketAddr {
@@ -79,6 +80,8 @@ struct Gateway {
     admin: String,
     dir: PathBuf,
     app: Arc<App>,
+    /// A valid API key (the LLM site authenticates before its WAF).
+    secret: String,
     http: reqwest::Client,
 }
 
@@ -92,7 +95,7 @@ impl Gateway {
             sites: vec![
                 Site {
                     hosts: vec!["app.test".into()],
-                    kind: SiteKind::Proxy,
+                    kind: SiteKind::proxy(),
                     upstreams: vec![format!("http://{up}")],
                     routes: vec![],
                     waf: None,
@@ -101,7 +104,7 @@ impl Gateway {
                 },
                 Site {
                     hosts: vec!["llm.test".into()],
-                    kind: SiteKind::Llm,
+                    kind: SiteKind::new("llm"),
                     upstreams: vec![],
                     routes: vec![],
                     waf: None,
@@ -134,15 +137,18 @@ impl Gateway {
             ..Config::default()
         };
         customize(&mut config);
-        let app = App::new(config, KeyStore::from_entries(vec![]), None, "admin".into()).unwrap();
-        app.spawn_maintenance();
-        let url = format!("http://{}", serve(public_router(app.clone())).await);
-        let admin = format!("http://{}", serve(admin_router(app.clone())).await);
+        let (entry, secret) = new_key("security", 1_000_000, 1_000_000_000, 64, None);
+        let gw = build(Settings::new(config, KeyStore::from_entries(vec![entry]))).unwrap();
+        gw.spawn_tasks();
+        let app = gw.app.clone();
+        let url = format!("http://{}", serve(public_router(gw.clone())).await);
+        let admin = format!("http://{}", serve(admin_router(gw)).await);
         Self {
             url,
             admin,
             dir,
             app,
+            secret,
             http: reqwest::Client::new(),
         }
     }
@@ -154,7 +160,7 @@ impl Gateway {
             .header("x-forwarded-for", client)
             .header("user-agent", "Mozilla/5.0")
             .header("accept", "*/*")
-            .header("authorization", "Bearer super-secret")
+            .header("authorization", format!("Bearer {}", self.secret))
             .send()
             .await
             .unwrap()
@@ -278,11 +284,7 @@ async fn rules_allow_block_rate_limit_and_log() {
     assert_eq!(blocked["host"], "app.test");
     assert_eq!(blocked["status"], 403);
     assert_eq!(blocked["headers"]["authorization"], "[redacted]");
-    assert!(
-        !serde_json::to_string(&audit)
-            .unwrap()
-            .contains("super-secret")
-    );
+    assert!(!serde_json::to_string(&audit).unwrap().contains(&gw.secret));
     assert_eq!(find("rate_limit", "login")["status"], 429);
     find("log", "watch");
     find("dry_run", "trial");
@@ -298,7 +300,7 @@ async fn rules_allow_block_rate_limit_and_log() {
             .any(|r| r.as_str().unwrap().starts_with("942"))
     );
 
-    let metrics = gw.app.metrics.render(&gw.app.nodes);
+    let metrics = gw.app.metrics.render();
     assert!(
         metrics.contains(
             r#"fleet_gateway_security_rule_matches_total{action="block",rule="no-admin"} 4"#
@@ -314,7 +316,7 @@ async fn geography_and_networks() {
     let db = dir.join("geo.mmdb");
     std::fs::write(
         &db,
-        fleet_gateway::security::geo::testdb::build(&[
+        fleet_core::security::geo::testdb::build(&[
             ("198.51.100.0/24", "KP", 64500),
             ("192.0.2.0/24", "JP", 64501),
             ("203.0.113.0/24", "JP", 64666),
@@ -556,7 +558,7 @@ async fn origin_requires_the_front_door_header() {
 fn solve(token: &str) -> String {
     let bits: u32 = token.split('.').nth(2).unwrap().parse().unwrap();
     (0u64..)
-        .find(|n| fleet_gateway::security::challenge::work(&format!("{token}{n}")) >= bits)
+        .find(|n| fleet_core::security::challenge::work(&format!("{token}{n}")) >= bits)
         .unwrap()
         .to_string()
 }
@@ -688,7 +690,7 @@ async fn browsers_solve_the_challenge_and_get_a_clearance() {
 
 #[tokio::test]
 async fn crawlers_are_verified_through_dns_and_blocklists_apply() {
-    use fleet_gateway::security::bots::{Dns, StaticDns};
+    use fleet_core::security::bots::{Dns, StaticDns};
     let gw = Gateway::start(
         r#"
         [[rules]]
@@ -767,13 +769,13 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
     let up = upstream().await;
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        tls: Some(fleet_gateway::config::Tls::Files {
+        tls: Some(fleet_core::config::Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
         }),
         sites: vec![Site {
             hosts: vec![],
-            kind: SiteKind::Proxy,
+            kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{up}")],
             routes: vec![],
             waf: None,
@@ -789,7 +791,8 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
         },
         ..Config::default()
     };
-    let app = App::new(config, KeyStore::from_entries(vec![]), None, "admin".into()).unwrap();
+    let gw = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+    let app = gw.app.clone();
     let listener = std::net::TcpListener::bind(app.config.listen).unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -797,11 +800,11 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
     std::mem::forget(stop);
     let serve = app.clone();
     tokio::spawn(async move {
-        fleet_gateway::edge::serve_public(
+        fleet_core::edge::serve_public(
             serve.clone(),
-            public_router(serve.clone()),
+            public_router(gw),
             listener,
-            fleet_gateway::edge::tls_config(&serve).unwrap(),
+            fleet_core::edge::tls_config(&serve).unwrap(),
             stopped,
         )
         .await
@@ -948,7 +951,7 @@ async fn request_bodies_are_validated_against_schemas() {
 
 #[tokio::test]
 async fn uploads_are_scanned_for_malware() {
-    use fleet_gateway::security::antivirus::{EICAR, fake_clamd};
+    use fleet_core::security::antivirus::{EICAR, fake_clamd};
     let clamd = fake_clamd().await;
     let gw = Gateway::start(
         &format!(

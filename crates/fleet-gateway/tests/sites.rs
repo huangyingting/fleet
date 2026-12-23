@@ -8,10 +8,11 @@ use std::time::Duration;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use fleet_gateway::config::{Config, Site, SiteKind, SiteRoute};
-use fleet_gateway::keys::KeyStore;
-use fleet_gateway::waf::{WafConfig, WafMode};
-use fleet_gateway::{App, public_router};
+use fleet_auth::keys::KeyStore;
+use fleet_core::config::{Config, Site, SiteKind, SiteRoute};
+use fleet_core::public_router;
+use fleet_core::waf::{WafConfig, WafMode};
+use fleet_gateway::{Settings, build};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 
@@ -112,7 +113,7 @@ fn proxy_site(
 ) -> Site {
     Site {
         hosts: vec![host.into()],
-        kind: SiteKind::Proxy,
+        kind: SiteKind::proxy(),
         upstreams,
         routes,
         waf,
@@ -122,7 +123,7 @@ fn proxy_site(
 }
 
 async fn gateway(config: Config) -> SocketAddr {
-    let app = App::new(config, KeyStore::from_entries(vec![]), None, "admin".into()).unwrap();
+    let app = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
     serve(public_router(app)).await
 }
 
@@ -140,7 +141,7 @@ async fn dispatches_by_host() {
         sites: vec![
             Site {
                 hosts: vec!["llm.test".into()],
-                kind: SiteKind::Llm,
+                kind: SiteKind::new("llm"),
                 upstreams: vec![],
                 routes: vec![],
                 waf: None,
@@ -502,7 +503,7 @@ async fn redirects_http_to_https() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(fleet_gateway::edge::serve_redirect(
+    tokio::spawn(fleet_core::edge::serve_redirect(
         listener,
         443,
         None,
@@ -586,14 +587,14 @@ async fn serves_static_files() {
         sites: vec![
             Site {
                 hosts: vec!["spa.test".into()],
-                kind: SiteKind::Static,
+                kind: SiteKind::static_files(),
                 root: Some(root.clone()),
                 spa: true,
                 ..Default::default()
             },
             Site {
                 hosts: vec!["mix.test".into()],
-                kind: SiteKind::Proxy,
+                kind: SiteKind::proxy(),
                 upstreams: vec![format!("http://{up}")],
                 routes: vec![SiteRoute {
                     path: "/static/".into(),
@@ -777,24 +778,23 @@ async fn health_checks_take_failing_upstreams_out() {
     site.health_check = Some(
         toml::from_str("path = \"/health\"\ninterval_secs = 1\nfails = 1\npasses = 1\n").unwrap(),
     );
-    let app = App::new(
+    let gw = build(Settings::new(
         Config {
             sites: vec![site],
             ..Config::default()
         },
         KeyStore::from_entries(vec![]),
-        None,
-        "admin".into(),
-    )
+    ))
     .unwrap();
+    let app = gw.app.clone();
     for site in app.sites.all() {
-        tokio::spawn(fleet_gateway::sites::health_checks(
+        tokio::spawn(fleet_core::sites::health_checks(
             reqwest::Client::new(),
             site,
             app.metrics.upstream_healthy.clone(),
         ));
     }
-    let gw = serve(public_router(app)).await;
+    let gw = serve(public_router(gw)).await;
     let who = || async {
         let r: Value = client()
             .get(format!("http://{gw}/x"))
@@ -858,7 +858,7 @@ async fn forward_auth_guards_sites() {
         .await
     };
     let site = |auth_url: String| Site {
-        forward_auth: Some(fleet_gateway::config::ForwardAuth {
+        forward_auth: Some(fleet_core::config::ForwardAuth {
             url: auth_url,
             copy_headers: vec!["Remote-User".into()],
             exclude_paths: vec!["/public/".into()],

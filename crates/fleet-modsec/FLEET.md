@@ -3,7 +3,7 @@
 Fleet's own copy of the [zentinel-modsec](https://github.com/zentinelproxy/zentinel-modsec)
 ModSecurity engine (0.20.0, Apache-2.0), so it can be fixed and extended in
 step with new OWASP Core Rule Set releases. The gateway uses it through
-`crates/fleet-gateway/src/waf.rs`.
+`crates/fleet-core/src/waf.rs`.
 
 ## Working on it
 

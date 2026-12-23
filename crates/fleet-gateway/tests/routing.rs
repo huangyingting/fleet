@@ -11,13 +11,25 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use fleet_gateway::config::{
-    Config, Entra, ModelRoute, OAuth, Provider, ProviderAuth, StaticPool, Strategy, Target,
+use fleet_auth::config::{AuthConfig, Entra, OAuth};
+use fleet_auth::keys::{KeyStore, new_key};
+use fleet_core::public_router;
+use fleet_gateway::{Settings, build};
+use fleet_llm::config::{
+    LlmConfig, ModelRoute, Provider, ProviderAuth, StaticPool, Strategy, Target,
 };
-use fleet_gateway::keys::{KeyStore, new_key};
-use fleet_gateway::{App, public_router};
 use fleet_mock_llm::{AppState as MockState, Args as MockArgs};
 use serde_json::{Value, json};
+
+/// What these tests configure: routing and authentication.
+#[derive(Default)]
+struct Config {
+    providers: Vec<Provider>,
+    models: Vec<ModelRoute>,
+    pools: Vec<StaticPool>,
+    entra: Option<Entra>,
+    oauth: Vec<OAuth>,
+}
 
 const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 const AUDIENCE: &str = "https://cognitiveservices.azure.com";
@@ -155,14 +167,22 @@ async fn gateway(mut config: Config) -> Gateway {
         }
     }
     let (entry, secret) = new_key("test", 10_000, 10_000_000, 32, None);
-    let app = App::new(
-        config,
-        KeyStore::from_entries(vec![entry]),
-        None,
-        "admin".into(),
-    )
+    let gw = build(Settings {
+        auth: AuthConfig {
+            entra: config.entra,
+            oauth: config.oauth,
+            ..Default::default()
+        },
+        llm: LlmConfig {
+            providers: config.providers,
+            models: config.models,
+            pools: config.pools,
+            ..Default::default()
+        },
+        ..Settings::new(Default::default(), KeyStore::from_entries(vec![entry]))
+    })
     .unwrap();
-    let addr = serve(public_router(app)).await;
+    let addr = serve(public_router(gw)).await;
     Gateway {
         url: format!("http://{addr}"),
         secret,
