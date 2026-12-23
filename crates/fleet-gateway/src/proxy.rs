@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Version, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
@@ -23,6 +23,9 @@ use crate::limits::{Admission, Rejection};
 use crate::nodes::InflightGuard;
 use crate::reqlog::RequestRecord;
 use crate::routing::{ProviderRuntime, TargetKind};
+use crate::security::audit::SecurityEvent;
+use crate::security::policy::{Facts, normalize_path};
+use crate::security::{Decision, Denial, Notes, RequestContext};
 use crate::sse::{SseProcessor, Usage};
 use crate::validate::{Endpoint, Invalid, validate};
 use crate::waf::{RequestHead, Verdict, WafMode};
@@ -30,23 +33,13 @@ use crate::waf::{RequestHead, Verdict, WafMode};
 const MAX_NON_STREAM_RESPONSE: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
+/// The client's address: the peer, or behind trusted proxies the address
+/// they report.
 pub fn client_ip(app: &App, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    if app.config.trust_loopback_forwarded_for && peer.ip().is_loopback() {
-        // Caddy replaces untrusted X-Forwarded-For values with the real peer,
-        // so the right-most entry is the client it saw.
-        if let Some(ip) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit(',').next())
-            .and_then(|v| v.trim().parse().ok())
-        {
-            return ip;
-        }
-    }
-    peer.ip()
+    app.security.client_ip.resolve(peer, headers)
 }
 
-fn request_id() -> String {
+pub(crate) fn request_id() -> String {
     format!("req_{:016x}", fastrand::u64(..))
 }
 
@@ -185,19 +178,21 @@ async fn authorize(
 pub async fn list_models(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    req: Request,
 ) -> Response {
     let started = Instant::now();
-    let ip = client_ip(&app, peer, &headers);
+    let ctx = context(&app, peer, &req);
+    let headers = req.headers();
+    let ip = ctx.ip;
     let record = RequestRecord {
         ts: fleet_common::util::unix_now(),
-        request_id: request_id(),
+        request_id: ctx.request_id.clone(),
         endpoint: "/v1/models".into(),
         client_ip: ip.to_string(),
         ..Default::default()
     };
     let fin = Finalizer::new(app.clone(), record, started);
-    let (key, mut fin) = match authorize(&app, ip, &headers, fin).await {
+    let (key, mut fin) = match authorize(&app, ip, headers, fin).await {
         Ok(ok) => ok,
         Err(response) => return response,
     };
@@ -222,10 +217,12 @@ pub async fn completions(
     let started = Instant::now();
     let path = req.uri().path().to_string();
     let headers = req.headers().clone();
-    let ip = client_ip(&app, peer, &headers);
+    let ctx = context(&app, peer, &req);
+    let ip = ctx.ip;
+    let request_uri = req.uri().clone();
     let record = RequestRecord {
         ts: fleet_common::util::unix_now(),
-        request_id: request_id(),
+        request_id: ctx.request_id.clone(),
         endpoint: path.clone(),
         client_ip: ip.to_string(),
         user_agent: headers
@@ -314,10 +311,11 @@ pub async fn completions(
             );
         }
     };
-    let mode = site.as_ref().map_or(WafMode::Off, |s| {
-        s.waf_mode(app.waf.as_ref().map(|w| w.mode))
-    });
-    if let (Some(waf), true) = (&app.waf, mode != WafMode::Off) {
+    let waf = app.waf();
+    let mode = site
+        .as_ref()
+        .map_or(WafMode::Off, |s| s.waf_mode(waf.as_ref().map(|w| w.mode)));
+    if let (Some(waf), true) = (waf, mode != WafMode::Off && !ctx.skip_waf) {
         let head = RequestHead {
             method: &method,
             uri: &uri,
@@ -327,10 +325,18 @@ pub async fn completions(
             peer: SocketAddr::new(ip, peer.port()),
         };
         if let Some(verdict) = waf.check_body(&head, &body) {
-            let (tag, response) = judge(&app, mode, &verdict, ip, &path);
-            match response {
-                Some(response) => return finish_waf(fin, tag, response),
-                None => fin.record.waf = Some(tag),
+            let (tag, denial) = waf_verdict(
+                &app,
+                &ctx,
+                mode,
+                &verdict,
+                (&method, &request_uri, &headers),
+            )
+            .await;
+            fin.record.waf = Some(tag);
+            if let Some(denial) = denial {
+                let response = denial_response(&denial, false);
+                return finish_denial(fin, &denial, response);
             }
         }
     }
@@ -465,15 +471,55 @@ pub fn http_version(version: Version) -> &'static str {
 #[derive(Clone, Debug)]
 pub struct WafDetected(pub String);
 
-/// Count and log a WAF verdict; returns its log tag and, in block mode, the
-/// rejection to send.
-fn judge(
+/// The response for a refused request: OpenAI-style JSON on the LLM API,
+/// plain text on proxied sites.
+pub(crate) fn denial_response(denial: &Denial, proxy_site: bool) -> Response {
+    let status = StatusCode::from_u16(denial.status).unwrap_or(StatusCode::FORBIDDEN);
+    let (kind, code, message) = match (denial.source, denial.action) {
+        ("ip_rate", _) => (
+            "rate_limit_error",
+            "ip_rate_limit",
+            "too many requests from this address",
+        ),
+        (_, "rate_limit") => (
+            "rate_limit_error",
+            "rate_limited",
+            "too many requests; retry later",
+        ),
+        _ => (
+            "invalid_request_error",
+            "blocked",
+            "request blocked by security policy",
+        ),
+    };
+    let response = if proxy_site {
+        (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            message,
+        )
+            .into_response()
+    } else {
+        openai_error(status, kind, code, message)
+    };
+    match denial.retry_after {
+        Some(seconds) if denial.action == "rate_limit" || denial.source == "ban" => {
+            with_retry_after(response, seconds)
+        }
+        _ => response,
+    }
+}
+
+/// Count, log and audit a WAF verdict. Returns the request log tag and, in
+/// block mode, the denial (already audited and counted toward auto-ban).
+pub(crate) async fn waf_verdict(
     app: &App,
+    ctx: &RequestContext,
     mode: WafMode,
     verdict: &Verdict,
-    ip: IpAddr,
-    path: &str,
-) -> (String, Option<Response>) {
+    request: (&str, &Uri, &HeaderMap),
+) -> (String, Option<Denial>) {
+    let (method, uri, headers) = request;
     let rules = verdict.rules.join(",");
     app.metrics.waf.with_label_values(&[mode.as_str()]).inc();
     for rule in &verdict.rules {
@@ -482,29 +528,61 @@ fn judge(
             .with_label_values(&[rule.as_str()])
             .inc();
     }
-    tracing::warn!(%ip, mode = mode.as_str(), rules = %rules, path = %path.chars().take(200).collect::<String>(), "WAF match");
-    let response = (mode == WafMode::Block).then(|| {
-        let status = StatusCode::from_u16(verdict.status).unwrap_or(StatusCode::FORBIDDEN);
-        openai_error(
-            status,
-            "invalid_request_error",
-            "blocked",
-            "request blocked by security policy",
-        )
+    let ip = ctx.ip;
+    tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %truncate(uri.path(), 200), request_id = %ctx.request_id, "WAF match");
+    let block = mode == WafMode::Block;
+    let mut event = SecurityEvent::new(
+        ctx,
+        method,
+        uri,
+        headers,
+        if block { "block" } else { "detect" },
+        "waf",
+        if block { verdict.status } else { 0 },
+    );
+    event.waf_rules = verdict.rules.clone();
+    app.security.refused(event, ip, block).await;
+    let denial = block.then_some(Denial {
+        status: verdict.status,
+        source: "waf",
+        rule: None,
+        action: "block",
+        retry_after: None,
     });
-    (format!("{}:{rules}", mode.as_str()), response)
+    (format!("{}:{rules}", mode.as_str()), denial)
 }
 
-fn finish_waf(mut fin: Finalizer, tag: String, response: Response) -> Response {
-    fin.app.metrics.rejected.with_label_values(&["waf"]).inc();
+fn finish_denial(mut fin: Finalizer, denial: &Denial, response: Response) -> Response {
+    let reason = match (denial.source, denial.action) {
+        ("waf", _) => "waf",
+        ("ip_rate", _) => "ip_rate_limit",
+        ("ban", _) => "banned",
+        ("origin", _) => "origin",
+        (_, "rate_limit") => "rule_rate_limit",
+        _ => "rule",
+    };
+    fin.app.metrics.rejected.with_label_values(&[reason]).inc();
     fin.record.status = response.status().as_u16();
-    fin.record.outcome = "rejected:waf".into();
-    fin.record.waf = Some(tag);
+    fin.record.outcome = format!("rejected:{reason}");
+    fin.record.security = denial.rule.clone();
     response
 }
 
-/// Runs before routing for every public request: per-IP request budget,
-/// then WAF evaluation of the request line and headers.
+/// The request context set by [`edge_guard`] (or a minimal one).
+pub(crate) fn context(app: &App, peer: SocketAddr, req: &Request) -> RequestContext {
+    req.extensions()
+        .get::<RequestContext>()
+        .cloned()
+        .unwrap_or_else(|| RequestContext {
+            request_id: request_id(),
+            ip: client_ip(app, peer, req.headers()),
+            ..Default::default()
+        })
+}
+
+/// Runs before routing for every public request: origin check, bans and
+/// policy rules, per-IP request budget, then WAF evaluation of the request
+/// line and headers. Refusals are audited; blocks count toward auto-ban.
 pub async fn edge_guard(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -512,16 +590,82 @@ pub async fn edge_guard(
     next: Next,
 ) -> Response {
     let ip = client_ip(&app, peer, req.headers());
-    let ip_limited = app.ip_limiter.check(ip);
-    let site = app.sites.find(crate::sites::request_host(&req).as_deref());
-    let mode = site.as_ref().map_or(WafMode::Off, |s| {
-        s.waf_mode(app.waf.as_ref().map(|w| w.mode))
-    });
-    if let Some(site) = &site {
-        req.extensions_mut().insert(site.clone());
+    let host = crate::sites::request_host(&req);
+    let site = app.sites.find(host.as_deref());
+    let proxy_site = site
+        .as_ref()
+        .is_some_and(|s| s.kind == crate::config::SiteKind::Proxy);
+    let policy = app.security.policy.load_full();
+    let mut ctx = RequestContext {
+        request_id: request_id(),
+        ip,
+        geo: if policy.uses_geo() {
+            policy.geo.lookup(ip)
+        } else {
+            Default::default()
+        },
+        host: host.unwrap_or_default(),
+        site: site.as_ref().map(|s| s.name.clone()),
+        skip_waf: false,
+    };
+
+    let mut notes = Notes::new();
+    let mut decision = if app.security.client_ip.origin_ok(req.headers()) {
+        let path = normalize_path(req.uri().path());
+        let facts = Facts {
+            ip,
+            geo: &ctx.geo,
+            host: &ctx.host,
+            method: req.method().as_str(),
+            path: &path,
+            query: req.uri().query().unwrap_or(""),
+            headers: req.headers(),
+        };
+        app.security.evaluate(&policy, &facts, &mut notes).await
+    } else {
+        Decision::Deny(Denial {
+            status: 403,
+            source: "origin",
+            rule: None,
+            action: "block",
+            retry_after: None,
+        })
+    };
+    drop(policy);
+    for (rule, action) in notes {
+        let event = SecurityEvent::new(
+            &ctx,
+            req.method().as_str(),
+            req.uri(),
+            req.headers(),
+            action,
+            "rule",
+            0,
+        );
+        app.security.audit.record(event.rule(rule));
     }
-    let mut blocked = None;
-    if let (Some(waf), Ok(()), true) = (&app.waf, &ip_limited, mode != WafMode::Off) {
+
+    if let Decision::Pass { skip_waf } = decision {
+        ctx.skip_waf = skip_waf;
+        // Allow-listed sources are exempt from the per-IP budget too.
+        if !skip_waf && let Err(retry_after) = app.ip_limiter.check(ip) {
+            decision = Decision::Deny(Denial {
+                status: 429,
+                source: "ip_rate",
+                rule: None,
+                action: "rate_limit",
+                retry_after: Some(retry_after),
+            });
+        }
+    }
+
+    let mut waf_denial = None;
+    let mode = site.as_ref().map_or(WafMode::Off, |s| {
+        s.waf_mode(app.waf().as_ref().map(|w| w.mode))
+    });
+    if let (Decision::Pass { skip_waf: false }, Some(waf), true) =
+        (&decision, app.waf(), mode != WafMode::Off)
+    {
         let uri = req
             .uri()
             .path_and_query()
@@ -548,45 +692,67 @@ pub async fn edge_guard(
             waf.check_body(&head, b"")
         };
         if let Some(verdict) = verdict {
-            let (tag, response) = judge(&app, mode, &verdict, ip, req.uri().path());
-            match response {
-                Some(response) => blocked = Some((tag, response)),
+            let (tag, denial) = waf_verdict(
+                &app,
+                &ctx,
+                mode,
+                &verdict,
+                (req.method().as_str(), req.uri(), req.headers()),
+            )
+            .await;
+            match denial {
+                Some(denial) => waf_denial = Some((tag, denial)),
                 None => {
                     req.extensions_mut().insert(WafDetected(tag));
                 }
             }
         }
     }
-    if ip_limited.is_ok() && blocked.is_none() {
-        return next.run(req).await;
-    }
+
+    let (denial, waf_tag) = match (decision, waf_denial) {
+        (Decision::Deny(denial), _) => {
+            let event = SecurityEvent::new(
+                &ctx,
+                req.method().as_str(),
+                req.uri(),
+                req.headers(),
+                denial.action,
+                denial.source,
+                denial.status,
+            );
+            let event = match &denial.rule {
+                Some(rule) => event.rule(rule.clone()),
+                None => event,
+            };
+            let strike = denial.source == "rule" && denial.action == "block";
+            app.security.refused(event, ip, strike).await;
+            (denial, None)
+        }
+        (Decision::Pass { .. }, Some((tag, denial))) => (denial, Some(tag)),
+        (Decision::Pass { .. }, None) => {
+            if let Some(site) = site {
+                req.extensions_mut().insert(site);
+            }
+            req.extensions_mut().insert(ctx);
+            return next.run(req).await;
+        }
+    };
     let record = RequestRecord {
         ts: fleet_common::util::unix_now(),
-        request_id: request_id(),
-        endpoint: req.uri().path().chars().take(200).collect(),
+        request_id: ctx.request_id.clone(),
+        endpoint: truncate(req.uri().path(), 200),
         client_ip: ip.to_string(),
         user_agent: req
             .headers()
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.chars().take(200).collect()),
+        waf: waf_tag,
         ..Default::default()
     };
     let fin = Finalizer::new(app.clone(), record, Instant::now());
-    match (ip_limited, blocked) {
-        (Err(retry_after), _) => with_retry_after(
-            reject(
-                fin,
-                StatusCode::TOO_MANY_REQUESTS,
-                "ip_rate_limit",
-                "rate_limit_error",
-                "too many requests from this address",
-            ),
-            retry_after,
-        ),
-        (Ok(()), Some((tag, response))) => finish_waf(fin, tag, response),
-        (Ok(()), None) => unreachable!("handled above"),
-    }
+    let response = denial_response(&denial, proxy_site);
+    finish_denial(fin, &denial, response)
 }
 
 fn truncate(s: &str, max: usize) -> String {

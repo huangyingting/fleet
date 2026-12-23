@@ -24,6 +24,10 @@ pub struct Metrics {
     pub waf: IntCounterVec,
     pub waf_rules: IntCounterVec,
     pub site_requests: IntCounterVec,
+    pub security_decisions: IntCounterVec,
+    pub security_rule_matches: IntCounterVec,
+    pub security_reloads: IntCounterVec,
+    pub audit_dropped: prometheus::IntCounter,
 }
 
 impl Metrics {
@@ -115,8 +119,41 @@ impl Metrics {
             &["site", "status"],
         )
         .unwrap();
+        let security_decisions = IntCounterVec::new(
+            Opts::new(
+                "security_decisions_total",
+                "Requests refused by the security layer, by source and action",
+            ),
+            &["source", "action"],
+        )
+        .unwrap();
+        let security_rule_matches = IntCounterVec::new(
+            Opts::new(
+                "security_rule_matches_total",
+                "Security policy rule matches by rule and action",
+            ),
+            &["rule", "action"],
+        )
+        .unwrap();
+        let security_reloads = IntCounterVec::new(
+            Opts::new(
+                "security_reloads_total",
+                "Security policy reloads by result",
+            ),
+            &["result"],
+        )
+        .unwrap();
+        let audit_dropped = prometheus::IntCounter::new(
+            "security_audit_dropped_total",
+            "Security audit records dropped under pressure",
+        )
+        .unwrap();
         for collector in [
-            Box::new(site_requests.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(security_decisions.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(security_rule_matches.clone()),
+            Box::new(security_reloads.clone()),
+            Box::new(audit_dropped.clone()),
+            Box::new(site_requests.clone()),
             Box::new(connections_rejected.clone()),
             Box::new(waf.clone()),
             Box::new(waf_rules.clone()),
@@ -151,6 +188,10 @@ impl Metrics {
             waf,
             waf_rules,
             site_requests,
+            security_decisions,
+            security_rule_matches,
+            security_reloads,
+            audit_dropped,
         }
     }
 

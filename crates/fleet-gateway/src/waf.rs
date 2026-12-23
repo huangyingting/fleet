@@ -82,11 +82,21 @@ fn attack_rule(id: &str) -> bool {
 
 impl Waf {
     pub fn load(config: &WafConfig) -> anyhow::Result<Option<Self>> {
+        Self::load_with(config, "")
+    }
+
+    /// Load the rules with `tuning` (generated SecLang) inserted before the
+    /// last rules entry, the CRS rule files.
+    pub fn load_with(config: &WafConfig, tuning: &str) -> anyhow::Result<Option<Self>> {
         if config.mode == WafMode::Off {
             return Ok(None);
         }
         let mut directives = String::new();
-        for path in &config.rules {
+        for (i, path) in config.rules.iter().enumerate() {
+            if i + 1 == config.rules.len() {
+                directives.push_str(tuning);
+                directives.push('\n');
+            }
             let text = path.to_str().context("rule paths must be UTF-8")?;
             anyhow::ensure!(!text.contains('"'), "rule path contains a quote");
             directives.push_str(&format!("Include \"{text}\"\n"));

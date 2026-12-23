@@ -7,6 +7,8 @@ Wants=network-online.target
 User=fleet
 Group=fleet
 ExecStart=/usr/local/bin/fleet-gateway serve --config /etc/fleet/gateway.toml
+# Reloads the security policy and WAF rules without dropping connections.
+ExecReload=/bin/kill -HUP $MAINPID
 Environment=FLEET_LOG_FORMAT=json RUST_LOG=info
 # Bind :443 without root.
 AmbientCapabilities=CAP_NET_BIND_SERVICE

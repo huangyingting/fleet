@@ -57,6 +57,10 @@ pub struct Config {
     pub request_limits: RequestLimits,
     /// Embedded OWASP CRS evaluation; disabled when absent.
     pub waf: Option<crate::waf::WafConfig>,
+    /// Security policy (rules, IP sets, geography, bans, CRS tuning), audit
+    /// log and state.
+    #[serde(default)]
+    pub security: SecurityConfig,
     /// Hostnames served and what each serves. Without sites, one LLM site
     /// answers every host.
     #[serde(default)]
@@ -241,6 +245,25 @@ pub enum Tls {
     },
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Policy file, reloaded when it (or a file it references) changes.
+    pub policy_file: Option<PathBuf>,
+    /// JSON lines, one per security decision.
+    pub audit_log: Option<PathBuf>,
+    /// Bans and downloaded IP lists survive restarts here.
+    pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequiredHeader {
+    pub name: String,
+    /// Accepted values (exact match).
+    pub values: Vec<String>,
+}
+
 /// Connection-level protections applied before any request is parsed.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -257,6 +280,15 @@ pub struct Edge {
     /// Limits request line plus headers for HTTP/1.
     pub max_header_bytes: usize,
     pub http2_max_concurrent_streams: u32,
+    /// Proxies or CDNs in front of the gateway (addresses or CIDRs). For
+    /// their connections the client address comes from `client_ip_header`
+    /// and the per-IP connection cap does not apply.
+    pub trusted_proxies: Vec<String>,
+    /// e.g. x-forwarded-for, cf-connecting-ip, x-azure-clientip.
+    pub client_ip_header: String,
+    /// Refuse requests without this header value (e.g. Azure Front Door's
+    /// X-Azure-FDID), so the origin cannot be reached around the proxy.
+    pub require_header: Option<RequiredHeader>,
 }
 
 impl Default for Edge {
@@ -270,6 +302,9 @@ impl Default for Edge {
             body_read_timeout_ms: 30_000,
             max_header_bytes: 32 * 1024,
             http2_max_concurrent_streams: 128,
+            trusted_proxies: Vec::new(),
+            client_ip_header: "x-forwarded-for".into(),
+            require_header: None,
         }
     }
 }
@@ -428,6 +463,7 @@ impl Default for Config {
             edge: Edge::default(),
             request_limits: RequestLimits::default(),
             waf: None,
+            security: SecurityConfig::default(),
             sites: Vec::new(),
             entra: None,
             models: Vec::new(),
@@ -538,6 +574,13 @@ impl Config {
                     ),
                 }
             }
+        }
+        crate::security::ClientIp::from_config(self)?;
+        if let Some(required) = &self.edge.require_header {
+            ensure!(
+                !required.values.is_empty(),
+                "edge.require_header.values must not be empty"
+            );
         }
         if let Some(entra) = &self.entra {
             ensure!(!entra.tenants.is_empty(), "entra.tenants must not be empty");

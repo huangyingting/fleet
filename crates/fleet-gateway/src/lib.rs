@@ -13,6 +13,7 @@ pub mod nodes;
 pub mod proxy;
 pub mod reqlog;
 pub mod routing;
+pub mod security;
 pub mod site_proxy;
 pub mod sites;
 pub mod sse;
@@ -33,6 +34,7 @@ use crate::metrics::Metrics;
 use crate::nodes::NodeRegistry;
 use crate::reqlog::RequestLog;
 use crate::routing::Router as ModelRouter;
+use crate::security::Security;
 use crate::waf::Waf;
 
 pub struct App {
@@ -41,7 +43,8 @@ pub struct App {
     pub limiter: Limiter,
     pub lockout: AuthLockoutTracker,
     pub ip_limiter: IpRateLimiter,
-    pub waf: Option<Waf>,
+    /// Policy, bans, audit and the (reloadable) WAF.
+    pub security: Arc<Security>,
     pub router: ModelRouter,
     pub entra: Option<Arc<entra::EntraValidator>>,
     /// Quota identities of Entra principals, by object ID.
@@ -83,7 +86,7 @@ impl App {
             limiter: Limiter::new(config.max_concurrent_requests),
             lockout: AuthLockoutTracker::new(config.auth_lockout.clone()),
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
-            waf: config.waf.as_ref().map(Waf::load).transpose()?.flatten(),
+            security: Arc::new(Security::new(&config, &metrics)?),
             router: ModelRouter::from_config(&config)?,
             entra: config
                 .entra
@@ -118,6 +121,11 @@ impl App {
         Ok(app)
     }
 
+    /// The WAF currently in force.
+    pub fn waf(&self) -> Option<Arc<Waf>> {
+        self.security.waf()
+    }
+
     /// Load the node table saved by the previous process, if any.
     fn restore_node_table(&self) {
         let Some(path) = &self.config.node_table_file else {
@@ -142,8 +150,10 @@ impl App {
         }
     }
 
-    /// Periodic housekeeping (lockout sweeps, Entra key refresh).
+    /// Periodic housekeeping (lockout sweeps, Entra key refresh, security
+    /// policy reloads and feeds).
     pub fn spawn_maintenance(self: &Arc<Self>) {
+        self.security.spawn_tasks(self.client.clone());
         if let Some(entra) = &self.entra {
             entra.spawn_refresher();
         }
@@ -268,6 +278,12 @@ pub fn admin_router(app: Arc<App>) -> Router {
             put(admin::put_nodes).get(admin::get_nodes),
         )
         .route("/admin/v1/keys/reload", post(admin::reload_keys))
+        .route("/admin/v1/security/reload", post(admin::reload_security))
+        .route("/admin/v1/security/bans", get(admin::list_bans))
+        .route(
+            "/admin/v1/security/bans/{ip}",
+            put(admin::put_ban).delete(admin::delete_ban),
+        )
         .route("/metrics", get(admin::metrics))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -74,6 +74,76 @@ pub async fn reload_keys(State(app): State<Arc<App>>) -> Response {
     match app.keys.reload() {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+pub async fn reload_security(State(app): State<Arc<App>>) -> Response {
+    match app.security.reload(true).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")).into_response(),
+    }
+}
+
+pub async fn list_bans(State(app): State<Arc<App>>) -> Response {
+    Json(json!({"bans": app.security.state.bans()})).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct BanRequest {
+    #[serde(default = "default_ban_secs")]
+    pub secs: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn default_ban_secs() -> u64 {
+    3_600
+}
+
+fn parse_ip(raw: &str) -> Result<std::net::IpAddr, Response> {
+    raw.parse()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "not an IP address").into_response())
+}
+
+pub async fn put_ban(
+    State(app): State<Arc<App>>,
+    Path(ip): Path<String>,
+    body: Option<Json<BanRequest>>,
+) -> Response {
+    let ip = match parse_ip(&ip) {
+        Ok(ip) => ip,
+        Err(response) => return response,
+    };
+    let request = body.map(|Json(b)| b).unwrap_or(BanRequest {
+        secs: default_ban_secs(),
+        reason: None,
+    });
+    let reason = format!("admin:{}", request.reason.as_deref().unwrap_or("manual"));
+    let ban = app.security.state.ban(ip, request.secs, &reason).await;
+    tracing::warn!(%ip, secs = request.secs, reason = %reason, "address banned by an operator");
+    app.security
+        .audit
+        .record(crate::security::audit::SecurityEvent {
+            ts: fleet_common::util::unix_now(),
+            action: "ban".into(),
+            source: "admin".into(),
+            client_ip: ip.to_string(),
+            detail: Some(reason),
+            ..Default::default()
+        });
+    Json(json!(ban)).into_response()
+}
+
+pub async fn delete_ban(State(app): State<Arc<App>>, Path(ip): Path<String>) -> Response {
+    let ip = match parse_ip(&ip) {
+        Ok(ip) => ip,
+        Err(response) => return response,
+    };
+    if app.security.state.unban(ip).await {
+        tracing::info!(%ip, "ban lifted by an operator");
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 

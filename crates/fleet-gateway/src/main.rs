@@ -141,12 +141,7 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
     }
     let keys = KeyFile::read(&config.keys_file)?;
     fleet_gateway::routing::Router::from_config(&config)?;
-    let waf = config
-        .waf
-        .as_ref()
-        .map(fleet_gateway::waf::Waf::load)
-        .transpose()?
-        .flatten();
+    let (policy, waf) = fleet_gateway::security::Security::check(&config)?;
     match &config.tls {
         None => println!("tls: off (plain HTTP on {})", config.listen),
         Some(Tls::Files {
@@ -192,6 +187,26 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
     match &waf {
         Some(w) => println!("waf: {} (OWASP CRS loaded)", w.mode.as_str()),
         None => println!("waf: off"),
+    }
+    if let Some(path) = &config.security.policy_file {
+        println!(
+            "security policy: {} ({} rule(s){}{})",
+            path.display(),
+            policy.rules.len(),
+            if policy.uses_geo() { ", geo" } else { "" },
+            if policy.auto_ban.is_some() {
+                ", auto-ban"
+            } else {
+                ""
+            }
+        );
+    }
+    if !config.edge.trusted_proxies.is_empty() {
+        println!(
+            "trusted proxies: {} (client address from {})",
+            config.edge.trusted_proxies.join(", "),
+            config.edge.client_ip_header
+        );
     }
     if let Some(entra) = &config.entra {
         println!(
@@ -247,6 +262,19 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
             }
         });
     }
+
+    // SIGHUP: reload the security policy and WAF rules.
+    let reload_app = app.clone();
+    tokio::spawn(async move {
+        let Ok(mut hup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        else {
+            return;
+        };
+        while hup.recv().await.is_some() {
+            tracing::info!("SIGHUP: reloading the security policy and WAF rules");
+            let _ = reload_app.security.reload(true).await;
+        }
+    });
 
     let handle = axum_server::Handle::new();
     let drain = handle.clone();

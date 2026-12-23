@@ -156,13 +156,14 @@ pub async fn handle(
     host: String,
     req: Request,
 ) -> Response {
-    let ip = crate::proxy::client_ip(&app, peer, req.headers());
+    let ctx = crate::proxy::context(&app, peer, &req);
+    let ip = ctx.ip;
     let path = req.uri().path().to_string();
     let log = Logged {
         app: app.clone(),
         record: RequestRecord {
             ts: fleet_common::util::unix_now(),
-            request_id: format!("req_{:016x}", fastrand::u64(..)),
+            request_id: ctx.request_id.clone(),
             endpoint: format!("{host}{}", path.chars().take(200).collect::<String>()),
             client_ip: ip.to_string(),
             user_agent: req
@@ -198,7 +199,12 @@ pub async fn handle(
         || !axum::body::HttpBody::is_end_stream(req.body()),
         |len| len > 0,
     );
-    let mode = site.waf_mode(app.waf.as_ref().map(|w| w.mode));
+    let waf = app.waf();
+    let mode = if ctx.skip_waf {
+        WafMode::Off
+    } else {
+        site.waf_mode(waf.as_ref().map(|w| w.mode))
+    };
     let (parts, body) = req.into_parts();
     let mut body = Some(body);
 
@@ -227,7 +233,7 @@ pub async fn handle(
                 );
             }
         };
-        if let Some(waf) = &app.waf {
+        if let Some(waf) = &waf {
             let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
             let head = RequestHead {
                 method: parts.method.as_str(),
@@ -238,14 +244,19 @@ pub async fn handle(
                 peer: SocketAddr::new(ip, peer.port()),
             };
             if let Some(verdict) = waf.check_body(&head, &bytes) {
-                let rules = verdict.rules.join(",");
-                app.metrics.waf.with_label_values(&[mode.as_str()]).inc();
-                tracing::warn!(%ip, site = %site.name, mode = mode.as_str(), rules = %rules, path = %path, "WAF match");
-                if mode == WafMode::Block {
+                let (tag, denial) = crate::proxy::waf_verdict(
+                    &app,
+                    &ctx,
+                    mode,
+                    &verdict,
+                    (parts.method.as_str(), &parts.uri, &parts.headers),
+                )
+                .await;
+                if let Some(denial) = denial {
                     let mut log = log;
-                    log.record.waf = Some(format!("block:{rules}"));
-                    log.finish(403, None, "rejected:waf");
-                    return status(StatusCode::FORBIDDEN, "request blocked by security policy");
+                    log.record.waf = Some(tag);
+                    log.finish(denial.status, None, "rejected:waf");
+                    return crate::proxy::denial_response(&denial, true);
                 }
             }
         }

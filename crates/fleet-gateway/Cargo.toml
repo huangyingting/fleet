@@ -44,6 +44,9 @@ hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 mimalloc = { version = "0.1", default-features = false }
+ipnet = "2"
+maxminddb = "0.34"
+regex = "1"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }

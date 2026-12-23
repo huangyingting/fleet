@@ -1,0 +1,836 @@
+//! Security policy file: IP sets, geography, request rules, automatic bans
+//! and CRS tuning. Compiled into matchers once per (re)load.
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, bail, ensure};
+use axum::http::{HeaderMap, HeaderName};
+use regex::Regex;
+use serde::Deserialize;
+
+use super::feeds::{Feed, Feeds};
+use super::geo::{Geo, GeoInfo};
+use super::ipset::IpSet;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyFile {
+    #[serde(default)]
+    pub geo: GeoFiles,
+    /// Named address lists usable in rule conditions.
+    #[serde(default)]
+    pub ip_sets: BTreeMap<String, IpSetSource>,
+    /// Ban addresses that keep getting blocked.
+    pub auto_ban: Option<AutoBan>,
+    /// Evaluated in order before the WAF; the first allow, block,
+    /// rate-limit, ban or challenge decision ends evaluation.
+    #[serde(default)]
+    pub rules: Vec<RuleConfig>,
+    #[serde(default)]
+    pub waf: WafTuning,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GeoFiles {
+    /// MaxMind GeoLite2/GeoIP2 Country or DB-IP Country Lite (.mmdb).
+    pub country_database: Option<PathBuf>,
+    /// MaxMind GeoLite2 ASN or DB-IP ASN Lite (.mmdb).
+    pub asn_database: Option<PathBuf>,
+}
+
+/// Any combination of inline addresses, a local file and a URL feed.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpSetSource {
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// One address or CIDR per line; `#` and `;` start comments.
+    pub file: Option<PathBuf>,
+    /// Downloaded list in the same format (e.g. Spamhaus DROP), refreshed
+    /// periodically and cached on disk.
+    pub url: Option<String>,
+    #[serde(default = "default_refresh")]
+    pub refresh_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AutoBan {
+    /// Blocked requests from one address within `window_secs`...
+    #[serde(default = "default_ban_threshold")]
+    pub threshold: u64,
+    #[serde(default = "default_ban_window")]
+    pub window_secs: u64,
+    /// ...ban it for this long.
+    #[serde(default = "default_ban_secs")]
+    pub ban_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    /// Skip the remaining rules and the WAF.
+    Allow,
+    Block,
+    /// Record and continue.
+    Log,
+    RateLimit,
+    /// Block and ban the address for `ban_secs`.
+    Ban,
+    /// Require a browser proof-of-work challenge.
+    Challenge,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleConfig {
+    pub name: String,
+    pub action: ActionKind,
+    /// All given conditions must hold; a list matches any of its entries.
+    /// Without conditions the rule matches every request.
+    #[serde(default)]
+    pub when: Conditions,
+    /// The rule does not apply when these conditions hold.
+    pub unless: Option<Conditions>,
+    /// Response status for block and ban (403) or rate_limit (429).
+    pub status: Option<u16>,
+    pub limit: Option<RateLimitConfig>,
+    pub ban_secs: Option<u64>,
+    /// Record what the rule would do without doing it.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    pub requests: u64,
+    pub window_secs: u64,
+    /// What a counter is kept per: any of ip, host, path, method, country,
+    /// asn, header:<name>. Empty: one counter for all matching requests.
+    #[serde(default = "default_limit_by")]
+    pub by: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Conditions {
+    /// Addresses or CIDRs.
+    #[serde(default)]
+    pub ip: Vec<String>,
+    /// Names from `[ip_sets]`.
+    #[serde(default)]
+    pub ip_set: Vec<String>,
+    /// ISO country codes (needs `[geo] country_database`).
+    #[serde(default)]
+    pub country: Vec<String>,
+    /// Autonomous system numbers (needs an ASN database).
+    #[serde(default)]
+    pub asn: Vec<u32>,
+    /// Hostnames; `*.example.com` matches subdomains.
+    #[serde(default)]
+    pub host: Vec<String>,
+    /// Path prefixes (after percent-decoding and dot-segment removal).
+    #[serde(default)]
+    pub path: Vec<String>,
+    pub path_regex: Option<String>,
+    #[serde(default)]
+    pub method: Vec<String>,
+    pub user_agent: Option<String>,
+    /// Header name to regex; the header must be present and match.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Regex over the raw query string.
+    pub query: Option<String>,
+}
+
+/// CRS settings for all sites and per site.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WafTuning {
+    #[serde(flatten)]
+    pub global: CrsTuning,
+    /// Keyed by any hostname of a configured site.
+    #[serde(default)]
+    pub sites: BTreeMap<String, CrsTuning>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CrsTuning {
+    /// CRS paranoia level 1-4.
+    pub paranoia: Option<u8>,
+    /// Inbound anomaly score that blocks (CRS default 5).
+    pub anomaly_threshold: Option<u32>,
+    /// Rule IDs or ranges ("942100" or "942100-942999") to turn off.
+    #[serde(default)]
+    pub disable_rules: Vec<String>,
+    /// Stop rules from inspecting specific variables.
+    #[serde(default)]
+    pub exclusions: Vec<Exclusion>,
+    /// Replaces the allowed methods (e.g. ["GET", "POST", "PUT"]).
+    pub allowed_methods: Option<Vec<String>>,
+    /// Replaces the allowed request content types.
+    pub allowed_content_types: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Exclusion {
+    /// Rule IDs (single IDs, not ranges).
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// CRS tags, e.g. `attack-xss`, `attack-sqli`.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// A ModSecurity target such as `ARGS:password` or `REQUEST_COOKIES:session`.
+    pub target: String,
+    /// Only for paths starting with this prefix.
+    pub path: Option<String>,
+}
+
+fn default_refresh() -> u64 {
+    86_400
+}
+fn default_ban_threshold() -> u64 {
+    20
+}
+fn default_ban_window() -> u64 {
+    60
+}
+fn default_ban_secs() -> u64 {
+    3_600
+}
+fn default_limit_by() -> Vec<String> {
+    vec!["ip".into()]
+}
+
+/// What the rules see of a request.
+pub struct Facts<'a> {
+    pub ip: IpAddr,
+    pub geo: &'a GeoInfo,
+    pub host: &'a str,
+    pub method: &'a str,
+    /// Normalized with [`normalize_path`].
+    pub path: &'a str,
+    pub query: &'a str,
+    pub headers: &'a HeaderMap,
+}
+
+/// Percent-decode, use `/` for `\`, collapse repeated slashes and resolve
+/// `.`/`..` segments, so `/%61dmin`, `//admin` and `/x/../admin` all match
+/// a rule for `/admin`.
+pub fn normalize_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            decoded.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8_lossy(&decoded).replace('\\', "/");
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in text.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    for s in &segments {
+        out.push('/');
+        out.push_str(s);
+    }
+    if out.is_empty() || (text.ends_with('/') && !segments.is_empty()) {
+        out.push('/');
+    }
+    out
+}
+
+/// A named set: fixed addresses plus any URL feeds (updated in place).
+#[derive(Clone, Default)]
+pub struct IpMatcher {
+    fixed: Arc<IpSet>,
+    feeds: Vec<Arc<Feed>>,
+}
+
+impl IpMatcher {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.fixed.contains(ip) || self.feeds.iter().any(|f| f.contains(ip))
+    }
+}
+
+enum HostPattern {
+    Exact(String),
+    Suffix(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LimitPart {
+    Ip,
+    Host,
+    Path,
+    Method,
+    Country,
+    Asn,
+    Header(HeaderName),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Allow,
+    Block {
+        status: u16,
+    },
+    Log,
+    RateLimit {
+        requests: u64,
+        window_secs: u64,
+        by: Vec<LimitPart>,
+        status: u16,
+    },
+    Ban {
+        secs: u64,
+        status: u16,
+    },
+    Challenge,
+}
+
+impl Action {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Action::Allow => "allow",
+            Action::Block { .. } => "block",
+            Action::Log => "log",
+            Action::RateLimit { .. } => "rate_limit",
+            Action::Ban { .. } => "ban",
+            Action::Challenge => "challenge",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Matcher {
+    ip: Vec<IpMatcher>,
+    country: HashSet<String>,
+    asn: HashSet<u32>,
+    host: Vec<HostPattern>,
+    path: Vec<String>,
+    path_regex: Option<Regex>,
+    method: Vec<String>,
+    user_agent: Option<Regex>,
+    headers: Vec<(HeaderName, Regex)>,
+    query: Option<Regex>,
+}
+
+impl Matcher {
+    fn matches(&self, f: &Facts<'_>) -> bool {
+        (self.ip.is_empty() || self.ip.iter().any(|s| s.contains(f.ip)))
+            && (self.country.is_empty()
+                || f.geo
+                    .country
+                    .as_ref()
+                    .is_some_and(|c| self.country.contains(c)))
+            && (self.asn.is_empty() || f.geo.asn.is_some_and(|a| self.asn.contains(&a)))
+            && (self.host.is_empty()
+                || self.host.iter().any(|p| match p {
+                    HostPattern::Exact(h) => f.host == h,
+                    HostPattern::Suffix(s) => f.host.ends_with(s.as_str()),
+                }))
+            && (self.path.is_empty() || self.path.iter().any(|p| f.path.starts_with(p.as_str())))
+            && self.path_regex.as_ref().is_none_or(|r| r.is_match(f.path))
+            && (self.method.is_empty()
+                || self.method.iter().any(|m| m.eq_ignore_ascii_case(f.method)))
+            && self.user_agent.as_ref().is_none_or(|r| {
+                f.headers
+                    .get(axum::http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ua| r.is_match(ua))
+            })
+            && self.headers.iter().all(|(name, r)| {
+                f.headers
+                    .get_all(name)
+                    .iter()
+                    .any(|v| v.to_str().is_ok_and(|v| r.is_match(v)))
+            })
+            && self.query.as_ref().is_none_or(|r| r.is_match(f.query))
+    }
+}
+
+pub struct Rule {
+    pub name: String,
+    pub action: Action,
+    pub dry_run: bool,
+    when: Matcher,
+    unless: Option<Matcher>,
+}
+
+impl Rule {
+    pub fn matches(&self, facts: &Facts<'_>) -> bool {
+        self.when.matches(facts) && !self.unless.as_ref().is_some_and(|u| u.matches(facts))
+    }
+
+    /// The rate-limit counter this request belongs to.
+    pub fn limit_key(&self, f: &Facts<'_>) -> String {
+        let Action::RateLimit { by, .. } = &self.action else {
+            return self.name.clone();
+        };
+        let mut key = self.name.clone();
+        for part in by {
+            key.push('|');
+            match part {
+                LimitPart::Ip => key.push_str(&f.ip.to_canonical().to_string()),
+                LimitPart::Host => key.push_str(f.host),
+                LimitPart::Path => key.push_str(f.path),
+                LimitPart::Method => key.push_str(f.method),
+                LimitPart::Country => key.push_str(f.geo.country.as_deref().unwrap_or("-")),
+                LimitPart::Asn => key.push_str(&f.geo.asn.unwrap_or(0).to_string()),
+                LimitPart::Header(name) => key.push_str(
+                    f.headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map_or("-", |v| &v[..v.len().min(256)]),
+                ),
+            }
+        }
+        key
+    }
+}
+
+#[derive(Default)]
+pub struct Policy {
+    pub rules: Vec<Rule>,
+    pub auto_ban: Option<AutoBan>,
+    pub geo: Geo,
+    pub waf: WafTuning,
+    /// Files whose changes trigger a reload (policy, IP lists, databases).
+    pub watched: Vec<PathBuf>,
+    /// Feed URLs in use.
+    pub feed_urls: HashSet<String>,
+}
+
+fn regex(field: &str, rule: &str, pattern: &str) -> anyhow::Result<Regex> {
+    regex::RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .build()
+        .with_context(|| format!("rule {rule}: invalid {field} regex"))
+}
+
+impl Policy {
+    pub fn parse(text: &str) -> anyhow::Result<PolicyFile> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Compile a policy. Reads IP list files and geo databases; feeds are
+    /// registered with `feeds` (their content arrives asynchronously).
+    pub fn compile(file: PolicyFile, feeds: &Feeds) -> anyhow::Result<Self> {
+        let mut watched = Vec::new();
+        let mut feed_urls = HashSet::new();
+        let mut sets: BTreeMap<String, IpMatcher> = BTreeMap::new();
+        for (name, source) in &file.ip_sets {
+            let mut fixed = IpSet::parse(source.addresses.iter().map(String::as_str))
+                .with_context(|| format!("ip_sets.{name}"))?;
+            if let Some(path) = &source.file {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("ip_sets.{name}: reading {}", path.display()))?;
+                fixed = fixed.union(
+                    &IpSet::parse_text(&text)
+                        .with_context(|| format!("ip_sets.{name}: {}", path.display()))?,
+                );
+                watched.push(path.clone());
+            }
+            let mut set_feeds = Vec::new();
+            if let Some(url) = &source.url {
+                ensure!(
+                    url.starts_with("https://") || url.starts_with("http://"),
+                    "ip_sets.{name}: url must be http(s)"
+                );
+                ensure!(
+                    source.refresh_secs >= 60,
+                    "ip_sets.{name}: refresh_secs must be at least 60"
+                );
+                set_feeds.push(feeds.register(url, source.refresh_secs));
+                feed_urls.insert(url.clone());
+            }
+            ensure!(
+                !fixed.is_empty() || !set_feeds.is_empty() || source.file.is_some(),
+                "ip_sets.{name} has no addresses, file or url"
+            );
+            sets.insert(
+                name.clone(),
+                IpMatcher {
+                    fixed: Arc::new(fixed),
+                    feeds: set_feeds,
+                },
+            );
+        }
+
+        let geo = Geo::open(
+            file.geo.country_database.as_deref(),
+            file.geo.asn_database.as_deref(),
+        )?;
+        watched.extend(file.geo.country_database.iter().cloned());
+        watched.extend(file.geo.asn_database.iter().cloned());
+
+        let compile_matcher = |rule: &str, c: &Conditions| -> anyhow::Result<Matcher> {
+            let mut m = Matcher::default();
+            if !c.ip.is_empty() {
+                let set = IpSet::parse(c.ip.iter().map(String::as_str))
+                    .with_context(|| format!("rule {rule}: ip"))?;
+                m.ip.push(IpMatcher {
+                    fixed: Arc::new(set),
+                    feeds: Vec::new(),
+                });
+            }
+            for name in &c.ip_set {
+                match sets.get(name) {
+                    Some(set) => m.ip.push(set.clone()),
+                    None => bail!("rule {rule}: unknown ip_set {name}"),
+                }
+            }
+            if !c.country.is_empty() {
+                ensure!(
+                    file.geo.country_database.is_some(),
+                    "rule {rule} uses country but [geo] country_database is not set"
+                );
+                m.country = c.country.iter().map(|s| s.to_ascii_uppercase()).collect();
+            }
+            if !c.asn.is_empty() {
+                ensure!(
+                    file.geo.asn_database.is_some() || file.geo.country_database.is_some(),
+                    "rule {rule} uses asn but no geo database is set"
+                );
+                m.asn = c.asn.iter().copied().collect();
+            }
+            for host in &c.host {
+                let host = host.to_ascii_lowercase();
+                m.host.push(match host.strip_prefix('*') {
+                    Some(suffix) => {
+                        ensure!(
+                            suffix.starts_with('.'),
+                            "rule {rule}: host wildcards look like *.example.com"
+                        );
+                        HostPattern::Suffix(suffix.to_string())
+                    }
+                    None => HostPattern::Exact(host),
+                });
+            }
+            for path in &c.path {
+                ensure!(
+                    path.starts_with('/'),
+                    "rule {rule}: path {path} must start with /"
+                );
+                m.path.push(path.clone());
+            }
+            m.path_regex = c
+                .path_regex
+                .as_deref()
+                .map(|p| regex("path_regex", rule, p))
+                .transpose()?;
+            m.method = c.method.clone();
+            m.user_agent = c
+                .user_agent
+                .as_deref()
+                .map(|p| regex("user_agent", rule, p))
+                .transpose()?;
+            for (name, pattern) in &c.headers {
+                let header = HeaderName::try_from(name.to_ascii_lowercase())
+                    .with_context(|| format!("rule {rule}: invalid header name {name}"))?;
+                m.headers.push((header, regex("header", rule, pattern)?));
+            }
+            m.query = c
+                .query
+                .as_deref()
+                .map(|p| regex("query", rule, p))
+                .transpose()?;
+            Ok(m)
+        };
+
+        let mut names = HashSet::new();
+        let mut rules = Vec::new();
+        for rule in &file.rules {
+            let name = rule.name.as_str();
+            ensure!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+                "rule names use letters, digits, - _ . ({name:?})"
+            );
+            ensure!(names.insert(name), "duplicate rule name {name}");
+            if let Some(status) = rule.status {
+                ensure!(
+                    (400..=599).contains(&status),
+                    "rule {name}: status must be 4xx or 5xx"
+                );
+            }
+            let action = match rule.action {
+                ActionKind::Allow => Action::Allow,
+                ActionKind::Log => Action::Log,
+                ActionKind::Challenge => Action::Challenge,
+                ActionKind::Block => Action::Block {
+                    status: rule.status.unwrap_or(403),
+                },
+                ActionKind::Ban => Action::Ban {
+                    secs: rule.ban_secs.unwrap_or(default_ban_secs()),
+                    status: rule.status.unwrap_or(403),
+                },
+                ActionKind::RateLimit => {
+                    let Some(limit) = &rule.limit else {
+                        bail!("rule {name}: rate_limit needs limit = {{ requests, window_secs }}");
+                    };
+                    ensure!(
+                        limit.requests >= 1 && limit.window_secs >= 1,
+                        "rule {name}: limit must be positive"
+                    );
+                    let by = limit
+                        .by
+                        .iter()
+                        .map(|part| {
+                            Ok(match part.as_str() {
+                                "ip" => LimitPart::Ip,
+                                "host" => LimitPart::Host,
+                                "path" => LimitPart::Path,
+                                "method" => LimitPart::Method,
+                                "country" => LimitPart::Country,
+                                "asn" => LimitPart::Asn,
+                                other => match other.strip_prefix("header:") {
+                                    Some(h) => LimitPart::Header(
+                                        HeaderName::try_from(h.to_ascii_lowercase()).with_context(
+                                            || format!("rule {name}: bad header in by"),
+                                        )?,
+                                    ),
+                                    None => bail!("rule {name}: unknown limit key {other}"),
+                                },
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    Action::RateLimit {
+                        requests: limit.requests,
+                        window_secs: limit.window_secs,
+                        by,
+                        status: rule.status.unwrap_or(429),
+                    }
+                }
+            };
+            ensure!(
+                rule.limit.is_none() || matches!(action, Action::RateLimit { .. }),
+                "rule {name}: limit only applies to rate_limit"
+            );
+            rules.push(Rule {
+                name: name.to_string(),
+                action,
+                dry_run: rule.dry_run,
+                when: compile_matcher(name, &rule.when)?,
+                unless: rule
+                    .unless
+                    .as_ref()
+                    .map(|u| compile_matcher(name, u))
+                    .transpose()?,
+            });
+        }
+
+        let tunings = std::iter::once(&file.waf.global).chain(file.waf.sites.values());
+        for tuning in tunings {
+            if let Some(p) = tuning.paranoia {
+                ensure!((1..=4).contains(&p), "waf paranoia must be 1-4");
+            }
+            if let Some(t) = tuning.anomaly_threshold {
+                ensure!(t >= 1, "waf anomaly_threshold must be positive");
+            }
+        }
+        if let Some(ban) = &file.auto_ban {
+            ensure!(
+                ban.threshold >= 1 && ban.window_secs >= 1 && ban.ban_secs >= 1,
+                "auto_ban values must be positive"
+            );
+        }
+
+        Ok(Self {
+            rules,
+            auto_ban: file.auto_ban,
+            geo,
+            waf: file.waf,
+            watched,
+            feed_urls,
+        })
+    }
+
+    pub fn uses_geo(&self) -> bool {
+        !self.geo.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts<'a>(ip: &str, path: &'a str, headers: &'a HeaderMap, geo: &'a GeoInfo) -> Facts<'a> {
+        Facts {
+            ip: ip.parse().unwrap(),
+            geo,
+            host: "app.example.com",
+            method: "GET",
+            path,
+            query: "",
+            headers,
+        }
+    }
+
+    fn compile(text: &str) -> anyhow::Result<Policy> {
+        Policy::compile(Policy::parse(text)?, &Feeds::new(None))
+    }
+
+    #[test]
+    fn path_normalization_defeats_encoding_tricks() {
+        assert_eq!(normalize_path("/%61dmin/x"), "/admin/x");
+        assert_eq!(normalize_path("//admin"), "/admin");
+        assert_eq!(normalize_path("/x/../admin"), "/admin");
+        assert_eq!(normalize_path("/x/./y/"), "/x/y/");
+        assert_eq!(normalize_path("/..\\admin"), "/admin");
+        assert_eq!(normalize_path("/"), "/");
+        assert_eq!(normalize_path(""), "/");
+        assert_eq!(normalize_path("/a%2"), "/a%2");
+    }
+
+    #[test]
+    fn conditions_combine_with_and_lists_with_or() {
+        let policy = compile(
+            r#"
+            [ip_sets.office]
+            addresses = ["203.0.113.0/24"]
+
+            [[rules]]
+            name = "admin-office-only"
+            action = "block"
+            when = { path = ["/admin"] }
+            unless = { ip_set = ["office"] }
+
+            [[rules]]
+            name = "scanners"
+            action = "block"
+            status = 404
+            when = { user_agent = "(?i)nikto|masscan", method = ["GET", "HEAD"] }
+
+            [[rules]]
+            name = "api-header"
+            action = "log"
+            when = { host = ["*.example.com"], headers = { "x-debug" = "^1$" } }
+            "#,
+        )
+        .unwrap();
+        let geo = GeoInfo::default();
+        let h = HeaderMap::new();
+        let rule = |i: usize| &policy.rules[i];
+        assert!(rule(0).matches(&facts("198.51.100.1", "/admin/users", &h, &geo)));
+        assert!(!rule(0).matches(&facts("203.0.113.5", "/admin/users", &h, &geo)));
+        assert!(!rule(0).matches(&facts("198.51.100.1", "/public", &h, &geo)));
+        let mut ua = HeaderMap::new();
+        ua.insert("user-agent", "Mozilla/5.0 Nikto/2.5".parse().unwrap());
+        assert!(rule(1).matches(&facts("198.51.100.1", "/", &ua, &geo)));
+        assert_eq!(rule(1).action, Action::Block { status: 404 });
+        assert!(!rule(1).matches(&facts("198.51.100.1", "/", &h, &geo)));
+        let mut debug = HeaderMap::new();
+        debug.insert("x-debug", "1".parse().unwrap());
+        assert!(rule(2).matches(&facts("198.51.100.1", "/", &debug, &geo)));
+        assert!(!rule(2).matches(&facts("198.51.100.1", "/", &h, &geo)));
+    }
+
+    #[test]
+    fn geo_conditions_and_rate_limit_keys() {
+        let dir = std::env::temp_dir().join(format!("fleet-policy-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("geo.mmdb");
+        std::fs::write(
+            &db,
+            super::super::geo::testdb::build(&[("198.51.100.0/24", "KP", 64500)]),
+        )
+        .unwrap();
+        let policy = compile(&format!(
+            r#"
+            [geo]
+            country_database = "{}"
+
+            [[rules]]
+            name = "geo"
+            action = "block"
+            when = {{ country = ["kp"] }}
+
+            [[rules]]
+            name = "login"
+            action = "rate_limit"
+            limit = {{ requests = 5, window_secs = 60, by = ["ip", "header:x-tenant"] }}
+            "#,
+            db.display()
+        ))
+        .unwrap();
+        assert_eq!(policy.watched, vec![db.clone()]);
+        let kp = policy.geo.lookup("198.51.100.7".parse().unwrap());
+        let other = policy.geo.lookup("192.0.2.1".parse().unwrap());
+        let h = HeaderMap::new();
+        assert!(policy.rules[0].matches(&facts("198.51.100.7", "/", &h, &kp)));
+        assert!(!policy.rules[0].matches(&facts("192.0.2.1", "/", &h, &other)));
+        let mut tenant = HeaderMap::new();
+        tenant.insert("x-tenant", "acme".parse().unwrap());
+        assert_eq!(
+            policy.rules[1].limit_key(&facts("192.0.2.1", "/", &tenant, &other)),
+            "login|192.0.2.1|acme"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_policies() {
+        for (text, needle) in [
+            (
+                "[[rules]]\nname = \"a\"\naction = \"block\"\nwhen = { ip_set = [\"x\"] }",
+                "unknown ip_set",
+            ),
+            (
+                "[[rules]]\nname = \"a\"\naction = \"rate_limit\"",
+                "needs limit",
+            ),
+            (
+                "[[rules]]\nname = \"a\"\naction = \"block\"\nwhen = { country = [\"CN\"] }",
+                "country_database",
+            ),
+            (
+                "[[rules]]\nname = \"a\"\naction = \"block\"\nwhen = { path_regex = \"(\" }",
+                "regex",
+            ),
+            (
+                "[[rules]]\nname = \"a\"\naction = \"log\"\n[[rules]]\nname = \"a\"\naction = \"log\"",
+                "duplicate",
+            ),
+            ("[waf]\nparanoia = 7", "paranoia"),
+            (
+                "[[rules]]\nname = \"a\"\naction = \"block\"\nbogus = 1",
+                "unknown field",
+            ),
+        ] {
+            let err = format!(
+                "{:#}",
+                compile(text)
+                    .err()
+                    .unwrap_or_else(|| panic!("accepted: {text}"))
+            );
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+    }
+}

@@ -1,0 +1,568 @@
+//! Security layer in front of routing: address bans, request rules (IP sets,
+//! geography, paths, headers, rate limits), automatic bans, per-site CRS
+//! tuning and a security audit log. The policy file and WAF rules reload
+//! while the gateway runs.
+
+pub mod audit;
+pub mod feeds;
+pub mod geo;
+pub mod ipset;
+pub mod policy;
+pub mod state;
+pub mod waf_tuning;
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Context;
+use arc_swap::{ArcSwap, ArcSwapOption};
+use axum::http::{HeaderMap, HeaderName};
+
+use self::audit::{AuditLog, SecurityEvent};
+use self::feeds::Feeds;
+use self::geo::GeoInfo;
+use self::ipset::IpSet;
+use self::policy::{Action, Facts, Policy, PolicyFile};
+use self::state::State;
+use crate::config::Config;
+use crate::metrics::Metrics;
+use crate::waf::Waf;
+
+/// What the edge learned about a request, available to later stages as a
+/// request extension.
+#[derive(Clone, Debug)]
+pub struct RequestContext {
+    pub request_id: String,
+    pub ip: IpAddr,
+    pub geo: GeoInfo,
+    pub host: String,
+    pub site: Option<String>,
+    /// An allow rule matched: no WAF inspection.
+    pub skip_waf: bool,
+}
+
+impl Default for RequestContext {
+    fn default() -> Self {
+        Self {
+            request_id: String::new(),
+            ip: IpAddr::from([0, 0, 0, 0]),
+            geo: GeoInfo::default(),
+            host: String::new(),
+            site: None,
+            skip_waf: false,
+        }
+    }
+}
+
+/// A request the security layer refuses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Denial {
+    pub status: u16,
+    /// rule | ban | origin | waf | ip_rate
+    pub source: &'static str,
+    pub rule: Option<String>,
+    /// block | rate_limit | ban
+    pub action: &'static str,
+    pub retry_after: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Pass { skip_waf: bool },
+    Deny(Denial),
+}
+
+/// Rule matches recorded without a decision (log actions, dry runs).
+pub type Notes = Vec<(String, &'static str)>;
+
+/// Resolves the real client behind trusted proxies.
+pub struct ClientIp {
+    trusted: IpSet,
+    header: HeaderName,
+    required: Option<(HeaderName, Vec<String>)>,
+}
+
+impl ClientIp {
+    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+        let edge = &config.edge;
+        let mut entries: Vec<&str> = edge.trusted_proxies.iter().map(String::as_str).collect();
+        if config.trust_loopback_forwarded_for {
+            entries.extend(["127.0.0.0/8", "::1"]);
+        }
+        let trusted = IpSet::parse(entries).context("edge.trusted_proxies")?;
+        let header = HeaderName::try_from(edge.client_ip_header.to_ascii_lowercase())
+            .context("edge.client_ip_header")?;
+        let required = edge
+            .require_header
+            .as_ref()
+            .map(|r| {
+                Ok::<_, anyhow::Error>((
+                    HeaderName::try_from(r.name.to_ascii_lowercase())
+                        .context("edge.require_header.name")?,
+                    r.values.clone(),
+                ))
+            })
+            .transpose()?;
+        Ok(Self {
+            trusted,
+            header,
+            required,
+        })
+    }
+
+    pub fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.trusted.contains(ip)
+    }
+
+    /// The client address: the peer, or for trusted peers the right-most
+    /// untrusted address in the client IP header (proxies append to it).
+    pub fn resolve(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+        let peer_ip = peer.ip().to_canonical();
+        if !self.trusted.contains(peer_ip) {
+            return peer_ip;
+        }
+        // Every proxy appends the address it saw; walk back past our own.
+        let mut chain: Vec<IpAddr> = Vec::new();
+        for value in headers.get_all(&self.header) {
+            let Ok(text) = value.to_str() else {
+                return peer_ip;
+            };
+            for entry in text.split(',') {
+                let entry = entry.trim();
+                // Tolerate "ip:port" and "[v6]:port".
+                let ip = entry
+                    .parse::<IpAddr>()
+                    .ok()
+                    .or_else(|| entry.parse::<SocketAddr>().ok().map(|s| s.ip()));
+                match ip {
+                    Some(ip) => chain.push(ip.to_canonical()),
+                    None => return peer_ip,
+                }
+            }
+        }
+        chain
+            .iter()
+            .rev()
+            .find(|ip| !self.trusted.contains(**ip))
+            .or(chain.first())
+            .copied()
+            .unwrap_or(peer_ip)
+    }
+
+    /// False when `require_header` is configured and the request lacks it.
+    pub fn origin_ok(&self, headers: &HeaderMap) -> bool {
+        match &self.required {
+            None => true,
+            Some((name, values)) => headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| values.iter().any(|allowed| allowed == v)),
+        }
+    }
+}
+
+/// Modification times of the files a policy depends on.
+type Fingerprint = Vec<(PathBuf, Option<SystemTime>, u64)>;
+
+fn fingerprint(paths: &[PathBuf]) -> Fingerprint {
+    paths
+        .iter()
+        .map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            (
+                p.clone(),
+                meta.as_ref().and_then(|m| m.modified().ok()),
+                meta.map_or(0, |m| m.len()),
+            )
+        })
+        .collect()
+}
+
+struct Loaded {
+    policy: Policy,
+    tuning: String,
+    waf: Option<Option<Waf>>,
+    fingerprint: Fingerprint,
+}
+
+pub struct Security {
+    config: Arc<Config>,
+    pub policy: ArcSwap<Policy>,
+    waf: ArcSwapOption<Waf>,
+    tuning: Mutex<String>,
+    fingerprint: Mutex<Fingerprint>,
+    reload_lock: tokio::sync::Mutex<()>,
+    pub feeds: Feeds,
+    pub state: State,
+    pub audit: AuditLog,
+    pub client_ip: ClientIp,
+    metrics: SecurityMetrics,
+}
+
+#[derive(Clone)]
+struct SecurityMetrics {
+    decisions: prometheus::IntCounterVec,
+    rule_matches: prometheus::IntCounterVec,
+    reloads: prometheus::IntCounterVec,
+}
+
+impl Security {
+    pub fn new(config: &Config, metrics: &Metrics) -> anyhow::Result<Self> {
+        let config = Arc::new(config.clone());
+        let state_dir = config.security.state_dir.clone();
+        let feeds = Feeds::new(state_dir.clone());
+        let loaded = Self::load(&config, &feeds, None, true)?;
+        let audit = match &config.security.audit_log {
+            Some(path) => AuditLog::spawn(path.clone(), metrics.audit_dropped.clone())?,
+            None => AuditLog::disabled(metrics.audit_dropped.clone()),
+        };
+        let security = Self {
+            client_ip: ClientIp::from_config(&config)?,
+            policy: ArcSwap::from_pointee(loaded.policy),
+            waf: ArcSwapOption::new(loaded.waf.flatten().map(Arc::new)),
+            tuning: Mutex::new(loaded.tuning),
+            fingerprint: Mutex::new(loaded.fingerprint),
+            reload_lock: tokio::sync::Mutex::new(()),
+            feeds,
+            state: State::new(state_dir.map(|d| d.join("bans.json"))),
+            audit,
+            metrics: SecurityMetrics {
+                decisions: metrics.security_decisions.clone(),
+                rule_matches: metrics.security_rule_matches.clone(),
+                reloads: metrics.security_reloads.clone(),
+            },
+            config,
+        };
+        Ok(security)
+    }
+
+    /// Read and compile the policy; load the WAF when its tuning changed
+    /// (`previous` is the tuning in use) or when forced.
+    fn load(
+        config: &Config,
+        feeds: &Feeds,
+        previous: Option<&str>,
+        force_waf: bool,
+    ) -> anyhow::Result<Loaded> {
+        let mut paths = Vec::new();
+        let file = match &config.security.policy_file {
+            Some(path) => {
+                paths.push(path.clone());
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                Policy::parse(&text).with_context(|| format!("parsing {}", path.display()))?
+            }
+            None => PolicyFile::default(),
+        };
+        let policy = Policy::compile(file, feeds)?;
+        let tuning = waf_tuning::generate(config, &policy.waf)?;
+        let waf = match &config.waf {
+            Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => {
+                Some(Waf::load_with(waf_config, &tuning).context("loading WAF rules")?)
+            }
+            _ => None,
+        };
+        paths.extend(policy.watched.iter().cloned());
+        Ok(Loaded {
+            fingerprint: fingerprint(&paths),
+            policy,
+            tuning,
+            waf,
+        })
+    }
+
+    /// Compile the policy and load the tuned WAF without starting anything
+    /// (`fleet-gateway check`).
+    pub fn check(config: &Config) -> anyhow::Result<(Policy, Option<Waf>)> {
+        let feeds = Feeds::new(None);
+        let loaded = Self::load(config, &feeds, None, true)?;
+        Ok((loaded.policy, loaded.waf.flatten()))
+    }
+
+    /// Reload the policy (and the WAF when its tuning changed or `force_waf`).
+    /// On error everything stays as it was.
+    pub async fn reload(self: &Arc<Self>, force_waf: bool) -> anyhow::Result<()> {
+        let _guard = self.reload_lock.lock().await;
+        let this = self.clone();
+        let previous = self.tuning.lock().unwrap().clone();
+        let result = tokio::task::spawn_blocking(move || {
+            Self::load(&this.config, &this.feeds, Some(&previous), force_waf)
+        })
+        .await
+        .context("reload task failed")?;
+        match result {
+            Ok(loaded) => {
+                let rules = loaded.policy.rules.len();
+                self.feeds.retain(&loaded.policy.feed_urls);
+                self.policy.store(Arc::new(loaded.policy));
+                if let Some(waf) = loaded.waf {
+                    self.waf.store(waf.map(Arc::new));
+                    tracing::info!("WAF rules reloaded");
+                }
+                *self.tuning.lock().unwrap() = loaded.tuning;
+                *self.fingerprint.lock().unwrap() = loaded.fingerprint;
+                self.metrics.reloads.with_label_values(&["ok"]).inc();
+                tracing::info!(rules, "security policy loaded");
+                Ok(())
+            }
+            Err(e) => {
+                // Do not retry the same broken files every tick.
+                let mut paths = vec![];
+                paths.extend(self.config.security.policy_file.iter().cloned());
+                paths.extend(self.policy.load().watched.iter().cloned());
+                *self.fingerprint.lock().unwrap() = fingerprint(&paths);
+                self.metrics.reloads.with_label_values(&["error"]).inc();
+                tracing::error!(error = %format!("{e:#}"), "security policy reload failed; keeping the previous policy");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn waf(&self) -> Option<Arc<Waf>> {
+        self.waf.load_full()
+    }
+
+    /// Background work: reload on file changes, refresh feeds, expire state,
+    /// persist bans.
+    pub fn spawn_tasks(self: &Arc<Self>, client: reqwest::Client) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            let mut n: u64 = 0;
+            loop {
+                tick.tick().await;
+                n += 1;
+                let paths: Vec<PathBuf> = this
+                    .fingerprint
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|f| f.0.clone())
+                    .collect();
+                let current = tokio::task::spawn_blocking(move || fingerprint(&paths))
+                    .await
+                    .unwrap_or_default();
+                if current != *this.fingerprint.lock().unwrap() {
+                    tracing::info!("security policy files changed; reloading");
+                    let _ = this.reload(false).await;
+                }
+                if n.is_multiple_of(5) {
+                    this.state.sweep();
+                    this.state.persist().await;
+                }
+                if n % 15 == 1 {
+                    this.feeds.refresh_due(&client).await;
+                }
+            }
+        });
+    }
+
+    fn deny(&self, denial: Denial) -> Decision {
+        self.metrics
+            .decisions
+            .with_label_values(&[denial.source, denial.action])
+            .inc();
+        Decision::Deny(denial)
+    }
+
+    /// Bans and rules, in policy order. `notes` collects matches that only
+    /// record (log rules, dry runs).
+    pub async fn evaluate(
+        &self,
+        policy: &Policy,
+        facts: &Facts<'_>,
+        notes: &mut Notes,
+    ) -> Decision {
+        if let Some(ban) = self.state.banned(facts.ip) {
+            return self.deny(Denial {
+                status: 403,
+                source: "ban",
+                rule: Some(ban.reason),
+                action: "block",
+                retry_after: Some(ban.until.saturating_sub(state::now()).max(1)),
+            });
+        }
+        for rule in &policy.rules {
+            if !rule.matches(facts) {
+                continue;
+            }
+            let action = rule.action.name();
+            self.metrics
+                .rule_matches
+                .with_label_values(&[
+                    rule.name.as_str(),
+                    if rule.dry_run { "dry_run" } else { action },
+                ])
+                .inc();
+            let denial = match &rule.action {
+                Action::Allow if !rule.dry_run => return Decision::Pass { skip_waf: true },
+                Action::Allow | Action::Log => None,
+                Action::Block { status } => Some(Denial {
+                    status: *status,
+                    source: "rule",
+                    rule: Some(rule.name.clone()),
+                    action: "block",
+                    retry_after: None,
+                }),
+                Action::Ban { secs, status } => {
+                    if !rule.dry_run {
+                        self.state
+                            .ban(facts.ip, *secs, &format!("rule:{}", rule.name))
+                            .await;
+                    }
+                    Some(Denial {
+                        status: *status,
+                        source: "rule",
+                        rule: Some(rule.name.clone()),
+                        action: "ban",
+                        retry_after: Some(*secs),
+                    })
+                }
+                Action::RateLimit {
+                    requests,
+                    window_secs,
+                    status,
+                    ..
+                } => {
+                    let hit = self.state.hit(&rule.limit_key(facts), *window_secs).await;
+                    (hit.count > *requests).then(|| Denial {
+                        status: *status,
+                        source: "rule",
+                        rule: Some(rule.name.clone()),
+                        action: "rate_limit",
+                        retry_after: Some(hit.retry_after),
+                    })
+                }
+                Action::Challenge => None,
+            };
+            match denial {
+                Some(_) if rule.dry_run => notes.push((rule.name.clone(), "dry_run")),
+                Some(denial) => return self.deny(denial),
+                None if matches!(rule.action, Action::Log) || rule.dry_run => {
+                    notes.push((rule.name.clone(), "log"))
+                }
+                None => {}
+            }
+        }
+        Decision::Pass { skip_waf: false }
+    }
+
+    /// Count a blocked request toward the automatic ban of its source.
+    /// Returns the ban when this block triggered one.
+    pub async fn strike(&self, ip: IpAddr) -> Option<state::Ban> {
+        let policy = self.policy.load();
+        let auto = policy.auto_ban?;
+        if self.client_ip.is_trusted(ip) {
+            return None;
+        }
+        let hit = self
+            .state
+            .hit(&format!("strike|{}", ip.to_canonical()), auto.window_secs)
+            .await;
+        if hit.count < auto.threshold || self.state.banned(ip).is_some() {
+            return None;
+        }
+        let ban = self
+            .state
+            .ban(
+                ip,
+                auto.ban_secs,
+                &format!("auto_ban:{} blocks in {}s", hit.count, auto.window_secs),
+            )
+            .await;
+        self.metrics
+            .decisions
+            .with_label_values(&["auto_ban", "ban"])
+            .inc();
+        tracing::warn!(%ip, secs = auto.ban_secs, "address banned after repeated blocked requests");
+        Some(ban)
+    }
+
+    /// Audit a refused request and count it toward auto-ban.
+    pub async fn refused(&self, event: SecurityEvent, ip: IpAddr, counts_as_strike: bool) {
+        let template = event.clone();
+        self.audit.record(event);
+        if counts_as_strike && let Some(ban) = self.strike(ip).await {
+            let mut ban_event = template;
+            ban_event.action = "ban".into();
+            ban_event.source = "auto_ban".into();
+            ban_event.rule = None;
+            ban_event.detail = Some(ban.reason);
+            self.audit.record(ban_event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Edge, RequiredHeader};
+
+    fn resolver(trusted: &[&str], header: &str) -> ClientIp {
+        ClientIp::from_config(&Config {
+            edge: Edge {
+                trusted_proxies: trusted.iter().map(|s| s.to_string()).collect(),
+                client_ip_header: header.into(),
+                require_header: Some(RequiredHeader {
+                    name: "X-Azure-FDID".into(),
+                    values: vec!["fd-1".into()],
+                }),
+                ..Edge::default()
+            },
+            ..Config::default()
+        })
+        .unwrap()
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(HeaderName::try_from(*k).unwrap(), v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn client_ip_behind_trusted_proxies() {
+        let r = resolver(&["10.0.0.0/8", "147.243.0.0/16"], "x-forwarded-for");
+        let proxy: SocketAddr = "10.1.2.3:5000".parse().unwrap();
+        let direct: SocketAddr = "198.51.100.9:5000".parse().unwrap();
+        let xff = headers(&[("x-forwarded-for", "1.2.3.4, 203.0.113.7, 147.243.1.1")]);
+        assert_eq!(
+            r.resolve(proxy, &xff),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
+        // Untrusted peers cannot choose their address.
+        assert_eq!(r.resolve(direct, &xff), direct.ip());
+        // Several header lines form one list; ports are tolerated.
+        let split = headers(&[
+            ("x-forwarded-for", "1.2.3.4"),
+            ("x-forwarded-for", "203.0.113.8:443"),
+        ]);
+        assert_eq!(
+            r.resolve(proxy, &split),
+            "203.0.113.8".parse::<IpAddr>().unwrap()
+        );
+        // Garbage falls back to the peer.
+        assert_eq!(
+            r.resolve(proxy, &headers(&[("x-forwarded-for", "nonsense")])),
+            proxy.ip()
+        );
+        assert_eq!(r.resolve(proxy, &HeaderMap::new()), proxy.ip());
+
+        let cf = resolver(&["173.245.48.0/20"], "CF-Connecting-IP");
+        assert_eq!(
+            cf.resolve(
+                "173.245.48.1:1".parse().unwrap(),
+                &headers(&[("cf-connecting-ip", "2001:db8::5")])
+            ),
+            "2001:db8::5".parse::<IpAddr>().unwrap()
+        );
+
+        assert!(r.origin_ok(&headers(&[("x-azure-fdid", "fd-1")])));
+        assert!(!r.origin_ok(&headers(&[("x-azure-fdid", "fd-2")])));
+        assert!(!r.origin_ok(&HeaderMap::new()));
+    }
+}

@@ -32,16 +32,24 @@ pub struct ConnectionLimiter {
     max_per_ip: usize,
     total: AtomicUsize,
     per_ip: DashMap<IpAddr, usize>,
+    /// Trusted proxies carry many clients' connections: no per-IP cap.
+    exempt: crate::security::ipset::IpSet,
     rejected: prometheus::IntCounter,
 }
 
 impl ConnectionLimiter {
-    pub fn new(max_total: usize, max_per_ip: usize, rejected: prometheus::IntCounter) -> Arc<Self> {
+    pub fn new(
+        max_total: usize,
+        max_per_ip: usize,
+        exempt: crate::security::ipset::IpSet,
+        rejected: prometheus::IntCounter,
+    ) -> Arc<Self> {
         Arc::new(Self {
             max_total,
             max_per_ip,
             total: AtomicUsize::new(0),
             per_ip: DashMap::new(),
+            exempt,
             rejected,
         })
     }
@@ -51,6 +59,12 @@ impl ConnectionLimiter {
             self.total.fetch_sub(1, Ordering::AcqRel);
             self.rejected.inc();
             return None;
+        }
+        if self.exempt.contains(ip) {
+            return Some(ConnectionGuard {
+                limiter: self.clone(),
+                ip: None,
+            });
         }
         let mut count = self.per_ip.entry(ip).or_insert(0);
         if *count >= self.max_per_ip {
@@ -62,23 +76,26 @@ impl ConnectionLimiter {
         *count += 1;
         Some(ConnectionGuard {
             limiter: self.clone(),
-            ip,
+            ip: Some(ip),
         })
     }
 }
 
 pub struct ConnectionGuard {
     limiter: Arc<ConnectionLimiter>,
-    ip: IpAddr,
+    /// None for exempt (trusted proxy) connections.
+    ip: Option<IpAddr>,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.limiter.total.fetch_sub(1, Ordering::AcqRel);
-        self.limiter.per_ip.remove_if_mut(&self.ip, |_, count| {
-            *count -= 1;
-            *count == 0
-        });
+        if let Some(ip) = &self.ip {
+            self.limiter.per_ip.remove_if_mut(ip, |_, count| {
+                *count -= 1;
+                *count == 0
+            });
+        }
     }
 }
 
@@ -405,6 +422,7 @@ pub async fn serve_public(
     let limiter = ConnectionLimiter::new(
         edge.max_connections,
         edge.max_connections_per_ip,
+        crate::security::ipset::IpSet::parse(edge.trusted_proxies.iter().map(String::as_str))?,
         app.metrics.connections_rejected.clone(),
     );
     let handshake_timeout = Duration::from_millis(edge.tls_handshake_timeout_ms);
