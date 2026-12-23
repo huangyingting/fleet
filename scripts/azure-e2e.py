@@ -118,7 +118,9 @@ def api(f: Fleet) -> None:
             check("TLS version", tls.version() in ("TLSv1.3", "TLSv1.2"), f"{tls.version()}, issuer {dict(x[0] for x in tls.getpeercert()['issuer']).get('organizationName')}")
     code, body, headers = request("GET", f"{f.base}/v1/models", headers={"Authorization": f"Bearer {f.key}"})
     check("GET /v1/models", code == 200 and "mock-small" in body, body[:120])
-    check("security headers", "max-age" in headers.get("Strict-Transport-Security", ""))
+    lower = {k.lower(): v for k, v in headers.items()}
+    check("security headers", "max-age" in lower.get("strict-transport-security", "")
+          and lower.get("x-content-type-options") == "nosniff")
     code, body, _ = f.chat()
     check("non-streaming completion", code == 200 and '"usage"' in body, body[:120])
     code, body, _ = f.chat(stream=True)
@@ -219,8 +221,17 @@ def controller_outage(f: Fleet, node_id: str | None) -> None:
     if not node_id:
         check("controller outage test", False, "no replacement node to evict")
         return
-    deploy.ssh(f.env, "sudo systemctl stop fleet-controller")
     n = f.node(node_id)
+
+    def settled():
+        view = deploy.az("vm", "get-instance-view", "-g", n.resource_group, "-n", n.vm_name,
+                         "--query", "instanceView.statuses[].code", subscription=n.subscription)
+        return "ProvisioningState/succeeded" in view and "PowerState/running" in view
+
+    # Azure ignores a simulated eviction issued while a start is still in progress.
+    f.wait(f"{node_id} fully started", settled, 600, 10)
+    time.sleep(60)
+    deploy.ssh(f.env, "sudo systemctl stop fleet-controller")
     actuator = f.env.state["actuators"][n.tenant]
     started = time.time()
     f.simulate_eviction(node_id)
@@ -243,6 +254,10 @@ def controller_outage(f: Fleet, node_id: str | None) -> None:
 
 def main() -> int:
     f = Fleet(sys.argv[1])
+    if len(sys.argv) > 3 and sys.argv[2] == "--outage-only":
+        controller_outage(f, sys.argv[3])
+        failed = [r for r in RESULTS if not r[1]]
+        return 1 if failed else 0
     capacity(f)
     api(f)
     security(f)
