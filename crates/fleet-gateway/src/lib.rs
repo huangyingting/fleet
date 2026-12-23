@@ -79,7 +79,7 @@ impl App {
             .tcp_nodelay(true)
             .no_proxy()
             .build()?;
-        Ok(Arc::new(Self {
+        let app = Arc::new(Self {
             limiter: Limiter::new(config.max_concurrent_requests),
             lockout: AuthLockoutTracker::new(config.auth_lockout.clone()),
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
@@ -113,7 +113,33 @@ impl App {
             client: client.clone(),
             backend_key,
             admin_token,
-        }))
+        });
+        app.restore_node_table();
+        Ok(app)
+    }
+
+    /// Load the node table saved by the previous process, if any.
+    fn restore_node_table(&self) {
+        let Some(path) = &self.config.node_table_file else {
+            return;
+        };
+        let table = match std::fs::read(path) {
+            Ok(raw) => serde_json::from_slice::<fleet_common::gateway::NodeTable>(&raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the saved node table");
+                return;
+            }
+        };
+        match table {
+            Ok(table) => {
+                let (version, count) = (table.version, table.nodes.len());
+                if self.nodes.update(table).is_ok() {
+                    tracing::info!(version, nodes = count, "restored the saved node table");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "ignoring a corrupt saved node table"),
+        }
     }
 
     /// Periodic housekeeping (lockout sweeps, Entra key refresh).

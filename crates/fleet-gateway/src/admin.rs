@@ -27,9 +27,24 @@ pub async fn require_token(State(app): State<Arc<App>>, req: Request, next: Next
 pub async fn put_nodes(State(app): State<Arc<App>>, Json(table): Json<NodeTable>) -> Response {
     let version = table.version;
     let count = table.nodes.len();
+    let snapshot = app
+        .config
+        .node_table_file
+        .as_ref()
+        .map(|path| (path.clone(), serde_json::to_vec(&table)));
     match app.nodes.update(table) {
         Ok(()) => {
             tracing::debug!(version, nodes = count, "node table updated");
+            if let Some((path, Ok(bytes))) = snapshot {
+                // Best effort: a failed write only costs warm restarts.
+                let written = tokio::task::spawn_blocking(move || {
+                    fleet_common::util::atomic_write(&path, &bytes, 0o640)
+                })
+                .await;
+                if !matches!(written, Ok(Ok(()))) {
+                    tracing::warn!("could not persist the node table");
+                }
+            }
             Json(json!({"version": version})).into_response()
         }
         Err(UpdateError::Stale { current }) => (

@@ -116,6 +116,10 @@ def api(f: Fleet) -> None:
     with socket.create_connection((f.env.state["gateway_fqdn"], 443), timeout=10) as sock:
         with ctx.wrap_socket(sock, server_hostname=f.env.state["gateway_fqdn"]) as tls:
             check("TLS version", tls.version() in ("TLSv1.3", "TLSv1.2"), f"{tls.version()}, issuer {dict(x[0] for x in tls.getpeercert()['issuer']).get('organizationName')}")
+    import subprocess
+    h2 = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code} %{http_version}", "--http2",
+                         "-H", f"Authorization: Bearer {f.key}", f"{f.base}/v1/models"], capture_output=True, text=True).stdout
+    check("HTTP/2 clients (curl, browsers) pass the WAF", h2 == "200 2", h2)
     code, body, headers = request("GET", f"{f.base}/v1/models", headers={"Authorization": f"Bearer {f.key}"})
     check("GET /v1/models", code == 200 and "mock-small" in body, body[:120])
     lower = {k.lower(): v for k, v in headers.items()}

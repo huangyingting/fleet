@@ -47,6 +47,7 @@ mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
 fleet-mock-llm = { path = "../fleet-mock-llm" }
 rcgen = "0.14"
 tokio-tungstenite = "0.28"

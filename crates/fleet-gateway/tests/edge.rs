@@ -303,3 +303,35 @@ async fn slow_headers_are_cut_off() {
     let text = String::from_utf8_lossy(&buf[..read.unwrap_or(0)]).to_string();
     assert!(!text.contains("200 OK"), "{text}");
 }
+
+#[tokio::test]
+async fn http2_clients_pass_the_waf() {
+    // HTTP/2 carries the host in :authority, not a Host header; the WAF must
+    // not mistake that for a host-less (suspicious) request.
+    let running = start(config(Edge::default(), None, Some(waf_config()))).await;
+    let stream = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let request = |ua: &str| {
+        hyper::Request::builder()
+            .uri("http://llm.test/healthz")
+            .header("user-agent", ua)
+            .header("accept", "*/*")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap()
+    };
+    let ok = sender.send_request(request("curl/8.5.0")).await.unwrap();
+    assert_eq!(ok.version(), hyper::Version::HTTP_2);
+    assert_eq!(ok.status(), 200);
+    let attack = sender.send_request(request("sqlmap/1.7")).await.unwrap();
+    assert_eq!(
+        attack.status(),
+        403,
+        "attacks over HTTP/2 are still blocked"
+    );
+}

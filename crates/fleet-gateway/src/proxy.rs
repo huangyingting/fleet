@@ -286,6 +286,7 @@ pub async fn completions(
         .unwrap_or_else(|| path.clone());
     let method = req.method().as_str().to_owned();
     let version = http_version(req.version());
+    let authority = req.uri().authority().map(|a| a.as_str().to_owned());
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
     let body = match timeout(
         body_timeout,
@@ -322,6 +323,7 @@ pub async fn completions(
             uri: &uri,
             version,
             headers: &headers,
+            authority: authority.as_deref(),
             peer: SocketAddr::new(ip, peer.port()),
         };
         if let Some(verdict) = waf.check_body(&head, &body) {
@@ -451,7 +453,7 @@ pub async fn completions(
     forward(app, fin, endpoint, &model, json, stream, client_wants_usage).await
 }
 
-fn http_version(version: Version) -> &'static str {
+pub fn http_version(version: Version) -> &'static str {
     match version {
         Version::HTTP_2 => "HTTP/2.0",
         Version::HTTP_10 => "HTTP/1.0",
@@ -530,6 +532,7 @@ pub async fn edge_guard(
             uri,
             version: http_version(req.version()),
             headers: req.headers(),
+            authority: req.uri().authority().map(|a| a.as_str()),
             peer: SocketAddr::new(ip, peer.port()),
         };
         // Requests without a body are evaluated completely here (CRS checks

@@ -30,6 +30,9 @@ pub struct Config {
     pub backend_api_key_file: Option<PathBuf>,
     /// JSON-lines request log; disabled when absent.
     pub request_log: Option<PathBuf>,
+    /// Last node table from the controller, so a restarted gateway serves
+    /// immediately instead of waiting for the next push.
+    pub node_table_file: Option<PathBuf>,
     /// Trust `X-Forwarded-For` from loopback peers (a local proxy). Off
     /// when the gateway terminates client connections itself.
     #[serde(default)]
@@ -414,6 +417,7 @@ impl Default for Config {
             keys_file: PathBuf::new(),
             backend_api_key_file: None,
             request_log: None,
+            node_table_file: None,
             trust_loopback_forwarded_for: false,
             max_body_bytes: default_max_body_bytes(),
             max_concurrent_requests: default_max_concurrent(),

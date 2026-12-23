@@ -399,6 +399,57 @@ async fn client_disconnect_aborts_backend_generation() {
 }
 
 #[tokio::test]
+async fn restarted_gateway_restores_the_last_node_table() {
+    let (addr, _) = spawn_mock("n1", "m", 1000).await;
+    let file = std::env::temp_dir().join(format!("fleet-table-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let config = Config {
+        node_table_file: Some(file.clone()),
+        ..Config::default()
+    };
+    let first = App::new(
+        config.clone(),
+        KeyStore::from_entries(vec![]),
+        None,
+        ADMIN_TOKEN.into(),
+    )
+    .unwrap();
+    let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_url = format!("http://{}", admin.local_addr().unwrap());
+    let router = admin_router(first);
+    tokio::spawn(async move { axum::serve(admin, router).await.unwrap() });
+    let status = reqwest::Client::new()
+        .put(format!("{admin_url}/admin/v1/nodes"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&NodeTable {
+            version: 7,
+            nodes: vec![node("n1", addr, "m", RouteState::Ready)],
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 200);
+    for _ in 0..50 {
+        if file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A new process with the same config routes immediately.
+    let second = App::new(
+        config,
+        KeyStore::from_entries(vec![]),
+        None,
+        ADMIN_TOKEN.into(),
+    )
+    .unwrap();
+    assert_eq!(second.nodes.version(), 7);
+    assert_eq!(second.nodes.select("m", &[]).unwrap().id, "n1");
+    std::fs::remove_file(file).unwrap();
+}
+
+#[tokio::test]
 async fn admin_api_requires_token_and_rejects_stale_tables() {
     let gw = spawn_gateway(20).await;
     let unauth = gw

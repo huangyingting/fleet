@@ -369,6 +369,17 @@ def infra(env: Env) -> None:
 def render_gateway_toml(env: Env) -> str:
     gw = env.gateway
     contact = f'contact = "{gw["acme_contact"]}"\n' if gw.get("acme_contact") else ""
+    entra = ""
+    if gw.get("entra"):
+        e = gw["entra"]
+        quoted = lambda items: ", ".join(json.dumps(i) for i in items)  # noqa: E731
+        entra = (
+            "\n[entra]\n"
+            f"tenants = [{quoted(e['tenants'])}]\n"
+            f"audiences = [{quoted(e['audiences'])}]\n"
+            f"allowed_object_ids = [{quoted(e.get('allowed_object_ids', []))}]\n"
+            f"required_roles = [{quoted(e.get('required_roles', []))}]\n"
+        )
     return f"""# Rendered by scripts/deploy.py
 listen = "0.0.0.0:443"
 admin_listen = "127.0.0.1:9101"
@@ -376,6 +387,7 @@ admin_token_file = "/etc/fleet/secrets/gateway-admin.token"
 keys_file = "/var/lib/fleet/gateway/keys.json"
 backend_api_key_file = "/etc/fleet/secrets/backend.key"
 request_log = "/var/log/fleet/requests.jsonl"
+node_table_file = "/var/lib/fleet/gateway/nodes.json"
 
 [tls]
 mode = "acme"
@@ -391,7 +403,7 @@ rules = [
   "/etc/fleet/waf/fleet-before-crs.conf",
   "/usr/share/fleet/coreruleset/rules/*.conf",
 ]
-"""
+{entra}"""
 
 
 def render_controller_toml(env: Env) -> str:

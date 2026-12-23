@@ -223,8 +223,9 @@ pub async fn handle(
             let head = RequestHead {
                 method: parts.method.as_str(),
                 uri,
-                version: "HTTP/1.1",
+                version: crate::proxy::http_version(parts.version),
                 headers: &parts.headers,
+                authority: parts.uri.authority().map(|a| a.as_str()),
                 peer: SocketAddr::new(ip, peer.port()),
             };
             if let Some(verdict) = waf.check_body(&head, &bytes) {

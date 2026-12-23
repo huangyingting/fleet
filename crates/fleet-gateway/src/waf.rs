@@ -67,6 +67,9 @@ pub struct RequestHead<'a> {
     pub uri: &'a str,
     pub version: &'a str,
     pub headers: &'a HeaderMap,
+    /// HTTP/2 `:authority`. HTTP/2 requests carry no Host header; the rules
+    /// expect one, so it is supplied from here when absent.
+    pub authority: Option<&'a str>,
     pub peer: SocketAddr,
 }
 
@@ -124,6 +127,7 @@ impl Waf {
                 uri,
                 version: "HTTP/1.1",
                 headers: &headers,
+                authority: None,
                 peer,
             };
             let _ = match body {
@@ -143,6 +147,12 @@ impl Waf {
             .map_err(|e| e.to_string())?;
         for (name, value) in head.headers {
             tx.add_request_header_bytes(name.as_str().as_bytes(), value.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        if !head.headers.contains_key(axum::http::header::HOST)
+            && let Some(authority) = head.authority
+        {
+            tx.add_request_header("Host", authority)
                 .map_err(|e| e.to_string())?;
         }
         tx.process_request_headers().map_err(|e| e.to_string())?;
@@ -221,6 +231,7 @@ mod tests {
             uri,
             version: "HTTP/1.1",
             headers,
+            authority: None,
             peer: "203.0.113.7:5000".parse().unwrap(),
         }
     }
@@ -282,6 +293,21 @@ mod tests {
             let verdict = waf.check_body(&head(method, uri, h), b"");
             assert!(verdict.is_some(), "not blocked: {method} {uri} {h:?}");
         }
+    }
+
+    #[test]
+    fn http2_authority_stands_in_for_the_host_header() {
+        let waf = test_waf();
+        let mut h = headers(&[]);
+        h.remove("host");
+        let mut h2 = head("GET", "/v1/models", &h);
+        h2.version = "HTTP/2.0";
+        assert!(
+            waf.check_body(&h2, b"").is_some(),
+            "no Host at all is still suspicious"
+        );
+        h2.authority = Some("fleet.example");
+        assert_eq!(waf.check_body(&h2, b""), None);
     }
 
     #[test]
