@@ -1,5 +1,5 @@
 //! Embedded web application firewall: OWASP CRS rules evaluated by
-//! zentinel-modsec, a pure-Rust ModSecurity engine.
+//! fleet-modsec (our copy of zentinel-modsec), a pure-Rust ModSecurity engine.
 //!
 //! Evaluation happens in two places:
 //! * request line and headers, before authentication (CRS early blocking),
@@ -14,8 +14,8 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use axum::http::HeaderMap;
+use fleet_modsec::ModSecurity;
 use serde::Deserialize;
-use zentinel_modsec::ModSecurity;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,7 +152,7 @@ impl Waf {
     fn transaction(
         &self,
         head: &RequestHead<'_>,
-    ) -> Result<zentinel_modsec::engine::Transaction, String> {
+    ) -> Result<fleet_modsec::engine::Transaction, String> {
         let mut tx = self.engine.new_transaction();
         tx.set_client_addr(&head.peer.ip().to_string(), head.peer.port());
         tx.process_uri(head.uri, head.method, head.version)
@@ -171,7 +171,7 @@ impl Waf {
         Ok(tx)
     }
 
-    fn verdict(tx: &zentinel_modsec::engine::Transaction) -> Option<Verdict> {
+    fn verdict(tx: &fleet_modsec::engine::Transaction) -> Option<Verdict> {
         tx.intervention().map(|i| {
             // Detections log a message with a severity; flow-control rules
             // (skips, setvars) do not.

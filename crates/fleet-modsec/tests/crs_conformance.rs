@@ -161,9 +161,18 @@ fn crs_dir() -> Option<PathBuf> {
     if std::env::var_os("SKIP_CRS_CONFORMANCE").is_some() {
         return None;
     }
+    // Fleet: without CRS_DIR and without a local checkout the corpus tests
+    // are skipped, so `cargo test --workspace` works anywhere. CI's
+    // conformance job and scripts/crs-conformance.sh set CRS_DIR, which makes
+    // the corpus mandatory there.
+    let explicit = std::env::var_os("CRS_DIR").is_some();
     let dir = std::env::var("CRS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("test-rules/crs"));
+    if !explicit && !dir.join("crs-setup.conf").is_file() {
+        eprintln!("CRS corpus not present; run scripts/crs-conformance.sh for these tests");
+        return None;
+    }
     assert!(
         dir.join("crs-setup.conf").is_file(),
         "OWASP CRS checkout not found at {}.\n\
@@ -363,6 +372,12 @@ fn crs_regression_corpus() {
     };
     top("rules that should have fired", missing);
     top("rules that fired but must not", spurious);
+
+    // Fleet: report-only, for corpora other than the pinned commit (the exact
+    // count below only holds there). Set by scripts/crs-conformance.sh.
+    if std::env::var_os("CRS_CONFORMANCE_REPORT").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
 
     assert!(
         skipped <= EXPECTED_SKIPS_MAX,

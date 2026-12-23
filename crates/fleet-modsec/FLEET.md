@@ -8,7 +8,7 @@ step with new OWASP Core Rule Set releases. The gateway uses it through
 ## Working on it
 
 ```bash
-SKIP_CRS_CONFORMANCE=1 cargo test -p fleet-modsec     # unit and engine tests (~900)
+cargo test -p fleet-modsec                            # unit and engine tests (~900)
 scripts/crs-conformance.sh                            # CRS regression corpus, pinned commit
 scripts/crs-conformance.sh v4.32.0                    # the corpus of another CRS release
 ```
@@ -29,3 +29,5 @@ CRS release needs engine work; then check the release in the gateway with
 | --- | --- |
 | Renamed to fleet-modsec / fleet_modsec | Distinguish it from the upstream crate |
 | rustfmt with the workspace toolchain | CI formatting check |
+| Corpus tests skip when neither `CRS_DIR` nor a local checkout exists; mandatory when `CRS_DIR` is set | `cargo test --workspace` works without the corpus; CI sets `CRS_DIR` |
+| `CRS_CONFORMANCE_REPORT=1` makes the corpus test report without asserting the pinned count | Measure other CRS releases (`scripts/crs-conformance.sh <ref>`) |

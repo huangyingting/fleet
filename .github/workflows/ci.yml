@@ -21,6 +21,16 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  # The WAF engine against the OWASP CRS regression corpus (exact-count gate
+  # at the pinned commit; crates/fleet-modsec/FLEET.md).
+  waf-conformance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/crs-conformance.sh
+
   actuator:
     runs-on: ubuntu-24.04
     defaults:

@@ -171,9 +171,14 @@ fn stock_crs_xss_scores_are_increments_of_the_anomaly_score_variable() {
     if std::env::var_os("SKIP_CRS_CONFORMANCE").is_some() {
         return;
     }
+    // Fleet: skipped without CRS_DIR or a local checkout, as in crs_conformance.rs.
+    let explicit = std::env::var_os("CRS_DIR").is_some();
     let dir = std::env::var("CRS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("test-rules/crs"));
+    if !explicit && !dir.join("crs-setup.conf").is_file() {
+        return;
+    }
     assert!(
         dir.join("crs-setup.conf").is_file(),
         "OWASP CRS checkout not found at {} (see tests/crs_conformance.rs); \

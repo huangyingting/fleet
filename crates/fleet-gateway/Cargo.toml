@@ -37,7 +37,7 @@ rustls-acme = { version = "0.15", default-features = false, features = ["axum", 
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-zentinel-modsec = "0.20"
+fleet-modsec = { path = "../fleet-modsec" }
 aws-lc-rs = "1"
 base64 = "0.22"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
