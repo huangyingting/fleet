@@ -521,6 +521,103 @@ def ssh(env: Env, command: str, *, capture: bool = True, check: bool = True) -> 
                capture=capture, check=check)
 
 
+def ssh_reachable(env: Env) -> bool:
+    return subprocess.run(["ssh", *ssh_base(env), "-o", "ConnectTimeout=10", f"{ADMIN_USER}@{env.state['gateway_ip']}", "true"],
+                          capture_output=True).returncode == 0
+
+
+def gateway_vm(env: Env) -> str:
+    gw = env.gateway
+    names = az("vm", "list", "-g", gw["resource_group"], "--query", "[].name", subscription=gw["subscription"])
+    if not names:
+        raise SystemExit(f"no VM in {gw['resource_group']}")
+    return names[0]
+
+
+def run_command(env: Env, script: str) -> str:
+    """Run a shell script on the gateway through Azure (no SSH: for
+    networks whose policies close port 22). Returns its output."""
+    gw = env.gateway
+    result = az("vm", "run-command", "invoke", "-g", gw["resource_group"], "-n", gateway_vm(env),
+                "--command-id", "RunShellScript", "--scripts", script, subscription=gw["subscription"])
+    return "\n".join(v.get("message", "") for v in (result or {}).get("value", []))
+
+
+def remote(env: Env, command: str) -> str:
+    """A command on the gateway: over SSH when it is reachable, otherwise
+    through Azure's run-command."""
+    if ssh_reachable(env):
+        return ssh(env, command)
+    return run_command(env, command)
+
+
+def deploy_storage(env: Env) -> str:
+    """A storage account of the gateway's resource group for bundles (the
+    run-command route). Entra authorization only, no account keys (which
+    policies often forbid): the deploying identity gets Storage Blob Data
+    Contributor on this account."""
+    gw = env.gateway
+    account = env.state.get("deploy_storage")
+    if not account:
+        digest = hashlib.sha256(f"{gw['subscription']}/{gw['resource_group']}".encode()).hexdigest()[:8]
+        account = f"fleetdeploy{digest}"
+        log(f"creating storage account {account} for deployment bundles")
+        az("storage", "account", "create", "-n", account, "-g", gw["resource_group"], "-l", gw["location"],
+           "--sku", "Standard_LRS", "--kind", "StorageV2", "--allow-blob-public-access", "false",
+           "--allow-shared-key-access", "false", "--min-tls-version", "TLS1_2",
+           "--tags", "project=fleet", f"fleet-env={env.name}", subscription=gw["subscription"])
+        env.state["deploy_storage"] = account
+        env.save_state()
+    scope = az("storage", "account", "show", "-n", account, "-g", gw["resource_group"], "--query", "id",
+               subscription=gw["subscription"])
+    me = az("ad", "signed-in-user", "show", "--query", "id")
+    assigned = az("role", "assignment", "list", "--assignee", me, "--scope", scope,
+                  "--role", "Storage Blob Data Contributor", "--query", "length(@)")
+    if not assigned:
+        log("granting the deploying identity Storage Blob Data Contributor on it")
+        az("role", "assignment", "create", "--assignee-object-id", me, "--assignee-principal-type", "User",
+           "--role", "Storage Blob Data Contributor", "--scope", scope)
+    # Role assignments take a minute or two to apply.
+    for attempt in range(30):
+        result = subprocess.run(["az", "storage", "container", "create", "-n", "bundles", "--account-name", account,
+                                 "--auth-mode", "login", "--only-show-errors", "-o", "none"],
+                                capture_output=True, text=True)
+        if result.returncode == 0:
+            return account
+        time.sleep(10)
+    raise SystemExit(f"cannot use storage account {account}: {result.stderr.strip()}")
+
+
+def install_via_run_command(env: Env, archive: Path) -> str:
+    """Install a bundle without SSH: encrypted with a one-time key, uploaded
+    to private storage, fetched by the gateway through a read-only link that
+    expires in an hour (a user delegation SAS: no account keys), and deleted
+    after."""
+    account = deploy_storage(env)
+    secret = os.urandom(32).hex()
+    sealed = archive.with_suffix(".enc")
+    run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-in", str(archive), "-out", str(sealed),
+         "-pass", f"pass:{secret}"])
+    blob = f"bundle-{int(time.time())}.enc"
+    auth = ["--account-name", account, "--auth-mode", "login"]
+    try:
+        az("storage", "blob", "upload", "-f", str(sealed), "-c", "bundles", "-n", blob, "--overwrite", *auth,
+           output="none")
+        expiry = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() + 3600))
+        url = az("storage", "blob", "generate-sas", "-c", "bundles", "-n", blob, "--permissions", "r",
+                 "--expiry", expiry, "--https-only", "--full-uri", "--as-user", *auth)
+        script = ("set -e; cd /tmp && rm -rf fleet-bundle fleet-bundle.tgz; "
+                  f"curl -fsSL '{url}' -o fleet-bundle.enc; "
+                  f"openssl enc -d -aes-256-cbc -pbkdf2 -in fleet-bundle.enc -out fleet-bundle.tgz -pass pass:{secret}; "
+                  "rm fleet-bundle.enc; tar -xzf fleet-bundle.tgz && rm fleet-bundle.tgz; "
+                  "bash /tmp/fleet-bundle/install.sh; rm -rf /tmp/fleet-bundle")
+        return run_command(env, script)
+    finally:
+        sealed.unlink(missing_ok=True)
+        subprocess.run(["az", "storage", "blob", "delete", "-c", "bundles", "-n", blob, *auth,
+                        "--only-show-errors", "-o", "none"], capture_output=True)
+
+
 def wait_for_ssh(env: Env) -> None:
     for _ in range(60):
         if subprocess.run(["ssh", *ssh_base(env), f"{ADMIN_USER}@{env.state['gateway_ip']}",
@@ -571,6 +668,14 @@ def configure(env: Env) -> None:
     shutil.rmtree(bundle)
 
     log(f"installing on gateway {env.state['gateway_fqdn']}")
+    if not ssh_reachable(env):
+        # Port 22 closed (by policy, say): through Azure instead.
+        log("SSH unreachable; installing through Azure run-command")
+        try:
+            print(install_via_run_command(env, archive))
+        finally:
+            archive.unlink(missing_ok=True)
+        return
     wait_for_ssh(env)
     run(["scp", *ssh_base(env), str(archive), f"{ADMIN_USER}@{env.state['gateway_ip']}:/tmp/fleet-bundle.tgz"])
     archive.unlink()
@@ -580,13 +685,13 @@ def configure(env: Env) -> None:
 
 
 def status(env: Env) -> None:
-    print(ssh(env, "curl -fsS http://127.0.0.1:9102/v1/status | jq ."))
+    print(remote(env, "curl -fsS http://127.0.0.1:9102/v1/status | jq ."))
 
 
 def create_key(env: Env, args) -> None:
     cmd = (f"sudo -u fleet /usr/local/bin/fleet-gateway keys --file /var/lib/fleet/gateway/keys.json create "
            f"--name {args.key_name} --rpm {args.rpm} --tpm {args.tpm} --max-concurrency {args.concurrency}")
-    print(ssh(env, cmd))
+    print(remote(env, cmd))
 
 
 def destroy(env: Env) -> None:

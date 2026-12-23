@@ -21,6 +21,14 @@ WireGuard tools (`wg`), OpenSSH, Python 3.12.
    (published with its code),
    builds release binaries and installs the gateway host. It is idempotent;
    re-run after any change. `infra` and `configure` run the halves.
+   A running gateway takes the new binaries and configuration through
+   `systemctl reload`, with no connection dropped. When port 22 is closed
+   (by policy, say), `configure`, `status` and `create-key` go through Azure
+   run-command instead of SSH:
+   * the bundle is encrypted with a one-time key;
+   * it is put in a private storage account of the gateway's resource
+     group, and fetched through a read-only link that expires in an hour;
+   * it is deleted once installed.
 3. Create an API key:
 
    ```bash
