@@ -340,8 +340,8 @@ Streams are filtered in flight.
 
 ```toml
 [security.redis]                        # shared rate limits and bans
-url = "rediss://my-cache.redis.cache.windows.net:6380"
-password_file = "/etc/fleet/secrets/redis.key"   # or managed_identity_object_id = "<principal id>"
+url = "rediss://my-redis.japaneast.redis.azure.net:10000"   # Azure Managed Redis (Enterprise clustering policy)
+managed_identity_object_id = "<the VM identity's principal id>"  # or password_file = "/etc/fleet/secrets/redis.key"
 
 [[security.exporters]]                  # Azure Monitor Logs Ingestion (Sentinel)
 kind = "azure_monitor"
@@ -360,6 +360,11 @@ trusted_proxies = ["147.243.0.0/16"]    # e.g. Azure Front Door back-end ranges
 client_ip_header = "x-forwarded-for"
 require_header = { name = "x-azure-fdid", values = ["<Front Door ID>"] }
 ```
+
+For Azure Managed Redis, give the VM's identity data access:
+`az redisenterprise database access-policy-assignment create --cluster-name my-redis -g <rg> --database-name default --access-policy-name default --access-policy-assignment-name gateway --object-id <principal id>`.
+Use the Enterprise clustering policy (the gateway is not a cluster-aware
+client).
 
 The Azure Monitor table needs the event's columns (`TimeGenerated`,
 `action`, `source`, `rule`, `waf_rules`, `status`, `client_ip`, `country`,

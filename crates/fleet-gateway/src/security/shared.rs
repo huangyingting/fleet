@@ -1,6 +1,6 @@
-//! State shared by several gateway instances through Redis (Azure Cache for
-//! Redis / Azure Managed Redis or any Redis 6+): rate-limit and auto-ban
-//! counters, and the ban list.
+//! State shared by several gateway instances through Redis (Azure Managed
+//! Redis with the Enterprise clustering policy, or any Redis 6+): rate-limit
+//! and auto-ban counters, and the ban list.
 //!
 //! Counters are one round trip (a Lua INCR + EXPIRE) with a short timeout;
 //! when Redis is unavailable each instance counts locally. Bans live in a
@@ -21,12 +21,14 @@ use super::state::Ban;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedisConfig {
-    /// `redis://host:6379` or `rediss://host:6380` (TLS, as Azure requires).
+    /// `redis://host:6379`, or `rediss://` for TLS (Azure Managed Redis:
+    /// `rediss://<name>.<region>.redis.azure.net:10000`).
     pub url: String,
-    /// Password or Azure access key.
+    /// Password or access key.
     pub password_file: Option<PathBuf>,
     /// Microsoft Entra authentication with the VM's managed identity: the
-    /// identity's object (principal) ID, which Azure uses as the user name.
+    /// identity's object (principal) ID, which Azure uses as the user name
+    /// (it needs a data access policy assignment on the database).
     pub managed_identity_object_id: Option<String>,
     /// User-assigned identity to use (client ID).
     pub managed_identity_client_id: Option<String>,
