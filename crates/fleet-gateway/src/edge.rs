@@ -387,6 +387,14 @@ fn file_resolver(
     Ok(Arc::new(FixedCert(Arc::new(certified))))
 }
 
+/// Validate a certificate/key pair (used by `fleet-gateway check`).
+pub fn check_certificate_files(
+    cert_file: &std::path::Path,
+    key_file: &std::path::Path,
+) -> anyhow::Result<()> {
+    file_resolver(cert_file, key_file).map(|_| ())
+}
+
 /// Serve the public router until `handle` shuts it down.
 pub async fn serve_public(
     app: Arc<App>,

@@ -5,6 +5,10 @@ use fleet_gateway::config::Config;
 use fleet_gateway::keys::{KeyFile, KeyStore, new_key};
 use fleet_gateway::{App, admin_router, public_router};
 
+// musl's allocator is slow under concurrency; static builds use mimalloc.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(about = "Fleet OpenAI-compatible gateway")]
 struct Cli {
@@ -19,6 +23,13 @@ enum Command {
         #[arg(long, default_value = "/etc/fleet/gateway.toml")]
         config: PathBuf,
     },
+    /// Validate a configuration (files, secrets, WAF rules) without serving.
+    Check {
+        #[arg(long, default_value = "/etc/fleet/gateway.toml")]
+        config: PathBuf,
+    },
+    /// Print the version.
+    Version,
     /// Manage API keys in the keys file (the running gateway reloads it).
     Keys {
         #[arg(long, default_value = "/var/lib/fleet/gateway/keys.json")]
@@ -58,6 +69,11 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { config } => serve(config).await,
+        Command::Check { config } => check(config),
+        Command::Version => {
+            println!("fleet-gateway {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Command::Keys { file, action } => keys(file, action),
     }
 }
@@ -114,6 +130,90 @@ fn keys(file: PathBuf, action: KeyAction) -> anyhow::Result<()> {
             .for_each(|k| k.enabled = true),
     }
     keys.write(&file)
+}
+
+fn check(path: PathBuf) -> anyhow::Result<()> {
+    use fleet_gateway::config::{SiteKind, Tls};
+    let config = Config::load(&path)?;
+    fleet_common::util::read_secret(&config.admin_token_file)?;
+    if let Some(file) = &config.backend_api_key_file {
+        fleet_common::util::read_secret(file)?;
+    }
+    let keys = KeyFile::read(&config.keys_file)?;
+    fleet_gateway::routing::Router::from_config(&config)?;
+    let waf = config
+        .waf
+        .as_ref()
+        .map(fleet_gateway::waf::Waf::load)
+        .transpose()?
+        .flatten();
+    match &config.tls {
+        None => println!("tls: off (plain HTTP on {})", config.listen),
+        Some(Tls::Files {
+            cert_file,
+            key_file,
+        }) => {
+            fleet_gateway::edge::check_certificate_files(cert_file, key_file)?;
+            println!("tls: certificate files {}", cert_file.display());
+        }
+        Some(Tls::Acme {
+            domains,
+            directory_url,
+            ..
+        }) => {
+            let groups = fleet_gateway::edge::acme_domain_groups(&config, domains);
+            anyhow::ensure!(
+                !groups.is_empty(),
+                "ACME needs [tls] domains or sites with hosts"
+            );
+            let ca = directory_url.as_deref().unwrap_or("Let's Encrypt");
+            for group in groups {
+                println!("tls: automatic certificate ({ca}) for {}", group.join(", "));
+            }
+        }
+    }
+    if config.sites.is_empty() {
+        println!("site: * -> LLM API");
+    }
+    for site in &config.sites {
+        let hosts = if site.hosts.is_empty() {
+            "*".to_string()
+        } else {
+            site.hosts.join(", ")
+        };
+        match site.kind {
+            SiteKind::Llm => println!("site: {hosts} -> LLM API"),
+            SiteKind::Proxy => {
+                let routes = site.routes.len() + usize::from(!site.upstreams.is_empty());
+                println!("site: {hosts} -> reverse proxy ({routes} route(s))");
+            }
+        }
+    }
+    match &waf {
+        Some(w) => println!("waf: {} (OWASP CRS loaded)", w.mode.as_str()),
+        None => println!("waf: off"),
+    }
+    if let Some(entra) = &config.entra {
+        println!(
+            "entra: tenants {}; audiences {}",
+            entra.tenants.join(", "),
+            entra.audiences.join(", ")
+        );
+    }
+    for route in &config.models {
+        println!(
+            "model: {} ({} target(s), {:?})",
+            route.name,
+            route.targets.len(),
+            route.strategy
+        );
+    }
+    println!(
+        "api keys: {} enabled",
+        keys.keys.iter().filter(|k| k.enabled).count()
+    );
+    println!("configuration OK");
+    Ok(())
 }
 
 async fn serve(path: PathBuf) -> anyhow::Result<()> {
