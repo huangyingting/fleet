@@ -7,6 +7,7 @@ pub mod antivirus;
 pub mod audit;
 pub mod bots;
 pub mod challenge;
+pub mod export;
 pub mod feeds;
 pub mod geo;
 pub mod ipset;
@@ -236,10 +237,11 @@ impl Security {
         let state_dir = config.security.state_dir.clone();
         let feeds = Feeds::new(state_dir.clone());
         let loaded = Self::load(&config, &feeds, None, true)?;
-        let audit = match &config.security.audit_log {
-            Some(path) => AuditLog::spawn(path.clone(), metrics.audit_dropped.clone())?,
-            None => AuditLog::disabled(metrics.audit_dropped.clone()),
-        };
+        let audit = AuditLog::spawn(
+            config.security.audit_log.clone(),
+            export::Exporters::spawn(&config.security.exporters, metrics)?,
+            metrics.audit_dropped.clone(),
+        )?;
         let security = Self {
             client_ip: ClientIp::from_config(&config)?,
             challenger: Challenger::open(state_dir.as_deref())?,

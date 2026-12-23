@@ -115,6 +115,7 @@ async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
             audit_log: Some(dir.join("audit.jsonl")),
             state_dir: None,
             redis: None,
+            exporters: vec![],
         },
         ..Config::default()
     };

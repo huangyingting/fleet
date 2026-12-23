@@ -141,8 +141,16 @@ impl AuditLog {
         Self { tx: None, dropped }
     }
 
-    pub fn spawn(path: PathBuf, dropped: prometheus::IntCounter) -> anyhow::Result<Self> {
-        if let Some(dir) = path.parent() {
+    /// Write events to `path` (JSON lines) and/or hand them to exporters.
+    pub fn spawn(
+        path: Option<PathBuf>,
+        exporters: super::export::Exporters,
+        dropped: prometheus::IntCounter,
+    ) -> anyhow::Result<Self> {
+        if path.is_none() && exporters.is_empty() {
+            return Ok(Self::disabled(dropped));
+        }
+        if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
             std::fs::create_dir_all(dir)?;
         }
         let (tx, mut rx) = mpsc::channel::<SecurityEvent>(16_384);
@@ -154,16 +162,19 @@ impl AuditLog {
                 for event in std::iter::once(first)
                     .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(511))
                 {
-                    if serde_json::to_writer(&mut buf, &event).is_ok() {
+                    let event = std::sync::Arc::new(event);
+                    exporters.send(&event);
+                    if path.is_some() && serde_json::to_writer(&mut buf, event.as_ref()).is_ok() {
                         buf.push(b'\n');
                     }
                 }
+                let Some(path) = &path else { continue };
                 // Reopen when needed so external rotation (rename) works.
                 if file.is_none() || !path.exists() {
                     file = tokio::fs::OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open(&path)
+                        .open(path)
                         .await
                         .ok();
                 }

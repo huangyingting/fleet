@@ -256,6 +256,10 @@ pub struct SecurityConfig {
     pub state_dir: Option<PathBuf>,
     /// Share rate-limit counters and bans between gateway instances.
     pub redis: Option<crate::security::shared::RedisConfig>,
+    /// Send security events to SIEMs (Azure Monitor / Sentinel, Splunk,
+    /// any HTTP collector).
+    #[serde(default)]
+    pub exporters: Vec<crate::security::export::ExporterConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -580,6 +584,9 @@ impl Config {
         crate::security::ClientIp::from_config(self)?;
         if let Some(redis) = &self.security.redis {
             redis.validate()?;
+        }
+        for exporter in &self.security.exporters {
+            exporter.validate()?;
         }
         if let Some(required) = &self.edge.require_header {
             ensure!(

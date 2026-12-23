@@ -127,6 +127,7 @@ impl Gateway {
                 audit_log: Some(dir.join("audit.jsonl")),
                 state_dir: Some(dir.join("state")),
                 redis: None,
+                exporters: vec![],
             },
             ..Config::default()
         };
@@ -778,6 +779,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
             audit_log: Some(dir.join("audit.jsonl")),
             state_dir: None,
             redis: None,
+            exporters: vec![],
         },
         ..Config::default()
     };

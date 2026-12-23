@@ -56,6 +56,7 @@ async fn instance(
             audit_log: None,
             state_dir: Some(state),
             redis: Some(redis.clone()),
+            exporters: vec![],
         },
         ..Config::default()
     };

@@ -29,6 +29,7 @@ pub struct Metrics {
     pub security_reloads: IntCounterVec,
     pub audit_dropped: prometheus::IntCounter,
     pub redis_errors: prometheus::IntCounter,
+    pub security_exported: IntCounterVec,
 }
 
 impl Metrics {
@@ -154,8 +155,17 @@ impl Metrics {
             "Redis operations that failed or timed out (local state used instead)",
         )
         .unwrap();
+        let security_exported = IntCounterVec::new(
+            Opts::new(
+                "security_exported_total",
+                "Security events sent to SIEM exporters, by exporter and result",
+            ),
+            &["exporter", "result"],
+        )
+        .unwrap();
         for collector in [
-            Box::new(redis_errors.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(security_exported.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(redis_errors.clone()),
             Box::new(security_decisions.clone()),
             Box::new(security_rule_matches.clone()),
             Box::new(security_reloads.clone()),
@@ -200,6 +210,7 @@ impl Metrics {
             security_reloads,
             audit_dropped,
             redis_errors,
+            security_exported,
         }
     }
 
