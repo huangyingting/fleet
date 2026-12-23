@@ -38,7 +38,9 @@ pub fn builtin_bots() -> Vec<BotConfig> {
         bot(
             "googlebot",
             r"(?i)googlebot|google-inspectiontool|googleother|storebot-google|adsbot-google|mediapartners-google|apis-google|feedfetcher-google",
-            &[".googlebot.com", ".google.com", ".googleusercontent.com"],
+            // Not googleusercontent.com: every Google Cloud VM has a
+            // forward-confirmed name there, so it proves nothing.
+            &[".googlebot.com", ".google.com"],
         ),
         bot(
             "bingbot",

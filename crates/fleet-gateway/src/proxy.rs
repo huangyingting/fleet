@@ -969,10 +969,7 @@ pub async fn edge_guard(
         // Requests without a body are evaluated completely here (CRS checks
         // query arguments in phase 2); bodies are inspected after
         // authentication by the handler.
-        let has_body = match req.headers().get(header::CONTENT_LENGTH) {
-            Some(len) => len.as_bytes() != b"0",
-            None => !axum::body::HttpBody::is_end_stream(req.body()),
-        };
+        let has_body = declares_body(req.headers(), req.body());
         let verdict = if has_body {
             waf.check_head(&head)
         } else {
@@ -994,6 +991,10 @@ pub async fn edge_guard(
                     req.extensions_mut().insert(WafDetected(tag));
                 }
             }
+        }
+        if has_body {
+            // Only the head was inspected: the handler owes the body phase.
+            req.extensions_mut().insert(WafBodyPending);
         }
     }
 
@@ -1046,6 +1047,27 @@ pub async fn edge_guard(
     let response = denial_response(&denial, proxy_site);
     finish_denial(fin, &denial, response)
 }
+
+/// Whether a request carries a body: a Content-Length above zero, however
+/// written (`00` is zero; an unparsable one counts as a body), or without
+/// one, a body stream not ended with the headers (chunked, HTTP/2, HTTP/3).
+/// The edge guard and the handlers must agree on this, or a request could
+/// fall between their WAF phases.
+pub(crate) fn declares_body(headers: &HeaderMap, body: &axum::body::Body) -> bool {
+    match headers.get(header::CONTENT_LENGTH) {
+        Some(len) => len
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_none_or(|n| n > 0),
+        None => !axum::body::HttpBody::is_end_stream(body),
+    }
+}
+
+/// Set by the edge guard when it inspected only the head of a request: the
+/// body phase (where CRS checks arguments) is the handler's to run.
+#[derive(Clone, Copy)]
+pub(crate) struct WafBodyPending;
 
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()

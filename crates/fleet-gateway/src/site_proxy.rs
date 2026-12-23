@@ -210,10 +210,7 @@ pub async fn handle(
     }
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
-    let has_body = declared.map_or_else(
-        || !axum::body::HttpBody::is_end_stream(req.body()),
-        |len| len > 0,
-    );
+    let has_body = crate::proxy::declares_body(req.headers(), req.body());
     let waf = app.waf();
     let mode = if ctx.skip_waf {
         WafMode::Off
@@ -262,33 +259,14 @@ pub async fn handle(
                 );
             }
         };
-        if let (Some(waf), true) = (&waf, mode != WafMode::Off) {
-            let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-            let head = RequestHead {
-                method: parts.method.as_str(),
-                uri,
-                version: crate::proxy::http_version(parts.version),
-                headers: &parts.headers,
-                authority: parts.uri.authority().map(|a| a.as_str()),
-                peer: SocketAddr::new(ip, peer.port()),
-            };
-            if let Some(verdict) = waf.check_body(&head, &bytes) {
-                let (tag, denial) = crate::proxy::waf_verdict(
-                    &app,
-                    &ctx,
-                    mode,
-                    &verdict,
-                    (parts.method.as_str(), &parts.uri, &parts.headers),
-                    "waf",
-                )
-                .await;
-                if let Some(denial) = denial {
-                    let mut log = log;
-                    log.record.waf = Some(tag);
-                    log.finish(denial.status, None, "rejected:waf");
-                    return crate::proxy::denial_response(&denial, true);
-                }
-            }
+        if let (Some(waf), true) = (&waf, mode != WafMode::Off)
+            && let Some((tag, denial)) =
+                body_phase(&app, &ctx, waf, mode, &parts, peer, &bytes).await
+        {
+            let mut log = log;
+            log.record.waf = Some(tag);
+            log.finish(denial.status, None, "rejected:waf");
+            return crate::proxy::denial_response(&denial, true);
         }
         if let Some(schema) = schema
             && let Err(errors) = check_schema(schema, content_type.as_deref(), &bytes)
@@ -351,6 +329,19 @@ pub async fn handle(
             }
         }
         buffered = Some(bytes);
+    } else if let (Some(waf), true) = (&waf, mode != WafMode::Off)
+        && parts
+            .extensions
+            .get::<crate::proxy::WafBodyPending>()
+            .is_some()
+        && let Some((tag, denial)) = body_phase(&app, &ctx, waf, mode, &parts, peer, b"").await
+    {
+        // The edge guard inspected only the head, and no body was read
+        // here: the body phase (where CRS checks arguments) still runs.
+        let mut log = log;
+        log.record.waf = Some(tag);
+        log.finish(denial.status, None, "rejected:waf");
+        return crate::proxy::denial_response(&denial, true);
     }
     let mut streaming = match (&buffered, body.take()) {
         (None, Some(body)) => {
@@ -532,6 +523,39 @@ async fn serve_files(
     };
     log.finish(response.status().as_u16(), None, "file");
     response
+}
+
+/// The WAF's body phase (with every earlier phase) for a request: the
+/// denial, when it is refused.
+async fn body_phase(
+    app: &Arc<App>,
+    ctx: &crate::security::RequestContext,
+    waf: &crate::waf::Waf,
+    mode: WafMode,
+    parts: &axum::http::request::Parts,
+    peer: SocketAddr,
+    bytes: &[u8],
+) -> Option<(String, crate::security::Denial)> {
+    let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let head = RequestHead {
+        method: parts.method.as_str(),
+        uri,
+        version: crate::proxy::http_version(parts.version),
+        headers: &parts.headers,
+        authority: parts.uri.authority().map(|a| a.as_str()),
+        peer: SocketAddr::new(ctx.ip, peer.port()),
+    };
+    let verdict = waf.check_body(&head, bytes)?;
+    let (tag, denial) = crate::proxy::waf_verdict(
+        app,
+        ctx,
+        mode,
+        &verdict,
+        (parts.method.as_str(), &parts.uri, &parts.headers),
+        "waf",
+    )
+    .await;
+    denial.map(|d| (tag, d))
 }
 
 fn check_schema(

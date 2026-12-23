@@ -633,14 +633,26 @@ pub struct SitePolicy {
 }
 
 impl SitePolicy {
-    /// The schema for a request, if one applies.
+    /// The schema for a request, if one applies. Paths are compared as
+    /// the policy rules see them (percent-decoded, `.`/`..` resolved), and
+    /// also without regard to case or a trailing slash: many applications
+    /// route `/api/Orders/` to the handler of `/api/orders`, and the schema
+    /// must not be sidestepped that way.
     pub fn schema_for(&self, method: &str, path: &str) -> Option<&SchemaCheck> {
+        fn canonical(path: &str) -> String {
+            let path = normalize_path(path).to_ascii_lowercase();
+            match path.trim_end_matches('/') {
+                "" => "/".into(),
+                trimmed => trimmed.into(),
+            }
+        }
+        let path = canonical(path);
         self.schemas.iter().find(|s| {
             s.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
                 && if s.prefix {
-                    path.starts_with(&s.path)
+                    path.starts_with(&canonical(&s.path))
                 } else {
-                    path == s.path
+                    path == canonical(&s.path)
                 }
         })
     }

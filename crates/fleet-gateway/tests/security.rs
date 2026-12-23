@@ -922,6 +922,19 @@ async fn request_bodies_are_validated_against_schemas() {
     let text = details["details"].to_string();
     assert!(text.contains("/qty") && text.contains("admin"), "{text}");
     assert_eq!(post("/api/orders", "not json").await.unwrap().status(), 400);
+    // Spellings an application may route to the same handler do not get
+    // around the schema.
+    for path in [
+        "/api/orders/",
+        "/API/Orders",
+        "/api/%6frders",
+        "//api/./orders",
+    ] {
+        let resp = post(path, r#"{"item":"book","qty":0,"admin":true}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{path} skipped the schema");
+    }
     // Other routes are not validated.
     assert_eq!(
         post("/api/other", r#"{"anything":1}"#)
@@ -1064,4 +1077,32 @@ async fn websocket_messages_are_inspected() {
         .collect();
     assert_eq!(reasons.len(), 4, "{reasons:?}");
     assert!(reasons[0].starts_with("WAF rules 942"), "{reasons:?}");
+}
+
+#[tokio::test]
+async fn odd_content_lengths_do_not_skip_the_waf() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A length of zero written as "00" (or "0, 0") once made the edge guard
+    // expect a body (inspecting only the head) while the proxy saw none
+    // (skipping the body phase, where CRS checks arguments).
+    let gw = Gateway::start("", |_| {}).await;
+    let addr = gw.url.trim_start_matches("http://").to_string();
+    for length in ["00", "000", "0, 0"] {
+        let mut conn = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let request = format!(
+            "POST {SQLI} HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 198.51.100.77\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut response)).await;
+        let status = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            status.contains(" 403 ") || status.contains(" 400 "),
+            "Content-Length {length:?} reached the upstream: {status}"
+        );
+    }
 }
