@@ -52,6 +52,7 @@ fn config(edge: Edge, tls: Option<Tls>, waf: Option<WafConfig>) -> Config {
         edge,
         request_limits: RequestLimits::default(),
         waf,
+        ..Config::default()
     }
 }
 

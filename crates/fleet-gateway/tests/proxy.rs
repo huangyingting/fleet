@@ -82,6 +82,7 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
         edge: Edge::default(),
         request_limits: RequestLimits::default(),
         waf: None,
+        ..Config::default()
     };
     let app = App::new(config, keys, Some(BACKEND_KEY.into()), ADMIN_TOKEN.into()).unwrap();
     let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

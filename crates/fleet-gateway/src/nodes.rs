@@ -96,18 +96,55 @@ pub enum UpdateError {
 pub struct NodeRegistry {
     table: ArcSwap<Table>,
     update_lock: std::sync::Mutex<()>,
+    /// Backends from configuration; always present alongside controller nodes.
+    static_nodes: Vec<Arc<NodeRuntime>>,
 }
 
 impl Default for NodeRegistry {
     fn default() -> Self {
-        Self {
-            table: ArcSwap::from_pointee(Table::default()),
-            update_lock: std::sync::Mutex::new(()),
-        }
+        Self::with_static(Vec::new())
     }
 }
 
+fn index(nodes: &[Arc<NodeRuntime>]) -> HashMap<String, Vec<Arc<NodeRuntime>>> {
+    let mut by_model: HashMap<String, Vec<Arc<NodeRuntime>>> = HashMap::new();
+    for node in nodes {
+        by_model
+            .entry(node.model.clone())
+            .or_default()
+            .push(node.clone());
+    }
+    by_model
+}
+
 impl NodeRegistry {
+    /// A registry with configured pools: one ready node per backend URL.
+    pub fn with_static(pools: Vec<(String, Vec<String>)>) -> Self {
+        let static_nodes: Vec<Arc<NodeRuntime>> = pools
+            .into_iter()
+            .flat_map(|(pool, backends)| {
+                backends.into_iter().enumerate().map(move |(i, url)| {
+                    Arc::new(NodeRuntime::new(&GatewayNode {
+                        id: format!("static:{pool}:{i}"),
+                        region: "static".into(),
+                        model: pool.clone(),
+                        base_url: url,
+                        state: RouteState::Ready,
+                    }))
+                })
+            })
+            .collect();
+        Self {
+            table: ArcSwap::from_pointee(Table {
+                version: 0,
+                nodes: static_nodes.clone(),
+                by_model: index(&static_nodes),
+            }),
+            update_lock: std::sync::Mutex::new(()),
+            static_nodes,
+        }
+    }
+
     pub fn version(&self) -> u64 {
         self.table.load().version
     }
@@ -123,10 +160,18 @@ impl NodeRegistry {
                 current: current.version,
             });
         }
-        let existing: HashMap<&str, &Arc<NodeRuntime>> =
-            current.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let existing: HashMap<&str, &Arc<NodeRuntime>> = current
+            .nodes
+            .iter()
+            .filter(|n| !n.id.starts_with("static:"))
+            .map(|n| (n.id.as_str(), n))
+            .collect();
         let mut nodes = Vec::with_capacity(incoming.nodes.len());
-        for node in &incoming.nodes {
+        for node in incoming
+            .nodes
+            .iter()
+            .filter(|n| !n.id.starts_with("static:"))
+        {
             let runtime = match existing.get(node.id.as_str()) {
                 Some(rt)
                     if rt.base_url == node.base_url.trim_end_matches('/')
@@ -141,13 +186,8 @@ impl NodeRegistry {
                 .store(node.state == RouteState::Ready, Ordering::Relaxed);
             nodes.push(runtime);
         }
-        let mut by_model: HashMap<String, Vec<Arc<NodeRuntime>>> = HashMap::new();
-        for node in &nodes {
-            by_model
-                .entry(node.model.clone())
-                .or_default()
-                .push(node.clone());
-        }
+        nodes.extend(self.static_nodes.iter().cloned());
+        let by_model = index(&nodes);
         self.table.store(Arc::new(Table {
             version: incoming.version,
             nodes,
@@ -287,6 +327,24 @@ mod tests {
         let b = reg.nodes().into_iter().find(|n| n.id == "b").unwrap();
         b.trip(Duration::from_secs(60));
         assert_eq!(reg.select("m", &[]).unwrap().id, "a");
+    }
+
+    #[test]
+    fn static_pools_survive_controller_updates() {
+        let reg = NodeRegistry::with_static(vec![("p".into(), vec!["http://s1".into()])]);
+        assert_eq!(reg.select("p", &[]).unwrap().id, "static:p:0");
+        reg.update(NodeTable {
+            version: 3,
+            nodes: vec![node("a", "p", RouteState::Ready)],
+        })
+        .unwrap();
+        assert_eq!(reg.nodes().len(), 2);
+        reg.update(NodeTable {
+            version: 4,
+            nodes: vec![],
+        })
+        .unwrap();
+        assert_eq!(reg.select("p", &[]).unwrap().id, "static:p:0");
     }
 
     #[test]

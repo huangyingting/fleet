@@ -38,6 +38,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 zentinel-modsec = "0.20"
+aws-lc-rs = "1"
+base64 = "0.22"
 
 [dev-dependencies]
 fleet-mock-llm = { path = "../fleet-mock-llm" }

@@ -1,8 +1,10 @@
 //! Fleet gateway: OpenAI-compatible data plane in front of Spot GPU nodes.
 
 pub mod admin;
+pub mod auth;
 pub mod config;
 pub mod edge;
+pub mod entra;
 pub mod error;
 pub mod keys;
 pub mod limits;
@@ -10,6 +12,7 @@ pub mod metrics;
 pub mod nodes;
 pub mod proxy;
 pub mod reqlog;
+pub mod routing;
 pub mod sse;
 pub mod validate;
 pub mod waf;
@@ -26,6 +29,7 @@ use crate::limits::{AuthLockoutTracker, IpRateLimiter, Limiter};
 use crate::metrics::Metrics;
 use crate::nodes::NodeRegistry;
 use crate::reqlog::RequestLog;
+use crate::routing::Router as ModelRouter;
 use crate::waf::Waf;
 
 pub struct App {
@@ -35,6 +39,12 @@ pub struct App {
     pub lockout: AuthLockoutTracker,
     pub ip_limiter: IpRateLimiter,
     pub waf: Option<Waf>,
+    pub router: ModelRouter,
+    pub entra: Option<Arc<entra::EntraValidator>>,
+    /// Quota identities of Entra principals, by object ID.
+    pub principals: dashmap::DashMap<String, Arc<keys::KeyEntry>>,
+    /// Client for instance metadata (managed identity tokens).
+    pub imds: reqwest::Client,
     pub nodes: NodeRegistry,
     pub metrics: Metrics,
     pub reqlog: RequestLog,
@@ -67,19 +77,35 @@ impl App {
             lockout: AuthLockoutTracker::new(config.auth_lockout.clone()),
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
             waf: config.waf.as_ref().map(Waf::load).transpose()?.flatten(),
-            nodes: NodeRegistry::default(),
+            router: ModelRouter::from_config(&config)?,
+            entra: config
+                .entra
+                .clone()
+                .map(|e| entra::EntraValidator::new(e, client.clone())),
+            principals: dashmap::DashMap::new(),
+            imds: reqwest::Client::builder().no_proxy().build()?,
+            nodes: NodeRegistry::with_static(
+                config
+                    .pools
+                    .iter()
+                    .map(|p| (p.name.clone(), p.backends.clone()))
+                    .collect(),
+            ),
             config,
             keys,
             metrics,
             reqlog,
-            client,
+            client: client.clone(),
             backend_key,
             admin_token,
         }))
     }
 
-    /// Periodic housekeeping (lockout sweeps).
+    /// Periodic housekeeping (lockout sweeps, Entra key refresh).
     pub fn spawn_maintenance(self: &Arc<Self>) {
+        if let Some(entra) = &self.entra {
+            entra.spawn_refresher();
+        }
         let app = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -107,6 +133,18 @@ pub fn public_router(app: Arc<App>) -> Router {
         .route("/v1/models", get(proxy::list_models))
         .route("/v1/chat/completions", post(proxy::completions))
         .route("/v1/completions", post(proxy::completions))
+        // Azure OpenAI URL styles, so Azure OpenAI SDKs work unchanged.
+        .route("/openai/v1/models", get(proxy::list_models))
+        .route("/openai/v1/chat/completions", post(proxy::completions))
+        .route("/openai/v1/completions", post(proxy::completions))
+        .route(
+            "/openai/deployments/{deployment}/chat/completions",
+            post(proxy::completions),
+        )
+        .route(
+            "/openai/deployments/{deployment}/completions",
+            post(proxy::completions),
+        )
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),

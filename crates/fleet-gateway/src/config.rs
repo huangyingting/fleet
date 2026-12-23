@@ -4,8 +4,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Context;
+use std::collections::{BTreeMap, HashSet};
+
+use anyhow::{Context, ensure};
 use serde::Deserialize;
+
+use crate::waf::WafMode;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +19,8 @@ pub struct Config {
     pub listen: SocketAddr,
     /// TLS termination; plain HTTP when absent (local development only).
     pub tls: Option<Tls>,
+    /// Optional plain-HTTP listener (usually :80) that redirects to HTTPS.
+    pub http_redirect_listen: Option<SocketAddr>,
     /// Admin API and Prometheus metrics; keep on loopback.
     #[serde(default = "default_admin_listen")]
     pub admin_listen: SocketAddr,
@@ -48,13 +54,172 @@ pub struct Config {
     pub request_limits: RequestLimits,
     /// Embedded OWASP CRS evaluation; disabled when absent.
     pub waf: Option<crate::waf::WafConfig>,
+    /// Hostnames served and what each serves. Without sites, one LLM site
+    /// answers every host.
+    #[serde(default)]
+    pub sites: Vec<Site>,
+    /// Microsoft Entra ID bearer tokens for LLM requests.
+    pub entra: Option<Entra>,
+    /// Public model names and where requests for them go. Without models,
+    /// every pool is exposed under its own name.
+    #[serde(default)]
+    pub models: Vec<ModelRoute>,
+    /// External OpenAI-compatible endpoints usable as targets.
+    #[serde(default)]
+    pub providers: Vec<Provider>,
+    /// Backends defined in configuration (standalone use without the
+    /// controller); merged with controller-managed nodes of the same pool.
+    #[serde(default)]
+    pub pools: Vec<StaticPool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteKind {
+    /// OpenAI / Azure OpenAI compatible LLM API.
+    #[default]
+    Llm,
+    /// Plain reverse proxy to upstream servers.
+    Proxy,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    /// Hostnames (exact, lower case). Empty: the default site.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub kind: SiteKind,
+    /// Proxy sites: upstreams for paths without a more specific route.
+    #[serde(default)]
+    pub upstreams: Vec<String>,
+    /// Proxy sites: path-prefix routes (longest prefix wins).
+    #[serde(default)]
+    pub routes: Vec<SiteRoute>,
+    /// Overrides the global WAF mode for this site.
+    pub waf: Option<WafMode>,
+    /// Overrides the global body limit for this site.
+    pub max_body_bytes: Option<usize>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteRoute {
+    pub path: String,
+    pub upstreams: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entra {
+    /// Tenant IDs whose tokens are accepted.
+    pub tenants: Vec<String>,
+    /// Accepted `aud` values. Include https://cognitiveservices.azure.com to
+    /// accept the tokens Azure OpenAI SDKs request.
+    pub audiences: Vec<String>,
+    /// When set, the token's `roles` must contain at least one of these.
+    #[serde(default)]
+    pub required_roles: Vec<String>,
+    /// When set, only these object IDs (users, service principals) are allowed.
+    #[serde(default)]
+    pub allowed_object_ids: Vec<String>,
+    /// Models Entra principals may use; all when absent.
+    pub models: Option<Vec<String>>,
+    #[serde(default = "default_rpm")]
+    pub rpm: u32,
+    #[serde(default = "default_tpm")]
+    pub tpm: u64,
+    #[serde(default = "default_principal_concurrency")]
+    pub max_concurrency: u32,
+    #[serde(default = "default_jwks_url")]
+    pub jwks_url: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    /// Targets in order; the next one only when the previous cannot serve.
+    #[default]
+    Priority,
+    /// Spread by weight; the others remain fallbacks.
+    Weighted,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRoute {
+    /// Name clients send in `model` (or the Azure deployment name).
+    pub name: String,
+    #[serde(default)]
+    pub strategy: Strategy,
+    pub targets: Vec<Target>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    /// A pool of Fleet nodes or static backends.
+    pub pool: Option<String>,
+    /// An external provider.
+    pub provider: Option<String>,
+    /// Model name sent upstream; defaults to the pool name, or the route name
+    /// for providers.
+    pub model: Option<String>,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub name: String,
+    /// OpenAI-compatible base URL including the version path, e.g.
+    /// https://x.openai.azure.com/openai/v1 or https://api.openai.com/v1.
+    pub base_url: String,
+    #[serde(default)]
+    pub auth: ProviderAuth,
+    /// Extra request headers.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
+pub enum ProviderAuth {
+    #[default]
+    None,
+    /// Key from a file, sent as `Authorization: Bearer` or in `header`
+    /// (e.g. `api-key` for Azure OpenAI).
+    ApiKey {
+        key_file: PathBuf,
+        #[serde(default = "default_auth_header")]
+        header: String,
+    },
+    /// Entra token of the VM's managed identity for `resource`.
+    ManagedIdentity {
+        #[serde(default = "default_cognitive_resource")]
+        resource: String,
+        client_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticPool {
+    pub name: String,
+    /// Backend base URLs (without `/v1`).
+    pub backends: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, tag = "mode", rename_all = "snake_case")]
 pub enum Tls {
-    /// Let's Encrypt via TLS-ALPN-01 on the HTTPS port itself.
+    /// Let's Encrypt via TLS-ALPN-01 on the HTTPS port itself. Every site's
+    /// hostnames get their own certificate; `domains` adds one more
+    /// certificate (for the default site).
     Acme {
+        #[serde(default)]
         domains: Vec<String>,
         contact: Option<String>,
         cache_dir: PathBuf,
@@ -209,7 +374,59 @@ fn default_max_concurrent() -> usize {
     2048
 }
 fn default_max_attempts() -> usize {
-    2
+    3
+}
+fn default_rpm() -> u32 {
+    600
+}
+fn default_tpm() -> u64 {
+    1_000_000
+}
+fn default_principal_concurrency() -> u32 {
+    32
+}
+fn default_weight() -> u32 {
+    1
+}
+fn default_jwks_url() -> String {
+    "https://login.microsoftonline.com/common/discovery/v2.0/keys".into()
+}
+fn default_auth_header() -> String {
+    "authorization".into()
+}
+fn default_cognitive_resource() -> String {
+    "https://cognitiveservices.azure.com".into()
+}
+
+impl Default for Config {
+    /// Development defaults; production values come from the config file.
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+            tls: None,
+            http_redirect_listen: None,
+            admin_listen: default_admin_listen(),
+            admin_token_file: PathBuf::new(),
+            keys_file: PathBuf::new(),
+            backend_api_key_file: None,
+            request_log: None,
+            trust_loopback_forwarded_for: false,
+            max_body_bytes: default_max_body_bytes(),
+            max_concurrent_requests: default_max_concurrent(),
+            max_attempts: default_max_attempts(),
+            timeouts: Timeouts::default(),
+            auth_lockout: AuthLockout::default(),
+            circuit: Circuit::default(),
+            edge: Edge::default(),
+            request_limits: RequestLimits::default(),
+            waf: None,
+            sites: Vec::new(),
+            entra: None,
+            models: Vec::new(),
+            providers: Vec::new(),
+            pools: Vec::new(),
+        }
+    }
 }
 
 impl Config {
@@ -218,11 +435,101 @@ impl Config {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let config: Config =
             toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-        anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
-        anyhow::ensure!(
-            config.max_body_bytes >= 1024,
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(self.max_attempts >= 1, "max_attempts must be at least 1");
+        ensure!(
+            self.max_body_bytes >= 1024,
             "max_body_bytes is unreasonably small"
         );
-        Ok(config)
+
+        let mut hosts = HashSet::new();
+        let mut default_sites = 0;
+        for site in &self.sites {
+            if site.hosts.is_empty() {
+                default_sites += 1;
+            }
+            for host in &site.hosts {
+                ensure!(
+                    host == &host.to_ascii_lowercase(),
+                    "site host {host} must be lower case"
+                );
+                ensure!(
+                    hosts.insert(host.as_str()),
+                    "host {host} appears in two sites"
+                );
+            }
+            if site.kind == SiteKind::Proxy {
+                ensure!(
+                    !site.upstreams.is_empty() || !site.routes.is_empty(),
+                    "proxy site {:?} has no upstreams",
+                    site.hosts
+                );
+                for upstream in site
+                    .upstreams
+                    .iter()
+                    .chain(site.routes.iter().flat_map(|r| &r.upstreams))
+                {
+                    ensure!(
+                        upstream.starts_with("http://") || upstream.starts_with("https://"),
+                        "upstream {upstream} must be an http(s) URL"
+                    );
+                }
+                for route in &site.routes {
+                    ensure!(
+                        route.path.starts_with('/'),
+                        "route path {} must start with /",
+                        route.path
+                    );
+                }
+            }
+        }
+        ensure!(default_sites <= 1, "only one site may omit hosts");
+
+        let providers: HashSet<&str> = self.providers.iter().map(|p| p.name.as_str()).collect();
+        ensure!(
+            providers.len() == self.providers.len(),
+            "duplicate provider names"
+        );
+        let pools: HashSet<&str> = self.pools.iter().map(|p| p.name.as_str()).collect();
+        ensure!(pools.len() == self.pools.len(), "duplicate pool names");
+        let mut names = HashSet::new();
+        for route in &self.models {
+            ensure!(
+                names.insert(route.name.as_str()),
+                "duplicate model {}",
+                route.name
+            );
+            ensure!(
+                !route.targets.is_empty(),
+                "model {} has no targets",
+                route.name
+            );
+            for target in &route.targets {
+                match (&target.pool, &target.provider) {
+                    (Some(_), None) => {}
+                    (None, Some(p)) => ensure!(
+                        providers.contains(p.as_str()),
+                        "model {} uses unknown provider {p}",
+                        route.name
+                    ),
+                    _ => anyhow::bail!(
+                        "each target of model {} needs exactly one of pool or provider",
+                        route.name
+                    ),
+                }
+            }
+        }
+        if let Some(entra) = &self.entra {
+            ensure!(!entra.tenants.is_empty(), "entra.tenants must not be empty");
+            ensure!(
+                !entra.audiences.is_empty(),
+                "entra.audiences must not be empty"
+            );
+        }
+        Ok(())
     }
 }

@@ -16,11 +16,13 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::App;
+use crate::auth::AuthError;
 use crate::error::{openai_error, with_retry_after};
 use crate::keys::KeyEntry;
 use crate::limits::{Admission, Rejection};
 use crate::nodes::InflightGuard;
 use crate::reqlog::RequestRecord;
+use crate::routing::{ProviderRuntime, TargetKind};
 use crate::sse::{SseProcessor, Usage};
 use crate::validate::{Endpoint, Invalid, validate};
 use crate::waf::{RequestHead, Verdict, WafMode};
@@ -136,14 +138,8 @@ fn reject(
     openai_error(status, kind, reason, message)
 }
 
-fn authenticate(app: &App, headers: &HeaderMap) -> Option<Arc<KeyEntry>> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let secret = value.strip_prefix("Bearer ")?.trim();
-    app.keys.authenticate(secret)
-}
-
 /// Shared prologue: lockout check and authentication.
-fn authorize(
+async fn authorize(
     app: &Arc<App>,
     ip: IpAddr,
     headers: &HeaderMap,
@@ -162,18 +158,25 @@ fn authorize(
             app.config.auth_lockout.block_secs,
         ));
     }
-    match authenticate(app, headers) {
-        Some(key) => Ok((key, fin)),
-        None => {
+    match crate::auth::authenticate(app, headers).await {
+        Ok(key) => Ok((key, fin)),
+        Err(error) => {
             if app.lockout.record_failure(ip) {
                 tracing::warn!(%ip, "client blocked after repeated authentication failures");
             }
+            let (code, message) = match &error {
+                AuthError::InvalidToken(reason) => {
+                    tracing::info!(%ip, ?reason, "Entra token rejected");
+                    ("invalid_token", "invalid or unauthorized access token")
+                }
+                _ => ("invalid_api_key", "invalid API key"),
+            };
             Err(reject(
                 fin,
                 StatusCode::UNAUTHORIZED,
-                "invalid_api_key",
+                code,
                 "invalid_request_error",
-                "invalid API key",
+                message,
             ))
         }
     }
@@ -194,7 +197,7 @@ pub async fn list_models(
         ..Default::default()
     };
     let fin = Finalizer::new(app.clone(), record, started);
-    let (key, mut fin) = match authorize(&app, ip, &headers, fin) {
+    let (key, mut fin) = match authorize(&app, ip, &headers, fin).await {
         Ok(ok) => ok,
         Err(response) => return response,
     };
@@ -202,8 +205,8 @@ pub async fn list_models(
     fin.record.status = 200;
     fin.record.outcome = "completed".into();
     let data: Vec<Value> = app
-        .nodes
-        .models()
+        .router
+        .models(&app.nodes)
         .into_iter()
         .filter(|m| key.allows_model(m))
         .map(|m| json!({"id": m, "object": "model", "owned_by": "fleet"}))
@@ -233,19 +236,29 @@ pub async fn completions(
     };
     let mut fin = Finalizer::new(app.clone(), record, started);
     fin.record.waf = req.extensions().get::<WafDetected>().map(|d| d.0.clone());
-    let (key, mut fin) = match authorize(&app, ip, &headers, fin) {
+    let (key, mut fin) = match authorize(&app, ip, &headers, fin).await {
         Ok(ok) => ok,
         Err(response) => return response,
     };
     fin.record.key_id = Some(key.id.clone());
 
-    if req.uri().query().is_some() {
+    // Azure OpenAI style: /openai/deployments/{name}/... with ?api-version=.
+    let azure = path.starts_with("/openai/");
+    let deployment = path
+        .strip_prefix("/openai/deployments/")
+        .and_then(|rest| rest.split('/').next())
+        .map(str::to_owned);
+    let query_ok = match req.uri().query() {
+        None => true,
+        Some(q) => azure && q.split('&').all(|kv| kv.starts_with("api-version=")),
+    };
+    if !query_ok {
         return reject(
             fin,
             StatusCode::BAD_REQUEST,
             "unexpected_query",
             "invalid_request_error",
-            "this endpoint takes no query parameters",
+            "this endpoint takes no query parameters (except api-version on /openai/ paths)",
         );
     }
     let json_body = headers
@@ -327,7 +340,11 @@ pub async fn completions(
             );
         }
     };
-    let endpoint = if path == "/v1/chat/completions" {
+    if let Some(name) = &deployment {
+        // The deployment in the URL selects the model, as in Azure OpenAI.
+        json["model"] = Value::String(name.clone());
+    }
+    let endpoint = if path.ends_with("/chat/completions") {
         Endpoint::Chat
     } else {
         Endpoint::Completion
@@ -351,7 +368,7 @@ pub async fn completions(
         .unwrap_or_default()
         .to_owned();
     // Unknown and forbidden models look identical to avoid leaking the catalogue.
-    if !app.nodes.has_model(&model) || !key.allows_model(&model) {
+    if !app.router.has_model(&model, &app.nodes) || !key.allows_model(&model) {
         return reject(
             fin,
             StatusCode::NOT_FOUND,
@@ -408,14 +425,12 @@ pub async fn completions(
     // Always ask streams for usage so tokens are accounted; remember whether
     // the client wanted to see that chunk.
     let mut client_wants_usage = true;
-    let payload = if stream {
+    if stream {
         client_wants_usage = json
             .pointer("/stream_options/include_usage")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if client_wants_usage {
-            body
-        } else {
+        if !client_wants_usage {
             let options = json
                 .as_object_mut()
                 .unwrap()
@@ -425,13 +440,11 @@ pub async fn completions(
                 *options = json!({});
             }
             options["include_usage"] = Value::Bool(true);
-            Bytes::from(serde_json::to_vec(&json).unwrap())
         }
-    } else {
-        body
-    };
+    }
+    drop(body);
 
-    forward(app, fin, &path, &model, payload, stream, client_wants_usage).await
+    forward(app, fin, endpoint, &model, json, stream, client_wants_usage).await
 }
 
 fn http_version(version: Version) -> &'static str {
@@ -567,62 +580,139 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// Where one attempt goes.
+enum Upstream {
+    Node(InflightGuard),
+    Provider(Arc<ProviderRuntime>),
+}
+
+impl Upstream {
+    fn label(&self) -> String {
+        match self {
+            Upstream::Node(g) => g.node().id.clone(),
+            Upstream::Provider(p) => format!("provider:{}", p.name),
+        }
+    }
+
+    fn url(&self, endpoint: Endpoint) -> String {
+        let suffix = match endpoint {
+            Endpoint::Chat => "chat/completions",
+            Endpoint::Completion => "completions",
+        };
+        match self {
+            Upstream::Node(g) => format!("{}/v1/{suffix}", g.node().base_url),
+            Upstream::Provider(p) => format!("{}/{suffix}", p.base_url),
+        }
+    }
+
+    fn trip(&self, open: std::time::Duration) {
+        match self {
+            Upstream::Node(g) => g.node().trip(open),
+            Upstream::Provider(p) => p.trip(open),
+        }
+    }
+
+    fn reset(&self) {
+        match self {
+            Upstream::Node(g) => g.node().reset_circuit(),
+            Upstream::Provider(p) => p.reset_circuit(),
+        }
+    }
+}
+
+/// Try the route's targets in order until one answers. Only failures before
+/// any byte reaches the client move on to the next node or target.
 async fn forward(
     app: Arc<App>,
     mut fin: Finalizer,
-    path: &str,
+    endpoint: Endpoint,
     model: &str,
-    payload: Bytes,
+    mut json: Value,
     stream: bool,
     client_wants_usage: bool,
 ) -> Response {
+    let mut payloads: std::collections::HashMap<String, Bytes> = Default::default();
+    let mut payload_for = |upstream_model: &str| -> Bytes {
+        payloads
+            .entry(upstream_model.to_string())
+            .or_insert_with(|| {
+                json["model"] = Value::String(upstream_model.to_string());
+                Bytes::from(serde_json::to_vec(&json).unwrap())
+            })
+            .clone()
+    };
+    let max_attempts = app.config.max_attempts as u32;
+    let open = std::time::Duration::from_millis(app.config.circuit.open_ms);
     let mut tried: Vec<String> = Vec::new();
     let mut attempts = 0u32;
-    while (attempts as usize) < app.config.max_attempts {
-        let Some(node) = app.nodes.select(model, &tried) else {
-            break;
-        };
-        attempts += 1;
-        tried.push(node.id.clone());
-        fin.record.attempts = attempts;
-        fin.record.node = Some(node.id.clone());
-        fin.record.region = Some(node.region.clone());
-        let guard = node.acquire();
-        match attempt(
-            &app,
-            fin,
-            guard,
-            path,
-            payload.clone(),
-            stream,
-            client_wants_usage,
-        )
-        .await
-        {
-            Ok(response) => return response,
-            Err((reason, returned)) => {
-                fin = returned;
-                app.metrics
-                    .upstream_attempts
-                    .with_label_values(&[node.id.as_str(), reason])
-                    .inc();
-                node.trip(std::time::Duration::from_millis(app.config.circuit.open_ms));
-                tracing::warn!(node = %node.id, reason, request_id = %fin.record.request_id, "backend attempt failed");
+    let mut last_reason = None;
+    'targets: for target in app.router.plan(model) {
+        let payload = payload_for(&target.upstream_model);
+        loop {
+            if attempts >= max_attempts {
+                break 'targets;
+            }
+            let upstream = match &target.kind {
+                TargetKind::Pool(pool) => match app.nodes.select(pool, &tried) {
+                    Some(node) => Upstream::Node(node.acquire()),
+                    None => break,
+                },
+                TargetKind::Provider(p) => Upstream::Provider(p.clone()),
+            };
+            let label = upstream.label();
+            attempts += 1;
+            tried.push(label.clone());
+            fin.record.attempts = attempts;
+            fin.record.node = Some(label.clone());
+            fin.record.region = Some(match &upstream {
+                Upstream::Node(g) => g.node().region.clone(),
+                Upstream::Provider(_) => "provider".into(),
+            });
+            let provider = matches!(upstream, Upstream::Provider(_));
+            match attempt(
+                &app,
+                fin,
+                upstream,
+                endpoint,
+                payload.clone(),
+                stream,
+                client_wants_usage,
+            )
+            .await
+            {
+                Ok(response) => return response,
+                Err((reason, returned, upstream)) => {
+                    fin = returned;
+                    app.metrics
+                        .upstream_attempts
+                        .with_label_values(&[label.as_str(), reason])
+                        .inc();
+                    upstream.trip(open);
+                    last_reason = Some(reason);
+                    tracing::warn!(upstream = %label, reason, request_id = %fin.record.request_id, "upstream attempt failed");
+                }
+            }
+            if provider {
+                break; // one attempt per provider target
             }
         }
     }
-    let (status, code, message) = if attempts == 0 {
-        (
+    let (status, code, message) = match (attempts, last_reason) {
+        (0, _) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "no_capacity",
             "no backend is currently available for this model; retry shortly",
-        )
-    } else {
-        (
+        ),
+        (_, Some("rate_limited")) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "upstream_rate_limited",
+            "the model backends are rate limited; retry shortly",
+        ),
+        _ => (
             StatusCode::BAD_GATEWAY,
             "upstream_unavailable",
             "the model backend failed to respond; retry shortly",
-        )
+        ),
     };
     fin.record.status = status.as_u16();
     fin.record.outcome = if attempts == 0 {
@@ -639,53 +729,67 @@ async fn forward(
     with_retry_after(openai_error(status, "server_error", code, message), 2)
 }
 
-/// One backend attempt. On failure the finalizer is handed back so the caller
-/// can retry; once any byte is committed to the client the attempt is final.
+type AttemptError = (&'static str, Finalizer, Upstream);
+
+/// One upstream attempt. On failure the finalizer is handed back so the
+/// caller can try elsewhere; once any byte is committed the attempt is final.
 // The finalizer is moved back and forth once per attempt; boxing it would
 // only add an allocation.
 #[allow(clippy::result_large_err)]
 async fn attempt(
     app: &Arc<App>,
     mut fin: Finalizer,
-    guard: InflightGuard,
-    path: &str,
+    upstream: Upstream,
+    endpoint: Endpoint,
     payload: Bytes,
     stream: bool,
     client_wants_usage: bool,
-) -> Result<Response, (&'static str, Finalizer)> {
-    let node = guard.node().clone();
+) -> Result<Response, AttemptError> {
+    let label = upstream.label();
     let timeouts = &app.config.timeouts;
     let mut builder = app
         .client
-        .post(format!("{}{}", node.base_url, path))
+        .post(upstream.url(endpoint))
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-request-id", fin.record.request_id.as_str())
         .body(payload);
-    if let Some(key) = &app.backend_key {
-        builder = builder.bearer_auth(key);
+    match &upstream {
+        Upstream::Node(_) => {
+            if let Some(key) = &app.backend_key {
+                builder = builder.bearer_auth(key);
+            }
+        }
+        Upstream::Provider(p) => match p.authorize(builder, &app.imds).await {
+            Ok(b) => builder = b,
+            Err(e) => {
+                tracing::error!(provider = %p.name, error = %format!("{e:#}"), "provider credentials unavailable");
+                return Err(("provider_auth", fin, upstream));
+            }
+        },
     }
     let response = match timeout(timeouts.first_byte(), builder.send()).await {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => {
-            return Err((
-                if e.is_connect() {
-                    "connect_error"
-                } else {
-                    "request_error"
-                },
-                fin,
-            ));
+            let reason = if e.is_connect() {
+                "connect_error"
+            } else {
+                "request_error"
+            };
+            return Err((reason, fin, upstream));
         }
-        Err(_) => return Err(("timeout", fin)),
+        Err(_) => return Err(("timeout", fin, upstream)),
     };
     let status = response.status();
-    if matches!(status.as_u16(), 502..=504) {
-        return Err(("bad_status", fin));
+    if matches!(status.as_u16(), 500..=504) {
+        return Err(("bad_status", fin, upstream));
+    }
+    if status.as_u16() == 429 {
+        return Err(("rate_limited", fin, upstream));
     }
     // A backend rejecting our credentials is a deployment fault, not the
     // client's: never surface it as the client's 401.
     if matches!(status.as_u16(), 401 | 403) {
-        return Err(("backend_auth", fin));
+        return Err(("backend_auth", fin, upstream));
     }
     let request_id = HeaderValue::from_str(&fin.record.request_id).ok();
 
@@ -698,11 +802,11 @@ async fn attempt(
         .await
         {
             Ok(Ok(body)) => body,
-            _ => return Err(("error_body", fin)),
+            _ => return Err(("error_body", fin, upstream)),
         };
         app.metrics
             .upstream_attempts
-            .with_label_values(&[node.id.as_str(), "client_error"])
+            .with_label_values(&[label.as_str(), "client_error"])
             .inc();
         fin.record.status = status.as_u16();
         fin.record.outcome = "completed".into();
@@ -720,13 +824,13 @@ async fn attempt(
         let remaining = timeouts.total().saturating_sub(fin.started.elapsed());
         let body = match timeout(remaining, read_limited(response, MAX_NON_STREAM_RESPONSE)).await {
             Ok(Ok(body)) => body,
-            Ok(Err(_)) => return Err(("body_error", fin)),
-            Err(_) => return Err(("timeout", fin)),
+            Ok(Err(_)) => return Err(("body_error", fin, upstream)),
+            Err(_) => return Err(("timeout", fin, upstream)),
         };
-        node.reset_circuit();
+        upstream.reset();
         app.metrics
             .upstream_attempts
-            .with_label_values(&[node.id.as_str(), "ok"])
+            .with_label_values(&[label.as_str(), "ok"])
             .inc();
         fin.ttfb = Some(fin.started.elapsed());
         fin.usage = serde_json::from_slice::<Value>(&body)
@@ -741,22 +845,22 @@ async fn attempt(
         if let Some(id) = request_id {
             out = out.header("x-request-id", id);
         }
-        drop(guard);
+        drop(upstream);
         return Ok(out.body(Body::from(body)).unwrap());
     }
 
     // Streaming: wait for the first chunk before committing, so a backend
     // that dies before producing anything can still be retried.
-    let mut upstream = response.bytes_stream();
-    let first = match timeout(timeouts.first_byte(), upstream.next()).await {
+    let mut chunks = response.bytes_stream();
+    let first = match timeout(timeouts.first_byte(), chunks.next()).await {
         Ok(Some(Ok(bytes))) => bytes,
-        Ok(Some(Err(_))) | Ok(None) => return Err(("stream_error", fin)),
-        Err(_) => return Err(("timeout", fin)),
+        Ok(Some(Err(_))) | Ok(None) => return Err(("stream_error", fin, upstream)),
+        Err(_) => return Err(("timeout", fin, upstream)),
     };
-    node.reset_circuit();
+    upstream.reset();
     app.metrics
         .upstream_attempts
-        .with_label_values(&[node.id.as_str(), "ok"])
+        .with_label_values(&[label.as_str(), "ok"])
         .inc();
     fin.ttfb = Some(fin.started.elapsed());
     fin.record.status = 200;
@@ -767,7 +871,8 @@ async fn attempt(
     let idle = timeouts.idle();
     let deadline = tokio::time::Instant::from_std(fin.started + timeouts.total());
     tokio::spawn(async move {
-        let _guard = guard;
+        // Holds the node's in-flight slot until the stream ends.
+        let _upstream = upstream;
         let mut fin = fin;
         let mut sse = SseProcessor::new(client_wants_usage);
         let mut client_gone = false;
@@ -780,7 +885,7 @@ async fn attempt(
             tokio::select! {
                 _ = tx.closed() => { client_gone = true; }
                 _ = &mut deadline => { fin.record.outcome = "timeout".into(); break; }
-                next = timeout(idle, upstream.next()) => match next {
+                next = timeout(idle, chunks.next()) => match next {
                     Err(_) => { fin.record.outcome = "timeout".into(); break; }
                     Ok(None) => {
                         if let Some(rest) = sse.finish() {
@@ -807,7 +912,7 @@ async fn attempt(
             let _ = tx.send(Ok(Bytes::from(event))).await;
         }
         fin.usage = sse.usage;
-        // Dropping `upstream` here closes the backend connection, which makes
+        // Dropping `chunks` here closes the backend connection, which makes
         // vLLM abort the generation when the client disconnected.
     });
 
