@@ -374,16 +374,53 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
         Some(Tls::Acme {
             domains,
             directory_url,
+            challenge,
+            dns,
+            on_demand,
             ..
         }) => {
-            let groups = fleet_gateway::edge::acme_domain_groups(&config, domains);
+            let groups = fleet_gateway::acme::domain_groups(&config, domains);
             anyhow::ensure!(
-                !groups.is_empty(),
-                "ACME needs [tls] domains or sites with hosts"
+                !groups.is_empty() || on_demand.is_some(),
+                "ACME needs [tls] domains, sites with hosts, or on_demand"
             );
             let ca = directory_url.as_deref().unwrap_or("Let's Encrypt");
+            let via = match challenge {
+                fleet_gateway::config::AcmeChallenge::TlsAlpn01 => "tls-alpn-01".to_string(),
+                fleet_gateway::config::AcmeChallenge::Http01 => "http-01".to_string(),
+                fleet_gateway::config::AcmeChallenge::Dns01 => format!(
+                    "dns-01 via {}",
+                    match dns.as_deref() {
+                        Some(fleet_gateway::config::DnsProvider::Azure { zone, .. }) =>
+                            format!("Azure DNS zone {zone}"),
+                        Some(fleet_gateway::config::DnsProvider::Cloudflare { .. }) =>
+                            "Cloudflare".into(),
+                        Some(fleet_gateway::config::DnsProvider::Exec { command }) =>
+                            command.join(" "),
+                        None => "?".into(),
+                    }
+                ),
+            };
             for group in groups {
-                println!("tls: automatic certificate ({ca}) for {}", group.join(", "));
+                println!(
+                    "tls: automatic certificate ({ca}, {via}) for {}",
+                    group.join(", ")
+                );
+            }
+            if let Some(od) = on_demand {
+                println!(
+                    "tls: on-demand certificates for {}{} (at most {}/min)",
+                    if od.allow.is_empty() {
+                        "-".into()
+                    } else {
+                        od.allow.join(", ")
+                    },
+                    od.ask
+                        .as_deref()
+                        .map(|a| format!(", or as {a} approves"))
+                        .unwrap_or_default(),
+                    od.per_minute
+                );
             }
         }
     }
@@ -551,7 +588,6 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     if let Some(u) = &http3 {
         sockets.push(("http3", u.try_clone()?.into()));
     }
-    let tls = fleet_gateway::edge::tls_config(&app)?;
 
     // Stopping: SIGTERM, or a successor having taken over.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -573,11 +609,15 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         .with_graceful_shutdown(stopped())
         .into_future(),
     );
+    let tls = fleet_gateway::edge::tls_config(&app)?;
     if let Some(redirect) = redirect {
         let https_port = config.listen.port();
         let stop = stopped();
+        let acme = tls.as_ref().and_then(|t| t.acme.clone());
         tokio::spawn(async move {
-            if let Err(e) = fleet_gateway::edge::serve_redirect(redirect, https_port, stop).await {
+            if let Err(e) =
+                fleet_gateway::edge::serve_redirect(redirect, https_port, acme, stop).await
+            {
                 tracing::error!(error = %format!("{e:#}"), "HTTP redirect listener failed");
             }
         });
@@ -661,9 +701,14 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     if let (Some(socket), Some(tls)) = (http3, tls.clone()) {
         let (app, stop) = (app.clone(), public_stop.clone());
         tokio::spawn(async move {
-            if let Err(e) =
-                fleet_gateway::http3::serve(app.clone(), public_router(app), socket, tls, stop)
-                    .await
+            if let Err(e) = fleet_gateway::http3::serve(
+                app.clone(),
+                public_router(app),
+                socket,
+                tls.config,
+                stop,
+            )
+            .await
             {
                 tracing::error!(error = %format!("{e:#}"), "HTTP/3 listener failed");
             }

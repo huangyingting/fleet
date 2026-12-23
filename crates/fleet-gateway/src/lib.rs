@@ -1,11 +1,13 @@
 //! Fleet gateway: OpenAI-compatible data plane in front of Spot GPU nodes.
 
+pub mod acme;
 pub mod admin;
 pub mod auth;
 pub mod config;
 pub mod crs;
 pub mod edge;
 pub mod error;
+pub mod forward_auth;
 #[cfg(unix)]
 pub mod handoff;
 pub mod http3;

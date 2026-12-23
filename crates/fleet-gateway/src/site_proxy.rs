@@ -21,7 +21,7 @@ use crate::sites::{ProxyRoute, Site};
 use crate::waf::{RequestHead, WafMode};
 
 /// Connection-scoped headers that must not be forwarded (RFC 9110 §7.6.1).
-const HOP_BY_HOP: &[&str] = &[
+pub(crate) const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -38,8 +38,16 @@ const FORWARDING: &[&str] = &[
     "x-forwarded-for",
     "x-forwarded-proto",
     "x-forwarded-host",
+    "x-forwarded-prefix",
     "x-real-ip",
 ];
+
+/// Tell the upstream which prefix a route took off the path.
+fn forwarded_prefix(headers: &mut HeaderMap, stripped: Option<&str>) {
+    if let Some(v) = stripped.and_then(|p| HeaderValue::from_str(p).ok()) {
+        headers.insert(HeaderName::from_static("x-forwarded-prefix"), v);
+    }
+}
 
 fn status(code: StatusCode, text: &'static str) -> Response {
     (
@@ -52,7 +60,7 @@ fn status(code: StatusCode, text: &'static str) -> Response {
 
 /// Request headers for the upstream: hop-by-hop and spoofable forwarding
 /// headers removed, `X-Forwarded-*` set from what the gateway observed.
-fn upstream_headers(
+pub(crate) fn upstream_headers(
     app: &App,
     incoming: &HeaderMap,
     client: IpAddr,
@@ -156,7 +164,7 @@ pub async fn handle(
     site: Arc<Site>,
     peer: SocketAddr,
     host: String,
-    req: Request,
+    mut req: Request,
 ) -> Response {
     let ctx = crate::proxy::context(&app, peer, &req);
     let ip = ctx.ip;
@@ -183,6 +191,28 @@ pub async fn handle(
         log.finish(404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
+    if let Some(auth) = &site.forward_auth {
+        use crate::forward_auth::{Decision, check, excluded, strip_identity};
+        strip_identity(auth, req.headers_mut());
+        if !excluded(auth, &path) {
+            let request = (req.method(), req.uri(), req.headers());
+            match check(&app, auth, request, &host, ip).await {
+                Ok(Decision::Allow(identity)) => req.headers_mut().extend(identity),
+                Ok(Decision::Deny(response)) => {
+                    log.finish(response.status().as_u16(), None, "forward_auth_denied");
+                    return response;
+                }
+                Err(e) => {
+                    tracing::warn!(site = %site.name, error = %format!("{e:#}"), "forward_auth failed");
+                    log.finish(503, None, "forward_auth_unavailable");
+                    return status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authentication unavailable",
+                    );
+                }
+            }
+        }
+    }
     if let Some(files) = &route.files {
         return serve_files(files, &route.prefix, req, log).await;
     }
@@ -366,6 +396,8 @@ pub async fn handle(
         .path_and_query()
         .map_or("/", |p| p.as_str())
         .to_string();
+    let (target, stripped) = route.upstream_target(&path_and_query);
+    forwarded_prefix(&mut headers, stripped);
     let open = Duration::from_millis(app.config.circuit.open_ms);
     let upstreams = route.order();
     let last = upstreams.len() - 1;
@@ -377,10 +409,7 @@ pub async fn handle(
         };
         let request = app
             .proxy_client
-            .request(
-                parts.method.clone(),
-                format!("{}{}", upstream.base, path_and_query),
-            )
+            .request(parts.method.clone(), format!("{}{}", upstream.base, target))
             .headers(headers.clone())
             .body(body);
         let retryable = buffered.is_some() && i < last;
@@ -692,10 +721,13 @@ async fn websocket(
         .path_and_query()
         .map_or("/", |p| p.as_str())
         .to_string();
+    let (target, stripped) = route.upstream_target(&path_and_query);
     let mut builder = hyper::Request::builder()
         .method(axum::http::Method::GET)
-        .uri(path_and_query);
-    *builder.headers_mut().unwrap() = upstream_headers(&app, req.headers(), ip, &host, true);
+        .uri(target.as_ref());
+    let mut headers = upstream_headers(&app, req.headers(), ip, &host, true);
+    forwarded_prefix(&mut headers, stripped);
+    *builder.headers_mut().unwrap() = headers;
     let upstream_req = builder.body(http_body_util::Empty::<Bytes>::new()).unwrap();
 
     let Ok((mut sender, connection)) =

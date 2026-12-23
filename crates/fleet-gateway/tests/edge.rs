@@ -609,7 +609,7 @@ async fn http3_serves_the_same_router() {
         app.clone(),
         public_router(app.clone()),
         socket,
-        tls,
+        tls.config,
         stopped,
     ));
 

@@ -30,11 +30,16 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tokio-stream.workspace = true
 toml.workspace = true
 tracing.workspace = true
-rustls-acme = { version = "0.15", default-features = false, features = ["axum", "tokio", "aws-lc-rs", "tls12", "webpki-roots"] }
+# Certificates (acme.rs): the ACME protocol; challenge certificates;
+# certificate validity; TLS handshakes that wait for an on-demand certificate.
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "aws-lc-rs", "rcgen"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+x509-parser = "0.18"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service", "http1", "http2"] }

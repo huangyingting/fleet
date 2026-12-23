@@ -1,6 +1,7 @@
 //! Sites: which hostnames are served and how (LLM API, reverse proxy or
 //! files).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -85,6 +86,8 @@ fn files(root: &std::path::Path, spa: bool) -> Files {
 
 pub struct ProxyRoute {
     pub prefix: String,
+    /// Upstreams get the path without the prefix.
+    pub strip: bool,
     pub upstreams: Vec<Arc<Upstream>>,
     /// Instead of upstreams: files.
     pub files: Option<Files>,
@@ -92,6 +95,24 @@ pub struct ProxyRoute {
 }
 
 impl ProxyRoute {
+    /// The path (and query) the upstream gets for `path_and_query`, and the
+    /// prefix taken off, if any.
+    pub fn upstream_target<'a>(&self, path_and_query: &'a str) -> (Cow<'a, str>, Option<&str>) {
+        let prefix = self.prefix.trim_end_matches('/');
+        match path_and_query.strip_prefix(prefix) {
+            Some(rest) if self.strip && !prefix.is_empty() => {
+                let rest = if rest.starts_with('/') {
+                    Cow::Borrowed(rest)
+                } else {
+                    // "/api" -> "/", "/api?x" -> "/?x"
+                    Cow::Owned(format!("/{rest}"))
+                };
+                (rest, Some(prefix))
+            }
+            _ => (Cow::Borrowed(path_and_query), None),
+        }
+    }
+
     /// Upstreams in the order to try: round-robin start, healthy first.
     pub fn order(&self) -> Vec<Arc<Upstream>> {
         let n = self.upstreams.len();
@@ -117,6 +138,7 @@ pub struct Site {
     pub routes: Vec<ProxyRoute>,
     pub compress: bool,
     pub health_check: Option<crate::config::HealthCheck>,
+    pub forward_auth: Option<crate::config::ForwardAuth>,
 }
 
 impl Site {
@@ -157,6 +179,7 @@ impl Sites {
                 .iter()
                 .map(|r| ProxyRoute {
                     prefix: r.path.clone(),
+                    strip: r.strip_prefix,
                     upstreams: r.upstreams.iter().map(|u| Upstream::new(u)).collect(),
                     files: r.root.as_deref().map(|root| files(root, site.spa)),
                     next: AtomicUsize::new(0),
@@ -165,6 +188,7 @@ impl Sites {
             if !site.upstreams.is_empty() {
                 routes.push(ProxyRoute {
                     prefix: "/".into(),
+                    strip: false,
                     upstreams: site.upstreams.iter().map(|u| Upstream::new(u)).collect(),
                     files: None,
                     next: AtomicUsize::new(0),
@@ -173,6 +197,7 @@ impl Sites {
             if let Some(root) = &site.root {
                 routes.push(ProxyRoute {
                     prefix: "/".into(),
+                    strip: false,
                     upstreams: Vec::new(),
                     files: Some(files(root, site.spa)),
                     next: AtomicUsize::new(0),
@@ -191,6 +216,7 @@ impl Sites {
                 routes,
                 compress: site.compress,
                 health_check: site.health_check.clone(),
+                forward_auth: site.forward_auth.clone(),
             });
             if site.hosts.is_empty() {
                 default = Some(runtime.clone());

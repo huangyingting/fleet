@@ -136,6 +136,34 @@ pub struct Site {
     pub compress: bool,
     /// Proxy sites: probe every upstream; failing ones get no traffic.
     pub health_check: Option<HealthCheck>,
+    /// Proxy and static sites: an external service authorizes every
+    /// request first.
+    pub forward_auth: Option<ForwardAuth>,
+}
+
+/// An authentication service (Authelia, Authentik, oauth2-proxy, ...)
+/// asked about every request, as Caddy's `forward_auth`, Traefik's
+/// ForwardAuth or nginx's `auth_request`: it gets a GET with the request's
+/// headers plus `X-Forwarded-Method`, `-Uri`, `-Host`, `-Proto`, `-For`. A
+/// 2xx lets the request through, with `copy_headers` from its answer; any
+/// other answer (a login redirect, 401, 403) goes to the client as is.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardAuth {
+    pub url: String,
+    /// Headers of the service's answer passed to the upstream (the
+    /// signed-in user, say). Clients cannot send them themselves.
+    #[serde(default)]
+    pub copy_headers: Vec<String>,
+    /// Paths that need no authentication (and their subpaths).
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    #[serde(default = "default_forward_auth_timeout")]
+    pub timeout_ms: u64,
+}
+
+fn default_forward_auth_timeout() -> u64 {
+    5_000
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -147,6 +175,11 @@ pub struct SiteRoute {
     pub upstreams: Vec<String>,
     /// a directory of files.
     pub root: Option<PathBuf>,
+    /// Take `path` off the request path before proxying (`/api/users` ->
+    /// `/users`), as Caddy's `handle_path`; the upstream gets the prefix in
+    /// `X-Forwarded-Prefix`. Files routes always strip it.
+    #[serde(default)]
+    pub strip_prefix: bool,
 }
 
 /// Active health checks of a proxy site's upstreams.
@@ -422,9 +455,9 @@ pub struct StaticPool {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, tag = "mode", rename_all = "snake_case")]
 pub enum Tls {
-    /// Let's Encrypt via TLS-ALPN-01 on the HTTPS port itself. Every site's
-    /// hostnames get their own certificate; `domains` adds one more
-    /// certificate (for the default site).
+    /// Certificates from an ACME CA (Let's Encrypt by default). Every
+    /// site's hostnames get their own certificate; `domains` adds one more
+    /// (for the default site; `*.example.com` needs DNS-01).
     Acme {
         #[serde(default)]
         domains: Vec<String>,
@@ -437,12 +470,91 @@ pub enum Tls {
         directory_url: Option<String>,
         /// PEM CA bundle trusted for `directory_url` (private CAs).
         directory_ca_file: Option<PathBuf>,
+        /// How the CA checks control of a name: tls-alpn-01 (on the HTTPS
+        /// port), http-01 (needs `http_redirect_listen` on port 80) or
+        /// dns-01 (a TXT record through `dns`; wildcards, and hosts the CA
+        /// cannot reach).
+        #[serde(default)]
+        challenge: AcmeChallenge,
+        /// The DNS provider for dns-01.
+        dns: Option<Box<DnsProvider>>,
+        /// Resolvers that must see the TXT record before the CA is asked to
+        /// check it (host:port); the system's by default.
+        #[serde(default)]
+        dns_resolvers: Vec<String>,
+        #[serde(default = "default_dns_propagation")]
+        dns_propagation_timeout_secs: u64,
+        /// Certificates issued during the TLS handshake for names not known
+        /// in advance (customers' own domains, say), as Caddy's on-demand
+        /// TLS.
+        on_demand: Option<OnDemandTls>,
     },
     /// Certificate and key from PEM files.
     Files {
         cert_file: PathBuf,
         key_file: PathBuf,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub enum AcmeChallenge {
+    #[default]
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+    #[serde(rename = "http-01")]
+    Http01,
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+/// Where dns-01 TXT records are written.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, tag = "provider", rename_all = "snake_case")]
+pub enum DnsProvider {
+    /// An Azure DNS zone, with the VM's managed identity (DNS Zone
+    /// Contributor on the zone) or a bearer token file.
+    Azure {
+        subscription: String,
+        resource_group: String,
+        zone: String,
+        /// A user-assigned identity's client ID.
+        managed_identity_client_id: Option<String>,
+        /// A bearer token instead of the managed identity.
+        token_file: Option<PathBuf>,
+        /// Overridable for tests and sovereign clouds.
+        management_url: Option<String>,
+    },
+    /// A Cloudflare zone, with an API token allowed Zone.DNS:Edit.
+    Cloudflare {
+        zone_id: String,
+        api_token_file: PathBuf,
+        api_url: Option<String>,
+    },
+    /// Any other DNS: a command run as `<command...> present|cleanup <fqdn>
+    /// <value>` (an RFC 2136 nsupdate script, a lego or acme.sh hook, ...).
+    Exec { command: Vec<String> },
+}
+
+/// Who may get a certificate on demand: names matching `allow`
+/// (`*.example.com` matches one label), or names a service at `ask`
+/// approves (GET `ask?domain=<name>` answering 2xx), as in Caddy.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnDemandTls {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    pub ask: Option<String>,
+    /// New certificates per minute at most (a CA's rate limits are the
+    /// operator's to keep).
+    #[serde(default = "default_on_demand_rate")]
+    pub per_minute: u32,
+}
+
+fn default_dns_propagation() -> u64 {
+    180
+}
+fn default_on_demand_rate() -> u32 {
+    10
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -777,6 +889,32 @@ impl Config {
                     "health_check fails and passes must be at least 1"
                 );
             }
+            if let Some(auth) = &site.forward_auth {
+                ensure!(
+                    site.kind != SiteKind::Llm,
+                    "forward_auth is for proxy and static sites (LLM sites have their own authentication)"
+                );
+                ensure!(
+                    auth.url.starts_with("http://") || auth.url.starts_with("https://"),
+                    "forward_auth.url must be an http(s) URL"
+                );
+                for name in &auth.copy_headers {
+                    ensure!(
+                        axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                        "forward_auth.copy_headers: {name} is not a header name"
+                    );
+                }
+                for path in &auth.exclude_paths {
+                    ensure!(
+                        path.starts_with('/') && !path.trim_end_matches('/').is_empty(),
+                        "forward_auth.exclude_paths: {path} must be a path below /"
+                    );
+                }
+                ensure!(
+                    auth.timeout_ms >= 1,
+                    "forward_auth.timeout_ms must be at least 1"
+                );
+            }
             if site.kind == SiteKind::Proxy {
                 ensure!(
                     !site.upstreams.is_empty() || !site.routes.is_empty(),
@@ -798,6 +936,10 @@ impl Config {
                         route.path.starts_with('/'),
                         "route path {} must start with /",
                         route.path
+                    );
+                    ensure!(
+                        !route.strip_prefix || route.path != "/",
+                        "route /: strip_prefix has nothing to strip"
                     );
                 }
             }
@@ -867,6 +1009,67 @@ impl Config {
             );
         }
         ensure!(!self.http3 || self.tls.is_some(), "http3 needs [tls]");
+        if let Some(Tls::Acme {
+            domains,
+            challenge,
+            dns,
+            on_demand,
+            ..
+        }) = &self.tls
+        {
+            for name in domains {
+                ensure!(
+                    crate::acme::valid_hostname(&name.to_ascii_lowercase()),
+                    "tls.domains: {name} is not a host name"
+                );
+                ensure!(
+                    !name.starts_with("*.") || dns.is_some(),
+                    "tls.domains: {name} is a wildcard, which needs dns-01 ([tls] dns)"
+                );
+            }
+            match challenge {
+                AcmeChallenge::Dns01 => ensure!(dns.is_some(), "challenge dns-01 needs [tls] dns"),
+                AcmeChallenge::Http01 => ensure!(
+                    self.http_redirect_listen.is_some(),
+                    "challenge http-01 needs http_redirect_listen (port 80)"
+                ),
+                AcmeChallenge::TlsAlpn01 => {}
+            }
+            match dns.as_deref() {
+                Some(DnsProvider::Exec { command }) => {
+                    ensure!(!command.is_empty(), "tls.dns: command must not be empty")
+                }
+                Some(DnsProvider::Azure { zone, .. }) => {
+                    ensure!(!zone.is_empty(), "tls.dns: zone must be set")
+                }
+                Some(DnsProvider::Cloudflare { zone_id, .. }) => {
+                    ensure!(!zone_id.is_empty(), "tls.dns: zone_id must be set")
+                }
+                None => {}
+            }
+            if let Some(od) = on_demand {
+                ensure!(
+                    !od.allow.is_empty() || od.ask.is_some(),
+                    "tls.on_demand needs allow or ask: otherwise anyone could make the gateway request certificates"
+                );
+                for pattern in &od.allow {
+                    ensure!(
+                        crate::acme::valid_hostname(pattern),
+                        "tls.on_demand.allow: {pattern} is not a host name or *.domain"
+                    );
+                }
+                if let Some(ask) = &od.ask {
+                    ensure!(
+                        ask.starts_with("http://") || ask.starts_with("https://"),
+                        "tls.on_demand.ask must be an http(s) URL"
+                    );
+                }
+                ensure!(
+                    od.per_minute >= 1,
+                    "tls.on_demand.per_minute must be at least 1"
+                );
+            }
+        }
         if let Some(xdp) = &self.xdp {
             ensure!(!xdp.interface.is_empty(), "xdp.interface must be set");
             ensure!(
@@ -985,6 +1188,82 @@ mod tests {
             check(&format!("{entra}{}", ok.replace("okta", "entra")))
                 .unwrap_err()
                 .contains("twice")
+        );
+    }
+
+    #[test]
+    fn acme_settings_are_checked() {
+        let check = |redirect: &str, tls: &str| {
+            let text = format!("mode = \"acme\"\ncache_dir = \"/tmp\"\n{tls}");
+            let config = Config {
+                tls: Some(toml::from_str(&text).map_err(|e| e.to_string())?),
+                http_redirect_listen: (!redirect.is_empty()).then(|| redirect.parse().unwrap()),
+                ..Config::default()
+            };
+            config.validate().map_err(|e| e.to_string())
+        };
+        assert_eq!(check("", "domains = [\"a.example.com\"]"), Ok(()));
+        assert!(
+            check("", "domains = [\"*.example.com\"]")
+                .unwrap_err()
+                .contains("wildcard")
+        );
+        assert!(
+            check("", "domains = [\"bad name\"]")
+                .unwrap_err()
+                .contains("not a host name")
+        );
+        let dns = "dns = { provider = \"exec\", command = [\"/bin/hook\"] }";
+        assert_eq!(
+            check(
+                "",
+                &format!("challenge = \"dns-01\"\ndomains = [\"*.example.com\"]\n{dns}")
+            ),
+            Ok(())
+        );
+        assert!(
+            check("", "challenge = \"dns-01\"")
+                .unwrap_err()
+                .contains("needs [tls] dns")
+        );
+        assert!(
+            check("", "dns = { provider = \"exec\", command = [] }")
+                .unwrap_err()
+                .contains("command")
+        );
+        assert!(
+            check(
+                "",
+                "dns = { provider = \"azure\", subscription = \"s\", resource_group = \"g\", zone = \"\" }"
+            )
+            .unwrap_err()
+            .contains("zone")
+        );
+        assert!(
+            check("", "challenge = \"http-01\"")
+                .unwrap_err()
+                .contains("http_redirect_listen")
+        );
+        assert_eq!(check("0.0.0.0:80", "challenge = \"http-01\""), Ok(()));
+        // On demand: an open door unless restricted.
+        assert!(
+            check("", "on_demand = {}")
+                .unwrap_err()
+                .contains("allow or ask")
+        );
+        assert_eq!(
+            check("", "on_demand = { allow = [\"*.customers.example.com\"] }"),
+            Ok(())
+        );
+        assert!(
+            check("", "on_demand = { ask = \"file:///etc/passwd\" }")
+                .unwrap_err()
+                .contains("http(s)")
+        );
+        assert!(
+            check("", "on_demand = { allow = [\"a.com\"], per_minute = 0 }")
+                .unwrap_err()
+                .contains("per_minute")
         );
     }
 }

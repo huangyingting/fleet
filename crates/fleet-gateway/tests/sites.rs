@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use fleet_gateway::config::{Config, Site, SiteKind, SiteRoute};
 use fleet_gateway::keys::KeyStore;
 use fleet_gateway::waf::{WafConfig, WafMode};
@@ -288,6 +289,89 @@ async fn routes_by_path_and_fails_over() {
 }
 
 #[tokio::test]
+async fn strips_route_prefixes_when_asked() {
+    let api = upstream("api").await;
+    let web = upstream("web").await;
+    let gw = gateway(Config {
+        sites: vec![proxy_site(
+            "app.test",
+            vec![format!("http://{web}")],
+            vec![
+                SiteRoute {
+                    path: "/api/".into(),
+                    upstreams: vec![format!("http://{api}")],
+                    strip_prefix: true,
+                    ..Default::default()
+                },
+                // A path on the upstream: /v2/x -> /internal/v2/x.
+                SiteRoute {
+                    path: "/v2".into(),
+                    upstreams: vec![format!("http://{api}/internal")],
+                    ..Default::default()
+                },
+                SiteRoute {
+                    path: "/sock/".into(),
+                    upstreams: vec![format!("http://{api}")],
+                    strip_prefix: true,
+                    ..Default::default()
+                },
+            ],
+            None,
+        )],
+        ..Config::default()
+    })
+    .await;
+    let c = client();
+    let get = |path: &str| {
+        let c = c.clone();
+        let url = format!("http://{gw}{path}");
+        async move {
+            c.get(url)
+                .header("host", "app.test")
+                .header("x-forwarded-prefix", "/evil")
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let v = get("/api/users/7?q=1").await;
+    assert_eq!(v["upstream"], "api");
+    assert_eq!(v["uri"], "/users/7?q=1");
+    assert_eq!(v["headers"]["x-forwarded-prefix"], "/api");
+    assert_eq!(get("/api/").await["uri"], "/");
+    let v = get("/v2/x").await;
+    assert_eq!(
+        v["uri"], "/internal/v2/x",
+        "the path is kept without strip_prefix"
+    );
+    assert!(
+        v["headers"].get("x-forwarded-prefix").is_none(),
+        "client-supplied X-Forwarded-Prefix is dropped"
+    );
+    assert_eq!(get("/apix").await["upstream"], "web");
+
+    // WebSocket upgrades go to the stripped path too (/sock/ws -> /ws).
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{gw}/sock/ws"
+        ))
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("host", "app.test".parse().unwrap());
+    let (mut ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+    ws.send(tokio_tungstenite::tungstenite::Message::Text("hi".into()))
+        .await
+        .unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert_eq!(reply.into_text().unwrap().as_str(), "echo:hi");
+}
+
+#[tokio::test]
 async fn enforces_body_limit_and_site_waf() {
     let up = upstream("app").await;
     let gw = gateway(Config {
@@ -421,6 +505,7 @@ async fn redirects_http_to_https() {
     tokio::spawn(fleet_gateway::edge::serve_redirect(
         listener,
         443,
+        None,
         std::future::pending(),
     ));
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -736,4 +821,133 @@ async fn health_checks_take_failing_upstreams_out() {
         seen.contains("flaky"),
         "a recovered upstream got no traffic: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn forward_auth_guards_sites() {
+    use std::sync::{Arc, Mutex};
+    let up = upstream("app").await;
+    // Auth service: the "session=good" cookie is alice; anything else goes
+    // to the login page. Records what it was asked.
+    let seen: Arc<Mutex<Vec<HeaderMap>>> = Arc::default();
+    let auth = {
+        let seen = seen.clone();
+        serve(axum::Router::new().route(
+            "/verify",
+            axum::routing::get(move |headers: HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(headers.clone());
+                    let good = headers
+                        .get("cookie")
+                        .is_some_and(|c| c.to_str().unwrap().contains("session=good"));
+                    if good {
+                        (StatusCode::OK, [("remote-user", "alice")], "").into_response()
+                    } else {
+                        let back = headers["x-forwarded-uri"].to_str().unwrap().to_string();
+                        (
+                            StatusCode::FOUND,
+                            [("location", format!("https://auth.test/login?rd={back}"))],
+                            "please sign in",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        ))
+        .await
+    };
+    let site = |auth_url: String| Site {
+        forward_auth: Some(fleet_gateway::config::ForwardAuth {
+            url: auth_url,
+            copy_headers: vec!["Remote-User".into()],
+            exclude_paths: vec!["/public/".into()],
+            timeout_ms: 2000,
+        }),
+        ..proxy_site("app.test", vec![format!("http://{up}")], vec![], None)
+    };
+    let gw = gateway(Config {
+        sites: vec![site(format!("http://{auth}/verify"))],
+        ..Config::default()
+    })
+    .await;
+    let c = client();
+    let send = |method: reqwest::Method, path: &str, cookie: Option<&str>| {
+        let mut r = c
+            .request(method, format!("http://{gw}{path}"))
+            .header("host", "app.test")
+            .header("remote-user", "admin");
+        if let Some(cookie) = cookie {
+            r = r.header("cookie", cookie);
+        }
+        r.send()
+    };
+
+    // No session: the auth service's answer, and the upstream is not asked.
+    let resp = send(reqwest::Method::POST, "/private/x?y=1", None)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 302);
+    assert_eq!(
+        resp.headers()["location"],
+        "https://auth.test/login?rd=/private/x?y=1"
+    );
+    assert_eq!(resp.text().await.unwrap(), "please sign in");
+    {
+        let asked = seen.lock().unwrap();
+        let h = asked.last().unwrap();
+        assert_eq!(h["x-forwarded-method"], "POST");
+        assert_eq!(h["x-forwarded-host"], "app.test");
+        assert_eq!(h["x-forwarded-for"], "127.0.0.1");
+        assert!(
+            h.get("remote-user").is_none(),
+            "spoofed identity is not shown to the service"
+        );
+    }
+
+    // Signed in: the upstream gets the identity from the service only.
+    let v: Value = send(reqwest::Method::GET, "/private/x", Some("session=good"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["uri"], "/private/x");
+    assert_eq!(v["headers"]["remote-user"], "alice");
+
+    // Excluded paths need no session, and carry no client-made identity.
+    let v: Value = send(reqwest::Method::GET, "/public/logo.png", None)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["uri"], "/public/logo.png");
+    assert!(v["headers"].get("remote-user").is_none());
+    for sneaky in [
+        "/public/../private",
+        "/public/..;/private",
+        "/public/%2e%2e/private",
+    ] {
+        let resp = send(reqwest::Method::GET, sneaky, None).await.unwrap();
+        assert_eq!(resp.status(), 302, "{sneaky}");
+    }
+
+    // The service down: closed, not open.
+    let dead = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    let gw = gateway(Config {
+        sites: vec![site(format!("http://{dead}/verify"))],
+        ..Config::default()
+    })
+    .await;
+    let resp = client()
+        .get(format!("http://{gw}/private"))
+        .header("host", "app.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
 }

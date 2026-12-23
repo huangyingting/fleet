@@ -42,6 +42,17 @@ jobs:
       - run: cargo build --release -p fleet-gateway
       - run: scripts/test-xdp.sh
 
+  # Certificates from Pebble (Let's Encrypt's test CA): every challenge,
+  # wildcards, on-demand issuance, the cache.
+  acme:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p fleet-gateway
+      - run: scripts/acme-pebble-check.sh
+
   actuator:
     runs-on: ubuntu-24.04
     defaults:

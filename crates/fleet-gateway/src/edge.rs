@@ -19,7 +19,6 @@ use anyhow::Context as _;
 use axum::Router;
 use axum::response::IntoResponse;
 use axum_server::accept::{Accept, DefaultAcceptor};
-use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use dashmap::DashMap;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
@@ -620,163 +619,47 @@ fn rustls_config(
     Ok(Arc::new(config))
 }
 
-/// Picks the certificate resolver by SNI, like Caddy: one certificate per
-/// site. Unknown or missing SNI falls back to the first site.
-struct SniResolver {
-    by_name: std::collections::HashMap<String, Arc<dyn rustls::server::ResolvesServerCert>>,
-    default: Arc<dyn rustls::server::ResolvesServerCert>,
-}
-
-impl std::fmt::Debug for SniResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SniResolver")
-            .field("names", &self.by_name.keys().collect::<Vec<_>>())
-            .finish()
-    }
-}
-
-impl rustls::server::ResolvesServerCert for SniResolver {
-    fn resolve(
-        &self,
-        hello: rustls::server::ClientHello<'_>,
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let resolver = hello
-            .server_name()
-            .and_then(|name| self.by_name.get(&name.to_ascii_lowercase()))
-            .unwrap_or(&self.default)
-            .clone();
-        resolver.resolve(hello)
-    }
-}
-
-/// Certificate groups: one per site with hostnames, plus `[tls] domains`.
-pub fn acme_domain_groups(config: &crate::config::Config, extra: &[String]) -> Vec<Vec<String>> {
-    let mut groups: Vec<Vec<String>> = config
-        .sites
-        .iter()
-        .filter(|s| !s.hosts.is_empty())
-        .map(|s| s.hosts.clone())
-        .collect();
-    let extra: Vec<String> = extra
-        .iter()
-        .map(|d| d.to_ascii_lowercase())
-        .filter(|d| !groups.iter().flatten().any(|g| g == d))
-        .collect();
-    if !extra.is_empty() {
-        groups.push(extra);
-    }
-    groups
-}
-
-fn acme_client_config(ca_file: &std::path::Path) -> anyhow::Result<Arc<rustls::ClientConfig>> {
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(ca_file)
-        .with_context(|| format!("reading {}", ca_file.display()))?
-    {
-        roots.add(cert?)?;
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    Ok(Arc::new(
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    ))
-}
-
-/// Start ACME for every certificate group; returns the SNI resolver.
-fn start_acme(app: &App, tls: &Tls) -> anyhow::Result<Arc<dyn rustls::server::ResolvesServerCert>> {
-    use futures_util::StreamExt;
-    let Tls::Acme {
-        domains,
-        contact,
-        cache_dir,
-        production,
-        directory_url,
-        directory_ca_file,
-    } = tls
-    else {
-        unreachable!("called for ACME only");
-    };
-    let groups = acme_domain_groups(&app.config, domains);
-    anyhow::ensure!(
-        !groups.is_empty(),
-        "ACME needs [tls] domains or sites with hosts"
-    );
-    let client_config = directory_ca_file
-        .as_deref()
-        .map(acme_client_config)
-        .transpose()?;
-    let mut by_name = std::collections::HashMap::new();
-    let mut default = None;
-    for group in groups {
-        let mut acme = rustls_acme::AcmeConfig::new(group.clone())
-            .contact(contact.iter().map(|c| format!("mailto:{c}")))
-            .cache(rustls_acme::caches::DirCache::new(cache_dir.clone()));
-        acme = match directory_url {
-            Some(url) => acme.directory(url),
-            None => acme.directory_lets_encrypt(*production),
-        };
-        if let Some(client) = &client_config {
-            acme = acme.client_tls_config(client.clone());
-        }
-        let mut state = acme.state();
-        let resolver: Arc<dyn rustls::server::ResolvesServerCert> = state.resolver();
-        for name in &group {
-            by_name.insert(name.clone(), resolver.clone());
-        }
-        default.get_or_insert_with(|| resolver.clone());
-        let label = group.join(",");
-        tokio::spawn(async move {
-            // Drives issuance and renewal for the life of the process.
-            while let Some(event) = state.next().await {
-                match event {
-                    Ok(ok) => tracing::info!(domains = %label, event = ?ok, "ACME"),
-                    Err(err) => {
-                        tracing::error!(domains = %label, error = ?err, "ACME certificate error")
-                    }
-                }
-            }
-        });
-        tracing::info!(domains = %group.join(","), "certificate automation enabled");
-    }
-    Ok(Arc::new(SniResolver {
-        by_name,
-        default: default.expect("at least one group"),
-    }))
-}
-
-/// Plain-HTTP listener that redirects every request to HTTPS.
+/// Plain-HTTP listener that redirects every request to HTTPS, and answers
+/// HTTP-01 challenges.
 pub async fn serve_redirect(
     listener: std::net::TcpListener,
     https_port: u16,
+    acme: Option<Arc<crate::acme::Acme>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     use axum::http::{StatusCode, header};
-    let redirect = move |req: axum::extract::Request| async move {
-        let host = req
-            .headers()
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string());
-        let Some(host) = host.filter(|h| {
-            !h.is_empty()
-                && h.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-        }) else {
-            return (StatusCode::BAD_REQUEST, "missing or invalid Host").into_response();
-        };
-        let port = if https_port == 443 {
-            String::new()
-        } else {
-            format!(":{https_port}")
-        };
-        let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
-        (
-            StatusCode::PERMANENT_REDIRECT,
-            [(header::LOCATION, format!("https://{host}{port}{path}"))],
-        )
-            .into_response()
+    let redirect = move |req: axum::extract::Request| {
+        let acme = acme.clone();
+        async move {
+            if let (Some(acme), Some(token)) = (&acme, crate::acme::http01_token(req.uri().path()))
+                && let Some(answer) = acme.http01(token)
+            {
+                return ([(header::CONTENT_TYPE, "text/plain")], answer).into_response();
+            }
+            let host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string());
+            let Some(host) = host.filter(|h| {
+                !h.is_empty()
+                    && h.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            }) else {
+                return (StatusCode::BAD_REQUEST, "missing or invalid Host").into_response();
+            };
+            let port = if https_port == 443 {
+                String::new()
+            } else {
+                format!(":{https_port}")
+            };
+            let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+            (
+                StatusCode::PERMANENT_REDIRECT,
+                [(header::LOCATION, format!("https://{host}{port}{path}"))],
+            )
+                .into_response()
+        }
     };
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tracing::info!(listen = %listener.local_addr()?, "redirecting HTTP to HTTPS");
@@ -821,24 +704,91 @@ pub fn check_certificate_files(
     file_resolver(cert_file, key_file).map(|_| ())
 }
 
-/// The TLS configuration of the public listeners (certificate files or
-/// ACME, whose automation starts here), or None for plain HTTP. Built once:
+/// The public listeners' TLS: the rustls configuration and, with ACME, the
+/// certificate manager (on-demand certificates, HTTP-01 answers).
+#[derive(Clone)]
+pub struct TlsSetup {
+    pub config: Arc<rustls::ServerConfig>,
+    pub acme: Option<Arc<crate::acme::Acme>>,
+}
+
+/// The TLS of the public listeners (certificate files or ACME, whose
+/// issuance and renewal start here), or None for plain HTTP. Built once:
 /// HTTP/3 uses it too.
-pub fn tls_config(app: &App) -> anyhow::Result<Option<Arc<rustls::ServerConfig>>> {
-    Ok(match app.config.tls.clone() {
+pub fn tls_config(app: &App) -> anyhow::Result<Option<TlsSetup>> {
+    Ok(match &app.config.tls {
         None => None,
         Some(Tls::Files {
             cert_file,
             key_file,
         }) => {
             tracing::info!(cert = %cert_file.display(), "TLS with certificate files");
-            Some(rustls_config(file_resolver(&cert_file, &key_file)?)?)
+            Some(TlsSetup {
+                config: rustls_config(file_resolver(cert_file, key_file)?)?,
+                acme: None,
+            })
         }
-        Some(tls @ Tls::Acme { .. }) => {
+        Some(
+            tls @ Tls::Acme {
+                domains, on_demand, ..
+            },
+        ) => {
+            let groups = crate::acme::domain_groups(&app.config, domains);
+            anyhow::ensure!(
+                !groups.is_empty() || on_demand.is_some(),
+                "ACME needs [tls] domains, sites with hosts, or on_demand"
+            );
+            let acme = crate::acme::Acme::new(tls, groups, app.client.clone())?;
+            acme.spawn();
             tracing::info!("TLS with automatic certificates");
-            Some(rustls_config(start_acme(app, &tls)?)?)
+            Some(TlsSetup {
+                config: rustls_config(acme.clone())?,
+                acme: Some(acme),
+            })
         }
     })
+}
+
+/// TLS handshakes that read the ClientHello first: a name without a
+/// certificate gets one on demand (when ACME allows it) before the
+/// handshake goes on.
+#[derive(Clone)]
+pub struct TlsAcceptor {
+    config: Arc<rustls::ServerConfig>,
+    acme: Option<Arc<crate::acme::Acme>>,
+    /// How long a handshake waits for an on-demand certificate; issuance
+    /// goes on after that, for the client's next attempt.
+    wait: Duration,
+}
+
+impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
+    type Stream = tokio_rustls::server::TlsStream<TcpStream>;
+    type Service = S;
+    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, S)>> + Send>>;
+
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        let (config, acme, wait) = (self.config.clone(), self.acme.clone(), self.wait);
+        Box::pin(async move {
+            let start =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+                    .await?;
+            if let Some(acme) = acme.filter(|a| a.on_demand()) {
+                let hello = start.client_hello();
+                let validation = hello.alpn().is_some_and(|mut protocols| {
+                    protocols.any(|p| p == crate::acme::ACME_TLS_ALPN)
+                });
+                let name = hello.server_name().map(str::to_ascii_lowercase);
+                if let (Some(name), false) = (name, validation)
+                    && acme.lookup(&name).is_none()
+                {
+                    let task = tokio::spawn(async move { acme.ensure(&name).await });
+                    let _ = tokio::time::timeout(wait, task).await;
+                }
+            }
+            let tls = start.into_stream(config).await?;
+            Ok((tls, service))
+        })
+    }
 }
 
 /// Serve the public router on `listener` until `stop` turns true, then
@@ -850,7 +800,7 @@ pub async fn serve_public(
     app: Arc<App>,
     router: Router,
     listener: std::net::TcpListener,
-    tls: Option<Arc<rustls::ServerConfig>>,
+    tls: Option<TlsSetup>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let edge = app.config.edge.clone();
@@ -937,10 +887,14 @@ pub async fn serve_public(
             )
             .await
         }
-        Some(config) => {
+        Some(tls) => {
             tracing::info!(%listen, "serving HTTPS");
             let acceptor = edge_acceptor!(
-                RustlsAcceptor::new(RustlsConfig::from_config(config)),
+                TlsAcceptor {
+                    config: tls.config,
+                    acme: tls.acme,
+                    wait: handshake_timeout.saturating_sub(Duration::from_secs(2)),
+                },
                 Some(app.security.ja4.clone())
             );
             accept_loop(
@@ -1008,8 +962,12 @@ where
                 let (acceptor, router, builder, app) = (acceptor.clone(), router.clone(), builder.clone(), app.clone());
                 let drain = drain_rx.clone();
                 connections.spawn(async move {
-                    let Ok((stream, _)) = acceptor.accept(tcp, ()).await else {
-                        return;
+                    let stream = match acceptor.accept(tcp, ()).await {
+                        Ok((stream, _)) => stream,
+                        Err(e) => {
+                            tracing::debug!(%peer, error = %e, "connection refused or handshake failed");
+                            return;
+                        }
                     };
                     let activity = app.connections.get(&peer);
                     let service = tower::ServiceExt::map_request(router, move |mut req: axum::http::Request<hyper::body::Incoming>| {

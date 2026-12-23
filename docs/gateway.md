@@ -61,6 +61,77 @@ production = true              # false = Let's Encrypt staging
 `mode = "files"` with `cert_file`/`key_file` serves one certificate you
 manage. Without `[tls]` the gateway serves plain HTTP (development only).
 
+Each site gets one certificate for its `hosts`; `domains` adds one more. The
+certificates and the ACME account are cached in `cache_dir`. Certificates are
+renewed when a third of their lifetime is left; checks run hourly, and failures
+are retried after 1, 2, 4, … minutes.
+
+**Challenges.** The CA has to check that the gateway controls each name.
+`challenge` picks how:
+
+* `tls-alpn-01` (the default) runs on port 443 itself.
+* `http-01` answers on the port 80 listener, so it needs
+  `http_redirect_listen`.
+* `dns-01` writes a TXT record. This is the only way to get a wildcard, and it
+  works for hosts that are not reachable from the internet.
+
+```toml
+[tls]
+mode = "acme"
+cache_dir = "/var/lib/fleet/gateway/acme"
+challenge = "dns-01"
+domains = ["example.com", "*.example.com"]
+dns = { provider = "azure", subscription = "<id>", resource_group = "rg-dns", zone = "example.com" }
+# dns_resolvers = ["1.1.1.1:53"]       # must see the record first (default: the system's)
+# dns_propagation_timeout_secs = 180
+```
+
+DNS providers:
+
+* `azure`: an Azure DNS zone. The gateway authenticates with the VM's managed
+  identity, which needs *DNS Zone Contributor* on the zone. For a
+  user-assigned identity, set `managed_identity_client_id`; for a bearer token
+  instead, set `token_file`. A name and its wildcard share the same TXT record
+  set, so their values are merged, not overwritten.
+* `cloudflare`: `zone_id`, and `api_token_file` holding a token with
+  Zone.DNS:Edit.
+* `exec`: any other DNS. The gateway runs `<command…> present|cleanup <fqdn>
+  <value>`, so an nsupdate (RFC 2136) script or a lego/acme.sh hook works.
+
+A wildcard in `domains` always uses dns-01, whatever `challenge` says.
+
+**On-demand certificates**, like Caddy's on-demand TLS, are for names that
+are not known in advance, such as customers pointing their own domains at the
+gateway. The first TLS handshake for a name without a certificate gets one
+issued. That handshake waits up to the handshake timeout minus 2 s; if
+issuance takes longer, the client's next attempt gets the certificate.
+
+```toml
+[tls]
+mode = "acme"
+cache_dir = "/var/lib/fleet/gateway/acme"
+on_demand = { allow = ["*.customers.example.com"], ask = "http://127.0.0.1:9000/allowed", per_minute = 10 }
+```
+
+A name gets a certificate only when:
+
+* it matches an `allow` pattern (`*.` matches one label), or
+* the `ask` service approves it: `GET <ask>?domain=<name>` answers 2xx.
+
+Without either setting, anyone could make the gateway request certificates,
+so the configuration is refused. Other limits:
+
+* Refused names are not checked again for 10 minutes.
+* At most `per_minute` new certificates are issued per minute, which keeps
+  the gateway within the CA's rate limits.
+* Renewal checks the name again. A name that is no longer allowed is served
+  until its certificate expires, then dropped.
+* HTTP/3 uses the certificates already issued; the first connection for a
+  new name arrives over TCP anyway.
+
+`scripts/acme-pebble-check.sh` runs every challenge, wildcards, on-demand
+issuance and the certificate cache against Pebble, Let's Encrypt's test CA.
+
 ### Sites
 
 ```toml
@@ -81,6 +152,11 @@ health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails
   [[sites.routes]]             # longest path prefix wins
   path = "/api/"
   upstreams = ["http://10.0.0.5:8080", "http://10.0.0.6:8080"]
+  strip_prefix = true          # /api/users -> /users upstream (X-Forwarded-Prefix: /api)
+
+  [[sites.routes]]
+  path = "/v1/"
+  upstreams = ["http://10.0.0.7:8080/legacy"]   # /v1/x -> /legacy/v1/x
 
   [[sites.routes]]             # files next to proxied paths
   path = "/assets/"            # /assets/app.js -> /srv/assets/app.js
@@ -110,6 +186,9 @@ without `hosts` is the catch-all). Proxy behaviour:
   successes (`fleet_gateway_upstream_healthy{site,upstream}`). If every
   upstream fails, requests still try them: checks never take a site down by
   themselves.
+* A route's path is kept unless the route sets `strip_prefix`. An upstream
+  URL with a path puts that path in front of the request path. Together they
+  rewrite prefixes, WebSocket upgrades included.
 * WebSocket upgrades are forwarded to `http://` upstreams.
 * Responses stream; nothing is buffered or time-limited after the first byte.
 * `compress` compresses what the upstream sent uncompressed, for clients
@@ -127,6 +206,39 @@ Files (`kind = "static"`, or a route with `root`):
 * `file.br` or `file.gz` is sent instead of `file` when present and the
   client accepts it.
 * A route's prefix is taken off the path.
+
+**Forward auth.** An external service can decide on every request to a
+proxy or static site: Authelia, Authentik, oauth2-proxy, or your own. This is
+Caddy's `forward_auth`, Traefik's ForwardAuth, nginx's `auth_request`.
+
+```toml
+[sites.forward_auth]
+url = "http://127.0.0.1:9091/api/authz/forward-auth"
+copy_headers = ["Remote-User", "Remote-Groups", "Remote-Email"]
+exclude_paths = ["/public/", "/healthz"]
+# timeout_ms = 5000
+```
+
+The service gets a GET with the request's headers (cookies, Authorization)
+and `X-Forwarded-Method`, `-Uri`, `-Host`, `-Proto`, `-For`.
+
+* A 2xx answer lets the request through. The upstream gets the
+  `copy_headers` from the service's answer.
+* Any other answer goes to the client as is: a login redirect, a 401 with
+  `WWW-Authenticate`, a 403.
+* If the service cannot be reached, the request gets a 503. The site stays
+  closed, not open.
+
+Security details:
+
+* The check runs before the request body is read. Unauthenticated requests
+  are refused before their body is read or inspected.
+* Clients cannot send `copy_headers` themselves; theirs are removed, on
+  excluded paths too.
+* `exclude_paths` are compared on the decoded, dot-segment-resolved path,
+  and only on whole path segments. `/public/../admin` and
+  `/public/%2e%2e/admin` still need authentication. Paths containing `;`
+  always need it, because `/public/..;/admin` is `/admin` to some servers.
 
 **HTTP/3.** Set `http3 = true` (with `[tls]`) and open UDP on the `listen`
 port. Responses then advertise HTTP/3 (`Alt-Svc`), and browsers switch to
@@ -700,8 +812,12 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 | --- | --- |
 | `example.com { ... }` | `[[sites]] hosts = ["example.com"]` |
 | automatic HTTPS | `[tls] mode = "acme"` (certificates per site) |
+| `tls { dns azure ... }` / `*.example.com` | `challenge = "dns-01"`, `dns = { provider = "azure" \| "cloudflare" \| "exec" }` |
+| `on_demand_tls { ask ... }` | `on_demand = { ask = "...", allow = [...] }` |
 | `reverse_proxy 127.0.0.1:3000` | `kind = "proxy"`, `upstreams = ["http://127.0.0.1:3000"]` |
-| `handle_path /api/* { reverse_proxy ... }` | `[[sites.routes]] path = "/api/"` (path is kept, not stripped) |
+| `handle /api/* { reverse_proxy ... }` | `[[sites.routes]] path = "/api/"` |
+| `handle_path /api/* { reverse_proxy ... }` | the same with `strip_prefix = true` |
+| `forward_auth authelia:9091 { uri ...; copy_headers ... }` | `[sites.forward_auth]` |
 | `reverse_proxy a b { lb_policy round_robin }` | several `upstreams` |
 | `request_body { max_size 10MB }` | `max_body_bytes` |
 | coraza-caddy | `[waf]` + per-site `waf`; tuning in the security policy |
@@ -715,5 +831,6 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 | HTTP/3 (on by default in Caddy) | `http3 = true` |
 | `caddy reload` | `systemctl reload fleet-gateway` |
 
-Not supported: on-demand TLS, DNS-01 challenges, path stripping for proxied
-routes, Caddy plugins.
+Caddy plugins have no equivalent: the gateway has no plugin mechanism. What
+they are most used for is built in: WAF, rate limits, geo, forward auth, DNS
+providers. Other DNS providers can be added through `exec`.

@@ -13,6 +13,8 @@
 | Address rotation within IPv6 | Connection caps, request budgets, lockouts, bans and IP rate limits count an IPv6 /64 as one client |
 | Protocol abuse (HTTP/1, HTTP/2, HTTP/3) | Request smuggling refused (conflicting framing, obs-fold, NUL); one Host per request, matching the target; concurrent stream limit; Rapid Reset, CONTINUATION-flood and MadeYouReset fixes; HTTP/2 control-frame floods (PING, SETTINGS, PRIORITY, empty DATA) disconnected; HTTP/3 without 0-RTT, with address validation under load and the same caps, bans and idle limits as TCP |
 | Path traversal (static files) | Percent-decoding and `..`, encoded-slash and backslash handling by the file server; nothing outside `root` is served |
+| Unauthenticated access to proxied apps | `forward_auth` to an external service (Authelia, Authentik, oauth2-proxy) before the body is read; fails closed (503); identity headers only from the service (clients' removed); exclusions compared on normalized paths (`..`, encoded dots, `;` parameters cannot reach a protected path) |
+| Certificate abuse (on-demand TLS) | Names issued only if allowed (patterns or an `ask` service); per-minute issuance cap; refusals cached (bounded memory); renewals re-checked |
 | Outage during changes | Reloads and upgrades hand the listening sockets to a new process (no refused connection); a configuration that fails to start leaves the running gateway serving |
 | WAF denial of service | Linear-time regex engine (no catastrophic backtracking); no request decompression (no zip bombs) |
 | Log flooding | Bounded log queues (dropped and counted, never blocking requests); logs rotated at 512 MB, checked hourly |
