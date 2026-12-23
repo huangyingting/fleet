@@ -9,7 +9,8 @@ param name string = 'fleet-gw'
 @description('DNS label; the gateway answers on <label>.<region>.cloudapp.azure.com.')
 param dnsLabel string
 
-param vmSize string = 'Standard_D2as_v5'
+@description('Production: a D-series size. Burstable B2als_v2 suits tests.')
+param vmSize string = 'Standard_B2als_v2'
 param adminUsername string = 'fleetadmin'
 
 @description('OpenSSH public key for the administrator account.')
@@ -23,7 +24,13 @@ param wireguardSourceIps array = []
 
 param wireguardPort int = 51820
 param vnetPrefix string = '10.76.0.0/24'
-param osDiskSizeGB int = 64
+param osDiskSizeGB int = 32
+
+@allowed([
+  'StandardSSD_LRS'
+  'Premium_LRS'
+])
+param osDiskType string = 'StandardSSD_LRS'
 
 param tags object = {
   project: 'fleet'
@@ -189,7 +196,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
         createOption: 'FromImage'
         diskSizeGB: osDiskSizeGB
         managedDisk: {
-          storageAccountType: 'Premium_LRS'
+          storageAccountType: osDiskType
         }
         deleteOption: 'Delete'
       }

@@ -24,12 +24,12 @@ param gatewayPublicIp string
 @description('CIDRs allowed to reach the deployment (SCM) endpoint.')
 param deployerSourceCidrs array
 
-@description('public: Storage reachable over the internet with Entra auth only. private: dedicated VNet and private endpoints.')
+@description('private (default): dedicated VNet, VNet integration and Storage private endpoints; works under governance policies that disable Storage public network access. public: Storage reachable over the internet with Entra auth only (no private endpoint cost).')
 @allowed([
-  'public'
   'private'
+  'public'
 ])
-param networkMode string = 'public'
+param networkMode string = 'private'
 
 @description('Storage services exposed through private endpoints in private mode.')
 param privateEndpointServices array = [
@@ -290,19 +290,24 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
 
   resource appSettings 'config' = {
     name: 'appsettings'
-    properties: {
+    // The host only uses HTTP and timer triggers, which need Blob alone. In
+    // private mode, Queue/Table endpoints are configured only when they have
+    // private endpoints, so the host never tries an unreachable service.
+    properties: union({
       FUNCTIONS_EXTENSION_VERSION: '~4'
       AzureWebJobsFeatureFlags: 'EnableWorkerIndexing'
       AzureWebJobsStorage__credential: 'managedidentity'
       AzureWebJobsStorage__blobServiceUri: storage.properties.primaryEndpoints.blob
-      AzureWebJobsStorage__queueServiceUri: storage.properties.primaryEndpoints.queue
-      AzureWebJobsStorage__tableServiceUri: storage.properties.primaryEndpoints.table
       FLEET_ACTUATOR_CONFIG_JSON: string(actuatorConfig)
       FLEET_STATE_ACCOUNT_URL: storage.properties.primaryEndpoints.blob
       FLEET_STATE_CONTAINER: stateContainerName
       FLEET_STATE_BLOB: 'state.json'
       FLEET_RECONCILE_SCHEDULE: reconcileSchedule
-    }
+    }, !isPrivate || contains(privateEndpointServices, 'queue') ? {
+      AzureWebJobsStorage__queueServiceUri: storage.properties.primaryEndpoints.queue
+    } : {}, !isPrivate || contains(privateEndpointServices, 'table') ? {
+      AzureWebJobsStorage__tableServiceUri: storage.properties.primaryEndpoints.table
+    } : {})
   }
 }
 

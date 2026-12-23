@@ -12,7 +12,8 @@ param groupName string
 @description('Node names; VM names are fleet-<name>.')
 param nodeNames array
 
-param vmSize string = 'Standard_D2as_v5'
+@description('Spot size; GPU sizes in production. B2ats_v2 is the cheapest simulator.')
+param vmSize string = 'Standard_B2ats_v2'
 param adminUsername string = 'fleetadmin'
 
 @description('Break-glass key; nodes accept no inbound connections.')
@@ -30,7 +31,7 @@ param nodeCustomData object
 param outboundMode string = 'default'
 
 param vnetPrefix string = '10.79.0.0/24'
-param osDiskSizeGB int = 64
+param osDiskSizeGB int = 32
 
 param tags object = {
   project: 'fleet'

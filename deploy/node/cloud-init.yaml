@@ -1,5 +1,5 @@
 #cloud-config
-# Fleet Spot node. Rendered per node by scripts/deploy.py; @@NAME@@ markers
+# Fleet Spot node. Rendered per node by scripts/deploy.py; placeholder markers
 # are substituted. Contains the node's WireGuard private key: delivered only
 # through the VM's protected custom data.
 package_update: true

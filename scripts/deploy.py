@@ -173,7 +173,9 @@ def deploy_gateway(env: Env) -> None:
                               name="fleet-gateway", params={
                                   "location": gw["location"],
                                   "dnsLabel": gw["dns_label"],
-                                  "vmSize": gw.get("vm_size", "Standard_D2as_v5"),
+                                  "vmSize": gw.get("vm_size", "Standard_B2als_v2"),
+                                  "osDiskSizeGB": gw.get("os_disk_gb", 32),
+                                  "osDiskType": gw.get("os_disk_type", "StandardSSD_LRS"),
                                   "sshPublicKey": env.ssh_key().with_suffix(".pub").read_text().strip(),
                                   "adminSourceCidrs": env.cfg["deployer_cidrs"],
                               })
@@ -214,7 +216,8 @@ def deploy_node_groups(env: Env) -> None:
                                           "location": group["location"],
                                           "groupName": group["name"],
                                           "nodeNames": [n.id for n in nodes],
-                                          "vmSize": group.get("vm_size", "Standard_D2as_v5"),
+                                          "vmSize": group.get("vm_size", "Standard_B2ats_v2"),
+                                          "osDiskSizeGB": group.get("os_disk_gb", 32),
                                           "sshPublicKey": env.ssh_key().with_suffix(".pub").read_text().strip(),
                                           "nodeCustomData": custom,
                                           "outboundMode": group.get("outbound_mode", "default"),
@@ -232,6 +235,51 @@ def actuator_package(env: Env) -> Path:
     return path
 
 
+def publish_function(subscription: str, base_url: str, package: Path) -> None:
+    """Zip-deploy with remote build through the app's deployment (SCM) site.
+
+    Uses a token from the subscription's own tenant; `az functionapp
+    deployment source config-zip` uses the CLI's default tenant and is
+    rejected for apps in other tenants.
+    """
+    import urllib.error
+    import urllib.request
+
+    host = base_url.split("://", 1)[1].split("/", 1)[0]
+    name, rest = host.split(".", 1)
+    scm = f"https://{name}.scm.{rest}"
+    token = az("account", "get-access-token", "--subscription", subscription, "--query", "accessToken", output="tsv")
+    headers = {"Authorization": f"Bearer {token}"}
+    for attempt in range(6):
+        req = urllib.request.Request(f"{scm}/api/publish?RemoteBuild=true&Deployer=fleet", data=package.read_bytes(),
+                                     method="POST", headers={**headers, "Content-Type": "application/zip"})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                location = resp.headers.get("Location") or f"{scm}/api/deployments/latest"
+            break
+        except urllib.error.HTTPError as e:
+            # Fresh apps and new role assignments take a few minutes to settle.
+            detail = e.read().decode(errors="replace")[:300]
+            if attempt == 5:
+                raise SystemExit(f"publish to {name} failed: HTTP {e.code} {detail}")
+            log(f"publish attempt {attempt + 1} returned HTTP {e.code}; retrying")
+            time.sleep(30)
+    for _ in range(90):
+        time.sleep(10)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(location, headers=headers), timeout=60) as resp:
+                status = json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            if e.code in (202, 404):
+                continue
+            raise
+        if status.get("complete") or status.get("status") in (3, 4):
+            if status.get("status") != 4:
+                raise SystemExit(f"publish to {name} failed: {status.get('status_text') or status}")
+            return
+    raise SystemExit(f"publish to {name} did not finish")
+
+
 def deploy_actuators(env: Env) -> None:
     nodes = env.nodes()
     actuators = env.state.setdefault("actuators", {})
@@ -241,7 +289,7 @@ def deploy_actuators(env: Env) -> None:
         vms = [{"name": n.id, "subscription_id": sub, "resource_group": n.resource_group, "vm_name": n.vm_name}
                for n in nodes if n.tenant == name]
         groups = sorted({n.resource_group for n in nodes if n.tenant == name})
-        log(f"actuator for tenant {name} ({len(vms)} VMs, network mode {tenant.get('network_mode', 'public')})")
+        log(f"actuator for tenant {name} ({len(vms)} VMs, network mode {tenant.get('network_mode', 'private')})")
         outputs = deploy_template(env, subscription=sub, resource_group=tenant["resource_group"],
                                   location=tenant["location"], template="infra/actuator/main.bicep",
                                   name="fleet-actuator", params={
@@ -251,25 +299,28 @@ def deploy_actuators(env: Env) -> None:
                                       "vmResourceGroups": [{"subscriptionId": sub, "resourceGroup": g} for g in groups],
                                       "gatewayPublicIp": env.state["gateway_ip"],
                                       "deployerSourceCidrs": env.cfg["deployer_cidrs"],
-                                      "networkMode": tenant.get("network_mode", "public"),
+                                      "networkMode": tenant.get("network_mode", "private"),
                                   })
         app = outputs["functionAppName"]
         rg = tenant["resource_group"]
+        if tenant.get("network_mode", "private") == "public":
+            access = az("storage", "account", "show", "-g", rg, "-n", outputs["storageAccountName"],
+                        "--query", "publicNetworkAccess", subscription=sub, output="tsv")
+            if access != "Enabled":
+                raise SystemExit(
+                    f"tenant {name}: a governance policy set storage public network access to {access}; "
+                    f'set "network_mode": "private" for this tenant and re-run')
         # Re-bind deployment storage once the identity's Blob role exists.
         az("functionapp", "deployment", "config", "set", "-g", rg, "-n", app,
            "--deployment-storage-name", outputs["storageAccountName"],
            "--deployment-storage-container-name", outputs["deploymentContainer"],
            "--deployment-storage-auth-type", "SystemAssignedIdentity", subscription=sub)
+        # The first upload to network-restricted deployment storage fails until
+        # the app restarts onto its VNet integration.
+        az("functionapp", "restart", "-g", rg, "-n", app, subscription=sub, output="none")
+        time.sleep(20)
         log(f"publishing actuator code to {app}")
-        for attempt in range(3):
-            try:
-                az("functionapp", "deployment", "source", "config-zip", "-g", rg, "-n", app,
-                   "--src", str(package), "--build-remote", "true", subscription=sub)
-                break
-            except SystemExit:
-                if attempt == 2:
-                    raise
-                time.sleep(30)
+        publish_function(sub, outputs["functionBaseUrl"], package)
         key = None
         for _ in range(30):
             functions = az("functionapp", "function", "list", "-g", rg, "-n", app, subscription=sub) or []

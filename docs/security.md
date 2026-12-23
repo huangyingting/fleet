@@ -67,6 +67,9 @@ on every response.
 | All deployment secrets | `.secrets/<env>/` on the operator machine, never committed |
 
 Actuators use their managed identity; no client secret exists anywhere.
+Their storage accounts accept Microsoft Entra authorization only and, in the
+default `private` network mode, are reachable only through a private
+endpoint in the actuator's own VNet.
 
 ## Hosts
 

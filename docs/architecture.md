@@ -122,6 +122,17 @@ deallocates, so an abandoned fleet stops costing money.
 * Actuators: callable only from the gateway's public IP (access
   restrictions) with a function key; the deployment endpoint only from
   operator CIDRs.
+* Actuator storage (`network_mode`):
+  * `private` (default): the Function has its own VNet and VNet
+    integration; its storage account has public network access disabled
+    and is reached through a Blob private endpoint (about $7.8/month per
+    tenant for the endpoint and its private DNS zone). Required in tenants
+    whose governance policies disable storage public access, and used
+    everywhere for consistency.
+  * `public`: storage reachable over the internet with Microsoft Entra
+    authorization only (shared keys disabled); no private endpoint cost.
+    Only for tenants without such policies; `scripts/deploy.py` stops with
+    an explicit error if a policy disabled public access anyway.
 
 ## Tunnel addressing
 
