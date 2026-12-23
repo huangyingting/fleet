@@ -13,6 +13,8 @@ pub mod nodes;
 pub mod proxy;
 pub mod reqlog;
 pub mod routing;
+pub mod site_proxy;
+pub mod sites;
 pub mod sse;
 pub mod validate;
 pub mod waf;
@@ -20,6 +22,7 @@ pub mod waf;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::ConnectInfo;
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 
@@ -45,6 +48,10 @@ pub struct App {
     pub principals: dashmap::DashMap<String, Arc<keys::KeyEntry>>,
     /// Client for instance metadata (managed identity tokens).
     pub imds: reqwest::Client,
+    pub sites: sites::Sites,
+    /// Reverse-proxy client: never follows redirects, no overall timeout
+    /// (downloads and event streams may be long).
+    pub proxy_client: reqwest::Client,
     pub nodes: NodeRegistry,
     pub metrics: Metrics,
     pub reqlog: RequestLog,
@@ -84,6 +91,14 @@ impl App {
                 .map(|e| entra::EntraValidator::new(e, client.clone())),
             principals: dashmap::DashMap::new(),
             imds: reqwest::Client::builder().no_proxy().build()?,
+            sites: sites::Sites::from_config(&config),
+            proxy_client: reqwest::Client::builder()
+                .connect_timeout(config.timeouts.connect())
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
             nodes: NodeRegistry::with_static(
                 config
                     .pools
@@ -127,8 +142,10 @@ async fn not_found() -> axum::response::Response {
     )
 }
 
+/// The public listener: requests are dispatched by host to the LLM API or to
+/// a reverse-proxy site, after the edge guard (IP budget, WAF on headers).
 pub fn public_router(app: Arc<App>) -> Router {
-    Router::new()
+    let llm = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/models", get(proxy::list_models))
         .route("/v1/chat/completions", post(proxy::completions))
@@ -146,14 +163,47 @@ pub fn public_router(app: Arc<App>) -> Router {
             post(proxy::completions),
         )
         .fallback(not_found)
+        .layer(axum::middleware::map_response(api_headers))
+        .with_state(app.clone());
+    let dispatch_app = app.clone();
+    Router::new()
+        .fallback(
+            move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+                  req: axum::extract::Request| {
+                let app = dispatch_app.clone();
+                let llm = llm.clone();
+                async move { dispatch(app, llm, peer, req).await }
+            },
+        )
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             proxy::edge_guard,
         ))
         .layer(axum::middleware::map_response(security_headers))
-        .with_state(app)
 }
 
+async fn dispatch(
+    app: Arc<App>,
+    llm: Router,
+    peer: std::net::SocketAddr,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use tower::ServiceExt;
+    let host = sites::request_host(&req);
+    match app.sites.find(host.as_deref()) {
+        None => (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response(),
+        Some(site) if site.kind == config::SiteKind::Proxy => {
+            site_proxy::handle(app, site, peer, host.unwrap_or_default(), req).await
+        }
+        Some(_) => match llm.oneshot(req).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        },
+    }
+}
+
+/// Every response: HSTS and no MIME sniffing.
 async fn security_headers(mut response: axum::response::Response) -> axum::response::Response {
     use axum::http::{HeaderValue, header};
     let headers = response.headers_mut();
@@ -165,6 +215,14 @@ async fn security_headers(mut response: axum::response::Response) -> axum::respo
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    response
+}
+
+/// The JSON API is never rendered or framed by browsers. Proxied sites keep
+/// whatever their applications send.
+async fn api_headers(mut response: axum::response::Response) -> axum::response::Response {
+    use axum::http::{HeaderValue, header};
+    let headers = response.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::REFERRER_POLICY,

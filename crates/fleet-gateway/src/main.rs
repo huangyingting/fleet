@@ -139,6 +139,15 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
             .await
     });
 
+    if let Some(redirect) = config.http_redirect_listen {
+        let https_port = config.listen.port();
+        tokio::spawn(async move {
+            if let Err(e) = fleet_gateway::edge::serve_redirect(redirect, https_port).await {
+                tracing::error!(error = %format!("{e:#}"), "HTTP redirect listener failed");
+            }
+        });
+    }
+
     let handle = axum_server::Handle::new();
     let drain = handle.clone();
     tokio::spawn(async move {

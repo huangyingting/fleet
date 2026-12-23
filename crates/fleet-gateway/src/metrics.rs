@@ -23,6 +23,7 @@ pub struct Metrics {
     pub connections_rejected: prometheus::IntCounter,
     pub waf: IntCounterVec,
     pub waf_rules: IntCounterVec,
+    pub site_requests: IntCounterVec,
 }
 
 impl Metrics {
@@ -106,8 +107,17 @@ impl Metrics {
             &["rule"],
         )
         .unwrap();
+        let site_requests = IntCounterVec::new(
+            Opts::new(
+                "site_requests_total",
+                "Reverse-proxy site requests by site and status",
+            ),
+            &["site", "status"],
+        )
+        .unwrap();
         for collector in [
-            Box::new(connections_rejected.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(site_requests.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(connections_rejected.clone()),
             Box::new(waf.clone()),
             Box::new(waf_rules.clone()),
             Box::new(requests.clone()),
@@ -140,6 +150,7 @@ impl Metrics {
             connections_rejected,
             waf,
             waf_rules,
+            site_requests,
         }
     }
 

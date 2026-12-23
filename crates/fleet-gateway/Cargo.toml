@@ -40,7 +40,12 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 zentinel-modsec = "0.20"
 aws-lc-rs = "1"
 base64 = "0.22"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
 fleet-mock-llm = { path = "../fleet-mock-llm" }
 rcgen = "0.14"
+tokio-tungstenite = "0.28"

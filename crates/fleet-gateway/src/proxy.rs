@@ -236,6 +236,7 @@ pub async fn completions(
     };
     let mut fin = Finalizer::new(app.clone(), record, started);
     fin.record.waf = req.extensions().get::<WafDetected>().map(|d| d.0.clone());
+    let site = req.extensions().get::<Arc<crate::sites::Site>>().cloned();
     let (key, mut fin) = match authorize(&app, ip, &headers, fin).await {
         Ok(ok) => ok,
         Err(response) => return response,
@@ -312,7 +313,10 @@ pub async fn completions(
             );
         }
     };
-    if let Some(waf) = &app.waf {
+    let mode = site.as_ref().map_or(WafMode::Off, |s| {
+        s.waf_mode(app.waf.as_ref().map(|w| w.mode))
+    });
+    if let (Some(waf), true) = (&app.waf, mode != WafMode::Off) {
         let head = RequestHead {
             method: &method,
             uri: &uri,
@@ -321,7 +325,7 @@ pub async fn completions(
             peer: SocketAddr::new(ip, peer.port()),
         };
         if let Some(verdict) = waf.check_body(&head, &body) {
-            let (tag, response) = judge(&app, waf.mode, &verdict, ip, &path);
+            let (tag, response) = judge(&app, mode, &verdict, ip, &path);
             match response {
                 Some(response) => return finish_waf(fin, tag, response),
                 None => fin.record.waf = Some(tag),
@@ -507,8 +511,15 @@ pub async fn edge_guard(
 ) -> Response {
     let ip = client_ip(&app, peer, req.headers());
     let ip_limited = app.ip_limiter.check(ip);
+    let site = app.sites.find(crate::sites::request_host(&req).as_deref());
+    let mode = site.as_ref().map_or(WafMode::Off, |s| {
+        s.waf_mode(app.waf.as_ref().map(|w| w.mode))
+    });
+    if let Some(site) = &site {
+        req.extensions_mut().insert(site.clone());
+    }
     let mut blocked = None;
-    if let (Some(waf), Ok(())) = (&app.waf, &ip_limited) {
+    if let (Some(waf), Ok(()), true) = (&app.waf, &ip_limited, mode != WafMode::Off) {
         let uri = req
             .uri()
             .path_and_query()
@@ -535,7 +546,7 @@ pub async fn edge_guard(
             waf.check_body(&head, b"")
         };
         if let Some(verdict) = verdict {
-            let (tag, response) = judge(&app, waf.mode, &verdict, ip, req.uri().path());
+            let (tag, response) = judge(&app, mode, &verdict, ip, req.uri().path());
             match response {
                 Some(response) => blocked = Some((tag, response)),
                 None => {

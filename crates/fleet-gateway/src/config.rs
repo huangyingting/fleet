@@ -226,6 +226,10 @@ pub enum Tls {
         /// false uses the Let's Encrypt staging directory.
         #[serde(default = "default_true")]
         production: bool,
+        /// A different ACME CA (e.g. a private one); overrides `production`.
+        directory_url: Option<String>,
+        /// PEM CA bundle trusted for `directory_url` (private CAs).
+        directory_ca_file: Option<PathBuf>,
     },
     /// Certificate and key from PEM files.
     Files {
@@ -488,6 +492,14 @@ impl Config {
             }
         }
         ensure!(default_sites <= 1, "only one site may omit hosts");
+        if self.waf.is_none() {
+            ensure!(
+                self.sites
+                    .iter()
+                    .all(|s| matches!(s.waf, None | Some(WafMode::Off))),
+                "a site enables the WAF but [waf] (rules) is not configured"
+            );
+        }
 
         let providers: HashSet<&str> = self.providers.iter().map(|p| p.name.as_str()).collect();
         ensure!(
