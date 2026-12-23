@@ -67,6 +67,12 @@ pub struct RequestData {
     /// (`MULTIPART`, `URLENCODED`, `JSON`, or empty when none ran). Backs
     /// `REQBODY_PROCESSOR`.
     pub body_processor: String,
+    /// `REQUEST_BODY` is withheld (`SecRequestBodyVariable Processor` and
+    /// no URLENCODED processor or forced variable).
+    pub body_variable_hidden: bool,
+    /// `REQBODY_PROCESSOR` is present (empty) when no processor ran, as in
+    /// ModSecurity v2 (`SecRequestBodyVariable Processor`).
+    pub body_processor_empty_present: bool,
     /// Why the body processor could not process the body, if it failed.
     ///
     /// Backs `REQBODY_ERROR` (1 when set, 0 otherwise) and
@@ -287,7 +293,7 @@ impl RequestData {
     /// processed. The caller must surface that reason rather than treating it
     /// as an empty body: a strict parser rejecting a payload that the origin
     /// application accepts is a bypass if it happens quietly.
-    pub fn parse_json_body(&mut self) -> Result<(), String> {
+    pub fn parse_json_body(&mut self, v2_names: bool) -> Result<(), String> {
         self.body_processor = "JSON".to_string();
 
         // A body that is empty or only whitespace has nothing to inspect, and
@@ -301,7 +307,7 @@ impl RequestData {
         // Arguments are added while the body is parsed, so a body that turns
         // out to be malformed, such as one cut short by `ProcessPartial`,
         // keeps what came before the error (see `super::json`).
-        if let Err(msg) = flatten_json_body(&self.body, &mut self.args_post) {
+        if let Err(msg) = flatten_json_body(&self.body, &mut self.args_post, v2_names) {
             self.body_error = Some(msg.clone());
             return Err(msg);
         }

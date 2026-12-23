@@ -302,7 +302,9 @@ impl<'a> VariableResolver<'a> {
                     "0"
                 },
             ),
-            VariableName::RequestBody => scalar(visit, "REQUEST_BODY", request.body_str()),
+            VariableName::RequestBody if !request.body_variable_hidden => {
+                scalar(visit, "REQUEST_BODY", request.body_str())
+            }
             VariableName::RequestBodyLength => scalar(
                 visit,
                 "REQUEST_BODY_LENGTH",
@@ -501,7 +503,9 @@ impl<'a> VariableResolver<'a> {
             VariableName::UniqueId if !request.unique_id.is_empty() => {
                 scalar(visit, "UNIQUE_ID", &request.unique_id)
             }
-            VariableName::ReqBodyProcessor if !request.body_processor.is_empty() => {
+            VariableName::ReqBodyProcessor
+                if !request.body_processor.is_empty() || request.body_processor_empty_present =>
+            {
                 scalar(visit, "REQBODY_PROCESSOR", &request.body_processor)
             }
 

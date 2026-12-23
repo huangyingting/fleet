@@ -54,12 +54,17 @@ pub(super) const MAX_JSON_DEPTH: usize = 64;
 ///
 /// Returns the reason the body could not be processed in full. The arguments
 /// added before that point stay in `args`.
-pub(super) fn flatten_json_body(body: &[u8], args: &mut HashMapCollection) -> Result<(), String> {
+pub(super) fn flatten_json_body(
+    body: &[u8],
+    args: &mut HashMapCollection,
+    v2_names: bool,
+) -> Result<(), String> {
     let mut flattener = Flattener {
         path: String::from("json"),
         args,
         count: 0,
         limit_hit: false,
+        v2: v2_names.then(V2Names::default),
     };
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let parsed = Node {
@@ -88,6 +93,56 @@ struct Flattener<'a> {
     count: usize,
     /// Whether parsing stopped at [`MAX_JSON_ARGS`] or [`MAX_JSON_DEPTH`].
     limit_hit: bool,
+    /// ModSecurity v2 naming (`SecJsonArgNames V2`), when selected.
+    v2: Option<V2Names>,
+}
+
+/// ModSecurity v2's argument names (`apache2/msc_json.c`): no `json.`
+/// prefix; a nested hash or an array pushes its key, and an array's values
+/// reuse the array's key, so `{"a":{"b":1},"r":["x"],}` gives `a.b` and
+/// `r.r`; a top-level array is labelled `array`.
+#[derive(Default)]
+struct V2Names {
+    /// Keys of the open containers (the top-level hash is not one).
+    stack: Vec<String>,
+    current: Option<String>,
+}
+
+impl V2Names {
+    fn name(&self) -> String {
+        let key = self.current.as_deref().unwrap_or("");
+        if self.stack.is_empty() {
+            key.to_string()
+        } else {
+            format!("{}.{key}", self.stack.join("."))
+        }
+    }
+
+    /// A hash opens; returns whether it was pushed (top-level ones are not).
+    fn start_map(&mut self) -> bool {
+        match self.current.clone() {
+            Some(key) => {
+                self.stack.push(key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn start_array(&mut self) {
+        let key = self
+            .current
+            .get_or_insert_with(|| "array".to_string())
+            .clone();
+        self.stack.push(key);
+    }
+
+    /// A container closes: back to its key.
+    fn end(&mut self) {
+        if let Some(key) = self.stack.pop() {
+            self.current = Some(key);
+        }
+    }
 }
 
 impl Flattener<'_> {
@@ -98,7 +153,11 @@ impl Flattener<'_> {
             return Err(self.limit());
         }
         self.count += 1;
-        self.args.add(self.path.clone(), value);
+        let name = match &self.v2 {
+            Some(v2) => v2.name(),
+            None => self.path.clone(),
+        };
+        self.args.add(name, value);
         Ok(())
     }
 
@@ -183,6 +242,9 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
         if self.depth > MAX_JSON_DEPTH {
             return Err(self.flattener.limit());
         }
+        if let Some(v2) = self.flattener.v2.as_mut() {
+            v2.start_array();
+        }
         let mut index = 0usize;
         loop {
             let restore = self.flattener.path.len();
@@ -191,6 +253,9 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
             let next = seq.next_element_seed(self.child());
             self.flattener.path.truncate(restore);
             if next?.is_none() {
+                if let Some(v2) = self.flattener.v2.as_mut() {
+                    v2.end();
+                }
                 return Ok(());
             }
             index += 1;
@@ -201,15 +266,24 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
         if self.depth > MAX_JSON_DEPTH {
             return Err(self.flattener.limit());
         }
+        let pushed = self.flattener.v2.as_mut().is_some_and(V2Names::start_map);
         // Each key arrives on its own, so a duplicated key adds every value
         // under the same name.
         while let Some(key) = map.next_key::<String>()? {
+            if let Some(v2) = self.flattener.v2.as_mut() {
+                v2.current = Some(key.clone());
+            }
             let restore = self.flattener.path.len();
             self.flattener.path.push('.');
             self.flattener.path.push_str(&key);
             let value = map.next_value_seed(self.child());
             self.flattener.path.truncate(restore);
             value?;
+        }
+        if pushed {
+            if let Some(v2) = self.flattener.v2.as_mut() {
+                v2.end();
+            }
         }
         Ok(())
     }
@@ -223,7 +297,7 @@ mod tests {
     /// full.
     fn flatten(body: &str) -> (Vec<(String, String)>, Result<(), String>) {
         let mut args = HashMapCollection::new();
-        let result = flatten_json_body(body.as_bytes(), &mut args);
+        let result = flatten_json_body(body.as_bytes(), &mut args, false);
         let args = args
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))

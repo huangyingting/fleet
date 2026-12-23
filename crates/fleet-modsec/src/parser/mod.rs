@@ -311,6 +311,28 @@ impl Parser {
                 }
                 Ok(Directive::SecResponseBodyMimeTypesClear)
             }
+            "secjsonargnames" => {
+                let value = self.expect_argument(lexer, "SecJsonArgNames")?;
+                match value.to_ascii_lowercase().as_str() {
+                    "v3" => Ok(Directive::SecJsonArgNames(false)),
+                    "v2" => Ok(Directive::SecJsonArgNames(true)),
+                    _ => Err(Error::parse(
+                        format!("invalid SecJsonArgNames value: {value} (expected V3 or V2)"),
+                        self.location.to_string(),
+                    )),
+                }
+            }
+            "secrequestbodyvariable" => {
+                let value = self.expect_argument(lexer, "SecRequestBodyVariable")?;
+                match value.to_ascii_lowercase().as_str() {
+                    "always" => Ok(Directive::SecRequestBodyVariable(true)),
+                    "processor" => Ok(Directive::SecRequestBodyVariable(false)),
+                    _ => Err(Error::parse(
+                        format!("invalid SecRequestBodyVariable value: {value} (expected Always or Processor)"),
+                        self.location.to_string(),
+                    )),
+                }
+            }
             "secparsexmlintoargs" => {
                 let value = self.expect_argument(lexer, "SecParseXmlIntoArgs")?;
                 let mode = XmlArgsMode::parse(&value).ok_or_else(|| {

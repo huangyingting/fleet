@@ -252,6 +252,10 @@ impl Transaction {
         let mut request = RequestData::new();
         request.started = Some(Instant::now());
         request.unique_id = generate_unique_id(since_epoch());
+        // Under v2 body semantics REQBODY_PROCESSOR is empty, not absent,
+        // when no processor ran: CRS 901340 (`!@rx`) relies on it to force
+        // REQUEST_BODY for unknown content types.
+        request.body_processor_empty_present = !ruleset.body_config().request_body_variable_always;
         Self {
             ruleset,
             request,
@@ -414,6 +418,26 @@ impl Transaction {
     /// Process request headers (Phase 1).
     pub fn process_request_headers(&mut self) -> Result<()> {
         self.phase = Phase::RequestHeaders;
+        // v3 chooses the multipart and urlencoded processors from the
+        // Content-Type while processing headers (Transaction::
+        // processRequestHeaders), so phase-1 rules see REQBODY_PROCESSOR:
+        // CRS 920400 limits multipart uploads by Content-Length there.
+        if self
+            .controls
+            .request_body_access_with_default(self.ruleset.body_config().request_access)
+        {
+            let content_type = self
+                .request
+                .headers
+                .get("content-type")
+                .and_then(|v| v.first().map(|ct| ct.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if content_type.contains("multipart/form-data") {
+                self.request.body_processor = "MULTIPART".to_string();
+            } else if content_type.contains("application/x-www-form-urlencoded") {
+                self.request.body_processor = "URLENCODED".to_string();
+            }
+        }
         self.run_phase(Phase::RequestHeaders)?;
         Ok(())
     }
@@ -445,6 +469,7 @@ impl Transaction {
             .controls
             .request_body_access_with_default(self.ruleset.body_config().request_access)
         {
+            self.decide_body_variable();
             self.run_phase(Phase::RequestBody)?;
             return Ok(());
         }
@@ -463,6 +488,7 @@ impl Transaction {
                 // CtlDirective::parse admits no other value.
                 other => debug_assert!(false, "unsupported forced body processor: {other}"),
             }
+            self.decide_body_variable();
             self.run_phase(Phase::RequestBody)?;
             return Ok(());
         }
@@ -489,8 +515,22 @@ impl Transaction {
             }
         }
 
+        self.decide_body_variable();
         self.run_phase(Phase::RequestBody)?;
         Ok(())
+    }
+
+    /// Under `SecRequestBodyVariable Processor`, expose `REQUEST_BODY` as
+    /// ModSecurity v2 does: for the URLENCODED processor, or when no
+    /// processor ran and `ctl:forceRequestBodyVariable=On`.
+    fn decide_body_variable(&mut self) {
+        if self.ruleset.body_config().request_body_variable_always {
+            return;
+        }
+        let processor = self.request.body_processor.as_str();
+        let exposed = processor == "URLENCODED"
+            || (processor.is_empty() && self.controls.force_request_body_variable());
+        self.request.body_variable_hidden = !exposed;
     }
 
     /// Run the multipart body processor, recording any failure.
@@ -533,7 +573,8 @@ impl Transaction {
     /// how CRS rule 200002 blocks bodies it could not parse. Dropping the
     /// request here instead would take that decision away from the ruleset.
     fn process_json_body(&mut self) {
-        if let Err(e) = self.request.parse_json_body() {
+        let v2_names = self.ruleset.body_config().json_v2_names;
+        if let Err(e) = self.request.parse_json_body(v2_names) {
             tracing::debug!(
                 error = %e,
                 "request body could not be processed as JSON; REQBODY_ERROR is set"
@@ -1102,7 +1143,13 @@ impl Transaction {
                 // whether that rule blocks. The links' ctl held so far, then
                 // this rule's own.
                 for ctl in held_controls.into_iter().chain(&on_match.control_ops) {
-                    self.controls.apply(CtlDirective::parse(ctl));
+                    let directive = CtlDirective::parse(ctl);
+                    // v3's ctl:requestBodyProcessor sets REQBODY_PROCESSOR at
+                    // once, so later phase-1 rules see the choice.
+                    if let CtlDirective::RequestBodyProcessor(processor) = &directive {
+                        self.request.body_processor = processor.to_string();
+                    }
+                    self.controls.apply(directive);
                 }
 
                 // Handle flow control

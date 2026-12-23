@@ -54,6 +54,18 @@ pub enum Directive {
     SecResponseBodyMimeType(Vec<String>),
     /// Clear the configured response media types.
     SecResponseBodyMimeTypesClear,
+    /// SecRequestBodyVariable directive (a Fleet extension): `Always` (the
+    /// default, as libmodsecurity v3) exposes the raw body as `REQUEST_BODY`
+    /// whichever processor ran; `Processor` follows ModSecurity v2 — only for
+    /// the URLENCODED processor, or with `ctl:forceRequestBodyVariable=On`
+    /// when no processor ran — which is what the CRS rules and their
+    /// regression corpus assume. True means `Always`.
+    SecRequestBodyVariable(bool),
+    /// SecJsonArgNames directive (a Fleet extension): `V3` (the default)
+    /// names JSON arguments `json.a.b` and `json.list.0`; `V2` uses
+    /// ModSecurity v2's names (`a.b`, `list.list`), which the CRS regression
+    /// corpus assumes. True means `V2`.
+    SecJsonArgNames(bool),
     /// SecParseXmlIntoArgs directive - whether the XML body processor adds
     /// the document's leaf elements to `ARGS`.
     SecParseXmlIntoArgs(XmlArgsMode),

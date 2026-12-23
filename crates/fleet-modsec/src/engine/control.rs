@@ -96,11 +96,9 @@ pub enum CtlDirective {
     RequestBodyProcessor(String),
     /// `ctl:forceRequestBodyVariable=On|Off`
     ///
-    /// Accepted with no effect. In ModSecurity it makes `REQUEST_BODY`
-    /// available when no body processor ran; this engine always exposes the
-    /// raw body as `REQUEST_BODY`, whichever processor ran or none, so the
-    /// directive is satisfied either way. `Off` does not hide it either:
-    /// removing an inspection target on request would only open a gap.
+    /// Makes `REQUEST_BODY` available when no body processor ran. Only
+    /// matters under `SecRequestBodyVariable Processor`; by default the raw
+    /// body is always exposed, so the directive is satisfied either way.
     ForceRequestBodyVariable(bool),
     /// `ctl:parseXmlIntoArgs=On|Off|OnlyArgs`
     ParseXmlIntoArgs(XmlArgsMode),
@@ -320,6 +318,7 @@ pub struct TransactionControls {
     removed_targets_by_tag: Vec<(String, String, VariableSpec)>,
     request_body_access: Option<bool>,
     request_body_processor: Option<String>,
+    force_request_body_variable: Option<bool>,
     xml_args: Option<XmlArgsMode>,
     /// Unsupported directives already reported, so a rule that fires on every
     /// request does not produce a warning per request.
@@ -387,8 +386,9 @@ impl TransactionControls {
             CtlDirective::RequestBodyAccess(on) => self.request_body_access = Some(on),
             CtlDirective::RequestBodyProcessor(p) => self.request_body_processor = Some(p),
             CtlDirective::ParseXmlIntoArgs(mode) => self.xml_args = Some(mode),
-            // REQUEST_BODY is always populated; see the variant's docs.
-            CtlDirective::ForceRequestBodyVariable(_) => {}
+            CtlDirective::ForceRequestBodyVariable(on) => {
+                self.force_request_body_variable = Some(on)
+            }
             CtlDirective::Unsupported {
                 directive,
                 value,
@@ -593,6 +593,11 @@ impl TransactionControls {
     /// Body processor forced by `ctl:requestBodyProcessor`, if any.
     pub fn request_body_processor(&self) -> Option<&str> {
         self.request_body_processor.as_deref()
+    }
+
+    /// `ctl:forceRequestBodyVariable`, if a rule set it.
+    pub fn force_request_body_variable(&self) -> bool {
+        self.force_request_body_variable == Some(true)
     }
 }
 

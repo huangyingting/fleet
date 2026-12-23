@@ -346,6 +346,10 @@ impl CompiledRuleset {
                     ruleset.body_config.response_mime_types.clear()
                 }
                 Directive::SecParseXmlIntoArgs(mode) => ruleset.body_config.xml_args = mode,
+                Directive::SecJsonArgNames(v2) => ruleset.body_config.json_v2_names = v2,
+                Directive::SecRequestBodyVariable(always) => {
+                    ruleset.body_config.request_body_variable_always = always
+                }
                 Directive::SecRule(rule) => {
                     // A chained rule inherits the phase of its chain starter.
                     // ModSecurity does not allow a `phase` action on

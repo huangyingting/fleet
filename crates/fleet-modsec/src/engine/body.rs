@@ -25,6 +25,10 @@ pub struct BodyConfig {
     pub response_mime_types: Vec<String>,
     /// `SecParseXmlIntoArgs`, unless overridden by ctl.
     pub xml_args: XmlArgsMode,
+    /// `SecRequestBodyVariable`: true for `Always`, false for `Processor`.
+    pub request_body_variable_always: bool,
+    /// `SecJsonArgNames V2`: ModSecurity v2's JSON argument names.
+    pub json_v2_names: bool,
 }
 
 impl Default for BodyConfig {
@@ -38,6 +42,8 @@ impl Default for BodyConfig {
             response_limit_action: None,
             response_mime_types: Vec::new(),
             xml_args: XmlArgsMode::Off,
+            request_body_variable_always: true,
+            json_v2_names: false,
         }
     }
 }

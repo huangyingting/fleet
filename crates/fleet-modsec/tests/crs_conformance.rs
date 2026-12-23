@@ -31,7 +31,7 @@
 //! ```text
 //! mkdir -p test-rules
 //! git clone https://github.com/coreruleset/coreruleset.git test-rules/crs
-//! git -C test-rules/crs checkout 30cb436   # the commit CI pins
+//! git -C test-rules/crs checkout v4.32.0   # the release CI pins (scripts/crs-conformance.sh)
 //! cp test-rules/crs/crs-setup.conf.example test-rules/crs/crs-setup.conf
 //! cargo test --test crs_conformance -- --nocapture
 //! ```
@@ -88,12 +88,25 @@ use std::path::{Path, PathBuf};
 /// `MULTIPART_*` flags (920120 sixteen, 920121 one).
 /// 5063: `SecUnicodeMapFile` loads `unicode.mapping` for code page 20127, as
 /// `modsecurity.conf-recommended` does (941100 tests 8 and 9, 942100 test 17).
-const MIN_PASSING: u32 = 5063;
+///
+/// Fleet: pinned to the CRS release the gateway ships, v4.32.0 (8721d76),
+/// where every stage the corpus can drive passes. The harness reproduces the
+/// reference setup: go-ftw's request building, Apache's framing and header
+/// merging, the albedo backend for response rules, the regression plugins,
+/// the logging phase, ModSecurity v2 body semantics (`SecRequestBodyVariable
+/// Processor`, `SecJsonArgNames V2`) and v2-format log lines for `match_regex`.
+/// On upstream's earlier pin (30cb436) it passes 5203 of 5204.
+const MIN_PASSING: u32 = 5463;
+
+/// Stages whose only expectation is an HTTP status the web server sets
+/// before any WAF runs (Apache answering 400 to a malformed request). Not an
+/// engine property; counted so the number cannot drift unnoticed.
+const EXPECTED_SERVER_ONLY: u32 = 21;
 
 /// Corpus stages that cannot be driven from here: an `encoded_request` payload,
 /// or an expectation that is not about rule IDs (`status`, `match_regex`).
 /// Reported rather than hidden, so this cap cannot quietly grow.
-const EXPECTED_SKIPS_MAX: u32 = 60;
+const EXPECTED_SKIPS_MAX: u32 = 0;
 
 // --- corpus schema (only the fields this harness uses) ---------------------
 
@@ -117,8 +130,6 @@ struct Stage {
 #[derive(Deserialize, Default)]
 struct Input {
     #[serde(default)]
-    dest_addr: Option<String>,
-    #[serde(default)]
     method: Option<String>,
     #[serde(default)]
     uri: Option<String>,
@@ -137,6 +148,8 @@ struct Input {
 struct Output {
     #[serde(default)]
     log: Option<Log>,
+    #[serde(default)]
+    status: Option<serde_yaml::Value>,
 }
 #[derive(Deserialize, Default)]
 struct Log {
@@ -144,6 +157,10 @@ struct Log {
     expect_ids: Vec<serde_yaml::Value>,
     #[serde(default)]
     no_expect_ids: Vec<serde_yaml::Value>,
+    #[serde(default)]
+    match_regex: Option<String>,
+    #[serde(default)]
+    no_match_regex: Option<String>,
 }
 
 /// YAML scalars appear as strings or numbers; `data` may be a block sequence.
@@ -215,63 +232,499 @@ fn load(dir: &Path, extra: &str) -> ModSecurity {
     let map = map.display();
     // Include directives rather than spliced file contents: CRS `.data` paths
     // are relative to the rule file naming them.
+    // Fleet: the regression plugins, loaded where the CRS test setup
+    // (tests/docker-compose.yml) loads plugins: config and before files ahead
+    // of the rules, after files behind them.
+    let plugins = dir.join("tests/regression/plugins");
+    let include = |suffix: &str| -> String {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&plugins)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(suffix))
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .map(|p| format!("Include \"{}\"\n", p.display()))
+            .collect()
+    };
+    let before = include("-config.conf") + &include("-before.conf");
+    let after = include("-after.conf");
     let cfg = format!(
         "SecRuleEngine On\nSecRequestBodyAccess On\nSecUnicodeMapFile {map} 20127\n\
-         Include \"{d}/crs-setup.conf\"\n{extra}\nInclude \"{d}/rules/*.conf\"\n"
+         SecRequestBodyVariable Processor\nSecJsonArgNames V2\n\
+         SecResponseBodyAccess On\nSecResponseBodyMimeType text/plain text/html text/xml\n\
+         SecResponseBodyLimit 524288\nSecResponseBodyLimitAction ProcessPartial\n\
+         Include \"{d}/crs-setup.conf\"\n{extra}\n{before}Include \"{d}/rules/*.conf\"\n{after}"
     );
     ModSecurity::from_string(&cfg).expect("CRS should load")
 }
 
 /// Drive one corpus stage and return the rule IDs that matched.
-fn run_stage(m: &ModSecurity, input: &Input) -> Vec<String> {
-    let mut tx = m.new_transaction();
-    let uri = input.uri.clone().unwrap_or_else(|| "/".into());
-    let method = input.method.clone().unwrap_or_else(|| "GET".into());
-    // An empty version is a request line without one (`GET /`), HTTP/0.9.
-    // ModSecurity-nginx passes v3 "0.9" for it (`ngx_http_modsecurity_access.c`)
-    // and v3 records `HTTP/0.9` (`Transaction::processURI`), so
-    // `REQUEST_PROTOCOL` is never empty there.
-    let version = match input.version.as_deref() {
-        None => "HTTP/1.1".into(),
-        Some("") => "HTTP/0.9".into(),
-        Some(version) => version.to_owned(),
-    };
-    if tx.process_uri(&uri, &method, &version).is_err() {
-        return vec![];
-    }
+/// What a stage produced: the rule IDs that matched and the warning lines a
+/// ModSecurity v2 error log would hold for them.
+#[derive(Default)]
+struct Outcome {
+    ids: Vec<String>,
+    log: String,
+}
 
-    let has = |n: &str| input.headers.keys().any(|k| k.eq_ignore_ascii_case(n));
-    for (k, v) in &input.headers {
-        let _ = tx.add_request_header(k, &scalar(v));
+fn severity_name(level: u8) -> &'static str {
+    [
+        "EMERGENCY",
+        "ALERT",
+        "CRITICAL",
+        "ERROR",
+        "WARNING",
+        "NOTICE",
+        "INFO",
+        "DEBUG",
+    ]
+    .get(level as usize)
+    .copied()
+    .unwrap_or("UNKNOWN")
+}
+
+/// As ModSecurity's log escaping: quotes and backslashes escaped, bytes
+/// outside printable ASCII as `\xHH`, so every entry stays on one line.
+fn log_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
     }
-    let body = input.data.as_ref().map(scalar).unwrap_or_default();
-    // go-ftw fills these in unless a test opts out.
-    if input.autocomplete_headers.unwrap_or(true) {
-        if !has("Host") {
-            let host = input
-                .dest_addr
-                .clone()
-                .unwrap_or_else(|| "localhost".into());
-            let _ = tx.add_request_header("Host", &host);
+    out
+}
+
+fn outcome(tx: &fleet_modsec::engine::Transaction) -> Outcome {
+    let mut log = String::new();
+    // v2 logs a body processor's failure itself (msc_reqbody.c).
+    if let Some(error) = tx.request_body_error() {
+        let prefix = if error.starts_with("Multipart:") {
+            "Multipart parsing error: "
+        } else {
+            ""
+        };
+        log.push_str(&format!("ModSecurity: {prefix}{}\n", log_escape(error)));
+    }
+    for m in tx.messages() {
+        let Some(id) = &m.rule_id else { continue };
+        log.push_str("ModSecurity: Warning. Matched rule.");
+        log.push_str(&format!(" [id \"{id}\"]"));
+        if let Some(msg) = &m.msg {
+            log.push_str(&format!(" [msg \"{}\"]", log_escape(msg)));
         }
-        if !has("User-Agent") {
-            let _ = tx.add_request_header("User-Agent", "go-ftw");
+        if let Some(data) = &m.data {
+            log.push_str(&format!(" [data \"{}\"]", log_escape(data)));
         }
-        if !has("Accept") {
-            let _ = tx.add_request_header("Accept", "*/*");
+        if let Some(severity) = m.severity {
+            log.push_str(&format!(" [severity \"{}\"]", severity_name(severity)));
         }
-        if !body.is_empty() && !has("Content-Length") {
-            let _ = tx.add_request_header("Content-Length", &body.len().to_string());
+        if let Some(ver) = &m.ver {
+            log.push_str(&format!(" [ver \"{ver}\"]"));
         }
+        log.push('\n');
+    }
+    Outcome {
+        ids: tx.matched_rules().to_vec(),
+        log,
+    }
+}
+
+/// A request as the web server passes it to ModSecurity.
+struct Request {
+    method: String,
+    uri: String,
+    version: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// An `encoded_request`: raw bytes, parsed as the server would. None when
+/// the server rejects it (a bare CR or LF inside a header line, no colon, a
+/// broken request line) before ModSecurity sees anything.
+fn raw_request(encoded: &str) -> Option<Request> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded.split_whitespace().collect::<String>())
+        .ok()?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head, body) = match split {
+        Some(i) => (&raw[..i], raw[i + 4..].to_vec()),
+        None => (&raw[..], Vec::new()),
+    };
+    let head = String::from_utf8_lossy(head).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split(' ');
+    let (method, uri, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || method.is_empty() || uri.is_empty() {
+        return None;
+    }
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.contains(['\r', '\n']) {
+            return None;
+        }
+        let (name, value) = line.split_once(':')?;
+        headers.push((name.to_string(), value.trim().to_string()));
+    }
+    let (headers, body) = frame(headers, body);
+    Some(Request {
+        method: method.into(),
+        uri: uri.into(),
+        version: version.into(),
+        headers,
+        body,
+    })
+}
+
+/// Drive one corpus stage.
+fn run_stage(m: &ModSecurity, input: &Input) -> Outcome {
+    let request = match &input.encoded_request {
+        Some(encoded) => match raw_request(encoded) {
+            Some(request) => request,
+            None => return Outcome::default(),
+        },
+        None => {
+            let method = input.method.clone().unwrap_or_else(|| "GET".into());
+            // An empty version is a request line without one (`GET /`),
+            // HTTP/0.9. ModSecurity-nginx passes v3 "0.9" for it
+            // (`ngx_http_modsecurity_access.c`) and v3 records `HTTP/0.9`
+            // (`Transaction::processURI`), so `REQUEST_PROTOCOL` is never
+            // empty there.
+            let version = match input.version.as_deref() {
+                None => "HTTP/1.1".into(),
+                Some("") => "HTTP/0.9".into(),
+                Some(version) => version.to_owned(),
+            };
+            // Fleet: the request as go-ftw builds it (ftwhttp/request.go),
+            // then as the web server hands it to ModSecurity.
+            let (headers, body) = ftw_request(input, &method);
+            Request {
+                uri: input.uri.clone().unwrap_or_else(|| "/".into()),
+                method,
+                version,
+                headers,
+                body,
+            }
+        }
+    };
+    let Request {
+        method,
+        uri,
+        version,
+        headers,
+        body,
+    } = request;
+    let mut tx = m.new_transaction();
+    if tx.process_uri(&uri, &method, &version).is_err() {
+        return Outcome::default();
+    }
+    for (k, v) in &headers {
+        let _ = tx.add_request_header(k, v);
     }
     if tx.process_request_headers().is_err() {
-        return tx.matched_rules().to_vec();
+        return outcome(&tx);
     }
     if !body.is_empty() {
-        let _ = tx.append_request_body(body.as_bytes());
+        let _ = tx.append_request_body(&body);
     }
     let _ = tx.process_request_body();
-    tx.matched_rules().to_vec()
+
+    // Fleet: the rest of the transaction, as go-ftw's albedo backend answers
+    // it, so response rules (95x) and the logging phase (980) run too.
+    let (status, headers, response) = albedo(&uri, &method, &String::from_utf8_lossy(&body));
+    tx.set_response_status(status, &version);
+    for (name, value) in &headers {
+        let _ = tx.add_response_header(name, value);
+    }
+    let _ = tx.process_response_headers();
+    if !response.is_empty() {
+        let _ = tx.append_response_body(&response);
+    }
+    let _ = tx.process_response_body();
+    let _ = tx.process_logging();
+    outcome(&tx)
+}
+
+/// go-ftw's template functions the corpus uses: `{{ "x" | repeat N }}`.
+fn expand_templates(text: &str) -> String {
+    let re =
+        regex::Regex::new(r#"\{\{\s*"((?:[^"\\]|\\.)*)"\s*\|\s*repeat\s+(\d+)\s*\}\}"#).unwrap();
+    re.replace_all(text, |c: &regex::Captures| {
+        c[1].repeat(c[2].parse().unwrap_or(0))
+    })
+    .into_owned()
+}
+
+/// Go's `url.QueryUnescape`: None on a malformed escape.
+fn go_query_unescape(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = |b: u8| (b as char).to_digit(16);
+                let (Some(hi), Some(lo)) = (
+                    bytes.get(i + 1).copied().and_then(hex),
+                    bytes.get(i + 2).copied().and_then(hex),
+                ) else {
+                    return None;
+                };
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Go's `url.QueryEscape`.
+fn go_query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The headers and body ModSecurity sees: go-ftw's request (autocompleted
+/// headers, form encoding, multipart CRLF), after the web server's framing
+/// (a chunked body is dechunked and Content-Length dropped, as Apache does;
+/// without a length there is no body).
+fn ftw_request(input: &Input, method: &str) -> (Vec<(String, String)>, Vec<u8>) {
+    let mut headers: Vec<(String, String)> = input
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), scalar(v)))
+        .collect();
+    let has = |h: &[(String, String)], n: &str| h.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+    let value = |h: &[(String, String)], n: &str| {
+        h.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut data =
+        expand_templates(&input.data.as_ref().map(scalar).unwrap_or_default()).into_bytes();
+    let autocomplete = input.autocomplete_headers.unwrap_or(true);
+    if !data.is_empty() && autocomplete {
+        if !has(&headers, "Content-Type") {
+            headers.push((
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ));
+        }
+        let form = value(&headers, "Content-Type")
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case("application/x-www-form-urlencoded"));
+        let text = String::from_utf8_lossy(&data).into_owned();
+        if form && go_query_unescape(&text).as_deref() == Some(text.as_str()) {
+            let encoded: Vec<String> = text
+                .split('&')
+                .map(|token| match token.split_once('=') {
+                    Some((k, v)) => format!("{}={}", go_query_escape(k), go_query_escape(v)),
+                    None => go_query_escape(token),
+                })
+                .collect();
+            data = encoded.join("&").into_bytes();
+        }
+    }
+    if value(&headers, "Content-Type")
+        .iter()
+        .any(|v| v.to_ascii_lowercase().contains("multipart/form-data;"))
+    {
+        data = String::from_utf8_lossy(&data)
+            .replace('\n', "\r\n")
+            .into_bytes();
+    }
+    if autocomplete {
+        if !has(&headers, "Connection") {
+            headers.push(("Connection".into(), "close".into()));
+        }
+        // go-ftw's regex, alternation precedence included.
+        let body_method = regex::Regex::new("^POST|PUT|PATCH|DELETE$").unwrap();
+        if !has(&headers, "Content-Length") && (!data.is_empty() || body_method.is_match(method)) {
+            headers.push(("Content-Length".into(), data.len().to_string()));
+        }
+    }
+
+    frame(headers, data)
+}
+
+/// The server's framing: a chunked body is dechunked and Content-Length
+/// dropped (as Apache does); without a length there is no body.
+fn frame(headers: Vec<(String, String)>, mut data: Vec<u8>) -> (Vec<(String, String)>, Vec<u8>) {
+    // Apache merges repeated request headers into one, comma-separated.
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        match merged
+            .iter_mut()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+        {
+            Some((_, existing)) => {
+                existing.push_str(", ");
+                existing.push_str(&value);
+            }
+            None => merged.push((name, value)),
+        }
+    }
+    let mut headers = merged;
+    let value = |h: &[(String, String)], n: &str| {
+        h.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.clone())
+            .collect::<Vec<_>>()
+    };
+    let chunked = value(&headers, "Transfer-Encoding")
+        .iter()
+        .any(|v| v.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Length"));
+        data = dechunk(&data);
+    } else {
+        let length = value(&headers, "Content-Length")
+            .first()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        match length {
+            Some(n) => data.truncate(n),
+            None => data.clear(),
+        }
+    }
+    (headers, data)
+}
+
+fn dechunk(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_text = String::from_utf8_lossy(&rest[..eol]);
+        let Ok(size) = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+        else {
+            break;
+        };
+        rest = &rest[eol + 2..];
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = rest.get(size + 2..).unwrap_or(&[]);
+    }
+    out
+}
+
+/// Albedo's answer: `POST /reflect` with `{"status", "headers", "body",
+/// "encodedBody"}` describes the response; anything else gets an empty 200.
+/// Without a Content-Type, Go's `http.DetectContentType` decides it.
+fn albedo(uri: &str, method: &str, body: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let path = uri.split('?').next().unwrap_or(uri);
+    let spec = (path == "/reflect" && method.eq_ignore_ascii_case("POST"))
+        .then(|| serde_json::from_str::<serde_json::Value>(body).ok())
+        .flatten()
+        .filter(|v| v.is_object());
+    let Some(spec) = spec else {
+        return (
+            200,
+            vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
+            Vec::new(),
+        );
+    };
+    let status = spec["status"].as_u64().map_or(200, |s| s as u16);
+    let response = match (spec["encodedBody"].as_str(), spec["body"].as_str()) {
+        (Some(encoded), _) => {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap_or_default()
+        }
+        (None, Some(text)) => text.as_bytes().to_vec(),
+        (None, None) => Vec::new(),
+    };
+    let mut headers: Vec<(String, String)> = spec["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+            )
+        })
+        .collect();
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("Content-Type".into(), sniff(&response).into()));
+    }
+    headers.push(("Content-Length".into(), response.len().to_string()));
+    (status, headers, response)
+}
+
+/// The part of Go's `http.DetectContentType` text bodies reach.
+fn sniff(body: &[u8]) -> &'static str {
+    let start = body
+        .iter()
+        .position(|b| !matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' '))
+        .unwrap_or(body.len());
+    let head = &body[start..];
+    const HTML: &[&[u8]] = &[
+        b"<!DOCTYPE HTML",
+        b"<HTML",
+        b"<HEAD",
+        b"<SCRIPT",
+        b"<IFRAME",
+        b"<H1",
+        b"<DIV",
+        b"<FONT",
+        b"<TABLE",
+        b"<A",
+        b"<STYLE",
+        b"<TITLE",
+        b"<B",
+        b"<BODY",
+        b"<BR",
+        b"<P",
+        b"<!--",
+    ];
+    for sig in HTML {
+        if head.len() > sig.len()
+            && head[..sig.len()].eq_ignore_ascii_case(sig)
+            && matches!(head[sig.len()], b' ' | b'>')
+        {
+            return "text/html; charset=utf-8";
+        }
+    }
+    if head.starts_with(b"<?xml") {
+        return "text/xml; charset=utf-8";
+    }
+    if body.is_empty() || std::str::from_utf8(body).is_ok() {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 // --- the gate --------------------------------------------------------------
@@ -281,7 +734,7 @@ fn crs_regression_corpus() {
     let Some(dir) = crs_dir() else { return };
     let m = load(&dir, FTW_SETUP);
 
-    let (mut pass, mut fail, mut skipped) = (0u32, 0u32, 0u32);
+    let (mut pass, mut fail, mut skipped, mut server_only) = (0u32, 0u32, 0u32, 0u32);
     let mut by_file: BTreeMap<String, u32> = BTreeMap::new();
     let mut missing: BTreeMap<String, u32> = BTreeMap::new();
     let mut spurious: BTreeMap<String, u32> = BTreeMap::new();
@@ -314,18 +767,43 @@ fn crs_regression_corpus() {
         for t in &parsed.tests {
             for stage in &t.stages {
                 let Some(log) = &stage.output.log else {
-                    skipped += 1;
+                    // Fleet: an HTTP status decided by the web server before
+                    // any WAF runs (Apache's 400 for a malformed request).
+                    if stage.output.status.is_some() {
+                        server_only += 1;
+                    } else {
+                        skipped += 1;
+                    }
                     continue;
                 };
-                if stage.input.encoded_request.is_some()
-                    || (log.expect_ids.is_empty() && log.no_expect_ids.is_empty())
+                if log.expect_ids.is_empty()
+                    && log.no_expect_ids.is_empty()
+                    && log.match_regex.is_none()
+                    && log.no_match_regex.is_none()
                 {
                     skipped += 1;
                     continue;
                 }
 
-                let got = run_stage(&m, &stage.input);
+                let result = run_stage(&m, &stage.input);
+                let got = &result.ids;
                 let mut ok = true;
+                for (pattern, want) in [(&log.match_regex, true), (&log.no_match_regex, false)] {
+                    if let Some(pattern) = pattern {
+                        let matched = regex::Regex::new(pattern)
+                            .map(|re| re.is_match(&result.log))
+                            .unwrap_or(!want);
+                        if matched != want {
+                            ok = false;
+                            let label = if want {
+                                "match_regex"
+                            } else {
+                                "no_match_regex"
+                            };
+                            *missing.entry(format!("{label} {pattern}")).or_default() += 1;
+                        }
+                    }
+                }
                 for id in log.expect_ids.iter().map(scalar) {
                     if !got.contains(&id) {
                         ok = false;
@@ -341,6 +819,9 @@ fn crs_regression_corpus() {
                 if ok {
                     pass += 1;
                 } else {
+                    if std::env::var_os("CRS_CONFORMANCE_LOG").is_some() {
+                        println!("LOG {fname}:\n{}", result.log);
+                    }
                     if std::env::var_os("CRS_CONFORMANCE_LIST").is_some() {
                         let expect: Vec<String> = log.expect_ids.iter().map(scalar).collect();
                         let forbid: Vec<String> = log.no_expect_ids.iter().map(scalar).collect();
@@ -360,7 +841,8 @@ fn crs_regression_corpus() {
 
     let total = pass + fail;
     println!(
-        "\nCRS regression corpus: {pass}/{total} passing ({:.1}%), {skipped} skipped",
+        "\nCRS regression corpus: {pass}/{total} passing ({:.1}%), {skipped} skipped, \
+         {server_only} decided by the web server (HTTP status only)",
         100.0 * f64::from(pass) / f64::from(total)
     );
 
@@ -391,10 +873,14 @@ fn crs_regression_corpus() {
         return;
     }
 
-    assert!(
-        skipped <= EXPECTED_SKIPS_MAX,
-        "{skipped} corpus stages were skipped, more than the {EXPECTED_SKIPS_MAX} expected. \
+    assert_eq!(
+        skipped, EXPECTED_SKIPS_MAX,
+        "{skipped} corpus stages were skipped, {EXPECTED_SKIPS_MAX} expected. \
          Silently skipping cases reads as coverage that is not there — find out what changed."
+    );
+    assert_eq!(
+        server_only, EXPECTED_SERVER_ONLY,
+        "stages decided by the web server changed; read them before updating the count"
     );
     assert!(
         pass >= MIN_PASSING,
