@@ -24,6 +24,7 @@ use crate::nodes::InflightGuard;
 use crate::reqlog::RequestRecord;
 use crate::routing::{ProviderRuntime, TargetKind};
 use crate::security::audit::SecurityEvent;
+use crate::security::llm::LlmGuard;
 use crate::security::policy::{Facts, normalize_path};
 use crate::security::{Decision, Denial, Notes, RequestContext, challenge};
 use crate::sse::{SseProcessor, Usage};
@@ -437,6 +438,44 @@ pub async fn completions(
         }
     }
 
+    // Prompt protection (sensitive data, injection, Content Safety).
+    let guard = app.security.policy.load().llm.clone();
+    if let Some(guard) = &guard {
+        match guard.inspect_request(&mut json, &app.imds).await {
+            Ok(report) if !report.is_empty() => {
+                audit_llm(
+                    &app,
+                    &fin.record,
+                    "llm_input",
+                    report.action(),
+                    &report.summary(),
+                );
+                note_security(&mut fin.record, format!("input:{}", report.summary()));
+            }
+            Ok(_) => {}
+            Err(blocked) => {
+                let detail = format!("{}; {}", blocked.reason, blocked.report.summary());
+                audit_llm(&app, &fin.record, "llm_input", "block", &detail);
+                note_security(
+                    &mut fin.record,
+                    format!("input:{}", blocked.report.summary()),
+                );
+                let status =
+                    StatusCode::from_u16(blocked.status).unwrap_or(StatusCode::BAD_REQUEST);
+                return reject(
+                    fin,
+                    status,
+                    "content_filter",
+                    "invalid_request_error",
+                    &format!(
+                        "the request was blocked by content policy: {}",
+                        blocked.reason
+                    ),
+                );
+            }
+        }
+    }
+
     // Always ask streams for usage so tokens are accounted; remember whether
     // the client wanted to see that chunk.
     let mut client_wants_usage = true;
@@ -459,7 +498,51 @@ pub async fn completions(
     }
     drop(body);
 
-    forward(app, fin, endpoint, &model, json, stream, client_wants_usage).await
+    forward(
+        app,
+        fin,
+        endpoint,
+        &model,
+        json,
+        (stream, client_wants_usage),
+        guard,
+    )
+    .await
+}
+
+/// Record an LLM protection finding (kinds only, never the content).
+fn audit_llm(
+    app: &App,
+    record: &RequestRecord,
+    source: &'static str,
+    action: &'static str,
+    detail: &str,
+) {
+    app.metrics
+        .security_decisions
+        .with_label_values(&[source, action])
+        .inc();
+    app.security.audit.record(SecurityEvent {
+        ts: fleet_common::util::unix_now(),
+        request_id: record.request_id.clone(),
+        action: action.into(),
+        source: source.into(),
+        client_ip: record.client_ip.clone(),
+        method: "POST".into(),
+        path: record.endpoint.clone(),
+        user_agent: record.user_agent.clone(),
+        ja4: record.ja4.clone(),
+        rule: record.key_id.clone().map(|k| format!("key:{k}")),
+        detail: Some(detail.to_string()),
+        ..Default::default()
+    });
+}
+
+fn note_security(record: &mut RequestRecord, note: String) {
+    record.security = Some(match record.security.take() {
+        Some(existing) => format!("{existing};{note}"),
+        None => note,
+    });
 }
 
 pub fn http_version(version: Version) -> &'static str {
@@ -990,8 +1073,8 @@ async fn forward(
     endpoint: Endpoint,
     model: &str,
     mut json: Value,
-    stream: bool,
-    client_wants_usage: bool,
+    (stream, client_wants_usage): (bool, bool),
+    guard: Option<Arc<LlmGuard>>,
 ) -> Response {
     let mut payloads: std::collections::HashMap<String, Bytes> = Default::default();
     let mut payload_for = |upstream_model: &str| -> Bytes {
@@ -1037,8 +1120,8 @@ async fn forward(
                 upstream,
                 endpoint,
                 payload.clone(),
-                stream,
-                client_wants_usage,
+                (stream, client_wants_usage),
+                guard.as_ref(),
             )
             .await
             {
@@ -1104,8 +1187,8 @@ async fn attempt(
     upstream: Upstream,
     endpoint: Endpoint,
     payload: Bytes,
-    stream: bool,
-    client_wants_usage: bool,
+    (stream, client_wants_usage): (bool, bool),
+    guard: Option<&Arc<LlmGuard>>,
 ) -> Result<Response, AttemptError> {
     let label = upstream.label();
     let timeouts = &app.config.timeouts;
@@ -1199,6 +1282,25 @@ async fn attempt(
             .ok()
             .as_ref()
             .and_then(Usage::from_value);
+        let body = match guard.filter(|g| g.inspects_output()) {
+            Some(guard) => match serde_json::from_slice::<Value>(&body) {
+                Ok(mut value) => {
+                    let report = guard.inspect_completion(&mut value, &app.imds).await;
+                    if !report.is_empty() {
+                        let action = if report.findings.iter().any(|f| f.starts_with("block:")) {
+                            "block"
+                        } else {
+                            report.action()
+                        };
+                        audit_llm(app, &fin.record, "llm_output", action, &report.summary());
+                        note_security(&mut fin.record, format!("output:{}", report.summary()));
+                    }
+                    Bytes::from(serde_json::to_vec(&value).unwrap_or_default())
+                }
+                Err(_) => body,
+            },
+            None => body,
+        };
         fin.record.status = 200;
         fin.record.outcome = "completed".into();
         let mut out = Response::builder()
@@ -1232,11 +1334,14 @@ async fn attempt(
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let idle = timeouts.idle();
     let deadline = tokio::time::Instant::from_std(fin.started + timeouts.total());
+    let filter = guard.and_then(|g| g.stream_filter(matches!(endpoint, Endpoint::Chat)));
+    let task_app = app.clone();
     tokio::spawn(async move {
         // Holds the node's in-flight slot until the stream ends.
         let _upstream = upstream;
         let mut fin = fin;
         let mut sse = SseProcessor::new(client_wants_usage);
+        sse.filter = filter;
         let mut client_gone = false;
         if let Some(out) = sse.push(&first) {
             client_gone = tx.send(Ok(out)).await.is_err();
@@ -1244,6 +1349,13 @@ async fn attempt(
         let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         while !client_gone {
+            if sse.stopped() {
+                // Output protection withheld the rest; end the stream (and
+                // the generation, by dropping the backend connection).
+                let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                fin.record.outcome = "content_filter".into();
+                break;
+            }
             tokio::select! {
                 _ = tx.closed() => { client_gone = true; }
                 _ = &mut deadline => { fin.record.outcome = "timeout".into(); break; }
@@ -1264,6 +1376,26 @@ async fn attempt(
                     }
                 },
             }
+        }
+        if let Some(report) = sse
+            .filter
+            .as_ref()
+            .map(|f| &f.report)
+            .filter(|r| !r.is_empty())
+        {
+            let action = if sse.stopped() {
+                "block"
+            } else {
+                report.action()
+            };
+            audit_llm(
+                &task_app,
+                &fin.record,
+                "llm_output",
+                action,
+                &report.summary(),
+            );
+            note_security(&mut fin.record, format!("output:{}", report.summary()));
         }
         if matches!(fin.record.outcome.as_str(), "timeout" | "upstream_error") {
             // Tell the client why the stream ended early.

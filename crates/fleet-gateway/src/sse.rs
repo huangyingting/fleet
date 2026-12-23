@@ -33,6 +33,8 @@ pub struct SseProcessor {
     buffer: BytesMut,
     forward_usage_chunk: bool,
     pub usage: Option<Usage>,
+    /// Output protection (redaction, blocking) applied to each chunk.
+    pub filter: Option<crate::security::llm::StreamFilter>,
 }
 
 impl SseProcessor {
@@ -41,6 +43,45 @@ impl SseProcessor {
             buffer: BytesMut::new(),
             forward_usage_chunk,
             usage: None,
+            filter: None,
+        }
+    }
+
+    /// Output protection ended the stream.
+    pub fn stopped(&self) -> bool {
+        self.filter.as_ref().is_some_and(|f| f.stopped)
+    }
+
+    /// Run one complete event through the output filter.
+    fn filter_event(&mut self, event: &[u8], body_len: usize, out: &mut BytesMut) {
+        let Some(filter) = self.filter.as_mut() else {
+            out.extend_from_slice(event);
+            return;
+        };
+        let body = &event[..body_len];
+        let data = std::str::from_utf8(body)
+            .ok()
+            .filter(|b| !b.trim().contains('\n'))
+            .and_then(|b| b.trim().strip_prefix("data:"))
+            .map(str::trim);
+        let Some(data) = data else {
+            out.extend_from_slice(event);
+            return;
+        };
+        if data == "[DONE]" {
+            if let Some(chunk) = filter.flush() {
+                out.extend_from_slice(format!("data: {chunk}\n\n").as_bytes());
+            }
+            out.extend_from_slice(event);
+            return;
+        }
+        match serde_json::from_str::<Value>(data) {
+            Ok(mut json) => {
+                if filter.chunk(&mut json) {
+                    out.extend_from_slice(format!("data: {json}\n\n").as_bytes());
+                }
+            }
+            Err(_) => out.extend_from_slice(event),
         }
     }
 
@@ -51,7 +92,7 @@ impl SseProcessor {
         while let Some(end) = find_event_end(&self.buffer) {
             let event = self.buffer.split_to(end.0 + end.1);
             if self.keep(&event[..end.0]) {
-                out.extend_from_slice(&event);
+                self.filter_event(&event, end.0, &mut out);
             }
         }
         (!out.is_empty()).then(|| out.freeze())
@@ -59,11 +100,19 @@ impl SseProcessor {
 
     /// Remaining bytes at end of stream (an unterminated final event).
     pub fn finish(&mut self) -> Option<Bytes> {
-        if self.buffer.is_empty() {
-            return None;
+        let mut out = BytesMut::new();
+        if !self.buffer.is_empty() {
+            let rest = self.buffer.split().freeze();
+            if self.keep(&rest) {
+                let len = rest.len();
+                self.filter_event(&rest, len, &mut out);
+            }
         }
-        let rest = self.buffer.split().freeze();
-        self.keep(&rest).then_some(rest)
+        // Held-back text of a stream that ended without [DONE].
+        if let Some(chunk) = self.filter.as_mut().and_then(|f| f.flush()) {
+            out.extend_from_slice(format!("data: {chunk}\n\n").as_bytes());
+        }
+        (!out.is_empty()).then(|| out.freeze())
     }
 
     /// Inspect one event; returns whether to forward it.

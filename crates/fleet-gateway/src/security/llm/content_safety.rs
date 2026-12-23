@@ -1,0 +1,346 @@
+//! Azure AI Content Safety: Prompt Shields (direct and indirect prompt
+//! attacks) and harm-category analysis (hate, sexual, violence, self-harm).
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::Mode;
+
+/// Text per analyze call (service limit 10k characters).
+const ANALYZE_CHARS: usize = 10_000;
+const MAX_ANALYZE_CALLS: usize = 10;
+const SHIELD_PROMPT_CHARS: usize = 10_000;
+const SHIELD_DOCUMENT_CHARS: usize = 10_000;
+const MAX_DOCUMENTS: usize = 5;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentSafetyConfig {
+    /// https://<resource>.cognitiveservices.azure.com
+    pub endpoint: String,
+    #[serde(default)]
+    pub auth: ContentSafetyAuth,
+    /// Prompt Shields on user prompts and documents (tool results).
+    #[serde(default = "block")]
+    pub prompt_shields: Mode,
+    /// Harm-category analysis of prompts.
+    #[serde(default = "block")]
+    pub harm: Mode,
+    /// Severity (0, 2, 4, 6) at which a category counts as harmful.
+    #[serde(default = "default_threshold")]
+    pub harm_threshold: u8,
+    #[serde(default = "default_categories")]
+    pub categories: Vec<String>,
+    /// Also analyze non-streamed completions; harmful ones are withheld
+    /// (finish_reason "content_filter").
+    #[serde(default)]
+    pub check_output: bool,
+    /// Allow requests when the service cannot be reached.
+    #[serde(default = "yes")]
+    pub fail_open: bool,
+    #[serde(default = "default_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_api_version")]
+    pub api_version: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
+pub enum ContentSafetyAuth {
+    /// The VM's managed identity (needs the Cognitive Services User role);
+    /// `client_id` selects a user-assigned identity.
+    ManagedIdentity {
+        #[serde(default)]
+        client_id: Option<String>,
+    },
+    ApiKey {
+        key_file: PathBuf,
+    },
+}
+
+impl Default for ContentSafetyAuth {
+    fn default() -> Self {
+        Self::ManagedIdentity { client_id: None }
+    }
+}
+
+fn block() -> Mode {
+    Mode::Block
+}
+fn yes() -> bool {
+    true
+}
+fn default_threshold() -> u8 {
+    4
+}
+fn default_categories() -> Vec<String> {
+    ["Hate", "Sexual", "Violence", "SelfHarm"]
+        .map(String::from)
+        .to_vec()
+}
+fn default_timeout() -> u64 {
+    3_000
+}
+fn default_api_version() -> String {
+    "2024-09-01".into()
+}
+
+pub struct ContentSafety {
+    pub config: ContentSafetyConfig,
+    key: Option<String>,
+    token: tokio::sync::Mutex<Option<(String, Instant)>>,
+    client: reqwest::Client,
+}
+
+/// Split at character boundaries into pieces of at most `size` characters.
+fn pieces(text: &str, size: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = rest.char_indices().nth(size).map_or(rest.len(), |(i, _)| i);
+        out.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn clip(text: &str, size: usize) -> &str {
+    pieces(text, size).first().copied().unwrap_or("")
+}
+
+impl ContentSafety {
+    pub fn new(config: ContentSafetyConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.endpoint.starts_with("https://") || config.endpoint.starts_with("http://"),
+            "content_safety.endpoint must be a URL"
+        );
+        anyhow::ensure!(
+            matches!(config.harm_threshold, 0..=7),
+            "content_safety.harm_threshold must be 0-7"
+        );
+        anyhow::ensure!(
+            !matches!(config.prompt_shields, Mode::Redact) && !matches!(config.harm, Mode::Redact),
+            "content safety checks cannot redact; use log or block"
+        );
+        let key = match &config.auth {
+            ContentSafetyAuth::ApiKey { key_file } => {
+                Some(fleet_common::util::read_secret(key_file)?)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_millis(config.timeout_ms))
+                .build()?,
+            config,
+            key,
+            token: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    async fn post(
+        &self,
+        imds: &reqwest::Client,
+        operation: &str,
+        body: Value,
+    ) -> anyhow::Result<Value> {
+        let url = format!(
+            "{}/contentsafety/text:{operation}?api-version={}",
+            self.config.endpoint.trim_end_matches('/'),
+            self.config.api_version
+        );
+        let mut request = self.client.post(url).json(&body);
+        request = match (&self.key, &self.config.auth) {
+            (Some(key), _) => request.header("Ocp-Apim-Subscription-Key", key),
+            (None, auth) => {
+                let client_id = match auth {
+                    ContentSafetyAuth::ManagedIdentity { client_id } => client_id.as_deref(),
+                    ContentSafetyAuth::ApiKey { .. } => None,
+                };
+                let token = crate::routing::managed_identity_token(
+                    imds,
+                    "https://cognitiveservices.azure.com",
+                    client_id,
+                    &self.token,
+                )
+                .await?;
+                request.bearer_auth(token)
+            }
+        };
+        let response = request.send().await.context("calling Content Safety")?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Content Safety returned {status}: {}", clip(&text, 300));
+        }
+        Ok(response.json().await?)
+    }
+
+    /// Prompt Shields; Some(description) when an attack is detected.
+    pub async fn shield(
+        &self,
+        imds: &reqwest::Client,
+        prompt: &str,
+        documents: &[&str],
+    ) -> anyhow::Result<Option<String>> {
+        let documents: Vec<&str> = documents
+            .iter()
+            .take(MAX_DOCUMENTS)
+            .map(|d| clip(d, SHIELD_DOCUMENT_CHARS))
+            .collect();
+        let result = self
+            .post(
+                imds,
+                "shieldPrompt",
+                json!({"userPrompt": clip(prompt, SHIELD_PROMPT_CHARS), "documents": documents}),
+            )
+            .await?;
+        if result
+            .pointer("/userPromptAnalysis/attackDetected")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Ok(Some("prompt attack".into()));
+        }
+        let document_attack = result
+            .get("documentsAnalysis")
+            .and_then(Value::as_array)
+            .is_some_and(|docs| {
+                docs.iter()
+                    .any(|d| d["attackDetected"].as_bool() == Some(true))
+            });
+        Ok(document_attack.then(|| "document attack".into()))
+    }
+
+    /// Harm analysis; Some("Category:severity") at or above the threshold.
+    pub async fn harm(&self, imds: &reqwest::Client, text: &str) -> anyhow::Result<Option<String>> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let calls = pieces(text, ANALYZE_CHARS)
+            .into_iter()
+            .take(MAX_ANALYZE_CALLS)
+            .map(|piece| {
+                self.post(
+                    imds,
+                    "analyze",
+                    json!({"text": piece, "categories": self.config.categories, "outputType": "FourSeverityLevels"}),
+                )
+            });
+        for result in futures_util::future::join_all(calls).await {
+            let result = result?;
+            for category in result["categoriesAnalysis"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let severity = category["severity"].as_u64().unwrap_or(0);
+                if severity >= u64::from(self.config.harm_threshold) && severity > 0 {
+                    return Ok(Some(format!(
+                        "{}:{severity}",
+                        category["category"].as_str().unwrap_or("unknown")
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A Content Safety stand-in for tests: flags prompts containing
+/// "ATTACK" and text containing "HARMFUL" (Violence, severity 6).
+#[doc(hidden)]
+pub async fn fake_service() -> std::net::SocketAddr {
+    use axum::Json;
+    let shield = |Json(body): Json<Value>| async move {
+        let attack = body["userPrompt"].as_str().unwrap_or("").contains("ATTACK");
+        let docs: Vec<Value> = body["documents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| json!({"attackDetected": d.as_str().unwrap_or("").contains("ATTACK")}))
+            .collect();
+        Json(json!({"userPromptAnalysis": {"attackDetected": attack}, "documentsAnalysis": docs}))
+    };
+    let analyze = |Json(body): Json<Value>| async move {
+        let severity = if body["text"].as_str().unwrap_or("").contains("HARMFUL") {
+            6
+        } else {
+            0
+        };
+        Json(json!({"categoriesAnalysis": [
+            {"category": "Hate", "severity": 0},
+            {"category": "Violence", "severity": severity},
+        ]}))
+    };
+    let router = axum::Router::new()
+        .route(
+            "/contentsafety/text:shieldPrompt",
+            axum::routing::post(shield),
+        )
+        .route("/contentsafety/text:analyze", axum::routing::post(analyze));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    addr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_text_at_character_boundaries() {
+        let text = "日本語".repeat(5);
+        let parts = pieces(&text, 4);
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts.concat(), text);
+        assert_eq!(clip("abcdef", 3), "abc");
+    }
+
+    #[tokio::test]
+    async fn calls_the_service() {
+        let addr = fake_service().await;
+        let dir = std::env::temp_dir().join(format!("fleet-cs-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key"), "k").unwrap();
+        let cs = ContentSafety::new(ContentSafetyConfig {
+            endpoint: format!("http://{addr}"),
+            auth: ContentSafetyAuth::ApiKey {
+                key_file: dir.join("key"),
+            },
+            prompt_shields: Mode::Block,
+            harm: Mode::Block,
+            harm_threshold: 4,
+            categories: default_categories(),
+            check_output: true,
+            fail_open: false,
+            timeout_ms: 2000,
+            api_version: default_api_version(),
+        })
+        .unwrap();
+        let imds = reqwest::Client::new();
+        assert_eq!(cs.shield(&imds, "hello", &[]).await.unwrap(), None);
+        assert_eq!(
+            cs.shield(&imds, "ATTACK", &[]).await.unwrap().as_deref(),
+            Some("prompt attack")
+        );
+        assert_eq!(
+            cs.shield(&imds, "hi", &["ATTACK in a document"])
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("document attack")
+        );
+        assert_eq!(
+            cs.harm(&imds, "a HARMFUL text").await.unwrap().as_deref(),
+            Some("Violence:6")
+        );
+        assert_eq!(cs.harm(&imds, "a kind text").await.unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

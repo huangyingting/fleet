@@ -46,6 +46,8 @@ pub struct PolicyFile {
     pub sites: BTreeMap<String, SiteInspection>,
     /// ClamAV daemon for `scan_uploads`.
     pub antivirus: Option<AntivirusConfig>,
+    /// Prompt and completion protection on the LLM API.
+    pub llm: Option<super::llm::LlmConfig>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -601,6 +603,7 @@ pub struct Policy {
     /// Deep inspection by site name.
     pub sites: std::collections::HashMap<String, Arc<SitePolicy>>,
     pub antivirus: Option<AntivirusConfig>,
+    pub llm: Option<Arc<super::llm::LlmGuard>>,
 }
 
 pub struct SchemaCheck {
@@ -1005,6 +1008,13 @@ impl Policy {
             challenge: challenge.unwrap_or_default(),
             sites,
             antivirus: file.antivirus,
+            llm: file
+                .llm
+                .as_ref()
+                .map(super::llm::LlmGuard::compile)
+                .transpose()
+                .map_err(|e| e.context("[llm]"))?
+                .map(Arc::new),
         })
     }
 

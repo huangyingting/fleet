@@ -125,7 +125,7 @@ impl ProviderRuntime {
 
 /// Token from the VM's managed identity (IMDS), cached until 5 minutes
 /// before expiry.
-async fn managed_identity_token(
+pub(crate) async fn managed_identity_token(
     imds: &reqwest::Client,
     resource: &str,
     client_id: Option<&str>,

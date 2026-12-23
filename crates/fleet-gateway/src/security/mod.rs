@@ -11,6 +11,7 @@ pub mod feeds;
 pub mod geo;
 pub mod ipset;
 pub mod ja4;
+pub mod llm;
 pub mod policy;
 pub mod state;
 pub mod waf_tuning;
