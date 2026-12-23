@@ -181,6 +181,8 @@ def deploy_gateway(env: Env) -> None:
                               })
     env.state["gateway_ip"] = outputs["publicIp"]
     env.state["gateway_fqdn"] = outputs["fqdn"]
+    # Grant roles to this principal for managed-identity integrations.
+    env.state["gateway_principal_id"] = outputs.get("principalId", "")
     env.save_state()
     log(f"gateway {outputs['fqdn']} ({outputs['publicIp']})")
 

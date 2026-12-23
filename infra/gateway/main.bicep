@@ -173,6 +173,11 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
   name: name
   location: location
   tags: tags
+  // For managed-identity integrations (Azure OpenAI providers, Content
+  // Safety, Azure Monitor export, Redis); it has no roles until granted.
+  identity: {
+    type: 'SystemAssigned'
+  }
   properties: {
     hardwareProfile: {
       vmSize: vmSize
@@ -244,3 +249,4 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
 output publicIp string = publicIp.properties.ipAddress
 output fqdn string = publicIp.properties.dnsSettings.fqdn
 output adminUsername string = adminUsername
+output principalId string = vm.identity.principalId
