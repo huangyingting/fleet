@@ -186,6 +186,22 @@ def deploy_gateway(env: Env) -> None:
 
 
 def render_node_cloud_init(env: Env, node: Node) -> str:
+    """Render once per node and reuse: Azure rejects any change to an existing
+    VM's custom data, so later template edits apply to new nodes only."""
+    stored = env.secrets / "nodes" / f"{node.id}.cloud-init.yaml"
+    fresh = _render_node_cloud_init(env, node)
+    if stored.exists():
+        current = stored.read_text()
+        if current != fresh:
+            log(f"note: {node.id} keeps its original cloud-init; re-create the VM to apply template changes")
+        return current
+    stored.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stored.write_text(fresh)
+    os.chmod(stored, 0o600)
+    return fresh
+
+
+def _render_node_cloud_init(env: Env, node: Node) -> str:
     text = (ROOT / "deploy/node/cloud-init.yaml").read_text()
     values = {
         "WG_PRIVATE_KEY": env.wg_private(node.id),

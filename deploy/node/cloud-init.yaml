@@ -80,11 +80,9 @@ write_files:
       hub=http://10.77.0.1:7001/v1/artifacts
       dir=/var/lib/fleet/artifacts
       mkdir -p "$dir"
-      i=0
+      # Nodes may boot before the gateway is configured: wait as long as it takes.
       until curl -fsS --max-time 10 -o "$dir/manifest.json" "$hub/manifest.json"; do
-        i=$((i + 1))
-        [ "$i" -ge 120 ] && { echo "gateway unreachable" >&2; exit 1; }
-        sleep 5
+        sleep 10
       done
       for name in fleet-node-agent fleet-mock-llm; do
         want=$(jq -r --arg n "$name" '.files[$n]' "$dir/manifest.json")
@@ -109,6 +107,7 @@ write_files:
       [Service]
       Type=oneshot
       RemainAfterExit=yes
+      TimeoutStartSec=infinity
       ExecStart=/usr/local/sbin/fleet-bootstrap
 
       [Install]
