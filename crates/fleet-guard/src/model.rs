@@ -28,7 +28,7 @@ thread_local! {
     /// layers.
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-use crate::packed::Packed;
+use crate::packed::{Packed, Precision};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -230,7 +230,9 @@ fn read_f32(bytes: &[u8]) -> Vec<f32> {
 
 impl Model {
     /// Load `config.json` and `model.safetensors` from `dir`.
-    pub fn load(dir: &Path) -> anyhow::Result<Self> {
+    /// Encoder weights are kept in `precision`; the pooler, the classifier
+    /// and the positional projections stay f32.
+    pub fn load(dir: &Path, precision: Precision) -> anyhow::Result<Self> {
         let config_text = std::fs::read_to_string(dir.join("config.json"))
             .with_context(|| format!("reading {}", dir.join("config.json").display()))?;
         let config = Config::from_json(&serde_json::from_str(&config_text)?)?;
@@ -265,12 +267,18 @@ impl Model {
                     get(&format!("{prefix}.bias"), &[outputs])?,
                 ))
             };
-        let pack = |(weight, bias): (Vec<f32>, Vec<f32>)| Linear {
-            weight: Packed::new(&weight, bias.len(), weight.len() / bias.len()),
+        let pack = |(weight, bias): (Vec<f32>, Vec<f32>), precision| Linear {
+            weight: Packed::with_precision(
+                &weight,
+                bias.len(),
+                weight.len() / bias.len(),
+                precision,
+            ),
             bias,
         };
-        let linear =
-            |prefix: &str, inputs: usize, outputs: usize| raw(prefix, inputs, outputs).map(pack);
+        let linear = |prefix: &str, inputs: usize, outputs: usize, precision| {
+            raw(prefix, inputs, outputs).map(|w| pack(w, precision))
+        };
         let norm = |prefix: &str| -> anyhow::Result<Norm> {
             Ok(Norm {
                 gamma: get(&format!("{prefix}.weight"), &[h])?,
@@ -298,25 +306,50 @@ impl Model {
             let q = raw(&format!("{p}.attention.self.query_proj"), h, h)?;
             let k = raw(&format!("{p}.attention.self.key_proj"), h, h)?;
             let v = raw(&format!("{p}.attention.self.value_proj"), h, h)?;
-            let pos_query = pack(q.clone()).forward(&rel, 2 * span, threads);
-            let pos_key = pack(k.clone()).forward(&rel, 2 * span, threads);
+            let pos_query = pack(q.clone(), Precision::F32).forward(&rel, 2 * span, threads);
+            let pos_key = pack(k.clone(), Precision::F32).forward(&rel, 2 * span, threads);
             // Stacked along the outputs: each token's row of the product
             // holds its query, key and value.
-            let qkv = pack(([q.0, k.0, v.0].concat(), [q.1, k.1, v.1].concat()));
+            // int8 everywhere but the feed-forward output, whose inputs
+            // (GELU outputs, with large outliers) lose too much in 8 bits:
+            // there int8 changed verdicts, f16 does not.
+            let prec = |name: &str| match (precision, name) {
+                (Precision::Int8, "output") => Precision::F16,
+                (p, _) => p,
+            };
+            let qkv = pack(
+                ([q.0, k.0, v.0].concat(), [q.1, k.1, v.1].concat()),
+                prec("qkv"),
+            );
             layers.push(Layer {
                 qkv,
-                attn_out: linear(&format!("{p}.attention.output.dense"), h, h)?,
+                attn_out: linear(
+                    &format!("{p}.attention.output.dense"),
+                    h,
+                    h,
+                    prec("attn_out"),
+                )?,
                 attn_norm: norm(&format!("{p}.attention.output.LayerNorm"))?,
-                intermediate: linear(&format!("{p}.intermediate.dense"), h, config.intermediate)?,
-                output: linear(&format!("{p}.output.dense"), config.intermediate, h)?,
+                intermediate: linear(
+                    &format!("{p}.intermediate.dense"),
+                    h,
+                    config.intermediate,
+                    prec("intermediate"),
+                )?,
+                output: linear(
+                    &format!("{p}.output.dense"),
+                    config.intermediate,
+                    h,
+                    prec("output"),
+                )?,
                 out_norm: norm(&format!("{p}.output.LayerNorm"))?,
                 pos_query,
                 pos_key,
             });
         }
         let labels = config.labels.len();
-        let pooler = linear("pooler.dense", h, h)?;
-        let classifier = linear("classifier", h, labels)?;
+        let pooler = linear("pooler.dense", h, h, Precision::F32)?;
+        let classifier = linear("classifier", h, labels, Precision::F32)?;
         drop(tensors);
         // Everything but the word embeddings is copied out; release the
         // file pages read while loading (embedding rows fault back in as
@@ -357,17 +390,40 @@ impl Model {
 
     /// Logits for one sequence of token ids (special tokens included).
     pub fn forward(&self, ids: &[u32]) -> anyhow::Result<Vec<f32>> {
-        let cfg = &self.config;
-        let (s, h) = (ids.len(), cfg.hidden);
-        ensure!(
-            s > 0 && s <= cfg.max_positions,
-            "sequence length {s} outside 1..={}",
-            cfg.max_positions
-        );
-        let threads = rayon::current_num_threads();
+        Ok(self.forward_batch(&[ids])?.pop().unwrap())
+    }
 
-        let mut x = vec![0.0f32; s * h];
-        for (i, &id) in ids.iter().enumerate() {
+    /// Logits for several sequences at once. The linear layers run once
+    /// over all sequences' rows, so every weight is read once per batch
+    /// rather than once per sequence; attention runs per sequence.
+    pub fn forward_batch(&self, batch: &[&[u32]]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let cfg = &self.config;
+        let h = cfg.hidden;
+        ensure!(!batch.is_empty(), "empty batch");
+        for ids in batch {
+            ensure!(
+                !ids.is_empty() && ids.len() <= cfg.max_positions,
+                "sequence length {} outside 1..={}",
+                ids.len(),
+                cfg.max_positions
+            );
+        }
+        let threads = rayon::current_num_threads();
+        let seqs: Vec<Sequence> = {
+            let mut start = 0;
+            batch
+                .iter()
+                .map(|ids| {
+                    let seq = Sequence::new(cfg, start, ids.len());
+                    start += ids.len();
+                    seq
+                })
+                .collect()
+        };
+        let total: usize = batch.iter().map(|ids| ids.len()).sum();
+
+        let mut x = vec![0.0f32; total * h];
+        for (i, &id) in batch.iter().flat_map(|ids| ids.iter()).enumerate() {
             self.embedding(id, &mut x[i * h..(i + 1) * h])?;
         }
         ops::layer_norm(
@@ -377,59 +433,41 @@ impl Model {
             cfg.eps,
         );
 
-        // Relative position of query i to key j, as a column of the
-        // compacted positional matrices; the same index serves c2p and p2c.
-        let span = cfg.span() as i64;
-        let mut used = vec![usize::MAX; 2 * cfg.span()];
-        let mut columns: Vec<usize> = Vec::new();
-        let mut index = vec![0u32; s * s];
-        // The position depends only on i - j: one bucket per distance.
-        let by_distance: Vec<u32> = (0..2 * s - 1)
-            .map(|k| {
-                let distance = k as i64 - (s as i64 - 1);
-                let b = bucket(distance, cfg.buckets, cfg.max_relative);
-                let pos = (b + span).clamp(0, 2 * span - 1) as usize;
-                if used[pos] == usize::MAX {
-                    used[pos] = columns.len();
-                    columns.push(pos);
-                }
-                used[pos] as u32
-            })
-            .collect();
-        for i in 0..s {
-            // distance i - j for j = 0.. runs from i down to i - s + 1.
-            let start = i + s - 1;
-            for j in 0..s {
-                index[i * s + j] = by_distance[start - j];
-            }
-        }
-        let u = columns.len();
-
         let heads = cfg.heads;
         let d = h / heads;
         let scale = 1.0 / ((d * 3) as f32).sqrt();
         for (n, layer) in self.layers.iter().enumerate() {
-            // The classifier reads only the first ([CLS]) row of the last
-            // layer, so only that query row is computed there.
-            let rows = if n + 1 == self.layers.len() { 1 } else { s };
-            let qkv = layer.qkv.forward(&x, s, threads);
-            let gather = |table: &[f32]| -> Vec<f32> {
-                let mut out = Vec::with_capacity(u * h);
-                for &c in &columns {
-                    out.extend_from_slice(&table[c * h..(c + 1) * h]);
-                }
-                out
-            };
-            let pos_key = gather(&layer.pos_key);
-            let pos_query = gather(&layer.pos_query);
+            // The classifier reads only the first ([CLS]) row of each
+            // sequence in the last layer, so only those query rows are
+            // computed there.
+            let last = n + 1 == self.layers.len();
+            let rows_of = |seq: &Sequence| if last { 1 } else { seq.len };
+            // Where a sequence's output rows start.
+            let out_start = |b: usize| if last { b } else { seqs[b].start };
+            let out_rows = if last { seqs.len() } else { total };
+            let qkv = layer.qkv.forward(&x, total, threads);
+            let positions: Vec<(Vec<f32>, Vec<f32>)> = seqs
+                .iter()
+                .map(|seq| {
+                    (
+                        seq.gather(&layer.pos_key, h),
+                        seq.gather(&layer.pos_query, h),
+                    )
+                })
+                .collect();
 
-            let contexts: Vec<Vec<f32>> = (0..heads)
+            let contexts: Vec<Vec<f32>> = (0..seqs.len() * heads)
                 .into_par_iter()
-                .map(|head| {
+                .map(|task| {
+                    let (b, head) = (task / heads, task % heads);
+                    let seq = &seqs[b];
+                    let (pos_key, pos_query) = &positions[b];
+                    let (s, u, rows) = (seq.len, seq.columns.len(), rows_of(seq));
                     let off = head * d;
-                    let q = &qkv[off..];
-                    let k = &qkv[h + off..];
-                    let v = &qkv[2 * h + off..];
+                    let base = seq.start * 3 * h;
+                    let q = &qkv[base + off..];
+                    let k = &qkv[base + h + off..];
+                    let v = &qkv[base + 2 * h + off..];
                     SCRATCH.with_borrow_mut(|scratch| {
                         let need = rows * s + rows * u + s * u;
                         if scratch.len() < need {
@@ -468,7 +506,7 @@ impl Model {
                         );
                         for i in 0..rows {
                             let row = &mut scores[i * s..(i + 1) * s];
-                            let idx = &index[i * s..(i + 1) * s];
+                            let idx = &seq.index[i * s..(i + 1) * s];
                             let c2p_row = &c2p[i * u..(i + 1) * u];
                             for j in 0..s {
                                 let p = idx[j] as usize;
@@ -482,17 +520,22 @@ impl Model {
                     })
                 })
                 .collect();
-            let mut context = vec![0.0f32; rows * h];
-            for (head, ctx) in contexts.iter().enumerate() {
-                for i in 0..rows {
-                    context[i * h + head * d..i * h + (head + 1) * d]
+            let mut context = vec![0.0f32; out_rows * h];
+            for (task, ctx) in contexts.iter().enumerate() {
+                let (b, head) = (task / heads, task % heads);
+                for i in 0..rows_of(&seqs[b]) {
+                    let row = out_start(b) + i;
+                    context[row * h + head * d..row * h + (head + 1) * d]
                         .copy_from_slice(&ctx[i * d..(i + 1) * d]);
                 }
             }
 
-            let mut attn = layer.attn_out.forward(&context, rows, threads);
-            for (a, xv) in attn.iter_mut().zip(&x) {
-                *a += xv;
+            let mut attn = layer.attn_out.forward(&context, out_rows, threads);
+            for (b, seq) in seqs.iter().enumerate() {
+                let (from, to, len) = (seq.start * h, out_start(b) * h, rows_of(seq) * h);
+                for (a, xv) in attn[to..to + len].iter_mut().zip(&x[from..from + len]) {
+                    *a += xv;
+                }
             }
             ops::layer_norm(
                 &mut attn,
@@ -500,11 +543,11 @@ impl Model {
                 &layer.attn_norm.beta,
                 cfg.eps,
             );
-            let mut inter = layer.intermediate.forward(&attn, rows, threads);
+            let mut inter = layer.intermediate.forward(&attn, out_rows, threads);
             inter
-                .par_chunks_mut(cfg.intermediate * rows.div_ceil(threads))
+                .par_chunks_mut(cfg.intermediate * out_rows.div_ceil(threads))
                 .for_each(ops::gelu);
-            let mut out = layer.output.forward(&inter, rows, threads);
+            let mut out = layer.output.forward(&inter, out_rows, threads);
             for (o, a) in out.iter_mut().zip(&attn) {
                 *o += a;
             }
@@ -517,9 +560,68 @@ impl Model {
             x = out;
         }
 
-        let mut pooled = self.pooler.forward(&x[..h], 1, 1);
+        // x now holds one ([CLS]) row per sequence.
+        let mut pooled = self.pooler.forward(&x, seqs.len(), 1);
         ops::gelu(&mut pooled);
-        Ok(self.classifier.forward(&pooled, 1, 1))
+        let labels = cfg.labels.len();
+        let logits = self.classifier.forward(&pooled, seqs.len(), 1);
+        Ok(logits.chunks_exact(labels).map(<[f32]>::to_vec).collect())
+    }
+}
+
+/// One sequence of a batch: its rows and its relative positions.
+struct Sequence {
+    /// First row in the batch.
+    start: usize,
+    len: usize,
+    /// For query i and key j (`i·len + j`), the column of the compacted
+    /// positional matrices; the same index serves c2p and p2c.
+    index: Vec<u32>,
+    /// Rows of the relative embedding table the sequence uses.
+    columns: Vec<usize>,
+}
+
+impl Sequence {
+    fn new(cfg: &Config, start: usize, s: usize) -> Self {
+        let span = cfg.span() as i64;
+        let mut used = vec![usize::MAX; 2 * cfg.span()];
+        let mut columns: Vec<usize> = Vec::new();
+        // The position depends only on i - j: one bucket per distance.
+        let by_distance: Vec<u32> = (0..2 * s - 1)
+            .map(|k| {
+                let distance = k as i64 - (s as i64 - 1);
+                let b = bucket(distance, cfg.buckets, cfg.max_relative);
+                let pos = (b + span).clamp(0, 2 * span - 1) as usize;
+                if used[pos] == usize::MAX {
+                    used[pos] = columns.len();
+                    columns.push(pos);
+                }
+                used[pos] as u32
+            })
+            .collect();
+        let mut index = vec![0u32; s * s];
+        for i in 0..s {
+            // distance i - j for j = 0.. runs from i down to i - s + 1.
+            let start = i + s - 1;
+            for j in 0..s {
+                index[i * s + j] = by_distance[start - j];
+            }
+        }
+        Self {
+            start,
+            len: s,
+            index,
+            columns,
+        }
+    }
+
+    /// The rows of a positional table (`2·span × h`) this sequence uses.
+    fn gather(&self, table: &[f32], h: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.columns.len() * h);
+        for &c in &self.columns {
+            out.extend_from_slice(&table[c * h..(c + 1) * h]);
+        }
+        out
     }
 }
 

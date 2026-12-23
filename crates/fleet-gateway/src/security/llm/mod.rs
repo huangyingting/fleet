@@ -373,8 +373,9 @@ impl LlmGuard {
         }
 
         if let Some(model) = &self.injection_model {
-            for text in user_texts.iter().chain(&documents) {
-                match model.check(text).await {
+            let texts: Vec<&String> = user_texts.iter().chain(&documents).collect();
+            for verdict in model.check_all(&texts).await {
+                match verdict {
                     Verdict::Score(p) if model.is_injection(p) => {
                         report.add(model.config.action, "injection_model");
                         if model.config.action == Mode::Block {

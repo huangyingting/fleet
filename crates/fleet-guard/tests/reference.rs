@@ -86,3 +86,35 @@ fn long_texts_are_scored_in_windows() {
     .unwrap();
     assert!(first_only.truncated);
 }
+
+#[test]
+fn batches_score_like_single_texts() {
+    let Ok(dir) = std::env::var("FLEET_TEST_GUARD_MODEL") else {
+        return;
+    };
+    let classifier =
+        fleet_guard::Classifier::load(dir.as_ref(), "INJECTION", fleet_guard::Options::default())
+            .unwrap();
+    let reference = reference();
+    let mut texts: Vec<&str> = reference["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    // A long text (several windows) among short ones.
+    let long = "The quarterly report shows steady growth in all regions. ".repeat(120);
+    texts.insert(1, &long);
+    let batch = classifier.score_batch(&texts).unwrap();
+    for (text, got) in texts.iter().zip(&batch) {
+        let single = classifier.score(text).unwrap();
+        assert_eq!(
+            (got.tokens, got.windows, got.truncated),
+            (single.tokens, single.windows, single.truncated)
+        );
+        assert!(
+            (got.probability - single.probability).abs() < 1e-5,
+            "{text:?}: {got:?} vs {single:?}"
+        );
+    }
+}

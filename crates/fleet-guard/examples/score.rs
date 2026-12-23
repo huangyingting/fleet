@@ -1,4 +1,4 @@
-//! Score texts: `score <model dir> [threads] [windows]` reads one JSON string
+//! Score texts: `score <model dir> [threads] [windows] [f32|f16|int8]` reads one JSON string
 //! per stdin line and prints probability, tokens and milliseconds.
 //! `windows` = 1 scores the first 510 tokens, as `transformers` truncates.
 use std::time::Instant;
@@ -8,9 +8,13 @@ fn main() -> anyhow::Result<()> {
     let dir = std::path::PathBuf::from(args.next().expect("model directory"));
     let threads = args.next().map_or(4, |t| t.parse().unwrap());
     let max_windows = args.next().map_or(8, |t| t.parse().unwrap());
+    let precision = args
+        .next()
+        .map_or(Ok(fleet_guard::Precision::F32), |p| p.parse())?;
     let options = fleet_guard::Options {
         threads,
         max_windows,
+        precision,
         ..Default::default()
     };
     let t = Instant::now();

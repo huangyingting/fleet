@@ -17,6 +17,7 @@ use std::path::Path;
 use anyhow::{Context, ensure};
 
 pub use model::{Config, Model};
+pub use packed::Precision;
 
 /// Scoring options.
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +31,8 @@ pub struct Options {
     pub overlap: usize,
     /// Windows scored at most; text beyond them is not scored.
     pub max_windows: usize,
+    /// How encoder weights are stored.
+    pub precision: Precision,
 }
 
 impl Default for Options {
@@ -39,6 +42,7 @@ impl Default for Options {
             window: 510,
             overlap: 64,
             max_windows: 8,
+            precision: Precision::F32,
         }
     }
 }
@@ -74,7 +78,7 @@ impl Classifier {
             .num_threads(options.threads)
             .thread_name(|i| format!("fleet-guard-{i}"))
             .build()?;
-        let model = pool.install(|| Model::load(dir))?;
+        let model = pool.install(|| Model::load(dir, options.precision))?;
         let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("{}: {e}", dir.join("tokenizer.json").display()))?;
         // tokenizer.json may carry truncation (512) and padding settings;
@@ -135,11 +139,13 @@ impl Classifier {
 
     /// Score a text (blocking; run it off the async runtime).
     pub fn score(&self, text: &str) -> anyhow::Result<Score> {
-        let encoding = self
-            .tokenizer
-            .encode(text, false)
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
-        let tokens = encoding.get_ids();
+        Ok(self.score_batch(&[text])?.pop().unwrap())
+    }
+
+    /// Score several texts together: their windows go through the model in
+    /// as few batches as [`BATCH_TOKENS`] allows, which costs much less
+    /// than scoring them one by one when they are short.
+    pub fn score_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Score>> {
         let Options {
             window,
             overlap,
@@ -147,27 +153,62 @@ impl Classifier {
             ..
         } = self.options;
         let step = window - overlap;
-        let mut starts = vec![0usize];
-        while starts.last().unwrap() + window < tokens.len() {
-            starts.push(starts.last().unwrap() + step);
+        let mut scores = Vec::with_capacity(texts.len());
+        // (text, token ids with [CLS] and [SEP]) of every window.
+        let mut windows: Vec<(usize, Vec<u32>)> = Vec::new();
+        for (t, text) in texts.iter().enumerate() {
+            let encoding = self
+                .tokenizer
+                .encode(*text, false)
+                .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+            let tokens = encoding.get_ids();
+            let mut starts = vec![0usize];
+            while starts.last().unwrap() + window < tokens.len() {
+                starts.push(starts.last().unwrap() + step);
+            }
+            let truncated = starts.len() > max_windows;
+            starts.truncate(max_windows);
+            for &start in &starts {
+                let mut ids = Vec::with_capacity(window + 2);
+                ids.push(self.cls);
+                ids.extend_from_slice(&tokens[start..(start + window).min(tokens.len())]);
+                ids.push(self.sep);
+                windows.push((t, ids));
+            }
+            scores.push(Score {
+                probability: 0.0,
+                tokens: tokens.len(),
+                windows: starts.len(),
+                truncated,
+            });
         }
-        let truncated = starts.len() > max_windows;
-        starts.truncate(max_windows);
-        let mut best = 0.0f32;
-        let mut ids = Vec::with_capacity(window + 2);
-        for &start in &starts {
-            ids.clear();
-            ids.push(self.cls);
-            ids.extend_from_slice(&tokens[start..(start + window).min(tokens.len())]);
-            ids.push(self.sep);
-            let p = self.probabilities(&ids)?[self.positive];
-            best = best.max(p);
+        let labels = self.model.config.labels.len();
+        let mut at = 0;
+        while at < windows.len() {
+            // As many windows as fit the token budget (at least one).
+            let mut end = at + 1;
+            let mut tokens = windows[at].1.len();
+            while end < windows.len() && tokens + windows[end].1.len() <= BATCH_TOKENS {
+                tokens += windows[end].1.len();
+                end += 1;
+            }
+            let batch: Vec<&[u32]> = windows[at..end]
+                .iter()
+                .map(|(_, ids)| ids.as_slice())
+                .collect();
+            let logits = self.pool.install(|| self.model.forward_batch(&batch))?;
+            for ((t, _), mut logits) in windows[at..end].iter().zip(logits) {
+                ops::softmax_rows(&mut logits, labels);
+                let score = &mut scores[*t];
+                score.probability = score.probability.max(logits[self.positive]);
+            }
+            at = end;
         }
-        Ok(Score {
-            probability: best,
-            tokens: tokens.len(),
-            windows: starts.len(),
-            truncated,
-        })
+        Ok(scores)
     }
 }
+
+/// Tokens per forward pass when scoring a batch: enough to share the
+/// weights among many short texts, while bounding the memory one pass
+/// needs.
+pub const BATCH_TOKENS: usize = 2048;

@@ -158,8 +158,10 @@ unless = { verified_bot = true }
 # action = "block"                    # log | block
 # threshold = 0.5
 # latin_only = true                   # the model is English-trained
-# threads = 2                         # CPU threads per classification
-# max_concurrency = 2                 # classifications at once; others queue
+# threads = 2                         # CPU threads per batch
+# max_concurrency = 2                 # batches at once; other texts queue
+# max_batch = 8                       # queued texts scored together
+# precision = "f16"                   # f16 | f32 | int8 (AVX-512 VNNI; else f16)
 # timeout_ms = 3000                   # queueing included
 # fail_open = true                    # pass requests that get no verdict in time
 # max_windows = 4                     # 510-token windows scored per text

@@ -14,9 +14,22 @@ pub static GUARD_SECONDS: std::sync::LazyLock<prometheus::Histogram> =
         prometheus::Histogram::with_opts(
             HistogramOpts::new(
                 "fleet_gateway_injection_model_seconds",
-                "Prompt-injection model classification time",
+                "Prompt-injection model time to a verdict, queueing included",
             )
             .buckets(vec![0.01, 0.025, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2]),
+        )
+        .unwrap()
+    });
+
+/// Texts per prompt-injection model batch.
+pub static GUARD_BATCH: std::sync::LazyLock<prometheus::Histogram> =
+    std::sync::LazyLock::new(|| {
+        prometheus::Histogram::with_opts(
+            HistogramOpts::new(
+                "fleet_gateway_injection_model_batch_size",
+                "Texts scored together by the prompt-injection model",
+            )
+            .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0]),
         )
         .unwrap()
     });
@@ -195,6 +208,7 @@ impl Metrics {
         let shared = Registry::new();
         shared.register(Box::new(GUARD_SECONDS.clone())).unwrap();
         shared.register(Box::new(GUARD_RESULTS.clone())).unwrap();
+        shared.register(Box::new(GUARD_BATCH.clone())).unwrap();
         for collector in [
             Box::new(security_exported.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(redis_errors.clone()),

@@ -54,22 +54,19 @@ enum GuardAction {
     /// Download protectai/deberta-v3-base-prompt-injection-v2 (pinned
     /// revision, every file verified by SHA-256).
     FetchModel {
-        #[arg(
-            long,
-            default_value = "/var/lib/fleet/models/deberta-v3-base-prompt-injection-v2"
-        )]
+        #[arg(long, default_value = "/var/lib/fleet/models/prompt-injection")]
         dir: PathBuf,
     },
     /// Score text read from stdin (one text per line, or the whole input
     /// with --whole): injection probability, tokens and time.
     Score {
-        #[arg(
-            long,
-            default_value = "/var/lib/fleet/models/deberta-v3-base-prompt-injection-v2"
-        )]
+        #[arg(long, default_value = "/var/lib/fleet/models/prompt-injection")]
         dir: PathBuf,
         #[arg(long, default_value_t = 2)]
         threads: usize,
+        /// f16, f32 or int8.
+        #[arg(long, default_value = "f16")]
+        precision: String,
         #[arg(long)]
         whole: bool,
     },
@@ -164,10 +161,12 @@ async fn guard(action: GuardAction) -> anyhow::Result<()> {
         GuardAction::Score {
             dir,
             threads,
+            precision,
             whole,
         } => {
             let options = fleet_guard::Options {
                 threads,
+                precision: precision.parse()?,
                 ..Default::default()
             };
             let classifier = fleet_guard::Classifier::load(&dir, "INJECTION", options)?;
@@ -370,11 +369,13 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
     }
     if let Some(model) = policy.llm.as_ref().and_then(|l| l.injection_model()) {
         println!(
-            "prompt-injection model: {} ({}, threshold {}, {} thread(s){})",
+            "prompt-injection model: {} ({}, threshold {}, {}, {} thread(s), batches of up to {}{})",
             model.config.model_dir.display(),
             model.config.action.as_str(),
             model.config.threshold,
+            model.config.precision,
             model.config.threads,
+            model.config.max_batch,
             if model.config.latin_only {
                 ", Latin-script texts"
             } else {

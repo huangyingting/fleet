@@ -6,11 +6,13 @@
 //! unreliable (on the multilingual benchmark it flagged 43-59% of benign
 //! Hindi and Thai prompts), so by default only mostly-Latin texts are scored.
 //! Verdicts are cached by text, so a conversation's history is not scored
-//! again on every turn.
+//! again on every turn. Texts waiting for the model are scored together
+//! (dynamic batching): a lone request is scored at once, and under load the
+//! queued texts share one pass through the weights.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
@@ -18,7 +20,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::Mode;
-use crate::metrics::{GUARD_RESULTS, GUARD_SECONDS};
+use crate::metrics::{GUARD_BATCH, GUARD_RESULTS, GUARD_SECONDS};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,9 +41,16 @@ pub struct InjectionModelConfig {
     /// CPU threads per classification.
     #[serde(default = "two")]
     pub threads: usize,
-    /// Classifications running at once; further requests wait.
+    /// Batches scored at once; further texts wait in the queue.
     #[serde(default = "two")]
     pub max_concurrency: usize,
+    /// Queued texts scored together at most.
+    #[serde(default = "eight")]
+    pub max_batch: usize,
+    /// How the model's weights are held: f16 (half the memory, verdicts as
+    /// f32's), f32, or int8 (faster with AVX-512 VNNI, verdicts differ).
+    #[serde(default = "f16")]
+    pub precision: String,
     /// Longest wait for a verdict (queueing included).
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
@@ -71,6 +80,12 @@ fn two() -> usize {
 fn four() -> usize {
     4
 }
+fn eight() -> usize {
+    8
+}
+fn f16() -> String {
+    "f16".into()
+}
 fn default_timeout() -> u64 {
     3_000
 }
@@ -79,7 +94,7 @@ fn label() -> String {
 }
 
 /// Loaded models, shared across policy reloads (a model is ~740 MB).
-type Key = (PathBuf, u64, u64, usize, usize, String);
+type Key = (PathBuf, u64, u64, usize, usize, String, String);
 type Loaded = Vec<(Key, Weak<fleet_guard::Classifier>)>;
 static LOADED: LazyLock<Mutex<Loaded>> = LazyLock::new(Default::default);
 
@@ -104,6 +119,7 @@ fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<fleet_guard:
         config.threads,
         config.max_windows,
         config.label.clone(),
+        config.precision.clone(),
     );
     let mut loaded = LOADED.lock().unwrap();
     loaded.retain(|(_, weak)| weak.strong_count() > 0);
@@ -118,6 +134,7 @@ fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<fleet_guard:
     let options = fleet_guard::Options {
         threads: config.threads,
         max_windows: config.max_windows,
+        precision: config.precision.parse()?,
         ..Default::default()
     };
     let model = Arc::new(fleet_guard::Classifier::load(&dir, &config.label, options)?);
@@ -177,9 +194,75 @@ pub enum Verdict {
 
 pub struct InjectionModel {
     pub config: InjectionModelConfig,
-    classifier: Arc<fleet_guard::Classifier>,
-    permits: Arc<tokio::sync::Semaphore>,
+    queue: Arc<Queue>,
     cache: Mutex<Cache>,
+}
+
+/// Texts queued at most; beyond, texts get no verdict.
+const QUEUE_LIMIT: usize = 1024;
+
+/// A text waiting for the model.
+struct Job {
+    text: String,
+    reply: tokio::sync::oneshot::Sender<Result<f32, String>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
+/// A scoring thread: takes everything queued (up to `max_batch` texts)
+/// and scores it in one batch. Texts whose requests stopped waiting are
+/// dropped unscored.
+fn worker(queue: Arc<Queue>, classifier: Arc<fleet_guard::Classifier>, max_batch: usize) {
+    loop {
+        let batch: Vec<Job> = {
+            let mut state = queue.state.lock().unwrap();
+            loop {
+                state.jobs.retain(|job| !job.reply.is_closed());
+                if !state.jobs.is_empty() {
+                    break;
+                }
+                if state.closed {
+                    return;
+                }
+                state = queue.ready.wait(state).unwrap();
+            }
+            let n = state.jobs.len().min(max_batch);
+            state.jobs.drain(..n).collect()
+        };
+        let texts: Vec<&str> = batch.iter().map(|job| job.text.as_str()).collect();
+        GUARD_BATCH.observe(texts.len() as f64);
+        match classifier.score_batch(&texts) {
+            Ok(scores) => {
+                for (job, score) in batch.into_iter().zip(scores) {
+                    let _ = job.reply.send(Ok(score.probability));
+                }
+            }
+            Err(e) => {
+                let message = format!("{e:#}");
+                for job in batch {
+                    let _ = job.reply.send(Err(message.clone()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for InjectionModel {
+    fn drop(&mut self) {
+        // Workers finish what is queued, then exit.
+        self.queue.state.lock().unwrap().closed = true;
+        self.queue.ready.notify_all();
+    }
 }
 
 impl InjectionModel {
@@ -194,19 +277,31 @@ impl InjectionModel {
         );
         ensure!((1..=64).contains(&config.threads), "threads must be 1-64");
         ensure!(
-            config.max_concurrency >= 1,
-            "max_concurrency must be at least 1"
+            (1..=16).contains(&config.max_concurrency),
+            "max_concurrency must be 1-16"
+        );
+        ensure!(
+            (1..=64).contains(&config.max_batch),
+            "max_batch must be 1-64"
         );
         ensure!(config.max_windows >= 1, "max_windows must be at least 1");
+        config.precision.parse::<fleet_guard::Precision>()?;
         let classifier = load_shared(&config)?;
+        let queue = Arc::new(Queue::default());
+        for i in 0..config.max_concurrency {
+            let (queue, classifier, max_batch) =
+                (queue.clone(), classifier.clone(), config.max_batch);
+            std::thread::Builder::new()
+                .name(format!("fleet-guard-batch-{i}"))
+                .spawn(move || worker(queue, classifier, max_batch))?;
+        }
         Ok(Self {
-            permits: Arc::new(tokio::sync::Semaphore::new(config.max_concurrency)),
+            queue,
             cache: Mutex::new(Cache {
                 scores: HashMap::new(),
                 order: VecDeque::new(),
                 capacity: 4096,
             }),
-            classifier,
             config,
         })
     }
@@ -215,7 +310,13 @@ impl InjectionModel {
         probability >= self.config.threshold
     }
 
-    /// Classify one text, waiting at most `timeout_ms`.
+    /// Classify several texts (they are queued together, so they can share
+    /// a batch), waiting at most `timeout_ms`.
+    pub async fn check_all<S: AsRef<str>>(&self, texts: &[S]) -> Vec<Verdict> {
+        futures_util::future::join_all(texts.iter().map(|t| self.check(t.as_ref()))).await
+    }
+
+    /// Classify one text, waiting at most `timeout_ms` (queueing included).
     pub async fn check(&self, text: &str) -> Verdict {
         if text.trim().is_empty() || (self.config.latin_only && !mostly_latin(text)) {
             GUARD_RESULTS.with_label_values(&["skipped"]).inc();
@@ -226,28 +327,23 @@ impl InjectionModel {
             GUARD_RESULTS.with_label_values(&["cached"]).inc();
             return Verdict::Score(score);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.config.timeout_ms);
-        let permit =
-            match tokio::time::timeout_at(deadline, self.permits.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => permit,
-                _ => {
-                    GUARD_RESULTS.with_label_values(&["timeout"]).inc();
-                    return Verdict::Unavailable("queue timeout".into());
-                }
-            };
-        let classifier = self.classifier.clone();
-        let owned = text.to_string();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        {
+            let mut state = self.queue.state.lock().unwrap();
+            if state.jobs.len() >= QUEUE_LIMIT {
+                GUARD_RESULTS.with_label_values(&["timeout"]).inc();
+                return Verdict::Unavailable("queue full".into());
+            }
+            state.jobs.push_back(Job {
+                text: text.to_string(),
+                reply,
+            });
+        }
+        self.queue.ready.notify_one();
         let started = Instant::now();
-        // The permit travels with the work: a timed-out classification
-        // still counts against the limit until it ends.
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            classifier.score(&owned)
-        });
-        match tokio::time::timeout_at(deadline, task).await {
-            Ok(Ok(Ok(score))) => {
+        match tokio::time::timeout(Duration::from_millis(self.config.timeout_ms), answer).await {
+            Ok(Ok(Ok(p))) => {
                 GUARD_SECONDS.observe(started.elapsed().as_secs_f64());
-                let p = score.probability;
                 GUARD_RESULTS
                     .with_label_values(&[if self.is_injection(p) {
                         "injection"
@@ -260,12 +356,14 @@ impl InjectionModel {
             }
             Ok(Ok(Err(e))) => {
                 GUARD_RESULTS.with_label_values(&["error"]).inc();
-                Verdict::Unavailable(format!("{e:#}"))
+                Verdict::Unavailable(e)
             }
-            Ok(Err(e)) => {
+            Ok(Err(_)) => {
                 GUARD_RESULTS.with_label_values(&["error"]).inc();
-                Verdict::Unavailable(e.to_string())
+                Verdict::Unavailable("scoring stopped".into())
             }
+            // The receiver is dropped: the worker skips the text if it has
+            // not started on it.
             Err(_) => {
                 GUARD_RESULTS.with_label_values(&["timeout"]).inc();
                 Verdict::Unavailable("timed out".into())

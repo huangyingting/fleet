@@ -1228,6 +1228,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gemm",
+ "half",
  "libm",
  "memmap2",
  "rayon",

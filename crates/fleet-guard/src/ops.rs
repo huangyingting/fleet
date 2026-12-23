@@ -109,7 +109,7 @@ pub enum Isa {
 }
 
 /// The instruction set the kernels use: the best this CPU has (AVX-512,
-/// AVX2 with FMA, or baseline), or a lesser one named by `FLEET_GUARD_ISA`
+/// AVX2 with FMA and F16C, or baseline), or a lesser one named by `FLEET_GUARD_ISA`
 /// (`avx512`, `avx2`, `portable`) to compare kernels.
 pub fn isa() -> Isa {
     static ISA: std::sync::OnceLock<Isa> = std::sync::OnceLock::new();
@@ -121,6 +121,7 @@ pub fn isa() -> Isa {
                 best = Isa::Avx512;
             } else if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
             {
                 best = Isa::Avx2;
             }

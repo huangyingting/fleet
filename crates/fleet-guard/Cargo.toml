@@ -14,4 +14,5 @@ rayon = "1"
 memmap2 = "0.9"
 safetensors = "0.8"
 libm = "0.2"
+half = "2"
 tokenizers = { version = "0.23", default-features = false, features = ["unstable_wasm"] }
