@@ -28,6 +28,7 @@ pub struct Metrics {
     pub security_rule_matches: IntCounterVec,
     pub security_reloads: IntCounterVec,
     pub audit_dropped: prometheus::IntCounter,
+    pub redis_errors: prometheus::IntCounter,
 }
 
 impl Metrics {
@@ -148,8 +149,14 @@ impl Metrics {
             "Security audit records dropped under pressure",
         )
         .unwrap();
+        let redis_errors = prometheus::IntCounter::new(
+            "security_redis_errors_total",
+            "Redis operations that failed or timed out (local state used instead)",
+        )
+        .unwrap();
         for collector in [
-            Box::new(security_decisions.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(redis_errors.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(security_decisions.clone()),
             Box::new(security_rule_matches.clone()),
             Box::new(security_reloads.clone()),
             Box::new(audit_dropped.clone()),
@@ -192,6 +199,7 @@ impl Metrics {
             security_rule_matches,
             security_reloads,
             audit_dropped,
+            redis_errors,
         }
     }
 

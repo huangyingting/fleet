@@ -254,6 +254,8 @@ pub struct SecurityConfig {
     pub audit_log: Option<PathBuf>,
     /// Bans and downloaded IP lists survive restarts here.
     pub state_dir: Option<PathBuf>,
+    /// Share rate-limit counters and bans between gateway instances.
+    pub redis: Option<crate::security::shared::RedisConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -576,6 +578,9 @@ impl Config {
             }
         }
         crate::security::ClientIp::from_config(self)?;
+        if let Some(redis) = &self.security.redis {
+            redis.validate()?;
+        }
         if let Some(required) = &self.edge.require_header {
             ensure!(
                 !required.values.is_empty(),

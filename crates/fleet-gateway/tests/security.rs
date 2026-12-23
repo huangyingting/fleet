@@ -126,6 +126,7 @@ impl Gateway {
                 policy_file: Some(dir.join("policy.toml")),
                 audit_log: Some(dir.join("audit.jsonl")),
                 state_dir: Some(dir.join("state")),
+                redis: None,
             },
             ..Config::default()
         };
@@ -776,6 +777,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
             policy_file: Some(dir.join("policy.toml")),
             audit_log: Some(dir.join("audit.jsonl")),
             state_dir: None,
+            redis: None,
         },
         ..Config::default()
     };

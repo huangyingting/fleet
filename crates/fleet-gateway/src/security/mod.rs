@@ -13,6 +13,7 @@ pub mod ipset;
 pub mod ja4;
 pub mod llm;
 pub mod policy;
+pub mod shared;
 pub mod state;
 pub mod waf_tuning;
 
@@ -250,7 +251,15 @@ impl Security {
             fingerprint: Mutex::new(loaded.fingerprint),
             reload_lock: tokio::sync::Mutex::new(()),
             feeds,
-            state: State::new(state_dir.map(|d| d.join("bans.json"))),
+            state: State::with_shared(
+                state_dir.map(|d| d.join("bans.json")),
+                config
+                    .security
+                    .redis
+                    .clone()
+                    .map(|r| shared::Shared::new(r, metrics.redis_errors.clone()).map(Arc::new))
+                    .transpose()?,
+            ),
             audit,
             metrics: SecurityMetrics {
                 decisions: metrics.security_decisions.clone(),
@@ -362,6 +371,9 @@ impl Security {
     /// Background work: reload on file changes, refresh feeds, expire state,
     /// persist bans.
     pub fn spawn_tasks(self: &Arc<Self>, client: reqwest::Client) {
+        if self.state.shared.is_some() {
+            self.spawn_ban_sync();
+        }
         let this = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -390,6 +402,72 @@ impl Security {
                 }
                 if n % 15 == 1 {
                     this.feeds.refresh_due(&client).await;
+                }
+            }
+        });
+    }
+
+    /// Keep the local ban list in step with Redis: an initial sync (which
+    /// also uploads bans only this instance knew), pub/sub updates, and a
+    /// full refresh every 30 seconds in case a message was missed.
+    fn spawn_ban_sync(self: &Arc<Self>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let shared = this.state.shared.clone().expect("checked");
+            let local = this.state.bans();
+            if !local.is_empty() {
+                shared::attempt(&shared, "seed bans", shared.seed(&local)).await;
+            }
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                if let Some(bans) =
+                    shared::attempt(&shared, "sync bans", shared.bans(state::now())).await
+                {
+                    this.state.replace(bans);
+                }
+            }
+        });
+        let this = self.clone();
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let shared = this.state.shared.clone().expect("checked");
+            loop {
+                match shared.subscribe().await {
+                    Ok(mut pubsub) => {
+                        // Catch up on anything missed while disconnected.
+                        if let Some(bans) =
+                            shared::attempt(&shared, "sync bans", shared.bans(state::now())).await
+                        {
+                            this.state.replace(bans);
+                        }
+                        let renew = tokio::time::Instant::now() + Duration::from_secs(45 * 60);
+                        let mut messages = pubsub.on_message();
+                        loop {
+                            let next = if shared.renews() {
+                                match tokio::time::timeout_at(renew, messages.next()).await {
+                                    Ok(next) => next,
+                                    Err(_) => break, // renew credentials
+                                }
+                            } else {
+                                messages.next().await
+                            };
+                            let Some(message) = next else { break };
+                            match serde_json::from_slice::<shared::BanMessage>(
+                                message.get_payload_bytes(),
+                            ) {
+                                Ok(change) => this.state.apply(change),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "ignoring a malformed ban message")
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        shared.errors.inc();
+                        tracing::warn!(error = %format!("{e:#}"), "Redis ban subscription failed; retrying");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
                 }
             }
         });

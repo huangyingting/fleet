@@ -35,6 +35,8 @@ pub struct State {
     bans: DashMap<IpAddr, Ban>,
     bans_file: Option<PathBuf>,
     dirty: AtomicBool,
+    /// Redis, when several instances share counters and bans.
+    pub shared: Option<std::sync::Arc<super::shared::Shared>>,
 }
 
 pub fn now() -> u64 {
@@ -43,6 +45,13 @@ pub fn now() -> u64 {
 
 impl State {
     pub fn new(bans_file: Option<PathBuf>) -> Self {
+        Self::with_shared(bans_file, None)
+    }
+
+    pub fn with_shared(
+        bans_file: Option<PathBuf>,
+        shared: Option<std::sync::Arc<super::shared::Shared>>,
+    ) -> Self {
         let bans = DashMap::new();
         if let Some(path) = &bans_file {
             match std::fs::read(path) {
@@ -65,12 +74,26 @@ impl State {
             bans,
             bans_file,
             dirty: AtomicBool::new(false),
+            shared,
         }
     }
 
     /// Count one event for `key` in a fixed window of `window_secs`.
     pub async fn hit(&self, key: &str, window_secs: u64) -> Hit {
-        self.hit_at(key, window_secs, now())
+        let now = now();
+        if let Some(shared) = &self.shared {
+            let window_secs = window_secs.max(1);
+            let window = now / window_secs;
+            if let Some(count) =
+                super::shared::attempt(shared, "count", shared.hit(key, window, window_secs)).await
+            {
+                return Hit {
+                    count,
+                    retry_after: ((window + 1) * window_secs).saturating_sub(now).max(1),
+                };
+            }
+        }
+        self.hit_at(key, window_secs, now)
     }
 
     fn hit_at(&self, key: &str, window_secs: u64, now: u64) -> Hit {
@@ -107,15 +130,49 @@ impl State {
         };
         self.bans.insert(ip, ban.clone());
         self.dirty.store(true, Ordering::Relaxed);
+        if let Some(shared) = &self.shared {
+            super::shared::attempt(shared, "ban", shared.ban(&ban)).await;
+        }
         ban
     }
 
     pub async fn unban(&self, ip: IpAddr) -> bool {
-        let removed = self.bans.remove(&ip.to_canonical()).is_some();
+        let ip = ip.to_canonical();
+        let mut removed = self.bans.remove(&ip).is_some();
+        if let Some(shared) = &self.shared {
+            // Another instance may hold the ban even if this one does not.
+            removed |= super::shared::attempt(shared, "unban", shared.unban(ip))
+                .await
+                .is_some();
+        }
         if removed {
             self.dirty.store(true, Ordering::Relaxed);
         }
         removed
+    }
+
+    /// Apply a ban change announced by another instance.
+    pub fn apply(&self, message: super::shared::BanMessage) {
+        match message {
+            super::shared::BanMessage::Ban { ban } => {
+                self.bans.insert(ban.ip.to_canonical(), ban);
+            }
+            super::shared::BanMessage::Unban { ip } => {
+                self.bans.remove(&ip.to_canonical());
+            }
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Adopt the shared ban list.
+    pub fn replace(&self, bans: Vec<Ban>) {
+        let keep: std::collections::HashSet<IpAddr> =
+            bans.iter().map(|b| b.ip.to_canonical()).collect();
+        self.bans.retain(|ip, _| keep.contains(ip));
+        for ban in bans {
+            self.bans.insert(ban.ip.to_canonical(), ban);
+        }
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     pub fn bans(&self) -> Vec<Ban> {

@@ -114,6 +114,7 @@ async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
             policy_file: Some(dir.join("policy.toml")),
             audit_log: Some(dir.join("audit.jsonl")),
             state_dir: None,
+            redis: None,
         },
         ..Config::default()
     };

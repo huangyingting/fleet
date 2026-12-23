@@ -52,6 +52,7 @@ serde_urlencoded = "0.7"
 jsonschema = { version = "0.67", default-features = false, features = ["resolve-file"] }
 multer = "3"
 tokio-tungstenite = "0.28"
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"

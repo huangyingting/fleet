@@ -201,6 +201,15 @@ fn check(path: PathBuf) -> anyhow::Result<()> {
             }
         );
     }
+    if let Some(redis) = &config.security.redis {
+        if let Some(file) = &redis.password_file {
+            fleet_common::util::read_secret(file)?;
+        }
+        println!(
+            "shared state: {} (rate limits and bans shared between instances)",
+            redis.url.split('@').next_back().unwrap_or(&redis.url)
+        );
+    }
     if !config.edge.trusted_proxies.is_empty() {
         println!(
             "trusted proxies: {} (client address from {})",
