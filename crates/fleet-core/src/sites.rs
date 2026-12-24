@@ -94,6 +94,10 @@ pub struct ProxyRoute {
     pub upstreams: Vec<Arc<Upstream>>,
     /// Instead of upstreams: files.
     pub files: Option<Files>,
+    /// Credentials for the upstreams (`upstream_auth`).
+    pub auth: Option<Arc<crate::upstream_auth::Credentials>>,
+    /// Clients with the route's `upstream_tls`; None: the shared ones.
+    pub tls: Option<Arc<crate::upstream_tls::Clients>>,
     next: AtomicUsize,
 }
 
@@ -162,7 +166,7 @@ pub struct Sites {
 }
 
 impl Sites {
-    pub fn from_config(config: &Config) -> Self {
+    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
         let mut by_host = HashMap::new();
         let mut default = None;
         let product = crate::ext::product();
@@ -175,23 +179,46 @@ impl Sites {
             config.sites.clone()
         };
         for site in sites {
-            let mut routes: Vec<ProxyRoute> = site
-                .routes
-                .iter()
-                .map(|r| ProxyRoute {
+            // Routes without their own share the site's (and its tokens).
+            let site_auth = site
+                .upstream_auth
+                .as_ref()
+                .map(|a| crate::upstream_auth::Credentials::new(a).map(Arc::new))
+                .transpose()?;
+            let site_tls = site
+                .upstream_tls
+                .as_ref()
+                .map(|t| crate::upstream_tls::clients(config, t).map(Arc::new))
+                .transpose()?;
+            let mut routes: Vec<ProxyRoute> = Vec::new();
+            for r in &site.routes {
+                let upstream = r.root.is_none();
+                let auth = match &r.upstream_auth {
+                    Some(a) => Some(Arc::new(crate::upstream_auth::Credentials::new(a)?)),
+                    None => site_auth.clone().filter(|_| upstream),
+                };
+                let tls = match &r.upstream_tls {
+                    Some(t) => Some(Arc::new(crate::upstream_tls::clients(config, t)?)),
+                    None => site_tls.clone().filter(|_| upstream),
+                };
+                routes.push(ProxyRoute {
                     prefix: r.path.clone(),
                     strip: r.strip_prefix,
                     upstreams: r.upstreams.iter().map(|u| Upstream::new(u)).collect(),
                     files: r.root.as_deref().map(|root| files(root, site.spa)),
+                    auth,
+                    tls,
                     next: AtomicUsize::new(0),
-                })
-                .collect();
+                });
+            }
             if !site.upstreams.is_empty() {
                 routes.push(ProxyRoute {
                     prefix: "/".into(),
                     strip: false,
                     upstreams: site.upstreams.iter().map(|u| Upstream::new(u)).collect(),
                     files: None,
+                    auth: site_auth.clone(),
+                    tls: site_tls.clone(),
                     next: AtomicUsize::new(0),
                 });
             }
@@ -201,6 +228,8 @@ impl Sites {
                     strip: false,
                     upstreams: Vec::new(),
                     files: Some(files(root, site.spa)),
+                    auth: None,
+                    tls: None,
                     next: AtomicUsize::new(0),
                 });
             }
@@ -231,7 +260,7 @@ impl Sites {
                 by_host.insert(host, runtime.clone());
             }
         }
-        Self { by_host, default }
+        Ok(Self { by_host, default })
     }
 
     /// Every site once.
@@ -265,10 +294,15 @@ pub async fn health_checks(
     let Some(check) = site.health_check.clone() else {
         return;
     };
-    let upstreams: Vec<Arc<Upstream>> = site
+    // Each with its route's client (`upstream_tls`). Probes carry no
+    // credentials: health endpoints are expected to be open.
+    let upstreams: Vec<(Arc<Upstream>, reqwest::Client)> = site
         .routes
         .iter()
-        .flat_map(|r| r.upstreams.iter().cloned())
+        .flat_map(|r| {
+            let client = r.tls.as_ref().map_or(&client, |t| &t.http).clone();
+            r.upstreams.iter().map(move |u| (u.clone(), client.clone()))
+        })
         .collect();
     let mut fails = vec![0u32; upstreams.len()];
     let mut passes = vec![0u32; upstreams.len()];
@@ -276,7 +310,7 @@ pub async fn health_checks(
     let mut tick = tokio::time::interval(Duration::from_secs(check.interval_secs));
     loop {
         tick.tick().await;
-        let probes = upstreams.iter().map(|u| {
+        let probes = upstreams.iter().map(|(u, client)| {
             let request = client
                 .get(format!("{}{}", u.base, check.path))
                 .header(header::HOST, host.as_str())
@@ -291,7 +325,7 @@ pub async fn health_checks(
         });
         let results = futures_util::future::join_all(probes).await;
         for (i, ok) in results.into_iter().enumerate() {
-            let upstream = &upstreams[i];
+            let upstream = &upstreams[i].0;
             if ok {
                 fails[i] = 0;
                 passes[i] += 1;
@@ -422,7 +456,7 @@ mod tests {
 
     #[test]
     fn finds_sites_by_host_and_routes_by_longest_prefix() {
-        let sites = Sites::from_config(&config());
+        let sites = Sites::from_config(&config()).unwrap();
         assert!(
             sites.find(Some("unknown.example.com")).is_none(),
             "no default site configured"
@@ -439,7 +473,7 @@ mod tests {
 
     #[test]
     fn round_robin_prefers_healthy_upstreams() {
-        let sites = Sites::from_config(&config());
+        let sites = Sites::from_config(&config()).unwrap();
         let app = sites.find(Some("app.example.com")).unwrap();
         let route = app.route("/api/x").unwrap();
         let first: Vec<String> = (0..4).map(|_| route.order()[0].base.clone()).collect();
@@ -478,7 +512,7 @@ mod tests {
     fn without_sites_the_bare_core_serves_nothing() {
         // Products with an implicit site (fleet-gateway: the LLM API) get one
         // catch-all site; the bare core has none.
-        let sites = Sites::from_config(&Config::default());
+        let sites = Sites::from_config(&Config::default()).unwrap();
         assert!(sites.find(Some("anything")).is_none());
     }
 }

@@ -208,6 +208,8 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
     let config = Config::load(&path)?;
     fleet_common::util::read_secret(&config.admin_token_file)?;
     let (policy, waf) = crate::security::Security::check(&config)?;
+    // Upstream credentials and TLS files.
+    crate::sites::Sites::from_config(&config)?;
     if let Some(xdp) = &config.xdp {
         for name in &xdp.deny_ip_sets {
             anyhow::ensure!(

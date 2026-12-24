@@ -27,6 +27,8 @@ pub mod security;
 pub mod site_proxy;
 pub mod sites;
 pub mod tcp;
+pub mod upstream_auth;
+pub mod upstream_tls;
 pub mod waf;
 #[cfg(target_os = "linux")]
 pub mod xdp;
@@ -85,7 +87,7 @@ impl App {
         Ok(Arc::new(Self {
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
             security: Arc::new(Security::new(&config, &metrics)?),
-            sites: sites::Sites::from_config(&config),
+            sites: sites::Sites::from_config(&config)?,
             proxy_client: reqwest::Client::builder()
                 .connect_timeout(config.timeouts.connect())
                 .pool_idle_timeout(std::time::Duration::from_secs(90))

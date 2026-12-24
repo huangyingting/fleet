@@ -94,11 +94,12 @@ pub fn refusal(status: StatusCode, message: &str) -> Response {
     error(status_for(status), message)
 }
 
-type GrpcClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
+pub type GrpcClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
 
-/// The HTTP/2 client for upstreams: h2c for `http://` (prior
-/// knowledge), TLS with ALPN for `https://` (the system's roots).
-fn client() -> anyhow::Result<&'static GrpcClient> {
+/// The HTTP/2 client for upstreams without `upstream_tls`: h2c for
+/// `http://` (prior knowledge), TLS with ALPN for `https://` (the system's
+/// roots).
+pub fn shared_client() -> anyhow::Result<&'static GrpcClient> {
     static CLIENT: OnceLock<GrpcClient> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c);
@@ -110,6 +111,11 @@ fn client() -> anyhow::Result<&'static GrpcClient> {
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
         .with_no_client_auth();
+    Ok(CLIENT.get_or_init(|| client_with(tls)))
+}
+
+/// An HTTP/2 client with its own TLS (`upstream_tls`); ALPN is set here.
+pub fn client_with(tls: rustls::ClientConfig) -> GrpcClient {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
@@ -119,24 +125,23 @@ fn client() -> anyhow::Result<&'static GrpcClient> {
         .https_or_http()
         .enable_http2()
         .wrap_connector(http);
-    let client = Client::builder(TokioExecutor::new())
+    Client::builder(TokioExecutor::new())
         .http2_only(true)
         .pool_idle_timeout(Duration::from_secs(90))
-        .build(connector);
-    Ok(CLIENT.get_or_init(|| client))
+        .build(connector)
 }
 
 /// Send `req` to `url` (the upstream's base and the request's path) and
 /// stream the answer back. `max_message`: the largest message accepted
 /// from the client.
 pub async fn forward(
+    client: &GrpcClient,
     url: &str,
     req: Request,
     mut headers: HeaderMap,
     max_message: usize,
     first_byte: Duration,
 ) -> Result<Response, (u32, String)> {
-    let client = client().map_err(|e| (code::INTERNAL, format!("{e:#}")))?;
     // gRPC needs this hop-by-hop header on every hop.
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     headers.remove(header::HOST);

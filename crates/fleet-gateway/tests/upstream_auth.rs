@@ -1,0 +1,524 @@
+//! What the gateway presents to upstreams: keys from files (and their
+//! rotation), OAuth client-credentials tokens (cache, renewal, a 401,
+//! failures), managed identity tokens, mutual TLS with a private CA; and
+//! what becomes of the client's own credentials.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::routing::{any, post};
+use axum::{Json, Router};
+use fleet_auth::keys::{KeyStore, new_key};
+use fleet_core::config::Config;
+use fleet_core::public_router;
+use fleet_gateway::{Settings, build};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+async fn serve(router: Router) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    addr
+}
+
+/// Tells what credentials it got; `/reject` answers 401.
+fn echo() -> Router {
+    Router::new()
+        .route("/reject", any(|| async { StatusCode::UNAUTHORIZED }))
+        .fallback(|uri: Uri, headers: HeaderMap| async move {
+            let all = |name: &str| -> Vec<String> {
+                headers
+                    .get_all(name)
+                    .iter()
+                    .map(|v| v.to_str().unwrap_or("").to_string())
+                    .collect()
+            };
+            Json(json!({
+                "uri": uri.to_string(),
+                "authorization": all("authorization"),
+                "x-api-key": all("x-api-key"),
+                "api-key": all("api-key"),
+                "principal": all("x-fleet-principal"),
+            }))
+        })
+}
+
+struct Gw {
+    addr: SocketAddr,
+    secret: String,
+}
+
+/// A gateway with `sites` (TOML).
+async fn gateway(sites: &str) -> Gw {
+    fleet_gateway::install();
+    let text = format!("admin_token_file = \"/unused\"\nkeys_file = \"/unused\"\n{sites}");
+    let config = Config::parse(&text).unwrap();
+    config.validate().unwrap();
+    let (entry, secret) = new_key("caller", 1_000, 1_000_000, 8, None);
+    let gw =
+        build(Settings::from_config(config, KeyStore::from_entries(vec![entry])).unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = public_router(gw);
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    Gw { addr, secret }
+}
+
+async fn get(gw: &Gw, host: &str, path: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+    let mut request = reqwest::Client::new()
+        .get(format!("http://{}{path}", gw.addr))
+        .header("host", host);
+    for (k, v) in headers {
+        request = request.header(*k, *v);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("fleet-upstream-auth-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(dir: &Path, name: &str, content: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, content).unwrap();
+    path.display().to_string()
+}
+
+#[tokio::test]
+async fn sends_keys_in_place_of_the_clients() {
+    let up = serve(echo()).await;
+    let dir = temp_dir();
+    let (one, two) = (write(&dir, "one", "one\n"), write(&dir, "two", "two"));
+    let gw = gateway(&format!(
+        r#"
+[[sites]]
+hosts = ["keyed.test"]
+kind = "proxy"
+upstreams = ["http://{up}"]
+upstream_auth = {{ kind = "api_key", key_file = "{one}" }}
+
+  [[sites.routes]]
+  path = "/other/"
+  upstreams = ["http://{up}"]
+  upstream_auth = {{ kind = "api_key", key_file = "{two}", header = "x-api-key" }}
+"#
+    ))
+    .await;
+    let client = [("authorization", "Bearer client"), ("x-api-key", "client")];
+
+    // Authorization: Bearer, the client's replaced.
+    let (status, seen) = get(&gw, "keyed.test", "/", &client).await;
+    assert_eq!(status, 200);
+    assert_eq!(seen["authorization"], json!(["Bearer one"]));
+    // Another header, bare; the route's own; other headers left alone.
+    let (_, seen) = get(&gw, "keyed.test", "/other/x", &client).await;
+    assert_eq!(seen["x-api-key"], json!(["two"]));
+    assert_eq!(seen["authorization"], json!(["Bearer client"]));
+
+    // A rotated key is picked up without a reload.
+    std::fs::write(dir.join("one"), "three").unwrap();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let (_, seen) = get(&gw, "keyed.test", "/", &[]).await;
+    assert_eq!(seen["authorization"], json!(["Bearer three"]));
+    // An unreadable file mid-rotation: the last key goes on.
+    std::fs::write(dir.join("one"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let (_, seen) = get(&gw, "keyed.test", "/", &[]).await;
+    assert_eq!(seen["authorization"], json!(["Bearer three"]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What a token endpoint was asked.
+#[derive(Clone, Debug)]
+struct TokenRequest {
+    authorization: Option<String>,
+    content_type: Option<String>,
+    form: Vec<(String, String)>,
+}
+
+/// An OAuth token endpoint: `<client>-<n>` tokens, for an hour (client
+/// "short": 2 seconds, as a string); client "bad" is refused.
+async fn token_endpoint(seen: Arc<Mutex<Vec<TokenRequest>>>) -> SocketAddr {
+    let issued = Arc::new(AtomicUsize::new(0));
+    serve(Router::new().route(
+        "/token",
+        post(move |headers: HeaderMap, body: String| {
+            let (seen, issued) = (seen.clone(), issued.clone());
+            async move {
+                let header = |n: &str| headers.get(n).map(|v| v.to_str().unwrap().to_string());
+                let form: Vec<(String, String)> = serde_urlencoded::from_str(&body).unwrap();
+                seen.lock().unwrap().push(TokenRequest {
+                    authorization: header("authorization"),
+                    content_type: header("content-type"),
+                    form: form.clone(),
+                });
+                let client = match header("authorization") {
+                    Some(basic) => {
+                        use base64::Engine;
+                        let raw = base64::engine::general_purpose::STANDARD
+                            .decode(basic.trim_start_matches("Basic "))
+                            .unwrap();
+                                                let raw = String::from_utf8(raw).unwrap();
+                        // Form-encoded inside (RFC 6749 §2.3.1).
+                        let id = raw.split(':').next().unwrap();
+                        let decoded: Vec<(String, String)> =
+                            serde_urlencoded::from_str(&format!("id={id}")).unwrap();
+                        decoded[0].1.clone()
+                    }
+                    None => form
+                        .iter()
+                        .find(|(k, _)| k == "client_id")
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default(),
+                };
+                if client == "bad" {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "invalid_client", "error_description": "unknown client"})),
+                    );
+                }
+                let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
+                let lifetime = if client == "short" { json!("2") } else { json!(3600) };
+                (
+                    StatusCode::OK,
+                    Json(json!({"access_token": format!("{client}-{n}"), "token_type": "bearer", "expires_in": lifetime})),
+                )
+            }
+        }),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn fetches_caches_and_renews_oauth_tokens() {
+    let up = serve(echo()).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let idp = token_endpoint(seen.clone()).await;
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let dir = temp_dir();
+    let secret = write(&dir, "secret", "s:e&cret");
+    let site = |host: &str, auth: &str| {
+        format!(
+            "[[sites]]\nhosts = [\"{host}\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\nupstream_auth = {{ kind = \"oauth\", client_secret_file = \"{secret}\", {auth} }}\n"
+        )
+    };
+    let gw = gateway(
+        &[
+            site(
+                "oauth.test",
+                &format!("token_url = \"http://{idp}/token\", client_id = \"gw client\", scope = \"orders.read\", params = {{ audience = \"https://orders\" }}"),
+            ),
+            site(
+                "short.test",
+                &format!("token_url = \"http://{idp}/token\", client_id = \"short\", client_auth = \"client_secret_post\""),
+            ),
+            site(
+                "bad.test",
+                &format!("token_url = \"http://{idp}/token\", client_id = \"bad\", client_auth = \"client_secret_post\""),
+            ),
+                        site("down.test", &format!("token_url = \"http://{dead}/token\", client_id = \"x\"")),
+            site(
+                "burst.test",
+                &format!("token_url = \"http://{idp}/token\", client_id = \"burst\", client_auth = \"client_secret_post\""),
+            ),
+        ]
+        .concat(),
+    )
+    .await;
+    let token = |seen: &Value| seen["authorization"][0].as_str().unwrap_or("").to_string();
+
+    // One token for many requests.
+    for _ in 0..3 {
+        let (status, body) = get(
+            &gw,
+            "oauth.test",
+            "/",
+            &[("authorization", "Bearer client")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(token(&body).starts_with("Bearer gw client-"), "{body}");
+    }
+    let first = token(&get(&gw, "oauth.test", "/", &[]).await.1);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "cached");
+        let request = &seen[0];
+        // RFC 6749 §2.3.1: id and secret form-encoded inside HTTP Basic.
+        use base64::Engine;
+        let basic = base64::engine::general_purpose::STANDARD.encode("gw+client:s%3Ae%26cret");
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some(format!("Basic {basic}").as_str())
+        );
+        assert_eq!(
+            request.content_type.as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        let form: Vec<(&str, &str)> = request
+            .form
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            form,
+            [
+                ("grant_type", "client_credentials"),
+                ("scope", "orders.read"),
+                ("audience", "https://orders")
+            ]
+        );
+    }
+
+    // The upstream refuses the token: the next request gets a new one;
+    // another refusal right after does not churn tokens.
+    let (status, _) = get(&gw, "oauth.test", "/reject", &[]).await;
+    assert_eq!(status, 401, "the upstream's answer goes to the client");
+    let second = token(&get(&gw, "oauth.test", "/", &[]).await.1);
+    assert_ne!(first, second);
+    get(&gw, "oauth.test", "/reject", &[]).await;
+    assert_eq!(token(&get(&gw, "oauth.test", "/", &[]).await.1), second);
+
+    // client_secret_post; renewed before it expires.
+    let short = token(&get(&gw, "short.test", "/", &[]).await.1);
+    assert!(short.starts_with("Bearer short-"));
+    let request = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(request.authorization, None);
+    assert!(
+        request
+            .form
+            .contains(&("client_secret".into(), "s:e&cret".into()))
+    );
+    // In the last half of its life it is renewed in the background: the
+    // request that notices still goes with the current one.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(token(&get(&gw, "short.test", "/", &[]).await.1), short);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_ne!(token(&get(&gw, "short.test", "/", &[]).await.1), short);
+
+    // A burst of requests before any token: one token request.
+    let burst = (0..20).map(|_| get(&gw, "burst.test", "/", &[]));
+    for (status, _) in futures_util::future::join_all(burst).await {
+        assert_eq!(status, 200);
+    }
+    let asked = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.form.contains(&("client_id".into(), "burst".into())))
+        .count();
+    assert_eq!(asked, 1);
+
+    // No token, no request upstream.
+    assert_eq!(get(&gw, "bad.test", "/", &[]).await.0, 503);
+    assert_eq!(get(&gw, "down.test", "/", &[]).await.0, 503);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn sends_managed_identity_tokens() {
+    let up = serve(echo()).await;
+    let imds = serve(Router::new().route(
+        "/token",
+        axum::routing::get(|headers: HeaderMap, uri: Uri| async move {
+            assert_eq!(headers["metadata"], "true");
+            assert!(
+                uri.query().unwrap().contains("resource=api%3A%2F%2Forders"),
+                "{uri}"
+            );
+            Json(json!({"access_token": "mi-token", "expires_in": "3600"}))
+        }),
+    ))
+    .await;
+    // SAFETY: only this test (in this binary) reads it.
+    unsafe { std::env::set_var("FLEET_IMDS_ENDPOINT", format!("http://{imds}/token")) };
+    let gw = gateway(&format!(
+        "[[sites]]\nhosts = [\"mi.test\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\nupstream_auth = {{ kind = \"managed_identity\", resource = \"api://orders\" }}\n"
+    ))
+    .await;
+    let (status, seen) = get(&gw, "mi.test", "/", &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(seen["authorization"], json!(["Bearer mi-token"]));
+}
+
+/// A private CA, a server certificate for 127.0.0.1 and a client
+/// certificate it signed (PEM, files in `dir`).
+struct Pki {
+    ca: String,
+    server: (String, String),
+    client: (String, String),
+}
+
+fn pki(dir: &Path) -> Pki {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    };
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf = |names: Vec<String>, usage: ExtendedKeyUsagePurpose| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(names).unwrap();
+        params.extended_key_usages = vec![usage];
+        (
+            params.signed_by(&key, &issuer).unwrap().pem(),
+            key.serialize_pem(),
+        )
+    };
+    let server = leaf(
+        vec!["127.0.0.1".into()],
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let client = leaf(vec!["gateway".into()], ExtendedKeyUsagePurpose::ClientAuth);
+    Pki {
+        ca: write(dir, "ca.pem", &ca.pem()),
+        client: (
+            write(dir, "client.pem", &client.0),
+            write(dir, "client.key", &client.1),
+        ),
+        server: (server.0, server.1),
+    }
+}
+
+/// `router` over TLS, client certificates from `ca_file` required.
+async fn mtls_upstream(pki: &Pki, router: Router) -> SocketAddr {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(&pki.ca).unwrap())
+        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap();
+    let chain = CertificateDer::pem_slice_iter(pki.server.0.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(pki.server.1.as_bytes()).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (acceptor, router) = (acceptor.clone(), router.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = hyper_util::service::TowerToHyperService::new(router);
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn speaks_mutual_tls_to_upstreams() {
+    let dir = temp_dir();
+    let pki = pki(&dir);
+    let up = mtls_upstream(&pki, echo()).await;
+    let (cert, key, ca) = (&pki.client.0, &pki.client.1, &pki.ca);
+    let api_key = write(&dir, "api-key", "over-mtls");
+    let gw = gateway(&format!(
+        r#"
+[[sites]]
+hosts = ["mtls.test"]
+kind = "proxy"
+upstreams = ["https://{up}"]
+upstream_tls = {{ cert_file = "{cert}", key_file = "{key}", ca_file = "{ca}" }}
+upstream_auth = {{ kind = "api_key", key_file = "{api_key}" }}
+
+
+[[sites]]
+hosts = ["nocert.test"]
+kind = "proxy"
+upstreams = ["https://{up}"]
+upstream_tls = {{ ca_file = "{ca}" }}
+
+[[sites]]
+hosts = ["noca.test"]
+kind = "proxy"
+upstreams = ["https://{up}"]
+"#
+    ))
+    .await;
+    let (status, seen) = get(&gw, "mtls.test", "/hello", &[]).await;
+    assert_eq!(status, 200, "{seen}");
+    assert_eq!(seen["uri"], "/hello");
+    assert_eq!(seen["authorization"], json!(["Bearer over-mtls"]));
+    // Without a client certificate the upstream refuses the handshake;
+    // without the private CA the gateway refuses the upstream.
+    assert_eq!(get(&gw, "nocert.test", "/", &[]).await.0, 502);
+    assert_eq!(get(&gw, "noca.test", "/", &[]).await.0, 502);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn keeps_the_gateways_own_credentials_from_upstreams() {
+    let up = serve(echo()).await;
+    let gw = gateway(&format!(
+        "[[sites]]\nhosts = [\"app.test\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\n\n  [sites.auth]\n"
+    ))
+    .await;
+    let bearer = format!("Bearer {}", gw.secret);
+    let (status, seen) = get(&gw, "app.test", "/", &[("authorization", &bearer)]).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        seen["authorization"],
+        json!([]),
+        "the key stays at the gateway"
+    );
+    assert_eq!(
+        seen["principal"].as_array().unwrap().len(),
+        1,
+        "the caller is named"
+    );
+    let (status, seen) = get(&gw, "app.test", "/", &[("api-key", &gw.secret)]).await;
+    assert_eq!(status, 200);
+    assert_eq!(seen["api-key"], json!([]));
+}

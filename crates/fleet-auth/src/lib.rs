@@ -287,6 +287,9 @@ impl Authenticator for Authenticate {
             }
             match authenticate::authenticate(auth, req.headers(), methods).await {
                 Ok(entry) => {
+                    if let Some(s) = site_auth {
+                        authenticate::strip_credentials(req.headers_mut(), s.forward_token);
+                    }
                     if site_auth.is_some_and(|s| s.identity_headers) {
                         let headers = req.headers_mut();
                         if let Ok(v) = HeaderValue::from_str(&entry.id) {

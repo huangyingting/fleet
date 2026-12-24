@@ -155,6 +155,12 @@ pub struct Site {
     /// Proxy and static sites: an external service authorizes every
     /// request first.
     pub forward_auth: Option<ForwardAuth>,
+    /// Proxy sites: the credentials the gateway presents to the upstreams
+    /// (routes may set their own).
+    pub upstream_auth: Option<UpstreamAuth>,
+    /// Proxy sites: TLS to `https://` upstreams (client certificate,
+    /// trusted CAs); routes may set their own.
+    pub upstream_tls: Option<UpstreamTls>,
     /// Settings of extension modules in this site (`auth`, `plugins`, ...);
     /// read with [`Config::site_section`].
     #[serde(skip)]
@@ -200,6 +206,82 @@ pub struct SiteRoute {
     /// `X-Forwarded-Prefix`. Files routes always strip it.
     #[serde(default)]
     pub strip_prefix: bool,
+    /// Instead of the site's `upstream_auth`.
+    pub upstream_auth: Option<UpstreamAuth>,
+    /// Instead of the site's `upstream_tls`.
+    pub upstream_tls: Option<UpstreamTls>,
+}
+
+/// Credentials the gateway sends to upstreams, in place of whatever the
+/// client sent in that header (Envoy's credential injector, nginx's
+/// `proxy_set_header Authorization`). Secrets come from files, re-read when
+/// they change.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpstreamAuth {
+    /// A static key or token.
+    ApiKey {
+        key_file: PathBuf,
+        /// The header it goes in.
+        #[serde(default = "default_credential_header")]
+        header: String,
+        /// Put before the key with a space; `Bearer` by default in
+        /// `Authorization`, nothing elsewhere. `""` for the bare key.
+        scheme: Option<String>,
+    },
+    /// OAuth 2.0 client credentials grant (RFC 6749 §4.4): the gateway gets
+    /// an access token from `token_url`, caches it, renews it before it
+    /// expires, and sends it as `Authorization: Bearer`.
+    Oauth {
+        token_url: String,
+        client_id: String,
+        client_secret_file: PathBuf,
+        /// Space-separated scopes.
+        scope: Option<String>,
+        /// More form parameters of the token request (`audience` for
+        /// Auth0, `resource` for Entra v1 endpoints, ...).
+        #[serde(default)]
+        params: BTreeMap<String, String>,
+        /// How the client authenticates to the token endpoint:
+        /// `client_secret_basic` (HTTP Basic, the RFC's default) or
+        /// `client_secret_post` (in the form).
+        #[serde(default)]
+        client_auth: ClientAuth,
+    },
+    /// An Entra token of the VM's managed identity for `resource` (Azure
+    /// services, apps behind Entra), as `Authorization: Bearer`.
+    ManagedIdentity {
+        resource: String,
+        /// A user-assigned identity.
+        client_id: Option<String>,
+    },
+}
+
+fn default_credential_header() -> String {
+    "authorization".into()
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuth {
+    #[default]
+    ClientSecretBasic,
+    ClientSecretPost,
+}
+
+/// TLS to `https://` upstreams beyond the defaults (the system's roots, no
+/// client certificate): nginx's `proxy_ssl_certificate` and
+/// `proxy_ssl_trusted_certificate`, Caddy's `tls_client_auth` and
+/// `tls_trusted_ca_certs`. Read at start and on reload.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamTls {
+    /// Client certificate (PEM, with its chain) and key (mutual TLS).
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+    /// CA certificates (PEM) trusted for the upstreams' certificates,
+    /// instead of the system's roots (a private CA).
+    pub ca_file: Option<PathBuf>,
 }
 
 /// A TCP listener forwarding connections to upstreams (layer 4).
@@ -861,6 +943,7 @@ impl Config {
                     "forward_auth.timeout_ms must be at least 1"
                 );
             }
+            validate_upstream_access(site, kind)?;
             if kind == SiteKind::PROXY {
                 ensure!(
                     !site.upstreams.is_empty() || !site.routes.is_empty(),
@@ -1102,6 +1185,151 @@ impl Sections {
     }
 }
 
+/// `upstream_auth` and `upstream_tls` of a site and its routes.
+fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
+    let name = &site.hosts;
+    let routes_set = site
+        .routes
+        .iter()
+        .any(|r| r.upstream_auth.is_some() || r.upstream_tls.is_some());
+    if kind != SiteKind::PROXY {
+        ensure!(
+            site.upstream_auth.is_none() && site.upstream_tls.is_none() && !routes_set,
+            "site {name:?}: upstream_auth and upstream_tls are for proxy sites"
+        );
+        return Ok(());
+    }
+    for route in &site.routes {
+        ensure!(
+            route.root.is_none() || (route.upstream_auth.is_none() && route.upstream_tls.is_none()),
+            "route {}: upstream_auth and upstream_tls are for routes with upstreams",
+            route.path
+        );
+    }
+    let auths = site
+        .upstream_auth
+        .iter()
+        .chain(site.routes.iter().filter_map(|r| r.upstream_auth.as_ref()));
+    for auth in auths {
+        match auth {
+            UpstreamAuth::ApiKey {
+                key_file,
+                header,
+                scheme,
+            } => {
+                let parsed = axum::http::HeaderName::from_bytes(header.as_bytes());
+                ensure!(
+                    parsed.is_ok(),
+                    "upstream_auth.header: {header} is not a header name"
+                );
+                let lower = header.to_ascii_lowercase();
+                ensure!(
+                    !matches!(
+                        lower.as_str(),
+                        "host" | "content-length" | "transfer-encoding" | "connection" | "te"
+                    ) && !lower.starts_with("x-forwarded-"),
+                    "upstream_auth.header: {header} cannot carry credentials"
+                );
+                ensure!(
+                    scheme
+                        .as_deref()
+                        .is_none_or(|s| s.bytes().all(|b| b.is_ascii_graphic())),
+                    "upstream_auth.scheme must be one word"
+                );
+                ensure!(
+                    key_file.is_file(),
+                    "upstream_auth.key_file {} is not a file",
+                    key_file.display()
+                );
+            }
+            UpstreamAuth::Oauth {
+                token_url,
+                client_id,
+                client_secret_file,
+                params,
+                ..
+            } => {
+                let url = reqwest::Url::parse(token_url)
+                    .with_context(|| format!("upstream_auth.token_url {token_url}"))?;
+                // The client secret goes there: TLS, except on this machine.
+                let local = match url.host_str() {
+                    Some("localhost") => true,
+                    Some(host) => host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback()),
+                    None => false,
+                };
+                ensure!(
+                    url.scheme() == "https" || (url.scheme() == "http" && local),
+                    "upstream_auth.token_url must be https:// (http:// only on loopback)"
+                );
+                ensure!(!client_id.is_empty(), "upstream_auth.client_id is empty");
+                ensure!(
+                    client_secret_file.is_file(),
+                    "upstream_auth.client_secret_file {} is not a file",
+                    client_secret_file.display()
+                );
+                for key in params.keys() {
+                    ensure!(
+                        !matches!(
+                            key.as_str(),
+                            "grant_type" | "client_id" | "client_secret" | "scope"
+                        ),
+                        "upstream_auth.params: {key} is set by the gateway"
+                    );
+                }
+            }
+            UpstreamAuth::ManagedIdentity { resource, .. } => {
+                ensure!(!resource.is_empty(), "upstream_auth.resource is empty");
+            }
+        }
+    }
+    // Each TLS setting must reach an https:// upstream.
+    let mut uses: Vec<(&UpstreamTls, &[String])> = Vec::new();
+    if let Some(tls) = &site.upstream_tls {
+        uses.push((tls, &site.upstreams));
+    }
+    for route in &site.routes {
+        if let Some(tls) = route.upstream_tls.as_ref().or(site.upstream_tls.as_ref()) {
+            uses.push((tls, &route.upstreams));
+        }
+    }
+    for tls in site
+        .upstream_tls
+        .iter()
+        .chain(site.routes.iter().filter_map(|r| r.upstream_tls.as_ref()))
+    {
+        ensure!(
+            tls.cert_file.is_some() == tls.key_file.is_some(),
+            "upstream_tls: cert_file and key_file go together"
+        );
+        ensure!(
+            tls.cert_file.is_some() || tls.ca_file.is_some(),
+            "upstream_tls: set cert_file and key_file, ca_file, or both"
+        );
+        for file in [&tls.cert_file, &tls.key_file, &tls.ca_file]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                file.is_file(),
+                "upstream_tls: {} is not a file",
+                file.display()
+            );
+        }
+        let reaches = uses
+            .iter()
+            .filter(|(t, _)| std::ptr::eq(*t, tls))
+            .any(|(_, ups)| ups.iter().any(|u| u.starts_with("https://")));
+        ensure!(
+            reaches,
+            "site {name:?}: upstream_tls applies to no https:// upstream"
+        );
+    }
+    Ok(())
+}
+
 /// A TOML error rendered with its line and column.
 fn with_input(mut e: toml::de::Error, text: &str) -> anyhow::Error {
     e.set_input(Some(text));
@@ -1186,5 +1414,77 @@ mod tests {
                 .unwrap_err()
                 .contains("per_minute")
         );
+    }
+
+    #[test]
+    fn upstream_access_is_checked() {
+        let dir =
+            std::env::temp_dir().join(format!("fleet-config-upstream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("secret");
+        std::fs::write(&file, "s").unwrap();
+        let file = file.display().to_string();
+        let check = |upstream: &str, settings: &str| {
+            Config::parse(&format!(
+                "admin_token_file = \"/unused\"\n[[sites]]\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"{upstream}\"]\n{settings}\n"
+            ))
+            .and_then(|c| c.validate())
+            .map_err(|e| format!("{e:#}"))
+        };
+        let oauth = |url: &str| {
+            format!(
+                "upstream_auth = {{ kind = \"oauth\", token_url = \"{url}\", client_id = \"c\", client_secret_file = \"{file}\" }}"
+            )
+        };
+        assert_eq!(check("http://u", &oauth("https://idp.test/token")), Ok(()));
+        assert!(check("http://u", &oauth("http://127.0.0.1:9000/token")).is_ok());
+        // The client secret is not sent in clear over the network.
+        assert!(
+            check("http://u", &oauth("http://idp.test/token"))
+                .unwrap_err()
+                .contains("https")
+        );
+        let key = |extra: &str| {
+            format!("upstream_auth = {{ kind = \"api_key\", key_file = \"{file}\"{extra} }}")
+        };
+        assert!(check("http://u", &key("")).is_ok());
+        assert!(
+            check("http://u", &key(", header = \"host\""))
+                .unwrap_err()
+                .contains("cannot carry")
+        );
+        assert!(
+            check("http://u", &key(", scheme = \"a b\""))
+                .unwrap_err()
+                .contains("one word")
+        );
+        assert!(
+            check(
+                "http://u",
+                "upstream_auth = { kind = \"api_key\", key_file = \"/nonexistent\" }"
+            )
+            .unwrap_err()
+            .contains("not a file")
+        );
+        let tls = |fields: &str| format!("upstream_tls = {{ {fields} }}");
+        let ca = format!("ca_file = \"{file}\"");
+        assert!(check("https://u", &tls(&ca)).is_ok());
+        // Nothing to apply it to over plain HTTP.
+        assert!(
+            check("http://u", &tls(&ca))
+                .unwrap_err()
+                .contains("no https://")
+        );
+        assert!(
+            check("https://u", &tls(&format!("cert_file = \"{file}\"")))
+                .unwrap_err()
+                .contains("go together")
+        );
+        assert!(
+            check("https://u", &tls(""))
+                .unwrap_err()
+                .contains("set cert_file")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

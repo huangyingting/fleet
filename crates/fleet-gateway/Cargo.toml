@@ -56,3 +56,5 @@ base64 = "0.22"
 serde_urlencoded = "0.7"
 h2 = "0.4"
 http = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+

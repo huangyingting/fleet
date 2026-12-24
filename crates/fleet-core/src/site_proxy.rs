@@ -137,6 +137,29 @@ fn is_websocket(req: &Request) -> bool {
         && has_token(header::UPGRADE, "websocket")
 }
 
+/// The route's `upstream_auth` in the upstream request's headers (in place
+/// of the client's). False: the credentials could not be had.
+async fn add_credentials(
+    app: &App,
+    site: &Site,
+    route: &ProxyRoute,
+    headers: &mut HeaderMap,
+) -> bool {
+    let Some(credentials) = &route.auth else {
+        return true;
+    };
+    match credentials.header(app).await {
+        Ok((name, value)) => {
+            headers.insert(name, value);
+            true
+        }
+        Err(e) => {
+            tracing::error!(site = %site.name, error = %format!("{e:#}"), "upstream credentials unavailable");
+            false
+        }
+    }
+}
+
 struct Logged {
     app: Arc<App>,
     record: RequestRecord,
@@ -184,8 +207,23 @@ async fn grpc(
     let (target, stripped) = route.upstream_target(&path_and_query);
     let mut headers = upstream_headers(app, req.headers(), ip, host, false);
     forwarded_prefix(&mut headers, stripped);
+    if !add_credentials(app, site, route, &mut headers).await {
+        log.finish(200, None, "upstream_auth_unavailable");
+        return error(code::UNAVAILABLE, "upstream credentials unavailable");
+    }
+    let client = match &route.tls {
+        Some(tls) => &tls.grpc,
+        None => match crate::grpc::shared_client() {
+            Ok(client) => client,
+            Err(e) => {
+                log.finish(200, None, "upstream_error");
+                return error(code::INTERNAL, &format!("{e:#}"));
+            }
+        },
+    };
     let url = format!("{}{}", upstream.base, target);
     match forward(
+        client,
         &url,
         req,
         headers,
@@ -196,6 +234,14 @@ async fn grpc(
     {
         Ok(response) => {
             upstream.reset();
+            let refused = response.status() == StatusCode::UNAUTHORIZED
+                || response
+                    .headers()
+                    .get("grpc-status")
+                    .is_some_and(|s| s.as_bytes() == b"16");
+            if refused && let Some(credentials) = &route.auth {
+                credentials.rejected().await;
+            }
             log.finish(
                 response.status().as_u16(),
                 Some(&upstream.base),
@@ -244,6 +290,7 @@ pub async fn forward_auth(
         site: site.name.clone(),
         started: Instant::now(),
     };
+    let grpc = crate::grpc::is_grpc(req.headers());
     let request = (req.method(), req.uri(), req.headers());
     match check(app, auth, request, host, ctx.ip).await {
         Ok(Decision::Allow(identity)) => {
@@ -252,11 +299,28 @@ pub async fn forward_auth(
         }
         Ok(Decision::Deny(response)) => {
             log.finish(response.status().as_u16(), None, "forward_auth_denied");
+            if grpc {
+                // A login redirect means the same to a gRPC client as a 401.
+                let code = match response.status() {
+                    s if s.is_redirection() => crate::grpc::code::UNAUTHENTICATED,
+                    s => crate::grpc::status_for(s),
+                };
+                return Some(crate::grpc::error(
+                    code,
+                    "denied by the authentication service",
+                ));
+            }
             Some(response)
         }
         Err(e) => {
             tracing::warn!(site = %site.name, error = %format!("{e:#}"), "forward_auth failed");
             log.finish(503, None, "forward_auth_unavailable");
+            if grpc {
+                return Some(crate::grpc::error(
+                    crate::grpc::code::UNAVAILABLE,
+                    "authentication unavailable",
+                ));
+            }
             Some(status(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "authentication unavailable",
@@ -324,7 +388,7 @@ pub async fn handle(
             let mode = site.waf_mode(waf.as_ref().map(|w| w.mode));
             MessageInspection { rules, waf, mode }
         });
-        return websocket(app, route, &ctx, inspect, host, req, log).await;
+        return websocket(app, &site, route, &ctx, inspect, host, req, log).await;
     }
 
     let declared = req
@@ -496,6 +560,14 @@ pub async fn handle(
         .to_string();
     let (target, stripped) = route.upstream_target(&path_and_query);
     forwarded_prefix(&mut headers, stripped);
+    if !add_credentials(&app, &site, route, &mut headers).await {
+        log.finish(503, None, "upstream_auth_unavailable");
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream credentials unavailable",
+        );
+    }
+    let client = route.tls.as_ref().map_or(&app.proxy_client, |t| &t.http);
     let open = Duration::from_millis(app.config.circuit.open_ms);
     let upstreams = route.order();
     let last = upstreams.len() - 1;
@@ -505,8 +577,7 @@ pub async fn handle(
             (None, Some(stream)) => reqwest::Body::wrap_stream(stream),
             (None, None) => break, // a streamed body cannot be replayed
         };
-        let request = app
-            .proxy_client
+        let request = client
             .request(parts.method.clone(), format!("{}{}", upstream.base, target))
             .headers(headers.clone())
             .body(body);
@@ -519,6 +590,11 @@ pub async fn handle(
             Ok(Ok(resp)) => {
                 upstream.reset();
                 let code = resp.status();
+                if code == StatusCode::UNAUTHORIZED
+                    && let Some(credentials) = &route.auth
+                {
+                    credentials.rejected().await;
+                }
                 let headers = response_headers(resp.headers());
                 let response_type = headers
                     .get(header::CONTENT_TYPE)
@@ -774,8 +850,10 @@ async fn inspect_response(
 }
 
 /// WebSocket: forward the upgrade handshake, then splice the two sockets.
+#[allow(clippy::too_many_arguments)]
 async fn websocket(
     app: Arc<App>,
+    site: &Site,
     route: &ProxyRoute,
     ctx: &RequestContext,
     inspect: Option<MessageInspection>,
@@ -825,6 +903,13 @@ async fn websocket(
         .uri(target.as_ref());
     let mut headers = upstream_headers(&app, req.headers(), ip, &host, true);
     forwarded_prefix(&mut headers, stripped);
+    if !add_credentials(&app, site, route, &mut headers).await {
+        log.finish(503, Some(&upstream.base), "upstream_auth_unavailable");
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream credentials unavailable",
+        );
+    }
     *builder.headers_mut().unwrap() = headers;
     let upstream_req = builder.body(http_body_util::Empty::<Bytes>::new()).unwrap();
 

@@ -20,7 +20,7 @@ in place of Caddy.
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
 | Authentication | Fleet API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
-| Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), `X-Forwarded-*`, response compression (zstd, br, gzip) |
+| Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
 | TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
@@ -311,7 +311,91 @@ Security details:
 * `exclude_paths` are compared on the decoded, dot-segment-resolved path,
   and only on whole path segments. `/public/../admin` and
   `/public/%2e%2e/admin` still need authentication. Paths containing `;`
-  always need it, because `/public/..;/admin` is `/admin` to some servers.
+    always need it, because `/public/..;/admin` is `/admin` to some servers.
+* gRPC calls are refused in gRPC's form: a login redirect or 401 as
+  `UNAUTHENTICATED`, a 403 as `PERMISSION_DENIED`, a service that cannot be
+  reached as `UNAVAILABLE`.
+
+**Upstream credentials.** When the upstream wants credentials of its own,
+the gateway sends them (Envoy's credential injector, nginx's
+`proxy_set_header Authorization`, Caddy's `header_up`). A route can set its
+own; routes without one use the site's.
+
+```toml
+[[sites]]
+hosts = ["orders.example.com"]
+kind = "proxy"
+upstreams = ["https://orders.internal:8443"]
+
+  [sites.upstream_auth]                # one of:
+  kind = "api_key"
+  key_file = "/etc/fleet/secrets/orders.key"
+  # header = "authorization"           # default; "Bearer " is put in front
+  # scheme = ""                        # "" for the bare key, or another word
+
+  # kind = "oauth"                     # OAuth 2.0 client credentials grant
+  # token_url = "https://login.example.com/oauth2/token"
+  # client_id = "fleet-gateway"
+  # client_secret_file = "/etc/fleet/secrets/orders-client.secret"
+  # scope = "orders.read orders.write"
+  # params = { audience = "https://orders" }   # Auth0; resource = ... (RFC 8707, Entra v1)
+  # client_auth = "client_secret_basic"        # or client_secret_post
+
+  # kind = "managed_identity"          # Azure: the VM's identity
+  # resource = "api://orders"
+  # client_id = "<user-assigned identity>"
+
+  [sites.upstream_tls]                 # for https:// upstreams
+  cert_file = "/etc/fleet/tls/gateway-client.pem"   # client certificate (mutual TLS)
+  key_file = "/etc/fleet/tls/gateway-client.key"
+  ca_file = "/etc/fleet/tls/internal-ca.pem"        # trusted instead of the system's roots
+
+  [[sites.routes]]
+  path = "/legacy/"
+  upstreams = ["http://10.0.0.9:8080"]
+  upstream_auth = { kind = "api_key", key_file = "/etc/fleet/secrets/legacy.key", header = "x-api-key" }
+```
+
+* **The header.** The credentials replace whatever the client sent in that
+  header. Other headers pass as before. HTTP requests, WebSocket upgrades
+  and gRPC calls all carry them. Over HTTP/2 the value is marked sensitive,
+  so header compression never indexes it.
+* **Keys.** `key_file` is read at start and again when it changes (checked
+  every 2 seconds). Keys rotate without a reload. An empty or unreadable
+  file mid-rotation keeps the previous key.
+* **OAuth tokens (RFC 6749 §4.4).**
+  * The client authenticates with HTTP Basic, both parts form-encoded as
+    §2.3.1 requires, or in the form (`client_secret_post`).
+  * The secret file is re-read when it changes, like key files.
+  * `token_url` must be `https://`; `http://` is accepted only on
+    loopback.
+  * Tokens are cached and renewed before they expire: at most 5 minutes,
+    at least half their lifetime, ahead. While the current token is valid
+    the renewal runs in the background, and requests do not wait. Requests
+    arriving together without a token cause one token request.
+  * If renewal fails, the current token is used while it lasts, and the
+    endpoint is asked again after 5 seconds.
+  * A 401 from the upstream drops the cached token (at most every 10
+    seconds), so a token revoked early is replaced on the next request.
+  * Only `Bearer` tokens are accepted (RFC 6750). Without `expires_in`, a
+    token is taken to last 5 minutes.
+* **Managed identity.** Tokens come from the Azure Instance Metadata
+  Service and are cached until 5 minutes before they expire.
+* **No credentials, no request.** If credentials cannot be had, the client
+  gets 503 (gRPC: `UNAVAILABLE`). The upstream sees nothing, and the
+  failure is not counted against the upstream's health.
+* **Never elsewhere.** Upstream redirects are returned to the client, never
+  followed, so credentials cannot be sent on to another host. Health checks
+  carry no credentials: health endpoints are expected to be open. Use
+  `https://` upstreams when credentials would otherwise cross a network you
+  do not trust.
+* **`upstream_tls`.**
+  * Upstream certificates are always verified, against `ca_file` or the
+    system's roots. nginx, by contrast, does not verify them unless told to.
+  * The client certificate (with its chain) is presented to every
+    `https://` upstream of the site or route. Health checks and gRPC use it
+    too.
+  * TLS 1.2 or 1.3. Certificates are read at start and on reload.
 
 **Plugins.** Filters written for Envoy and Istio, in the proxy-wasm ABI
 (0.2.1), run on any site, in WebAssembly. They can be written with the Rust,
@@ -481,7 +565,8 @@ upstreams = ["http://127.0.0.1:8000"]
   api_keys = true                      # keys from keys_file (default)
   oauth = ["okta"]                     # [[oauth]] providers accepted; all when absent, none when []
   exclude_paths = ["/health", "/public/"]
-  identity_headers = true              # X-Fleet-Principal, X-Fleet-Principal-Name (default)
+    identity_headers = true              # X-Fleet-Principal, X-Fleet-Principal-Name (default)
+  forward_token = false                # pass verified OAuth tokens on (default: no)
 ```
 
 * **Order.** Authentication runs after bans, policy rules and the
@@ -500,7 +585,15 @@ upstreams = ["http://127.0.0.1:8000"]
   `X-Fleet-Principal-Name`.
   * Clients cannot set these headers: they are removed from every request, on
     every site.
-  * The caller is also the `key_id` of the request log.
+    * The caller is also the `key_id` of the request log.
+* **Credentials stay at the gateway.** The credential the gateway verified
+  is removed before the request goes upstream, as Envoy's `jwt_authn` and
+  Istio do by default.
+  * Fleet API keys are never passed on.
+  * OAuth tokens are passed on with `forward_token = true`, for upstreams
+    that check them again.
+  * The upstream names the caller from the identity headers. Its own
+    credentials come from `upstream_auth`.
 * **`exclude_paths`.** Paths are compared like `forward_auth`'s: decoded and
   normalized, and `;` parameters never match.
 * **Browser sign-in.** This checks credentials sent by API clients. For
@@ -1065,6 +1158,8 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 | `handle_path /api/* { reverse_proxy ... }` | the same with `strip_prefix = true` |
 | `forward_auth authelia:9091 { uri ...; copy_headers ... }` | `[sites.forward_auth]` |
 | `reverse_proxy h2c://127.0.0.1:50051` (gRPC) | `upstreams = ["http://127.0.0.1:50051"]`, `grpc = true` |
+| `header_up Authorization "Bearer {env.TOKEN}"` | `upstream_auth = { kind = "api_key", key_file = "..." }` |
+| `transport http { tls_client_auth ...; tls_trusted_ca_certs ... }` | `upstream_tls = { cert_file, key_file, ca_file }` |
 | `reverse_proxy a b { lb_policy round_robin }` | several `upstreams` |
 | `request_body { max_size 10MB }` | `max_body_bytes` |
 | coraza-caddy | `[waf]` + per-site `waf`; tuning in the security policy |

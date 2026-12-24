@@ -63,6 +63,30 @@ fn principal_entry(auth: &Auth, principal: &Principal) -> Arc<KeyEntry> {
     entry
 }
 
+/// After a web site's authentication: the credentials it checked are not
+/// passed on. Fleet API keys never are (`api-key`, or a bearer token with
+/// the key prefix); an OAuth token only with `forward_token`.
+pub fn strip_credentials(headers: &mut HeaderMap, forward_token: bool) {
+    let key_in_header = headers.remove("api-key").is_some();
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim);
+    let strip = match bearer {
+        Some(token) if token.starts_with(KEY_PREFIX) => true,
+        // The credential checked, when no api-key came first.
+        Some(_) => !key_in_header && !forward_token,
+        None => false,
+    };
+    if strip {
+        headers.remove(header::AUTHORIZATION);
+    }
+}
+
 pub async fn authenticate(
     auth: &Auth,
     headers: &HeaderMap,
@@ -108,5 +132,42 @@ pub async fn authenticate(
         Ok(_) => Err(AuthError::InvalidToken(TokenError::Issuer)),
         Err(TokenError::Unavailable) => Err(AuthError::Unavailable),
         Err(e) => Err(AuthError::InvalidToken(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn verified_credentials_stay_at_the_gateway() {
+        let key = format!("Bearer {KEY_PREFIX}abc");
+        let stripped = |pairs: &[(&str, &str)], forward_token: bool| {
+            let mut h = headers(pairs);
+            strip_credentials(&mut h, forward_token);
+            h
+        };
+        // Fleet keys never go on, whichever header they came in.
+        assert!(stripped(&[("authorization", &key)], true).is_empty());
+        assert!(stripped(&[("api-key", "sk-fleet-abc")], true).is_empty());
+        // OAuth tokens only with forward_token.
+        assert!(stripped(&[("authorization", "Bearer eyJ")], false).is_empty());
+        let kept = stripped(&[("authorization", "Bearer eyJ")], true);
+        assert_eq!(kept["authorization"], "Bearer eyJ");
+        // A key in api-key was what was checked: Authorization is the
+        // upstream's business.
+        let kept = stripped(
+            &[("api-key", "sk-fleet-abc"), ("authorization", "Basic dTpw")],
+            false,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept["authorization"], "Basic dTpw");
     }
 }

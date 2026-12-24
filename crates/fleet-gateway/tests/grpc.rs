@@ -444,3 +444,237 @@ async fn reports_an_unreachable_upstream() {
         "{out:?}"
     );
 }
+
+/// A private CA (file), a server certificate for 127.0.0.1 and a client
+/// certificate (files) it signed.
+fn pki(dir: &std::path::Path) -> (String, (String, String), (String, String)) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    };
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf = |name: &str, usage| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![usage];
+        (
+            params.signed_by(&key, &issuer).unwrap().pem(),
+            key.serialize_pem(),
+        )
+    };
+    let server = leaf("127.0.0.1", ExtendedKeyUsagePurpose::ServerAuth);
+    let (cert, key) = leaf("gateway", ExtendedKeyUsagePurpose::ClientAuth);
+    let file = |name: &str, content: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+    (
+        file("ca.pem", &ca.pem()),
+        server,
+        (file("client.pem", &cert), file("client.key", &key)),
+    )
+}
+
+/// The gRPC server over TLS (ALPN h2), client certificates from `ca`
+/// required.
+async fn grpc_tls_server(
+    ca: &str,
+    (cert, key): (String, String),
+    seen: Arc<Mutex<Vec<http::HeaderMap>>>,
+) -> SocketAddr {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(ca).unwrap())
+        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap();
+    let chain = CertificateDer::pem_slice_iter(cert.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            chain,
+            PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (acceptor, seen) = (acceptor.clone(), seen.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let mut connection = h2::server::handshake(tls).await.unwrap();
+                while let Some(Ok((request, respond))) = connection.accept().await {
+                    seen.lock().unwrap().push(request.headers().clone());
+                    tokio::spawn(handle(request, respond));
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn calls_upstreams_with_client_certificates_and_credentials() {
+    let dir = std::env::temp_dir().join(format!("fleet-grpc-tls-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (ca, server, (cert, key)) = pki(&dir);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = grpc_tls_server(&ca, server, seen.clone()).await;
+    let api_key = dir.join("api-key");
+    std::fs::write(&api_key, "grpc-key").unwrap();
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let sites = format!(
+        r#"
+[[sites]]
+hosts = ["mtls.test"]
+kind = "proxy"
+upstreams = ["https://{up}"]
+grpc = true
+upstream_tls = {{ cert_file = "{cert}", key_file = "{key}", ca_file = "{ca}" }}
+upstream_auth = {{ kind = "api_key", key_file = "{api_key}" }}
+
+[[sites]]
+hosts = ["nocert.test"]
+kind = "proxy"
+upstreams = ["https://{up}"]
+grpc = true
+upstream_tls = {{ ca_file = "{ca}" }}
+
+[[sites]]
+hosts = ["notoken.test"]
+kind = "proxy"
+upstreams = ["https://{up}"]
+grpc = true
+upstream_auth = {{ kind = "oauth", token_url = "http://{dead}/token", client_id = "x", client_secret_file = "{api_key}" }}
+"#,
+        api_key = api_key.display()
+    );
+    let gw = gateway(&sites, up).await;
+    let none = Duration::ZERO;
+    let out = call(
+        gw.addr,
+        "mtls.test",
+        "/test.Echo/Unary",
+        &[b"hi"],
+        none,
+        &[("authorization", "Bearer client")],
+    )
+    .await;
+    assert_eq!(out.status.as_deref(), Some("0"), "{out:?}");
+    assert_eq!(out.messages, ["echo:hi:127.0.0.1"]);
+    let headers = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        headers.get_all("authorization").iter().collect::<Vec<_>>(),
+        ["Bearer grpc-key"]
+    );
+    // The handshake fails without a client certificate; no credentials,
+    // no call.
+    let out = call(
+        gw.addr,
+        "nocert.test",
+        "/test.Echo/Unary",
+        &[b"x"],
+        none,
+        &[],
+    )
+    .await;
+    assert_eq!(out.status.as_deref(), Some("14"), "{out:?}");
+    let out = call(
+        gw.addr,
+        "notoken.test",
+        "/test.Echo/Unary",
+        &[b"x"],
+        none,
+        &[],
+    )
+    .await;
+    assert_eq!(out.status.as_deref(), Some("14"), "{out:?}");
+    assert_eq!(
+        out.message.as_deref(),
+        Some("upstream credentials unavailable")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn refuses_in_grpc_form_for_forward_auth() {
+    use axum::http::StatusCode;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = grpc_server(seen.clone()).await;
+    // Signed in: "Bearer ok"; others are sent to a login page, "Bearer
+    // nope" is forbidden.
+    let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_addr = auth.local_addr().unwrap();
+    let service = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+        match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+            Some("Bearer ok") => StatusCode::OK.into_response(),
+            Some("Bearer nope") => StatusCode::FORBIDDEN.into_response(),
+            _ => (StatusCode::FOUND, [("location", "https://login.test/")]).into_response(),
+        }
+    });
+    use axum::response::IntoResponse;
+    tokio::spawn(async move { axum::serve(auth, service).await.unwrap() });
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let sites = format!(
+        r#"
+[[sites]]
+hosts = ["guarded.test"]
+kind = "proxy"
+upstreams = ["http://{{up}}"]
+grpc = true
+forward_auth = {{ url = "http://{auth_addr}/check" }}
+
+[[sites]]
+hosts = ["authdown.test"]
+kind = "proxy"
+upstreams = ["http://{{up}}"]
+grpc = true
+forward_auth = {{ url = "http://{dead}/check" }}
+"#
+    );
+    let gw = gateway(&sites, up).await;
+    let none = Duration::ZERO;
+    let status = |headers: &'static [(&'static str, &'static str)], host: &'static str| {
+        let addr = gw.addr;
+        async move { call(addr, host, "/test.Echo/Unary", &[b"x"], none, headers).await }
+    };
+    let out = status(&[("authorization", "Bearer ok")], "guarded.test").await;
+    assert_eq!(out.status.as_deref(), Some("0"), "{out:?}");
+    let out = status(&[], "guarded.test").await;
+    assert_eq!(
+        (out.http, out.status.as_deref()),
+        (200, Some("16")),
+        "a login redirect: {out:?}"
+    );
+    let out = status(&[("authorization", "Bearer nope")], "guarded.test").await;
+    assert_eq!(out.status.as_deref(), Some("7"), "{out:?}");
+    let out = status(&[], "authdown.test").await;
+    assert_eq!(out.status.as_deref(), Some("14"), "{out:?}");
+}

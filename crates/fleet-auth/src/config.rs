@@ -44,6 +44,12 @@ pub struct SiteAuth {
     /// `X-Fleet-Principal-Name`.
     #[serde(default = "default_true")]
     pub identity_headers: bool,
+    /// Pass a verified OAuth token on to the upstream (which checks it
+    /// again). Off by default, as Envoy's `jwt_authn` and Istio: the
+    /// upstream learns the caller from the identity headers. Fleet API keys
+    /// are never passed on.
+    #[serde(default)]
+    pub forward_token: bool,
 }
 
 fn default_true() -> bool {
