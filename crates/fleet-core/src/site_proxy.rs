@@ -101,9 +101,19 @@ pub(crate) fn upstream_headers(
     {
         out.insert(header::HOST, v);
     }
-    let ip = client.to_string();
-    if let Ok(v) = HeaderValue::from_str(&ip) {
-        out.insert(HeaderName::from_static("x-forwarded-for"), v.clone());
+    // Formatted on the stack; each value is one copy.
+    let mut ip = [0u8; 64];
+    let len = {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(&mut ip[..]);
+        let _ = write!(cursor, "{client}");
+        cursor.position() as usize
+    };
+    if let Ok(v) = HeaderValue::from_bytes(&ip[..len]) {
+        out.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_bytes(&ip[..len]).unwrap_or_else(|_| v.clone()),
+        );
         out.insert(HeaderName::from_static("x-real-ip"), v);
     }
     let proto = if app.config.tls.is_some() {
@@ -296,7 +306,7 @@ impl<T: Unpin> hyper::body::Body for Held<T> {
 struct Logged {
     app: Arc<App>,
     record: RequestRecord,
-    site: String,
+    site: Arc<Site>,
     started: Instant,
 }
 
@@ -306,7 +316,7 @@ impl Logged {
         self.app
             .metrics
             .site_requests
-            .with_label_values(&[self.site.as_str(), code.as_str()])
+            .with_label_values(&[self.site.name.as_str(), code.as_str()])
             .inc();
         if self.app.reqlog.enabled() {
             self.record.status = status;
@@ -321,12 +331,14 @@ impl Logged {
 /// A gRPC call: to the route's next upstream over HTTP/2, both ways
 /// streamed. A call is not retried elsewhere (its messages may be under
 /// way); an upstream that cannot be reached is avoided for a while.
+#[allow(clippy::too_many_arguments)]
 async fn grpc(
     app: &Arc<App>,
     site: &Site,
     route: &ProxyRoute,
     ip: IpAddr,
     host: &str,
+    ctx: &RequestContext,
     req: Request,
     log: Logged,
 ) -> Response {
@@ -347,13 +359,8 @@ async fn grpc(
     let (target, stripped) = route.upstream_target(&path_and_query);
     let mut headers = upstream_headers(app, req.headers(), ip, host, false);
     forwarded_prefix(&mut headers, stripped);
-    let ctx = req
-        .extensions()
-        .get::<RequestContext>()
-        .cloned()
-        .unwrap_or_default();
     let (parts, body) = req.into_parts();
-    prepare(app, site, route, &ctx, host, &parts, &mut headers);
+    prepare(app, site, route, ctx, host, &parts, &mut headers);
     let req = Request::from_parts(parts, body);
     let url = format!("{}{}", upstream.base, target);
     if !add_credentials(app, site, route, ("POST", &url), &mut headers).await {
@@ -438,7 +445,7 @@ async fn grpc(
 /// the request go on (with the identity headers the service returned).
 pub async fn forward_auth(
     app: &Arc<App>,
-    site: &Site,
+    site: &Arc<Site>,
     peer: SocketAddr,
     host: &str,
     req: &mut Request,
@@ -462,7 +469,7 @@ pub async fn forward_auth(
             client_ip: ctx.ip.to_string(),
             ..Default::default()
         },
-        site: site.name.clone(),
+        site: site.clone(),
         started: Instant::now(),
     };
     let grpc = crate::grpc::is_grpc(req.headers());
@@ -509,11 +516,14 @@ pub async fn handle(
     site: Arc<Site>,
     peer: SocketAddr,
     host: String,
-    req: Request,
+    mut req: Request,
 ) -> Response {
-    let ctx = crate::guard::context(&app, peer, &req);
+    let ctx = crate::guard::take_context(&app, peer, &mut req);
     let ip = ctx.ip;
-    let path = req.uri().path().to_string();
+    // The path and query borrowed, not copied (a `Uri` clone shares its
+    // bytes).
+    let uri = req.uri().clone();
+    let path = uri.path();
     // The record is built only when a request log is kept.
     let record = if app.reqlog.enabled() {
         RequestRecord {
@@ -540,10 +550,10 @@ pub async fn handle(
     let log = Logged {
         app: app.clone(),
         record,
-        site: site.name.clone(),
+        site: site.clone(),
         started: Instant::now(),
     };
-    let Some(route) = site.route(&path) else {
+    let Some(route) = site.route(path) else {
         log.finish(404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
@@ -558,7 +568,7 @@ pub async fn handle(
                 "gRPC is not enabled for this site",
             );
         }
-        return Box::pin(grpc(&app, &site, route, ip, &host, req, log)).await;
+        return Box::pin(grpc(&app, &site, route, ip, &host, &ctx, req, log)).await;
     }
     let policy = app.security.policy.load_full();
     let inspection = policy.sites.get(&site.name).cloned();
@@ -598,7 +608,7 @@ pub async fn handle(
         .map(str::to_string);
     let schema = inspection
         .as_ref()
-        .and_then(|i| i.schema_for(req.method().as_str(), &path));
+        .and_then(|i| i.schema_for(req.method().as_str(), path));
     let antivirus = inspection
         .as_ref()
         .filter(|i| {
@@ -742,12 +752,8 @@ pub async fn handle(
             HeaderValue::from_static("identity"),
         );
     }
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map_or("/", |p| p.as_str())
-        .to_string();
-    let (target, stripped) = route.upstream_target(&path_and_query);
+    let path_and_query = uri.path_and_query().map_or("/", |p| p.as_str());
+    let (target, stripped) = route.upstream_target(path_and_query);
     forwarded_prefix(&mut headers, stripped);
     prepare(&app, &site, route, &ctx, &host, &parts, &mut headers);
     // Upstreams with `upstream_tls` go through their own client; the rest
@@ -804,6 +810,8 @@ pub async fn handle(
         let mut nonce_retry = buffered.is_some() && route.auth.is_some();
         let (sent, in_flight) = loop {
             let body = match (&buffered, streaming.take()) {
+                // Empty: no allocation (an empty body boxes nothing).
+                (Some(bytes), _) if bytes.is_empty() => Body::empty(),
                 (Some(bytes), _) => Body::from(bytes.clone()),
                 (None, Some(stream)) => stream,
                 (None, None) => break 'attempts, // a streamed body cannot be replayed
@@ -919,7 +927,7 @@ pub async fn handle(
                     {
                         let head = RequestHead {
                             method: parts.method.as_str(),
-                            uri: &path_and_query,
+                            uri: path_and_query,
                             version: crate::guard::http_version(parts.version),
                             headers: &parts.headers,
                             authority: parts.uri.authority().map(|a| a.as_str()),

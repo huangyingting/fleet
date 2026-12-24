@@ -16,7 +16,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use axum::Router;
 use axum::response::IntoResponse;
 use axum_server::accept::{Accept, DefaultAcceptor};
 use dashmap::DashMap;
@@ -1036,18 +1035,19 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
     }
 }
 
-/// Serve the public router on `listener` until `stop` turns true, then
+/// Serve the public service on `listener` until `stop` turns true, then
 /// drain: no new connections; a connection still waiting for its first
 /// request gets it served (it may have been accepted an instant before a
 /// successor took over); every connection finishes its requests, for up to
 /// 60 s.
 pub async fn serve_public(
     app: Arc<App>,
-    router: Router,
+    service: impl Into<crate::PublicService>,
     listener: std::net::TcpListener,
     tls: Option<TlsSetup>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let service = service.into();
     let edge = app.config.edge.clone();
     let limiter = ConnectionLimiter::new(
         edge.max_connections,
@@ -1122,7 +1122,7 @@ pub async fn serve_public(
             let acceptor = edge_acceptor!(DefaultAcceptor, None);
             accept_loops(
                 app,
-                router,
+                service.clone(),
                 listener,
                 acceptor,
                 builder,
@@ -1144,7 +1144,7 @@ pub async fn serve_public(
             );
             accept_loops(
                 app,
-                router,
+                service.clone(),
                 listener,
                 acceptor,
                 builder,
@@ -1162,7 +1162,7 @@ pub async fn serve_public(
 /// (its upstream connections) stay on one core, as with nginx's workers.
 async fn accept_loops<A>(
     app: Arc<App>,
-    router: Router,
+    service: crate::PublicService,
     listener: std::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
     builder: Builder<TokioExecutor>,
@@ -1174,17 +1174,33 @@ where
     A::Future: Send + 'static,
     A::Stream: AsyncRead + AsyncWrite + Unpin + Send + ConnInfo + 'static,
 {
+    // The connection's TLS details go with each request only where a site
+    // reads them (client certificates).
+    let tls_details = app
+        .config
+        .sites
+        .iter()
+        .any(|s| s.client_certs.is_some() || s.forward_client_cert);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     if !app.config.edge.per_core_runtime || cores <= 1 {
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        return accept_loop(router, listener, acceptor, builder, header_timeout, stop).await;
+        return accept_loop(
+            service,
+            tls_details,
+            listener,
+            acceptor,
+            builder,
+            header_timeout,
+            stop,
+        )
+        .await;
     }
     tracing::info!(threads = cores, "serving on one runtime per core");
     let mut finished = Vec::with_capacity(cores);
     for i in 0..cores {
         let listener = listener.try_clone()?;
-        let (router, acceptor, builder, stop) = (
-            router.clone(),
+        let (service, acceptor, builder, stop) = (
+            service.clone(),
             acceptor.clone(),
             builder.clone(),
             stop.clone(),
@@ -1200,8 +1216,16 @@ where
                     .and_then(|runtime| {
                         runtime.block_on(async move {
                             let listener = tokio::net::TcpListener::from_std(listener)?;
-                            accept_loop(router, listener, acceptor, builder, header_timeout, stop)
-                                .await
+                            accept_loop(
+                                service,
+                                tls_details,
+                                listener,
+                                acceptor,
+                                builder,
+                                header_timeout,
+                                stop,
+                            )
+                            .await
                         })
                     });
                 let _ = done.send(result);
@@ -1237,7 +1261,8 @@ pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
 }
 
 async fn accept_loop<A>(
-    router: Router,
+    public: crate::PublicService,
+    tls_details: bool,
     listener: tokio::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
     builder: Builder<TokioExecutor>,
@@ -1268,7 +1293,7 @@ where
                         continue;
                     }
                 };
-                let (acceptor, router, builder) = (acceptor.clone(), router.clone(), builder.clone());
+                let (acceptor, public, builder) = (acceptor.clone(), public.clone(), builder.clone());
                 let drain = drain_rx.clone();
                 connections.spawn(async move {
                     let stream = match acceptor.accept(tcp, ()).await {
@@ -1279,7 +1304,7 @@ where
                         }
                     };
                     let activity = stream.activity.activity.clone();
-                    let tls = stream.tls.clone();
+                    let tls = stream.tls.clone().filter(|_| tls_details);
                     let draining = Arc::new(AtomicBool::new(false));
                     let closing = draining.clone();
                     let served = activity.clone();
@@ -1290,7 +1315,18 @@ where
                         }
                         let http1 = req.version() < axum::http::Version::HTTP_2;
                         Tracked::start(&served);
-                        let response = tower::ServiceExt::oneshot(router.clone(), req);
+                        let response = match &public {
+                            crate::PublicService::Router(router) => {
+                                futures_util::future::Either::Left(tower::ServiceExt::oneshot(router.clone(), req))
+                            }
+                            // One box for the whole pipeline.
+                            crate::PublicService::Direct(gw) => futures_util::future::Either::Right(Box::pin(
+                                futures_util::FutureExt::map(
+                                    crate::serve_request(gw.clone(), peer, req.map(axum::body::Body::new)),
+                                    Ok::<_, std::convert::Infallible>,
+                                ),
+                            )),
+                        };
                         let (closing, activity) = (closing.clone(), served.clone());
                         async move {
                             let mut response = response.await?;

@@ -45,7 +45,10 @@ fn trace_id(req: &Request) -> Option<String> {
 }
 
 pub fn request_id() -> String {
-    format!("req_{:016x}", fastrand::u64(..))
+    use std::fmt::Write;
+    let mut id = String::with_capacity(20);
+    let _ = write!(id, "req_{:016x}", fastrand::u64(..));
+    id
 }
 
 pub fn http_version(version: Version) -> &'static str {
@@ -304,6 +307,14 @@ async fn solve_challenge(app: &App, ctx: &RequestContext, req: Request) -> Respo
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// [`context`], taken out of the request rather than copied.
+pub fn take_context(app: &App, peer: SocketAddr, req: &mut Request) -> RequestContext {
+    match req.extensions_mut().remove::<RequestContext>() {
+        Some(ctx) => ctx,
+        None => context(app, peer, req),
+    }
 }
 
 /// The request context set by [`edge_guard`] (or a minimal one).

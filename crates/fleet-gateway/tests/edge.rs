@@ -103,7 +103,7 @@ async fn start(config: Config) -> Running {
     tokio::spawn(async move {
         fleet_core::edge::serve_public(
             serve_app.clone(),
-            public_router(serve_gw),
+            fleet_core::public_service(serve_gw),
             listener,
             fleet_core::edge::tls_config(&serve_app).unwrap(),
             stopped,

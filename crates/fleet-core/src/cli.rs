@@ -598,7 +598,7 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         }));
     }
     handoff::announce_ready();
-    crate::edge::serve_public(app, public_router(gw), public, tls, public_stop).await?;
+    crate::edge::serve_public(app, crate::public_service(gw), public, tls, public_stop).await?;
     admin_task.await??;
     for task in tcp_tasks {
         let _ = task.await;

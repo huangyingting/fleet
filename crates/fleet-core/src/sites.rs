@@ -457,8 +457,11 @@ pub async fn dispatch(
     mut req: axum::extract::Request,
 ) -> Response {
     let app = gw.app.clone();
-    let host = request_host(&req);
-    // The edge guard found the site already.
+    // The edge guard found the host and the site already.
+    let host = match req.extensions().get::<crate::security::RequestContext>() {
+        Some(ctx) if !ctx.host.is_empty() => Some(ctx.host.clone()),
+        _ => request_host(&req),
+    };
     let found = req.extensions().get::<Arc<Site>>().cloned();
     let Some(site) = found.or_else(|| app.sites.find(host.as_deref())) else {
         if crate::grpc::is_grpc(req.headers()) {
@@ -511,23 +514,23 @@ pub async fn dispatch(
 
 /// Host of a request (HTTP/2 authority or Host header), lower case, no port.
 pub fn request_host<B>(req: &Request<B>) -> Option<String> {
-    let raw = req.uri().host().map(str::to_string).or_else(|| {
+    let raw = req.uri().host().or_else(|| {
         req.headers()
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
-            .map(str::to_string)
     })?;
-    let host = if raw.starts_with('[') {
-        raw.split(']')
-            .next()
-            .map(|h| format!("{h}]"))
-            .unwrap_or(raw)
-    } else {
+    // Without the port; an IPv6 literal keeps its brackets.
+    if raw.starts_with('[') {
+        return Some(match raw.find(']') {
+            Some(end) => raw[..=end].to_ascii_lowercase(),
+            None => format!("{}]", raw.to_ascii_lowercase()),
+        });
+    }
+    Some(
         raw.rsplit_once(':')
-            .map_or(raw.as_str(), |(h, _)| h)
-            .to_string()
-    };
-    Some(host.to_ascii_lowercase())
+            .map_or(raw, |(h, _)| h)
+            .to_ascii_lowercase(),
+    )
 }
 
 #[cfg(test)]

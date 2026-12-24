@@ -969,7 +969,7 @@ upstreams = ["http://{up}"]
     std::mem::forget(stop);
     tokio::spawn(async move {
         let tls = fleet_core::edge::tls_config(&app).unwrap();
-        fleet_core::edge::serve_public(app, public_router(gw), listener, tls, stopped)
+        fleet_core::edge::serve_public(app, fleet_core::public_service(gw), listener, tls, stopped)
             .await
             .unwrap()
     });

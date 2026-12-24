@@ -154,14 +154,38 @@ impl App {
     }
 }
 
-/// The public listener: requests pass the edge guard (bans, policy, budget,
-/// authentication, WAF on headers), then go to their site by host.
-pub fn public_router(gw: Arc<Gateway>) -> Router {
-    let app = gw.app.clone();
-    let dispatch_gw = gw.clone();
-    let sites = &app.config.sites;
-    // Each stage costs every request something (a boxed future, a service
-    // clone): only those the configuration uses are put in.
+/// What a public listener serves (`edge::serve_public`).
+#[derive(Clone)]
+pub enum PublicService {
+    /// The router, with the stages the configuration uses.
+    Router(Router),
+    /// The request pipeline called directly ([`serve_request`]): no stage
+    /// configured, so no router (its routing, boxed service and handler
+    /// futures) either.
+    Direct(Arc<Gateway>),
+}
+
+impl From<Router> for PublicService {
+    fn from(router: Router) -> Self {
+        Self::Router(router)
+    }
+}
+
+/// The public listeners' service: [`public_router`], or the pipeline
+/// directly when the configuration uses none of its optional stages.
+pub fn public_service(gw: Arc<Gateway>) -> PublicService {
+    let (rules, compress) = stages(&gw.app.config);
+    if rules || compress || gw.app.config.http3 || gw.app.tracer.is_some() {
+        PublicService::Router(public_router(gw))
+    } else {
+        PublicService::Direct(gw)
+    }
+}
+
+/// The optional per-site stages the configuration uses: site rules
+/// (rewrites, redirects, CORS, response headers) and compression.
+fn stages(config: &config::Config) -> (bool, bool) {
+    let sites = &config.sites;
     let rules = sites.iter().any(|s| {
         !s.rewrites.is_empty()
             || !s.redirects.is_empty()
@@ -169,22 +193,36 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
             || !s.headers.response.is_empty()
             || s.routes.iter().any(|r| !r.headers.response.is_empty())
     });
-    let compress = sites.iter().any(|s| s.compress);
-    // The guard and the dispatcher in one handler; HSTS and nosniff on
-    // every response (`rules::site_rules` sets them on its own responses).
-    // Connection activity is tracked by the connection's service
-    // (`edge::accept_loop`).
+    (rules, sites.iter().any(|s| s.compress))
+}
+
+/// The request pipeline: the edge guard, then the site's handler; HSTS and
+/// nosniff on every response (`rules::site_rules` sets them on its own
+/// responses). Connection activity is tracked by the connection's service
+/// (`edge::accept_loop`).
+pub async fn serve_request(
+    gw: Arc<Gateway>,
+    peer: std::net::SocketAddr,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    let next = gw.clone();
+    let mut response =
+        guard::guarded(gw, peer, req, move |req| sites::dispatch(next, peer, req)).await;
+    security_headers(response.headers_mut());
+    response
+}
+
+/// The public listener: requests pass the edge guard (bans, policy, budget,
+/// authentication, WAF on headers), then go to their site by host.
+pub fn public_router(gw: Arc<Gateway>) -> Router {
+    let app = gw.app.clone();
+    // Each stage costs every request something (a boxed future, a service
+    // clone): only those the configuration uses are put in.
+    let (rules, compress) = stages(&app.config);
+    let handler_gw = gw.clone();
     let mut router = Router::new().fallback(
         move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, req: axum::extract::Request| {
-            let gw = dispatch_gw.clone();
-            async move {
-                let next = gw.clone();
-                let mut response =
-                    guard::guarded(gw, peer, req, move |req| sites::dispatch(next, peer, req))
-                        .await;
-                security_headers(response.headers_mut());
-                response
-            }
+            serve_request(handler_gw.clone(), peer, req)
         },
     );
     if rules {

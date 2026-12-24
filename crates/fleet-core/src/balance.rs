@@ -58,8 +58,10 @@ impl Balancer {
     /// The upstreams in the order to try.
     pub fn order(&self, upstreams: &[Arc<Upstream>], pick: Option<&Pick>) -> Vec<Arc<Upstream>> {
         let n = upstreams.len();
-        if n == 0 {
-            return Vec::new();
+        match n {
+            0 => return Vec::new(),
+            1 => return vec![upstreams[0].clone()],
+            _ => {}
         }
         let healthy: Vec<usize> = (0..n).filter(|&i| upstreams[i].healthy()).collect();
         let candidates: Vec<usize> = if healthy.is_empty() {
