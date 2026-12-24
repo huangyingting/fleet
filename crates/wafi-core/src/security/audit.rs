@@ -59,6 +59,9 @@ pub struct SecurityEvent {
     /// The client's HTTP/2 fingerprint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub h2: Option<String>,
+    /// Who made an admin change (`name (id)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]

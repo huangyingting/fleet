@@ -14,6 +14,8 @@ use serde_json::json;
 use crate::App;
 use crate::ext::Gateway;
 
+/// The admin token alone (routes that predate operators; kept for
+/// extensions that layer it themselves).
 pub async fn require_token(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let presented = req
         .headers()
@@ -23,6 +25,88 @@ pub async fn require_token(State(app): State<Arc<App>>, req: Request, next: Next
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(req).await
+}
+
+/// Who is calling: the admin token, a bearer token an extension vouches
+/// for, or a console session (whose writes must carry `X-WaFi-CSRF`). The
+/// route's role is checked, the operator goes with the request, and writes
+/// are audited.
+pub async fn require_admin(
+    State(gw): State<Arc<Gateway>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    use crate::admin_auth::{COOKIE, CSRF_HEADER, Operator, required_role};
+    let app = &gw.app;
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut by_cookie = false;
+    let operator = if wafi_common::util::bearer_matches(presented.as_deref(), &app.admin_token) {
+        Some(Operator::token())
+    } else if let Some(token) = presented.as_deref().and_then(|p| p.strip_prefix("Bearer ")) {
+        let mut found = None;
+        for ext in &gw.extensions {
+            if let Some(auth) = ext.admin_authenticator()
+                && let Some(op) = auth.bearer(token.trim()).await
+            {
+                found = Some(op);
+                break;
+            }
+        }
+        found
+    } else {
+        by_cookie = true;
+        crate::admin_auth::cookie(req.headers(), COOKIE).and_then(|c| app.admin_sessions.verify(c))
+    };
+    let Some(operator) = operator else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let required = required_role(&method, &path);
+    if operator.role < required {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "forbidden", "role": operator.role.as_str(), "required": required.as_str()})),
+        )
+            .into_response();
+    }
+    let writes = method != axum::http::Method::GET && method != axum::http::Method::HEAD;
+    if writes && by_cookie && !req.headers().contains_key(CSRF_HEADER) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "missing X-WaFi-CSRF"})),
+        )
+            .into_response();
+    }
+    req.extensions_mut().insert(operator.clone());
+    let response = next.run(req).await;
+    if writes {
+        app.security
+            .audit
+            .record(crate::security::audit::SecurityEvent {
+                ts: wafi_common::util::unix_now(),
+                action: "admin".into(),
+                source: "admin".into(),
+                method: method.to_string(),
+                path,
+                status: response.status().as_u16(),
+                operator: Some(format!("{} ({})", operator.name, operator.id)),
+                detail: Some(operator.role.as_str().into()),
+                ..Default::default()
+            });
+    }
+    response
+}
+
+/// Who the caller is (the console shows it).
+pub async fn whoami(
+    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+) -> Response {
+    Json(json!(operator)).into_response()
 }
 
 pub async fn reload_security(State(gw): State<Arc<Gateway>>) -> Response {
@@ -702,5 +786,351 @@ pub async fn api_openapi(
     match site_api(&gw, &q.site) {
         Ok(api) => Json(api.inventory.openapi(&q.site)).into_response(),
         Err(response) => response,
+    }
+}
+
+fn distribution(gw: &Gateway) -> Result<&crate::security::distribution::Distribution, Response> {
+    gw.app.security.distribution.as_ref().ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            Json(
+                json!({"error": "no security.policy_file (and state_dir or redis) to distribute"}),
+            ),
+        )
+            .into_response()
+    })
+}
+
+fn failed(e: anyhow::Error) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({"error": format!("{e:#}")})),
+    )
+        .into_response()
+}
+
+/// The policy in force here: its text, version, the stages' versions.
+pub async fn get_policy(State(gw): State<Arc<Gateway>>) -> Response {
+    let d = match distribution(&gw) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let text = std::fs::read_to_string(&d.policy_file).unwrap_or_default();
+    let pointers = d.pointers().await.unwrap_or_default();
+    let applied = d.applied.lock().unwrap().clone();
+    Json(json!({
+        "text": text,
+        "node": d.node,
+        "channel": d.channel,
+        "applied": applied,
+        "pointers": pointers,
+    }))
+    .into_response()
+}
+
+/// Check a policy without publishing it.
+pub async fn validate_policy(State(gw): State<Arc<Gateway>>, body: String) -> Response {
+    match gw.app.security.validate_policy(&body).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct PublishQuery {
+    #[serde(default)]
+    stage: crate::security::distribution::Stage,
+    #[serde(default)]
+    comment: String,
+}
+
+/// Validate, store and publish a version (to every instance, or the canary
+/// ones); this instance applies it when its channel takes it.
+pub async fn publish_policy(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    axum::extract::Query(q): axum::extract::Query<PublishQuery>,
+    body: String,
+) -> Response {
+    publish(&gw, &operator, &body, q.stage, &q.comment).await
+}
+
+async fn publish(
+    gw: &Gateway,
+    operator: &crate::admin_auth::Operator,
+    text: &str,
+    stage: crate::security::distribution::Stage,
+    comment: &str,
+) -> Response {
+    let d = match distribution(gw) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let security = &gw.app.security;
+    if let Err(e) = security.validate_policy(text).await {
+        return failed(e);
+    }
+    let author = format!("{} ({})", operator.name, operator.id);
+    let version = match d.publish(text, &author, comment, stage).await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("{e:#}")})),
+            )
+                .into_response();
+        }
+    };
+    tracing::info!(version = version.version, stage = ?stage, %author, "policy version published");
+    let applied_here = if d.takes(stage) {
+        security.apply_version(version.version).await.is_ok()
+    } else {
+        false
+    };
+    let mut version = version;
+    version.text = None;
+    Json(json!({"version": version, "applied_here": applied_here})).into_response()
+}
+
+pub async fn policy_versions(State(gw): State<Arc<Gateway>>) -> Response {
+    let d = match distribution(&gw) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    match d.versions().await {
+        Ok(list) => {
+            Json(json!({"versions": list, "pointers": d.pointers().await.unwrap_or_default()}))
+                .into_response()
+        }
+        Err(e) => failed(e),
+    }
+}
+
+pub async fn policy_version(State(gw): State<Arc<Gateway>>, Path(version): Path<u64>) -> Response {
+    let d = match distribution(&gw) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    match d.get(version).await {
+        Ok(Some(v)) => Json(json!(v)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// Publish an earlier version's text again, to every instance.
+pub async fn rollback_policy(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    Path(version): Path<u64>,
+) -> Response {
+    let d = match distribution(&gw) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let text = match d.get(version).await {
+        Ok(Some(v)) => v.text.unwrap_or_default(),
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return failed(e),
+    };
+    publish(
+        &gw,
+        &operator,
+        &text,
+        crate::security::distribution::Stage::All,
+        &format!("rollback to version {version}"),
+    )
+    .await
+}
+
+/// The canary version, to every instance.
+pub async fn promote_policy(State(gw): State<Arc<Gateway>>) -> Response {
+    let d = match distribution(&gw) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    match d.promote().await {
+        Ok(Some(version)) => {
+            let security = gw.app.security.clone();
+            let applied_here = security.apply_version(version).await.is_ok();
+            Json(json!({"version": version, "applied_here": applied_here})).into_response()
+        }
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "no canary version"})),
+        )
+            .into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// Which version each instance runs.
+pub async fn policy_status(State(gw): State<Arc<Gateway>>) -> Response {
+    let d = match distribution(&gw) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    match d.statuses().await {
+        Ok(nodes) => {
+            Json(json!({"nodes": nodes, "pointers": d.pointers().await.unwrap_or_default()}))
+                .into_response()
+        }
+        Err(e) => failed(e),
+    }
+}
+
+/// Turn a dry-run rule on for real: the current policy with the rule's
+/// `dry_run` off, published as a new version.
+pub async fn promote_rule(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    Path(rule): Path<String>,
+) -> Response {
+    let d = match distribution(&gw) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let text = std::fs::read_to_string(&d.policy_file).unwrap_or_default();
+    match crate::security::distribution::promote_rule(&text, &rule) {
+        Ok(Some(promoted)) => {
+            publish(
+                &gw,
+                &operator,
+                &promoted,
+                crate::security::distribution::Stage::All,
+                &format!("rule {rule}: dry_run off"),
+            )
+            .await
+        }
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": format!("rule {rule} is not a dry run")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("{e:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Hits of WAF and policy rules (blocked and detected), most first.
+pub async fn rule_stats(State(gw): State<Arc<Gateway>>) -> Response {
+    Json(gw.app.security.rule_stats.list()).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct SuggestQuery {
+    site: Option<String>,
+}
+
+/// Exclusions that would silence WAF hits, if they are false positives.
+pub async fn waf_suggestions(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Query(q): axum::extract::Query<SuggestQuery>,
+) -> Response {
+    Json(json!({"suggestions": gw.app.security.rule_stats.suggestions(q.site.as_deref())}))
+        .into_response()
+}
+
+pub async fn list_patches(State(gw): State<Arc<Gateway>>) -> Response {
+    Json(json!({"patches": gw.app.security.patches.load().patches})).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct PatchRequest {
+    id: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    mode: crate::security::patches::PatchMode,
+    #[serde(default = "default_patch_status")]
+    status: u16,
+    when: Option<crate::security::policy::Conditions>,
+    seclang: Option<String>,
+    /// Lapses after this long (none: until removed).
+    expires_secs: Option<u64>,
+}
+
+fn default_patch_status() -> u16 {
+    403
+}
+
+/// Put a virtual patch in force on every instance (validated first).
+pub async fn put_patch(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    Json(request): Json<PatchRequest>,
+) -> Response {
+    let security = gw.app.security.clone();
+    let now = crate::security::state::now();
+    let patch = crate::security::patches::Patch {
+        id: request.id,
+        description: request.description,
+        mode: request.mode,
+        status: request.status,
+        when: request.when,
+        seclang: request.seclang,
+        created: now,
+        until: request.expires_secs.map(|s| now + s),
+        author: format!("{} ({})", operator.name, operator.id),
+    };
+    if let Err(e) = security.validate_patch(&patch).await {
+        return failed(e);
+    }
+    if let Err(e) = security.patch_store.put(&patch).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": format!("{e:#}")})),
+        )
+            .into_response();
+    }
+    security.refresh_patches().await;
+    tracing::warn!(patch = %patch.id, mode = ?patch.mode, author = %patch.author, "virtual patch in force");
+    Json(json!(patch)).into_response()
+}
+
+/// From detect to block.
+pub async fn promote_patch(State(gw): State<Arc<Gateway>>, Path(id): Path<String>) -> Response {
+    let security = gw.app.security.clone();
+    let Some(mut patch) = security
+        .patches
+        .load()
+        .patches
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    patch.mode = crate::security::patches::PatchMode::Block;
+    if let Err(e) = security.validate_patch(&patch).await {
+        return failed(e);
+    }
+    if let Err(e) = security.patch_store.put(&patch).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": format!("{e:#}")})),
+        )
+            .into_response();
+    }
+    security.refresh_patches().await;
+    Json(json!(patch)).into_response()
+}
+
+pub async fn delete_patch(State(gw): State<Arc<Gateway>>, Path(id): Path<String>) -> Response {
+    let security = gw.app.security.clone();
+    match security.patch_store.remove(&id).await {
+        Ok(true) => {
+            security.refresh_patches().await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": format!("{e:#}")})),
+        )
+            .into_response(),
     }
 }

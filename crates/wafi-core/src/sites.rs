@@ -175,6 +175,8 @@ pub struct Site {
     pub forward_client_cert: bool,
     /// API discovery and validation (`[sites.api]`).
     pub api: Option<Arc<crate::api::SiteApi>>,
+    /// Proof of origin on upstream requests (`origin_auth`).
+    pub origin_auth: Option<Arc<crate::origin::OriginAuth>>,
 }
 
 impl Site {
@@ -332,7 +334,14 @@ impl Sites {
                 .map(|api| crate::api::SiteApi::new(api).map(Arc::new))
                 .transpose()
                 .map_err(|e| e.context(format!("site {name}: api")))?;
+            let origin_auth = site
+                .origin_auth
+                .as_ref()
+                .map(|o| crate::origin::OriginAuth::new(o).map(Arc::new))
+                .transpose()
+                .map_err(|e| e.context(format!("site {name}: origin_auth")))?;
             let runtime = Arc::new(Site {
+                origin_auth,
                 name,
                 kind: if site.kind.0.is_empty() {
                     SiteKind::new(product.default_kind)

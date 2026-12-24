@@ -9,13 +9,16 @@ pub mod behavior;
 pub mod bots;
 pub mod challenge;
 pub mod consistency;
+pub mod distribution;
 pub mod export;
 pub mod feeds;
 pub mod geo;
 pub mod ipset;
 pub mod ja4;
+pub mod patches;
 pub mod policy;
 pub mod reputation;
+pub mod rule_stats;
 pub mod shared;
 pub mod state;
 pub mod under_attack;
@@ -104,7 +107,8 @@ pub enum Decision {
 }
 
 /// Rule matches recorded without a decision (log actions, dry runs).
-pub type Notes = Vec<(String, &'static str)>;
+/// (rule, action, source).
+pub type Notes = Vec<(String, &'static str, &'static str)>;
 
 /// Resolves the real client behind trusted proxies.
 pub struct ClientIp {
@@ -234,6 +238,13 @@ pub struct Security {
     pub reputation: reputation::Reputation,
     /// Distinct paths per client, for behaviour detectors.
     distinct: behavior::DistinctPaths,
+    /// Published policy versions (with a policy file).
+    pub distribution: Option<distribution::Distribution>,
+    /// Rule hits, for tuning false positives.
+    pub rule_stats: rule_stats::RuleStats,
+    /// Virtual patches in force, and where they are kept.
+    pub patches: ArcSwap<patches::PatchSet>,
+    pub patch_store: patches::PatchStore,
     /// Requests guarded and refused, for the under-attack trigger.
     pub requests: AtomicU64,
     pub refusals: AtomicU64,
@@ -280,7 +291,32 @@ impl Security {
         let config = Arc::new(config.clone());
         let state_dir = config.security.state_dir.clone();
         let feeds = Feeds::new(state_dir.clone());
-        let loaded = Self::load(&config, &feeds, None, true)?;
+        // Virtual patches kept here (with Redis they arrive with the sync).
+        let patch_file = state_dir.as_ref().map(|d| d.join("patches.json"));
+        let local_patches: Vec<patches::Patch> = match &config.security.redis {
+            Some(_) => Vec::new(),
+            None => patch_file
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default(),
+        };
+        let patch_set = patches::PatchSet::compile(local_patches, &config, state::now())?;
+        let loaded = Self::load(&config, &feeds, None, true, &patch_set.seclang)?;
+        let shared = config
+            .security
+            .redis
+            .clone()
+            .map(|r| shared::Shared::new(r, metrics.redis_errors.clone()).map(Arc::new))
+            .transpose()?;
+        let distribution = config.security.policy_file.clone().and_then(|file| {
+            distribution::Distribution::new(
+                file,
+                state_dir.as_deref(),
+                shared.clone(),
+                config.security.policy_channel,
+            )
+        });
         let audit = AuditLog::spawn(
             config.security.audit_log.clone(),
             export::Exporters::spawn(&config.security.exporters, metrics)?,
@@ -292,6 +328,13 @@ impl Security {
             ja4: Ja4Registry::default(),
             reputation: reputation::Reputation::default(),
             distinct: behavior::DistinctPaths::default(),
+            distribution,
+            rule_stats: rule_stats::RuleStats::default(),
+            patches: ArcSwap::from_pointee(patch_set),
+            patch_store: match &shared {
+                Some(shared) => patches::PatchStore::Redis(shared.clone()),
+                None => patches::PatchStore::Local(patch_file),
+            },
             requests: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             dns: ArcSwap::from_pointee(DnsChecks::new(Dns::system())),
@@ -301,15 +344,7 @@ impl Security {
             fingerprint: Mutex::new(loaded.fingerprint),
             reload_lock: tokio::sync::Mutex::new(()),
             feeds,
-            state: State::with_shared(
-                state_dir.map(|d| d.join("bans.json")),
-                config
-                    .security
-                    .redis
-                    .clone()
-                    .map(|r| shared::Shared::new(r, metrics.redis_errors.clone()).map(Arc::new))
-                    .transpose()?,
-            ),
+            state: State::with_shared(state_dir.map(|d| d.join("bans.json")), shared.clone()),
             audit,
             metrics: SecurityMetrics {
                 decisions: metrics.security_decisions.clone(),
@@ -334,6 +369,7 @@ impl Security {
         feeds: &Feeds,
         previous: Option<&str>,
         force_waf: bool,
+        patches: &str,
     ) -> anyhow::Result<Loaded> {
         let mut paths = Vec::new();
         let file = match &config.security.policy_file {
@@ -348,6 +384,7 @@ impl Security {
         let policy = Policy::compile(file, feeds, config)?;
         let mut tuning = waf_tuning::generate(config, &policy.waf)?;
         tuning.push_str(&waf_tuning::response_directives(&policy));
+        tuning.push_str(patches);
         let waf = match &config.waf {
             Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => {
                 Some(Waf::load_with(waf_config, &tuning).context("loading WAF rules")?)
@@ -367,7 +404,7 @@ impl Security {
     /// (`wafi-gateway check`).
     pub fn check(config: &Config) -> anyhow::Result<(Policy, Option<Waf>)> {
         let feeds = Feeds::new(None);
-        let loaded = Self::load(config, &feeds, None, true)?;
+        let loaded = Self::load(config, &feeds, None, true, "")?;
         Ok((loaded.policy, loaded.waf.flatten()))
     }
 
@@ -378,7 +415,14 @@ impl Security {
         let this = self.clone();
         let previous = self.tuning.lock().unwrap().clone();
         let result = tokio::task::spawn_blocking(move || {
-            Self::load(&this.config, &this.feeds, Some(&previous), force_waf)
+            let patches = this.patches.load().seclang.clone();
+            Self::load(
+                &this.config,
+                &this.feeds,
+                Some(&previous),
+                force_waf,
+                &patches,
+            )
         })
         .await
         .context("reload task failed")?;
@@ -460,6 +504,10 @@ impl Security {
                         this.reputation.sweep(rep.half_life_ms(), rep.max_clients);
                     }
                     this.distinct.sweep(state::now());
+                    let now = state::now();
+                    if this.patches.load().patches.iter().any(|p| !p.live(now)) {
+                        this.refresh_patches().await;
+                    }
                     this.gauges();
                 }
                 if n % 15 == 1 {
@@ -469,6 +517,146 @@ impl Security {
         });
         let this = self.clone();
         tokio::spawn(async move { this.watch_attacks().await });
+        if self.distribution.is_some() {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    tick.tick().await;
+                    this.sync_policy().await;
+                }
+            });
+        }
+    }
+
+    /// Read the patches again (from Redis, or this instance's file) and
+    /// put them in force; the WAF is reloaded when SecLang patches changed.
+    pub async fn refresh_patches(self: &Arc<Self>) {
+        let all = match self.patch_store.load().await {
+            Ok(all) => all,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "virtual patches unavailable");
+                return;
+            }
+        };
+        let set = match patches::PatchSet::compile(all, &self.config, state::now()) {
+            Ok(set) => set,
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "virtual patches not applied");
+                return;
+            }
+        };
+        let waf_changed = set.seclang != self.patches.load().seclang;
+        let count = set.patches.len();
+        self.patches.store(Arc::new(set));
+        tracing::info!(patches = count, "virtual patches in force");
+        if waf_changed {
+            let _ = self.reload(false).await;
+        }
+    }
+
+    /// Check a patch with the others: its conditions, and for SecLang, that
+    /// the WAF loads with it.
+    pub async fn validate_patch(&self, patch: &patches::Patch) -> anyhow::Result<()> {
+        patch.validate()?;
+        let mut all = self.patches.load().patches.clone();
+        all.retain(|p| p.id != patch.id);
+        all.push(patch.clone());
+        let set = patches::PatchSet::compile(all, &self.config, state::now())?;
+        if patch.seclang.is_some()
+            && let Some(waf) = self.config.waf.clone()
+        {
+            let policy = self.policy.load_full();
+            let config = self.config.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut tuning = waf_tuning::generate(&config, &policy.waf)?;
+                tuning.push_str(&waf_tuning::response_directives(&policy));
+                tuning.push_str(&set.seclang);
+                Waf::load_with(&waf, &tuning).context("loading WAF rules with the patch")
+            })
+            .await
+            .context("validation task failed")??;
+        }
+        Ok(())
+    }
+
+    /// Check a policy text the way a reload would (rules, IP lists, geo
+    /// databases, the WAF with its tuning), without touching anything.
+    pub async fn validate_policy(&self, text: &str) -> anyhow::Result<()> {
+        let config = self.config.clone();
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || {
+            let file = Policy::parse(&text)?;
+            let policy = Policy::compile(file, &Feeds::new(None), &config)?;
+            let mut tuning = waf_tuning::generate(&config, &policy.waf)?;
+            tuning.push_str(&waf_tuning::response_directives(&policy));
+            if let Some(waf) = &config.waf {
+                Waf::load_with(waf, &tuning).context("loading WAF rules")?;
+            }
+            Ok(())
+        })
+        .await
+        .context("validation task failed")?
+    }
+
+    /// Apply a published version here: validated, written over the policy
+    /// file, reloaded; reported either way.
+    pub async fn apply_version(self: &Arc<Self>, version: u64) -> anyhow::Result<()> {
+        let distribution = self
+            .distribution
+            .as_ref()
+            .context("no policy file to distribute to")?;
+        let result = async {
+            let found = distribution
+                .get(version)
+                .await?
+                .with_context(|| format!("no policy version {version}"))?;
+            let text = found.text.context("the version has no text")?;
+            self.validate_policy(&text).await?;
+            distribution.write(&text)?;
+            self.reload(false).await
+        }
+        .await;
+        match &result {
+            Ok(()) => tracing::info!(version, "policy version applied"),
+            Err(e) => {
+                tracing::error!(version, error = %format!("{e:#}"), "policy version not applied")
+            }
+        }
+        distribution
+            .report(
+                Some(version),
+                result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")),
+            )
+            .await;
+        result
+    }
+
+    /// Apply the version this instance's channel points at, if it runs
+    /// another; report to the others.
+    pub async fn sync_policy(self: &Arc<Self>) {
+        let Some(distribution) = &self.distribution else {
+            return;
+        };
+        let wanted = match distribution.pointers().await {
+            Ok(pointers) => distribution.wanted(&pointers),
+            Err(e) => {
+                tracing::debug!(error = %format!("{e:#}"), "policy versions unavailable");
+                return;
+            }
+        };
+        let applied = distribution
+            .applied
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.version);
+        match wanted {
+            Some(version) if Some(version) != applied => {
+                let _ = self.apply_version(version).await;
+            }
+            _ => distribution.heartbeat().await,
+        }
     }
 
     /// Gauges of what is enforced.
@@ -609,6 +797,16 @@ impl Security {
                                 Ok(shared::Message::Score { ip, value, at }) => {
                                     this.reputation.set(ip, value, at)
                                 }
+                                Ok(shared::Message::Patches) => {
+                                    let this = this.clone();
+                                    tokio::spawn(async move { this.refresh_patches().await });
+                                }
+                                Ok(shared::Message::Policy { stage, .. }) => {
+                                    if this.distribution.as_ref().is_some_and(|d| d.takes(stage)) {
+                                        let this = this.clone();
+                                        tokio::spawn(async move { this.sync_policy().await });
+                                    }
+                                }
                                 Ok(change) => this.state.apply(change),
                                 Err(e) => {
                                     tracing::warn!(error = %e, "ignoring a malformed state message")
@@ -657,11 +855,55 @@ impl Security {
         if let Some(decision) = self.ban_decision(facts.ip) {
             return decision;
         }
+        // Virtual patches first.
+        let patches = self.patches.load();
+        for (patch, rule) in &patches.rules {
+            if !patch.live(state::now()) || !rule.matches(facts, &policy.bots).await {
+                continue;
+            }
+            self.rule_stats.record(
+                "patch",
+                &patch.id,
+                &rule_stats::Hit {
+                    site: facts.host,
+                    path: facts.path,
+                    blocked: !rule.dry_run,
+                    request_id: "",
+                    variables: &[],
+                },
+            );
+            if rule.dry_run {
+                notes.push((patch.id.clone(), "detect", "patch"));
+                continue;
+            }
+            return self.deny(Denial {
+                status: patch.status,
+                source: "patch",
+                rule: Some(patch.id.clone()),
+                action: "block",
+                retry_after: None,
+            });
+        }
         for rule in &policy.rules {
             if !rule.matches(facts, &policy.bots).await {
                 continue;
             }
             let action = rule.action.name();
+            self.rule_stats.record(
+                "rule",
+                &rule.name,
+                &rule_stats::Hit {
+                    site: facts.host,
+                    path: facts.path,
+                    blocked: !rule.dry_run
+                        && matches!(
+                            rule.action,
+                            Action::Block { .. } | Action::Ban { .. } | Action::RateLimit { .. }
+                        ),
+                    request_id: "",
+                    variables: &[],
+                },
+            );
             self.metrics
                 .rule_matches
                 .with_label_values(&[
@@ -717,7 +959,7 @@ impl Security {
                     });
                     if rule.dry_run {
                         if !cleared {
-                            notes.push((rule.name.clone(), "dry_run"));
+                            notes.push((rule.name.clone(), "dry_run", "rule"));
                         }
                     } else if !cleared {
                         self.metrics
@@ -732,10 +974,10 @@ impl Security {
                 }
             };
             match denial {
-                Some(_) if rule.dry_run => notes.push((rule.name.clone(), "dry_run")),
+                Some(_) if rule.dry_run => notes.push((rule.name.clone(), "dry_run", "rule")),
                 Some(denial) => return self.deny(denial),
                 None if matches!(rule.action, Action::Log) || rule.dry_run => {
-                    notes.push((rule.name.clone(), "log"))
+                    notes.push((rule.name.clone(), "log", "rule"))
                 }
                 None => {}
             }

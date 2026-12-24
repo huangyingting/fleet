@@ -48,6 +48,52 @@ enum Command {
         #[command(subcommand)]
         action: XdpAction,
     },
+    /// Proof of origin (`origin_auth`): check a header value as an origin
+    /// would, or make one.
+    Origin {
+        #[command(subcommand)]
+        action: OriginAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum OriginAction {
+    /// Check an `X-WaFi-Origin` value; exit status 1 when it does not
+    /// prove the request came through WaFi.
+    Verify {
+        #[arg(long)]
+        secret_file: PathBuf,
+        /// The secret before a rotation (accepted too).
+        #[arg(long)]
+        previous_secret_file: Option<PathBuf>,
+        /// The header's value (`t=...,sig=...`).
+        #[arg(long)]
+        value: String,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// The Host the origin received.
+        #[arg(long)]
+        host: String,
+        /// The path and query the origin received.
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 300)]
+        max_age: u64,
+    },
+    /// Make a value (to test an origin's check).
+    Sign {
+        #[arg(long)]
+        secret_file: PathBuf,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        path: String,
+        /// Unix seconds (default: now).
+        #[arg(long)]
+        time: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -100,6 +146,49 @@ enum WafAction {
     },
 }
 
+fn origin(action: OriginAction) -> anyhow::Result<()> {
+    let now = wafi_common::util::unix_now() as u64;
+    match action {
+        OriginAction::Verify {
+            secret_file,
+            previous_secret_file,
+            value,
+            method,
+            host,
+            path,
+            max_age,
+        } => {
+            let mut secrets = vec![wafi_common::util::read_secret(&secret_file)?];
+            if let Some(file) = previous_secret_file {
+                secrets.push(wafi_common::util::read_secret(&file)?);
+            }
+            let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            if crate::origin::verify(&secrets, &value, &method, &host, &path, now, max_age) {
+                println!("ok: the request came through WaFi");
+                Ok(())
+            } else {
+                eprintln!("refused: not signed by WaFi, or too old");
+                std::process::exit(1);
+            }
+        }
+        OriginAction::Sign {
+            secret_file,
+            method,
+            host,
+            path,
+            time,
+        } => {
+            let secret = wafi_common::util::read_secret(&secret_file)?;
+            let t = time.unwrap_or(now);
+            println!(
+                "t={t},sig={}",
+                crate::origin::signature(&secret, t, &method, &host, &path)
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Run a product's command line.
 pub fn main(product: Product) -> anyhow::Result<()> {
     ext::install(product);
@@ -144,6 +233,7 @@ pub fn main(product: Product) -> anyhow::Result<()> {
             }
             Command::Waf { action } => waf(action).await,
             Command::Xdp { action } => xdp(action).await,
+            Command::Origin { action } => origin(action),
         }
     })
 }

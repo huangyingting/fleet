@@ -1585,6 +1585,78 @@ api = { discover = true, schema = "/etc/wafi/shop-openapi.yaml", enforce = "bloc
 `GET /admin/v1/api/openapi?site=...` exports it as an OpenAPI draft to
 start a description from.
 
+### Operators, policy versions, false positives, virtual patches
+
+**Operators.** The admin token can do everything. With `[admin_auth]`,
+operators sign in with Microsoft Entra ID or any OpenID Connect provider,
+and their token's role claim decides what they may do: `WaFi.Reader`
+(read), `WaFi.Operator` (also bans, throttles, cache purges, the
+under-attack mode), `WaFi.SecurityAdmin` (also policies, virtual patches,
+JA4 bans, reputation resets). Every write is audited with who made it
+(`source = "admin"`, `operator`).
+
+```toml
+[admin_auth]
+entra_tenant = "00000000-0000-0000-0000-000000000000"   # or issuer = "https://idp.example.com"
+client_id = "11111111-1111-1111-1111-111111111111"      # the app registration
+client_secret_file = "/etc/wafi/admin-client.secret"     # optional (PKCE alone without)
+redirect_url = "https://admin.example.com/admin/ui/callback"   # for the console
+# roles = { reader = ["WaFi.Reader"], operator = ["WaFi.Operator"], security_admin = ["WaFi.SecurityAdmin"] }
+# session_hours = 8
+```
+
+API calls carry an access token for the application
+(`az account get-access-token --resource api://<client id>`). The console
+signs operators in at `/admin/ui/login` (authorization code with PKCE) and
+keeps them in a signed session cookie; writes made with it must carry
+`X-WaFi-CSRF`. `GET /admin/v1/whoami` says who the caller is. The admin
+listener may then listen on a private address (`admin_listen`).
+
+**Policy versions.** A security admin publishes a policy; it is validated
+(rules, lists, databases, the WAF with its tuning), stored as a version and
+applied — on every instance through Redis, or on this one with its history
+in the state directory. `stage=canary` reaches instances with
+`[security] policy_channel = "canary"` first; `promote` takes it to all.
+
+| | |
+| --- | --- |
+| `GET /admin/v1/security/policy` | the policy in force here, its version, the stages' versions |
+| `POST /admin/v1/security/policy/validate` | check a policy (the body), publish nothing |
+| `POST /admin/v1/security/policy?stage=all\|canary&comment=...` | publish the body |
+| `GET /admin/v1/security/policy/versions[/{n}]` | the history; a version's text |
+| `POST /admin/v1/security/policy/rollback/{n}` | publish version n's text again |
+| `POST /admin/v1/security/policy/promote` | the canary version to all |
+| `GET /admin/v1/security/policy/status` | each instance's version, and errors |
+
+**False positives.** Every WAF and policy rule that matches is counted:
+blocked or detected, sites, paths, the variables CRS rules matched, sample
+request IDs (`GET /admin/v1/security/rules/stats`). Hits grouped by rule,
+site, path and variable become exclusions to publish
+(`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML). A
+rule tried as `dry_run = true` is turned on with
+`POST /admin/v1/security/rules/{name}/promote` (a new version, the rest of
+the file untouched).
+
+**Virtual patches.** Pushed in an emergency, on every instance at once:
+
+```bash
+# Request conditions: in force at once.
+curl -X POST -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/security/patches -d '{
+  "id": "cve-2026-0001", "description": "upload RCE",
+  "when": {"path": ["/api/upload"], "method": ["POST"]},
+  "mode": "detect", "expires_secs": 604800}'
+# A ModSecurity rule (bodies too): the WAF reloads with it, once it loads.
+curl -X POST ... -d '{"id": "cmd", "seclang": "SecRule ARGS:cmd \"@streq rm\" \"id:9100001,phase:2,deny,status:403,log\""}'
+curl -X POST ... 127.0.0.1:9101/admin/v1/security/patches/cmd/promote   # detect -> block
+curl -X DELETE ... 127.0.0.1:9101/admin/v1/security/patches/cmd
+```
+
+Matches are audited with `source = "patch"`; a patch may expire.
+
+**Origins** should only answer the gateway: see `origin-lockdown.md`
+(`origin_auth` on a site signs every upstream request; `deploy.py
+lock-origin` restricts the network).
+
 ### Several instances, SIEM, CDNs
 
 ```toml

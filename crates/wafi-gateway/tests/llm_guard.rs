@@ -114,6 +114,7 @@ async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
             state_dir: None,
             redis: None,
             exporters: vec![],
+            policy_channel: Default::default(),
         },
         ..Config::default()
     };

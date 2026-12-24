@@ -53,6 +53,19 @@ pub struct Verdict {
     pub status: u16,
     /// Attack rules that matched (CRS bookkeeping rules omitted).
     pub rules: Vec<String>,
+    /// What each rule matched, where its log data says (CRS: `... found
+    /// within ARGS:comment: ...`): rule, variable.
+    pub variables: Vec<(String, String)>,
+}
+
+/// The variable a CRS rule's log data names (`found within ARGS:q:`).
+pub fn matched_variable(data: &str) -> Option<String> {
+    let rest = &data[data.find("found within ")? + "found within ".len()..];
+    // `ARGS:q: value`, `REQUEST_HEADERS:User-Agent: value`, `REQUEST_URI: x`.
+    let end = rest.find(": ").unwrap_or(rest.len());
+    let variable = rest[..end].trim();
+    (!variable.is_empty() && variable.len() <= 200 && !variable.contains(' '))
+        .then(|| variable.to_string())
 }
 
 pub struct Waf {
@@ -176,12 +189,19 @@ impl Waf {
             // Detections log a message with a severity; flow-control rules
             // (skips, setvars) do not.
             let mut rules: Vec<String> = Vec::new();
+            let mut variables: Vec<(String, String)> = Vec::new();
             for message in tx.messages() {
                 if let (Some(id), Some(_)) = (&message.rule_id, message.severity)
                     && attack_rule(id)
-                    && !rules.contains(id)
                 {
-                    rules.push(id.clone());
+                    if !rules.contains(id) {
+                        rules.push(id.clone());
+                    }
+                    if let Some(variable) = message.data.as_deref().and_then(matched_variable)
+                        && !variables.iter().any(|(r, v)| r == id && *v == variable)
+                    {
+                        variables.push((id.clone(), variable));
+                    }
                 }
             }
             if rules.is_empty() {
@@ -195,6 +215,7 @@ impl Waf {
             Verdict {
                 status: if i.status >= 400 { i.status } else { 403 },
                 rules,
+                variables,
             }
         })
     }
@@ -272,6 +293,21 @@ impl Waf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crs_log_data_names_the_variable() {
+        assert_eq!(
+            super::matched_variable("Matched Data: 1' OR '1'='1 found within ARGS:q: 1' OR '1'='1"),
+            Some("ARGS:q".into())
+        );
+        assert_eq!(
+            super::matched_variable(
+                "Matched Data: curl found within REQUEST_HEADERS:User-Agent: curl/8"
+            ),
+            Some("REQUEST_HEADERS:User-Agent".into())
+        );
+        assert_eq!(super::matched_variable("no variable here"), None);
+    }
+
     use super::*;
 
     fn repo_root() -> PathBuf {

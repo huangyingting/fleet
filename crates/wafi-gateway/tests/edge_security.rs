@@ -41,6 +41,25 @@ async fn upstream() -> SocketAddr {
                 "/missing/{page}",
                 axum::routing::get(|| async { StatusCode::NOT_FOUND }),
             )
+            .route(
+                "/echo-origin",
+                axum::routing::get(
+                    |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                        let h = |n: &str| {
+                            headers
+                                .get(n)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        axum::Json(json!({
+                            "origin": h("x-wafi-origin"),
+                            "host": h("host"),
+                            "path": uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
+                        }))
+                    },
+                ),
+            )
             .fallback(|| async { "ok" }),
     )
     .await
@@ -83,6 +102,7 @@ impl Edge2 {
                 state_dir: Some(dir.join("state")),
                 redis: None,
                 exporters: vec![],
+                policy_channel: Default::default(),
             },
             ..Config::default()
         };
@@ -1368,4 +1388,387 @@ async fn api_violations_are_only_recorded_in_detect_mode() {
             .unwrap()
             .contains("not in the API description")
     );
+}
+
+async fn publish(edge: &Edge2, query: &str, text: &str) -> (u16, Value) {
+    let response = edge
+        .http
+        .post(format!("{}/admin/v1/security/policy{query}", edge.admin))
+        .bearer_auth(TOKEN)
+        .body(text.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn policies_are_versioned_published_and_rolled_back() {
+    let edge = Edge2::start("").await;
+    let block = |path: &str| {
+        format!(
+            "[[rules]]\nname = \"no-{p}\"\naction = \"block\"\nwhen = {{ path = [\"/{p}\"] }}\n",
+            p = path
+        )
+    };
+    // A broken policy is refused, and nothing is published.
+    let (status, error) = publish(&edge, "", "[[rules]]\nname = \"x\"\naction = \"nope\"\n").await;
+    assert_eq!(status, 422, "{error}");
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/security/policy/validate",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "an empty policy is valid");
+
+    let (status, v1) = publish(&edge, "?comment=first", &block("one")).await;
+    assert_eq!(status, 200, "{v1}");
+    assert_eq!(v1["version"]["version"], 1);
+    assert_eq!(v1["applied_here"], true);
+    assert_eq!(edge.get("198.51.100.70", "/one", false).await.status(), 403);
+    let (_, v2) = publish(&edge, "", &block("two")).await;
+    assert_eq!(v2["version"]["version"], 2);
+    assert_eq!(edge.get("198.51.100.70", "/one", false).await.status(), 200);
+    assert_eq!(edge.get("198.51.100.70", "/two", false).await.status(), 403);
+    // The file holds the version; the history both.
+    assert_eq!(
+        std::fs::read_to_string(edge.dir.join("policy.toml")).unwrap(),
+        block("two")
+    );
+    let (_, versions) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/security/policy/versions",
+            None,
+        )
+        .await;
+    let list = versions["versions"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[1]["comment"], "first");
+    assert_eq!(list[1]["author"], "admin token (token)");
+    let (_, one) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/security/policy/versions/1",
+            None,
+        )
+        .await;
+    assert_eq!(one["text"], block("one"));
+
+    // Rolled back: version 1's text as version 3.
+    let (status, v3) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/security/policy/rollback/1",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(v3["version"]["version"], 3);
+    assert_eq!(v3["version"]["comment"], "rollback to version 1");
+    assert_eq!(edge.get("198.51.100.70", "/one", false).await.status(), 403);
+    let (_, current) = edge
+        .admin(reqwest::Method::GET, "/admin/v1/security/policy", None)
+        .await;
+    assert_eq!(current["applied"]["version"], 3);
+    assert_eq!(current["applied"]["ok"], true);
+
+    // A dry-run rule turned on: published as version 4, comments kept.
+    let trial = "# trial rule\n[[rules]]\nname = \"maybe\"\naction = \"block\"\ndry_run = true  # watch first\nwhen = { path = [\"/maybe\"] }\n";
+    publish(&edge, "", trial).await;
+    assert_eq!(
+        edge.get("198.51.100.70", "/maybe", false).await.status(),
+        200
+    );
+    let (status, promoted) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/security/rules/maybe/promote",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{promoted}");
+    assert_eq!(
+        edge.get("198.51.100.70", "/maybe", false).await.status(),
+        403
+    );
+    let text = std::fs::read_to_string(edge.dir.join("policy.toml")).unwrap();
+    assert!(text.contains("dry_run = false  # watch first"), "{text}");
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/security/rules/maybe/promote",
+            None,
+        )
+        .await;
+    assert_eq!(status, 409, "no longer a dry run");
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/security/rules/nope/promote",
+            None,
+        )
+        .await;
+    assert_eq!(status, 404);
+}
+
+fn repo(path: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path)
+}
+
+#[tokio::test]
+async fn false_positives_become_exclusions() {
+    let edge = Edge2::start_with("", |config| {
+        config.waf = Some(wafi_core::waf::WafConfig {
+            mode: wafi_core::waf::WafMode::Detect,
+            rules: vec![
+                repo("deploy/gateway/waf/wafi-engine.conf"),
+                repo("third_party/coreruleset/crs-setup.conf.example"),
+                repo("deploy/gateway/waf/wafi-before-crs.conf"),
+                repo("third_party/coreruleset/rules/*.conf"),
+            ],
+        });
+    })
+    .await;
+    let suspicious = "/search?q=1%27%20OR%20%271%27%3D%271";
+    for _ in 0..3 {
+        assert_eq!(
+            edge.get("198.51.100.90", suspicious, true).await.status(),
+            200
+        );
+    }
+    let (_, stats) = edge
+        .admin(reqwest::Method::GET, "/admin/v1/security/rules/stats", None)
+        .await;
+    let waf: Vec<&Value> = stats["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "waf")
+        .collect();
+    assert!(!waf.is_empty(), "{stats}");
+    let sqli = waf
+        .iter()
+        .find(|r| r["rule"].as_str().unwrap().starts_with("942"))
+        .expect("a SQL injection rule");
+    assert_eq!(sqli["hits"], 3);
+    assert_eq!(sqli["detected"], 3);
+    assert_eq!(sqli["variables"][0]["value"], "ARGS:q");
+    assert_eq!(sqli["paths"][0]["value"], "/search");
+
+    let (_, suggestions) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/security/waf/suggestions?site=app.test",
+            None,
+        )
+        .await;
+    let suggestion = suggestions["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["variable"] == "ARGS:q")
+        .expect("an exclusion for ARGS:q")
+        .clone();
+    let toml = suggestion["toml"].as_str().unwrap();
+    assert!(
+        toml.starts_with("[[waf.sites.\"app.test\".exclusions]]"),
+        "{toml}"
+    );
+
+    // Published, the hits stop.
+    let (status, published) = publish(&edge, "?comment=false%20positive", toml).await;
+    assert_eq!(status, 200, "{published}");
+    let before = sqli["hits"].as_u64().unwrap();
+    assert_eq!(
+        edge.get("198.51.100.90", suspicious, true).await.status(),
+        200
+    );
+    let (_, stats) = edge
+        .admin(reqwest::Method::GET, "/admin/v1/security/rules/stats", None)
+        .await;
+    let after = stats["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["rule"] == sqli["rule"])
+        .unwrap()["hits"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(after, before, "the excluded variable still matches");
+}
+
+async fn put_patch(edge: &Edge2, patch: Value) -> (u16, Value) {
+    edge.admin(
+        reqwest::Method::POST,
+        "/admin/v1/security/patches",
+        Some(patch),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn virtual_patches_detect_then_block() {
+    let edge = Edge2::start_with("", |config| {
+        config.waf = Some(wafi_core::waf::WafConfig {
+            mode: wafi_core::waf::WafMode::Block,
+            rules: vec![
+                repo("deploy/gateway/waf/wafi-engine.conf"),
+                repo("third_party/coreruleset/crs-setup.conf.example"),
+                repo("deploy/gateway/waf/wafi-before-crs.conf"),
+                repo("third_party/coreruleset/rules/*.conf"),
+            ],
+        });
+    })
+    .await;
+    let ip = "198.51.100.95";
+    assert_eq!(edge.get(ip, "/upload/x", false).await.status(), 200);
+
+    // A request-condition patch, watched first.
+    let (status, patch) = put_patch(
+        &edge,
+        json!({"id": "cve-2026-0001", "description": "upload RCE", "when": {"path": ["/upload"], "method": ["GET"]}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{patch}");
+    assert_eq!(patch["mode"], "detect");
+    assert_eq!(patch["author"], "admin token (token)");
+    assert_eq!(edge.get(ip, "/upload/x", false).await.status(), 200);
+    edge.audit_until(|e| {
+        e["source"] == "patch" && e["action"] == "detect" && e["rule"] == "cve-2026-0001"
+    })
+    .await;
+    // Promoted: blocked.
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/security/patches/cve-2026-0001/promote",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(edge.get(ip, "/upload/x", false).await.status(), 403);
+    assert_eq!(edge.get(ip, "/other", false).await.status(), 200);
+    // Kept across restarts (this instance's state directory).
+    let kept = std::fs::read_to_string(edge.dir.join("state/patches.json")).unwrap();
+    assert!(kept.contains("cve-2026-0001"));
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::DELETE,
+            "/admin/v1/security/patches/cve-2026-0001",
+            None,
+        )
+        .await;
+    assert_eq!(status, 204);
+    assert_eq!(edge.get(ip, "/upload/x", false).await.status(), 200);
+
+    // A SecLang patch: the WAF reloads with it.
+    let rule = "SecRule ARGS:cmd \"@streq rm\" \"id:9100001,phase:2,deny,status:403,log,msg:'virtual patch: cmd'\"";
+    let (status, error) = put_patch(&edge, json!({"id": "broken", "seclang": "SecRule ARGS \"@nosuchop x\" \"id:9100002,phase:2,deny\""})).await;
+    assert_eq!(status, 422, "{error}");
+    let (status, _) = put_patch(&edge, json!({"id": "cmd", "seclang": rule})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        edge.get(ip, "/run?cmd=rm", false).await.status(),
+        200,
+        "detect: passes"
+    );
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/security/patches/cmd/promote",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(edge.get(ip, "/run?cmd=rm", false).await.status(), 403);
+    assert_eq!(edge.get(ip, "/run?cmd=ls", false).await.status(), 200);
+
+    // One that lapses.
+    put_patch(
+        &edge,
+        json!({"id": "short", "mode": "block", "expires_secs": 1, "when": {"path": ["/short"]}}),
+    )
+    .await;
+    assert_eq!(edge.get(ip, "/short", false).await.status(), 403);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(edge.get(ip, "/short", false).await.status(), 200);
+    let (_, list) = edge
+        .admin(reqwest::Method::GET, "/admin/v1/security/patches", None)
+        .await;
+    assert!(
+        list["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "cmd")
+    );
+}
+
+#[tokio::test]
+async fn upstreams_can_tell_requests_came_through_wafi() {
+    let dir = std::env::temp_dir().join(format!("wafi-origin-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = "0123456789abcdef0123456789abcdef-site";
+    std::fs::write(dir.join("origin.secret"), secret).unwrap();
+    let edge = Edge2::start_with("", |config| {
+        config.sites[0].origin_auth = Some(wafi_core::origin::OriginAuthConfig {
+            mode: wafi_core::origin::OriginMode::Hmac,
+            secret_file: dir.join("origin.secret"),
+            header: "x-wafi-origin".into(),
+        });
+    })
+    .await;
+    // A client's own value is replaced.
+    let seen: Value = edge
+        .http
+        .get(format!("{}/echo-origin?q=1", edge.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", "198.51.100.99")
+        .header("x-wafi-origin", "t=1,sig=forged")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let value = seen["origin"].as_str().unwrap();
+    assert!(
+        value.starts_with("t=") && !value.contains("forged"),
+        "{seen}"
+    );
+    let now = wafi_common::util::unix_now() as u64;
+    assert!(wafi_core::origin::verify(
+        &[secret],
+        value,
+        "GET",
+        seen["host"].as_str().unwrap(),
+        seen["path"].as_str().unwrap(),
+        now,
+        300
+    ));
+    // Not valid for another path, or with another secret.
+    assert!(!wafi_core::origin::verify(
+        &[secret],
+        value,
+        "GET",
+        "app.test",
+        "/other",
+        now,
+        300
+    ));
+    assert!(!wafi_core::origin::verify(
+        &["x".repeat(32).as_str()],
+        value,
+        "GET",
+        "app.test",
+        "/echo-origin?q=1",
+        now,
+        300
+    ));
 }

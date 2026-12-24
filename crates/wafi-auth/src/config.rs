@@ -8,7 +8,7 @@ use anyhow::ensure;
 use serde::Deserialize;
 
 /// The top-level keys this module owns in the gateway configuration.
-pub const CONFIG_KEYS: &[&str] = &["keys_file", "auth_lockout", "entra", "oauth"];
+pub const CONFIG_KEYS: &[&str] = &["keys_file", "auth_lockout", "entra", "oauth", "admin_auth"];
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +23,9 @@ pub struct AuthConfig {
     /// accepted, next to API keys.
     #[serde(default)]
     pub oauth: Vec<OAuth>,
+    /// Operators of the admin API and console, signed in with an identity
+    /// provider.
+    pub admin_auth: Option<crate::admin::AdminAuthConfig>,
 }
 
 /// `[sites.auth]`: authentication on a proxy or static site. LLM sites

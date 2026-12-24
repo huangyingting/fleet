@@ -38,6 +38,25 @@ async fn instance(
     redis: &RedisConfig,
     upstream: SocketAddr,
 ) -> Instance {
+    instance_on(
+        dir,
+        name,
+        redis,
+        upstream,
+        dir.join("policy.toml"),
+        Default::default(),
+    )
+    .await
+}
+
+async fn instance_on(
+    dir: &std::path::Path,
+    name: &str,
+    redis: &RedisConfig,
+    upstream: SocketAddr,
+    policy_file: std::path::PathBuf,
+    channel: wafi_core::security::distribution::Stage,
+) -> Instance {
     let state = dir.join(name);
     let config = Config {
         sites: vec![Site {
@@ -54,11 +73,12 @@ async fn instance(
             ..Edge::default()
         },
         security: SecurityConfig {
-            policy_file: Some(dir.join("policy.toml")),
+            policy_file: Some(policy_file),
             audit_log: None,
             state_dir: Some(state),
             redis: Some(redis.clone()),
             exporters: vec![],
+            policy_channel: channel,
         },
         ..Config::default()
     };
@@ -357,6 +377,41 @@ connections_per_second = 5
     })
     .await;
 
+    // A virtual patch on one instance is in force on the other.
+    let put = admin(
+        reqwest::Method::POST,
+        &a.admin,
+        "/admin/v1/security/patches",
+        Some(serde_json::json!({"id": "shared-patch", "mode": "block", "when": {"path": ["/patched"]}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(put.status(), 200);
+    eventually("the patch", || async {
+        get(&b.url, "/patched", "198.51.100.41")
+            .await
+            .unwrap()
+            .status()
+            == 403
+    })
+    .await;
+    admin(
+        reqwest::Method::DELETE,
+        &b.admin,
+        "/admin/v1/security/patches/shared-patch",
+        None,
+    )
+    .await
+    .unwrap();
+    eventually("the patch's removal", || async {
+        get(&a.url, "/patched", "198.51.100.41")
+            .await
+            .unwrap()
+            .status()
+            == 200
+    })
+    .await;
+
     // A later instance loads it all from Redis.
     let c = instance(&dir, "c", &redis, upstream).await;
     eventually("the snapshot", || async {
@@ -421,5 +476,160 @@ async fn redis_outage_falls_back_to_local_state() {
         .await
         .unwrap();
     assert_eq!(r.status(), 403, "bans still apply locally");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn policies_reach_canaries_first_then_everyone() {
+    use wafi_core::security::distribution::Stage;
+    let Ok(url) = std::env::var("WAFI_TEST_REDIS_URL") else {
+        eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("wafi-shared-policy-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
+        std::fs::write(dir.join("redis.pass"), p).unwrap();
+        dir.join("redis.pass")
+    });
+    let redis = RedisConfig {
+        url,
+        password_file,
+        managed_identity_object_id: None,
+        managed_identity_client_id: None,
+        key_prefix: format!("wafi-test-{}:", fastrand::u64(..)),
+        timeout_ms: 1000,
+    };
+    // Each instance has its own policy file (as on separate machines).
+    for name in ["stable", "canary"] {
+        std::fs::write(dir.join(format!("{name}.toml")), "").unwrap();
+    }
+    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let stable = instance_on(
+        &dir,
+        "s",
+        &redis,
+        upstream,
+        dir.join("stable.toml"),
+        Stage::All,
+    )
+    .await;
+    let canary = instance_on(
+        &dir,
+        "c",
+        &redis,
+        upstream,
+        dir.join("canary.toml"),
+        Stage::Canary,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let http = reqwest::Client::new();
+    let status = |base: &str| {
+        let url = format!("{base}/blocked");
+        let http = http.clone();
+        async move {
+            http.get(url)
+                .header("x-forwarded-for", "198.51.100.80")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    let rule = "[[rules]]\nname = \"new\"\naction = \"block\"\nwhen = { path = [\"/blocked\"] }\n";
+
+    // To canaries only.
+    let published = http
+        .post(format!(
+            "{}/admin/v1/security/policy?stage=canary&comment=try",
+            stable.admin
+        ))
+        .bearer_auth("admin")
+        .body(rule)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(published.status(), 200);
+    let body: serde_json::Value = published.json().await.unwrap();
+    assert_eq!(body["applied_here"], false, "a stable instance waits");
+    eventually("the canary version", || async {
+        status(&canary.url).await == 403
+    })
+    .await;
+    assert_eq!(status(&stable.url).await, 200);
+
+    // Promoted: everyone.
+    let promoted = http
+        .post(format!("{}/admin/v1/security/policy/promote", canary.admin))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promoted.status(), 200);
+    eventually("the promoted version", || async {
+        status(&stable.url).await == 403
+    })
+    .await;
+
+    // Both report version 1.
+    let mut nodes = serde_json::Value::Null;
+    for _ in 0..50 {
+        nodes = http
+            .get(format!("{}/admin/v1/security/policy/status", stable.admin))
+            .bearer_auth("admin")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes["nodes"]
+            .as_array()
+            .is_some_and(|n| n.len() == 2 && n.iter().all(|n| n["version"] == 1 && n["ok"] == true))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let channels: Vec<&str> = nodes["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["channel"].as_str().unwrap())
+        .collect();
+    assert!(
+        channels.contains(&"all") && channels.contains(&"canary"),
+        "{nodes}"
+    );
+
+    // A rollback to an empty policy reaches both.
+    let empty = http
+        .post(format!("{}/admin/v1/security/policy", canary.admin))
+        .bearer_auth("admin")
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), 200);
+    eventually("the empty policy", || async {
+        status(&stable.url).await == 200 && status(&canary.url).await == 200
+    })
+    .await;
+    let back = http
+        .post(format!(
+            "{}/admin/v1/security/policy/rollback/1",
+            stable.admin
+        ))
+        .bearer_auth("admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(back.status(), 200);
+    eventually("the rollback", || async {
+        status(&stable.url).await == 403 && status(&canary.url).await == 403
+    })
+    .await;
     std::fs::remove_dir_all(dir).unwrap();
 }

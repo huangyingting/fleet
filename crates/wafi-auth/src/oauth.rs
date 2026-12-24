@@ -39,6 +39,8 @@ pub struct Principal {
     pub subject: String,
     /// User name, e-mail, client ID or subject — for logs.
     pub name: String,
+    /// The roles claim's values.
+    pub roles: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +226,7 @@ impl Provider {
             provider: self.name.clone(),
             subject: subject.to_string(),
             name: name.to_string(),
+            roles: strings(claim(claims, &self.roles_claim)),
         })
     }
 }

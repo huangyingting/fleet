@@ -117,6 +117,10 @@ pub trait Extension: Send + Sync + 'static {
     fn admin_routes(&self) -> Option<axum::Router> {
         None
     }
+    /// Signs operators in to the admin API (`[admin_auth]`).
+    fn admin_authenticator(&self) -> Option<Arc<dyn crate::admin_auth::AdminAuthenticator>> {
+        None
+    }
     /// Background work (started once the gateway serves).
     fn spawn_tasks(&self) {}
     /// Called before metrics are rendered (to refresh gauges).

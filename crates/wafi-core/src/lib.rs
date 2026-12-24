@@ -6,6 +6,7 @@
 
 pub mod acme;
 pub mod admin;
+pub mod admin_auth;
 pub mod api;
 pub mod azure;
 pub mod balance;
@@ -24,6 +25,7 @@ pub mod handoff;
 pub mod http3;
 pub mod jws;
 pub mod metrics;
+pub mod origin;
 pub mod paths;
 pub mod ratelimit;
 pub mod reqlog;
@@ -80,11 +82,14 @@ pub struct App {
     /// Distributed tracing (`[tracing]`).
     pub tracer: Option<Arc<trace::Tracer>>,
     pub admin_token: String,
+    /// Signed console sessions and sign-in state.
+    pub admin_sessions: admin_auth::Sessions,
 }
 
 impl App {
     pub fn new(mut config: Config, admin_token: String) -> anyhow::Result<Arc<Self>> {
         config.resolve_kinds();
+        let admin_sessions = admin_auth::Sessions::open(config.security.state_dir.as_deref())?;
         let metrics = Metrics::new();
         let reqlog = match &config.request_log {
             Some(path) => RequestLog::spawn(path.clone(), metrics.log_dropped.clone())?,
@@ -119,6 +124,7 @@ impl App {
             metrics,
             reqlog,
             client,
+            admin_sessions,
             admin_token,
         }))
     }
@@ -340,6 +346,55 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
         )
         .route("/admin/v1/security/enforcement", get(admin::enforcement))
         .route("/admin/v1/security/intel", get(admin::intel))
+        .route(
+            "/admin/v1/security/policy",
+            get(admin::get_policy).post(admin::publish_policy),
+        )
+        .route(
+            "/admin/v1/security/policy/validate",
+            post(admin::validate_policy),
+        )
+        .route(
+            "/admin/v1/security/policy/versions",
+            get(admin::policy_versions),
+        )
+        .route(
+            "/admin/v1/security/policy/versions/{version}",
+            get(admin::policy_version),
+        )
+        .route(
+            "/admin/v1/security/policy/rollback/{version}",
+            post(admin::rollback_policy),
+        )
+        .route(
+            "/admin/v1/security/policy/promote",
+            post(admin::promote_policy),
+        )
+        .route(
+            "/admin/v1/security/policy/status",
+            get(admin::policy_status),
+        )
+        .route(
+            "/admin/v1/security/rules/{rule}/promote",
+            post(admin::promote_rule),
+        )
+        .route(
+            "/admin/v1/security/patches",
+            get(admin::list_patches).post(admin::put_patch),
+        )
+        .route(
+            "/admin/v1/security/patches/{id}",
+            axum::routing::delete(admin::delete_patch),
+        )
+        .route(
+            "/admin/v1/security/patches/{id}/promote",
+            post(admin::promote_patch),
+        )
+        .route("/admin/v1/security/rules/stats", get(admin::rule_stats))
+        .route(
+            "/admin/v1/security/waf/suggestions",
+            get(admin::waf_suggestions),
+        )
         .route("/admin/v1/api/inventory", get(admin::api_inventory))
         .route("/admin/v1/api/openapi", get(admin::api_openapi))
         .route(
@@ -355,8 +410,14 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             router = router.merge(routes);
         }
     }
-    router.layer(axum::middleware::from_fn_with_state(
-        gw.app.clone(),
-        admin::require_token,
-    ))
+    let mut router = router.route("/admin/v1/whoami", get(admin::whoami)).layer(
+        axum::middleware::from_fn_with_state(gw.clone(), admin::require_admin),
+    );
+    // Sign-in routes are open (they start and finish the sign-in).
+    for ext in &gw.extensions {
+        if let Some(login) = ext.admin_authenticator().and_then(|a| a.login_routes()) {
+            router = router.merge(login);
+        }
+    }
+    router
 }

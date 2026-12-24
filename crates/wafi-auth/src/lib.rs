@@ -9,6 +9,7 @@
 //! ([`wafi_core::ext::Principal`], its data an [`keys::KeyEntry`] with the
 //! caller's quotas), and to upstreams of web sites in `X-WaFi-Principal`.
 
+pub mod admin;
 pub mod authenticate;
 pub mod config;
 pub mod keys;
@@ -161,6 +162,8 @@ pub struct Auth {
     pub lockout: AuthLockoutTracker,
     /// `[sites.auth]` by site name.
     sites: HashMap<String, SiteAuth>,
+    /// `[admin_auth]`.
+    pub admin: Option<Arc<admin::AdminAuth>>,
     me: std::sync::Weak<Auth>,
 }
 
@@ -182,7 +185,13 @@ impl Auth {
         } else {
             Some(oauth::Validator::new(providers, app.client.clone())?)
         };
+        let admin = config
+            .admin_auth
+            .clone()
+            .map(|c| admin::AdminAuth::new(app.clone(), c))
+            .transpose()?;
         Ok(Arc::new_cyclic(|me| Self {
+            admin,
             lockout: AuthLockoutTracker::new(config.auth_lockout.clone()),
             config,
             keys,
@@ -208,6 +217,10 @@ impl Extension for Auth {
         Some(Arc::new(Authenticate(self.self_arc())))
     }
 
+    fn admin_authenticator(&self) -> Option<Arc<dyn wafi_core::admin_auth::AdminAuthenticator>> {
+        self.admin.as_ref().map(admin::authenticator)
+    }
+
     fn admin_routes(&self) -> Option<axum::Router> {
         Some(
             axum::Router::new()
@@ -222,6 +235,9 @@ impl Extension for Auth {
         }
         if let Some(oauth) = &self.oauth {
             oauth.spawn_refresher();
+        }
+        if let Some(admin) = &self.admin {
+            admin.spawn_tasks();
         }
         let this = self.self_arc();
         tokio::spawn(async move {

@@ -79,6 +79,7 @@ async fn gateway(dir: &std::path::Path, exporters: Vec<ExporterConfig>) -> Strin
             state_dir: None,
             redis: None,
             exporters,
+            policy_channel: Default::default(),
         },
         ..Config::default()
     };

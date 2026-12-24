@@ -260,6 +260,28 @@ fn client_span(
     Some((tracer.clone(), span))
 }
 
+/// The site's proof of origin (`origin_auth`) for a request as the
+/// upstream receives it (`target`: a URL, or a path and query); replaces
+/// any value the client sent.
+fn sign_origin(site: &Site, headers: &mut HeaderMap, method: &str, target: &str) {
+    let Some(origin) = &site.origin_auth else {
+        return;
+    };
+    let path = match target.find("://") {
+        Some(i) => target[i + 3..]
+            .find('/')
+            .map_or("/", |j| &target[i + 3 + j..]),
+        None => target,
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let value = origin.value(method, &host, path, crate::security::state::now());
+    headers.insert(origin.header.clone(), value);
+}
+
 /// The request target for an upstream from its pool: the base URL's path,
 /// then the (possibly stripped) path and query. The client's own target is
 /// reused when it is all of it.
@@ -367,6 +389,7 @@ async fn grpc(
         log.finish(200, None, "upstream_auth_unavailable");
         return error(code::UNAVAILABLE, "upstream credentials unavailable");
     }
+    sign_origin(site, &mut headers, "POST", &url);
     let tls = route.tls.as_ref().map(|t| t.current());
     let client = match &tls {
         Some(tls) => &tls.grpc,
@@ -900,6 +923,12 @@ pub async fn handle(
                 log.finish(502, Some(&upstream.base), "upstream_error");
                 return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
             };
+            sign_origin(
+                &site,
+                &mut headers,
+                parts.method.as_str(),
+                uri.path_and_query().map_or("/", |p| p.as_str()),
+            );
             let mut request = hyper::Request::new(body);
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
@@ -1303,6 +1332,7 @@ async fn websocket(
             "upstream credentials unavailable",
         );
     }
+    sign_origin(site, &mut headers, "GET", &target);
     *builder.headers_mut().unwrap() = headers;
     let upstream_req = builder.body(http_body_util::Empty::<Bytes>::new()).unwrap();
 

@@ -7,6 +7,7 @@
     scripts/deploy.py ENV.json status        # controller status
     scripts/deploy.py ENV.json create-key NAME [--rpm N --tpm N --concurrency N]
     scripts/deploy.py ENV.json ssh [COMMAND...]
+    scripts/deploy.py ENV.json lock-origin --nsg-resource-group RG --nsg NSG --ports 443,8080 [--source CIDR ...] [--dry-run]
     scripts/deploy.py ENV.json destroy --yes
 
 Secrets (SSH key, WireGuard keys, tokens, function keys) live in
@@ -705,6 +706,56 @@ def create_key(env: Env, args) -> None:
     print(remote(env, cmd))
 
 
+def origin_rules(resource_group: str, nsg: str, ports: list[str], sources: list[str],
+                 priority: int = 100, subscription: str | None = None,
+                 load_balancer: bool = False) -> list[list[str]]:
+    """The `az` commands that let only the gateway reach an origin's ports:
+    an allow rule for the gateway's addresses, then a deny for every other
+    source (the virtual network included)."""
+    if not ports or not all(p.replace("-", "").isdigit() for p in ports):
+        raise SystemExit("--ports: port numbers or ranges, comma-separated")
+    if not sources:
+        raise SystemExit("no gateway address: give --source")
+    allowed = list(sources) + (["AzureLoadBalancer"] if load_balancer else [])
+    common = ["--resource-group", resource_group, "--nsg-name", nsg, "--direction", "Inbound",
+              "--protocol", "Tcp", "--destination-port-ranges", *ports]
+    if subscription:
+        common += ["--subscription", subscription]
+    return [
+        ["az", "network", "nsg", "rule", "create", "--name", "wafi-allow-gateway",
+         "--priority", str(priority), "--access", "Allow",
+         "--source-address-prefixes", *allowed, *common,
+         "--description", "WaFi: only the gateway reaches the origin"],
+        ["az", "network", "nsg", "rule", "create", "--name", "wafi-deny-direct",
+         "--priority", str(priority + 10), "--access", "Deny",
+         "--source-address-prefixes", "*", *common,
+         "--description", "WaFi: no direct access around the gateway"],
+    ]
+
+
+def lock_origin(env: Env, args) -> None:
+    sources = args.source or []
+    if not sources and env.state.get("gateway_ip"):
+        sources = [f"{env.state['gateway_ip']}/32"]
+    commands = origin_rules(args.nsg_resource_group, args.nsg, args.ports.split(","), sources,
+                            args.priority, args.subscription or env.gateway.get("subscription"),
+                            args.load_balancer)
+    for cmd in commands:
+        if args.dry_run:
+            print(" ".join(cmd))
+        else:
+            log(f"{cmd[5]} {cmd[6]}: {cmd[8] if len(cmd) > 8 else ''}")
+            run(cmd + ["--only-show-errors", "-o", "none"])
+    if not args.dry_run:
+        rules = az("network", "nsg", "rule", "list", "--resource-group", args.nsg_resource_group,
+                   "--nsg-name", args.nsg, subscription=args.subscription or env.gateway.get("subscription"))
+        names = {r["name"] for r in rules or []}
+        missing = {"wafi-allow-gateway", "wafi-deny-direct"} - names
+        if missing:
+            raise SystemExit(f"rules missing after creation: {sorted(missing)}")
+        log(f"{args.nsg}: only {', '.join(sources)} reach ports {args.ports}")
+
+
 def destroy(env: Env) -> None:
     groups = [(env.gateway["subscription"], env.gateway["resource_group"])]
     for tenant in env.cfg["tenants"]:
@@ -728,6 +779,15 @@ def main() -> None:
     key.add_argument("--concurrency", type=int, default=32)
     shell = sub.add_parser("ssh")
     shell.add_argument("remote", nargs=argparse.REMAINDER)
+    lock = sub.add_parser("lock-origin", help="let only the gateway reach an origin (NSG rules)")
+    lock.add_argument("--nsg-resource-group", required=True)
+    lock.add_argument("--nsg", required=True)
+    lock.add_argument("--ports", required=True, help="e.g. 443,8080 or 8000-8100")
+    lock.add_argument("--source", action="append", help="gateway CIDR (default: its public IP)")
+    lock.add_argument("--priority", type=int, default=100)
+    lock.add_argument("--subscription")
+    lock.add_argument("--load-balancer", action="store_true", help="also allow Azure load balancer probes")
+    lock.add_argument("--dry-run", action="store_true")
     gone = sub.add_parser("destroy")
     gone.add_argument("--yes", action="store_true", required=True)
     args = parser.parse_args()
@@ -745,6 +805,8 @@ def main() -> None:
             print(ssh(env, " ".join(args.remote), check=False))
         else:
             os.execvp("ssh", ["ssh", *ssh_base(env), f"{ADMIN_USER}@{env.state['gateway_ip']}"])
+    if args.command == "lock-origin":
+        lock_origin(env, args)
     if args.command == "destroy":
         destroy(env)
 

@@ -123,6 +123,26 @@ pub async fn waf_verdict(
     let ip = ctx.ip;
     tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %truncate(uri.path(), 200), request_id = %ctx.request_id, "WAF match");
     let block = mode == WafMode::Block;
+    let site = ctx.site.as_deref().unwrap_or(ctx.host.as_str());
+    for rule in &verdict.rules {
+        let variables: Vec<&str> = verdict
+            .variables
+            .iter()
+            .filter(|(r, _)| r == rule)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        app.security.rule_stats.record(
+            "waf",
+            rule,
+            &crate::security::rule_stats::Hit {
+                site,
+                path: uri.path(),
+                blocked: block,
+                request_id: &ctx.request_id,
+                variables: &variables,
+            },
+        );
+    }
     let mut event = SecurityEvent::new(
         ctx,
         method,
@@ -494,47 +514,48 @@ where
     }
 
     let mut notes = Notes::new();
-    let mut decision = if origin_ok && policy.rules.is_empty() {
-        // No rules: bans only, without the rules' machinery.
-        app.security
-            .ban_decision(ip)
-            .unwrap_or(Decision::Pass { skip_waf: false })
-    } else if origin_ok {
-        let path = normalize_path(req.uri().path());
-        let lookups = app.security.lookups();
-        let facts = Facts {
-            ip,
-            geo: &ctx.geo,
-            host: &ctx.host,
-            method: req.method().as_str(),
-            path: &path,
-            query: req.uri().query().unwrap_or(""),
-            headers: req.headers(),
-            ja4: ctx.ja4.as_deref(),
-            lookups: &lookups,
-            mismatch,
-            h2: h2.as_deref(),
+    let mut decision =
+        if origin_ok && policy.rules.is_empty() && app.security.patches.load().rules.is_empty() {
+            // No rules: bans only, without the rules' machinery.
+            app.security
+                .ban_decision(ip)
+                .unwrap_or(Decision::Pass { skip_waf: false })
+        } else if origin_ok {
+            let path = normalize_path(req.uri().path());
+            let lookups = app.security.lookups();
+            let facts = Facts {
+                ip,
+                geo: &ctx.geo,
+                host: &ctx.host,
+                method: req.method().as_str(),
+                path: &path,
+                query: req.uri().query().unwrap_or(""),
+                headers: req.headers(),
+                ja4: ctx.ja4.as_deref(),
+                lookups: &lookups,
+                mismatch,
+                h2: h2.as_deref(),
+            };
+            // Boxed: a large future, kept out of every request's state.
+            Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
+        } else {
+            Decision::Deny(Denial {
+                status: 403,
+                source: "origin",
+                rule: None,
+                action: "block",
+                retry_after: None,
+            })
         };
-        // Boxed: a large future, kept out of every request's state.
-        Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
-    } else {
-        Decision::Deny(Denial {
-            status: 403,
-            source: "origin",
-            rule: None,
-            action: "block",
-            retry_after: None,
-        })
-    };
     drop(policy);
-    for (rule, action) in notes {
+    for (rule, action, source) in notes {
         let event = SecurityEvent::new(
             &ctx,
             req.method().as_str(),
             req.uri(),
             req.headers(),
             action,
-            "rule",
+            source,
             0,
         );
         app.security.audit.record(event.rule(rule));

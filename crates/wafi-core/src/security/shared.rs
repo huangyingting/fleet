@@ -105,6 +105,13 @@ pub enum Message {
         /// Unix milliseconds.
         at: u64,
     },
+    /// Virtual patches changed: read them again.
+    Patches,
+    /// A policy version was published (or promoted) to a stage.
+    Policy {
+        version: u64,
+        stage: super::distribution::Stage,
+    },
 }
 
 /// Everything the instances enforce together.
@@ -199,6 +206,22 @@ impl Shared {
 
     fn key(&self, suffix: &str) -> String {
         format!("{}{suffix}", self.config.key_prefix)
+    }
+
+    /// A key under this deployment's prefix.
+    pub fn key_for(&self, suffix: &str) -> String {
+        self.key(suffix)
+    }
+
+    /// A connection (for modules that keep their own keys).
+    pub async fn conn(&self) -> anyhow::Result<redis::aio::ConnectionManager> {
+        self.connection().await
+    }
+
+    /// Announce a change to the other instances.
+    pub async fn announce(&self, message: &Message) -> anyhow::Result<()> {
+        let mut conn = self.connection().await?;
+        self.publish(&mut conn, message).await
     }
 
     pub fn channel(&self) -> String {

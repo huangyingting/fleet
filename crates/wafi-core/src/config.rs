@@ -195,6 +195,8 @@ pub struct Site {
     pub forward_client_cert: bool,
     /// API discovery and validation against an OpenAPI description.
     pub api: Option<crate::api::ApiConfig>,
+    /// Prove to the upstream that requests came through WaFi.
+    pub origin_auth: Option<crate::origin::OriginAuthConfig>,
     /// Settings of extension modules in this site (`auth`, `plugins`, ...);
     /// read with [`Config::site_section`].
     #[serde(skip)]
@@ -1025,6 +1027,10 @@ pub struct SecurityConfig {
     /// any HTTP collector).
     #[serde(default)]
     pub exporters: Vec<crate::security::export::ExporterConfig>,
+    /// Published policy versions this instance applies: `all`, or `canary`
+    /// (also the canary versions, before they are promoted).
+    #[serde(default)]
+    pub policy_channel: crate::security::distribution::Stage,
 }
 
 #[derive(Clone, Debug, Deserialize)]

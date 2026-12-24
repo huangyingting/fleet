@@ -746,8 +746,8 @@ impl State {
                 self.asn_flags.remove(&asn);
             }
             Message::UnderAttack { mode } => self.store_under_attack(mode),
-            // Reputation scores are the reputation module's.
-            Message::Score { .. } => {}
+            // Scores and policies are other modules'.
+            Message::Score { .. } | Message::Policy { .. } | Message::Patches => {}
         }
         self.dirty.store(true, Ordering::Relaxed);
     }

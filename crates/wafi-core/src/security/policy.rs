@@ -205,7 +205,7 @@ pub struct RateLimitConfig {
     pub by: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Conditions {
     /// Addresses or CIDRs.
