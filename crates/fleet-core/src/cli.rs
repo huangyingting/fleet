@@ -210,6 +210,12 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
     let (policy, waf) = crate::security::Security::check(&config)?;
     // Upstream credentials and TLS files.
     crate::sites::Sites::from_config(&config)?;
+    for tcp in &config.tcp {
+        if let Some(tls) = tcp.upstream_tls.settings() {
+            crate::upstream_tls::TlsClients::new(tls, std::time::Duration::from_secs(1))
+                .map_err(|e| e.context(format!("tcp {}", tcp.name)))?;
+        }
+    }
     if let Some(xdp) = &config.xdp {
         for name in &xdp.deny_ip_sets {
             anyhow::ensure!(

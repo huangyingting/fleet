@@ -19,6 +19,7 @@ pub mod guard;
 #[cfg(unix)]
 pub mod handoff;
 pub mod http3;
+pub mod jws;
 pub mod metrics;
 pub mod paths;
 pub mod ratelimit;

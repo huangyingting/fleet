@@ -3,6 +3,7 @@
 //! failures), managed identity tokens, mutual TLS with a private CA; and
 //! what becomes of the client's own credentials.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -344,15 +345,20 @@ async fn fetches_caches_and_renews_oauth_tokens() {
 #[tokio::test]
 async fn sends_managed_identity_tokens() {
     let up = serve(echo()).await;
+    // Tokens for 2 seconds: renewed after one.
+    let issued = Arc::new(AtomicUsize::new(0));
     let imds = serve(Router::new().route(
         "/token",
-        axum::routing::get(|headers: HeaderMap, uri: Uri| async move {
-            assert_eq!(headers["metadata"], "true");
-            assert!(
-                uri.query().unwrap().contains("resource=api%3A%2F%2Forders"),
-                "{uri}"
-            );
-            Json(json!({"access_token": "mi-token", "expires_in": "3600"}))
+        axum::routing::get(move |headers: HeaderMap, uri: Uri| {
+            let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                assert_eq!(headers["metadata"], "true");
+                assert!(
+                    uri.query().unwrap().contains("resource=api%3A%2F%2Forders"),
+                    "{uri}"
+                );
+                Json(json!({"access_token": format!("mi-{n}"), "expires_in": "2"}))
+            }
         }),
     ))
     .await;
@@ -364,7 +370,19 @@ async fn sends_managed_identity_tokens() {
     .await;
     let (status, seen) = get(&gw, "mi.test", "/", &[]).await;
     assert_eq!(status, 200);
-    assert_eq!(seen["authorization"], json!(["Bearer mi-token"]));
+    assert_eq!(seen["authorization"], json!(["Bearer mi-1"]));
+    // Renewed in the background: the request that notices goes on with the
+    // current token, the next has the new one.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        get(&gw, "mi.test", "/", &[]).await.1["authorization"],
+        json!(["Bearer mi-1"])
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        get(&gw, "mi.test", "/", &[]).await.1["authorization"],
+        json!(["Bearer mi-2"])
+    );
 }
 
 /// A private CA, a server certificate for 127.0.0.1 and a client
@@ -464,6 +482,10 @@ async fn speaks_mutual_tls_to_upstreams() {
     let up = mtls_upstream(&pki, echo()).await;
     let (cert, key, ca) = (&pki.client.0, &pki.client.1, &pki.ca);
     let api_key = write(&dir, "api-key", "over-mtls");
+    // A certificate the upstream does not trust, until it is renewed.
+    let stranger = rcgen::generate_simple_self_signed(vec!["gateway".to_string()]).unwrap();
+    let rotate_cert = write(&dir, "rotate.pem", &stranger.cert.pem());
+    let rotate_key = write(&dir, "rotate.key", &stranger.signing_key.serialize_pem());
     let gw = gateway(&format!(
         r#"
 [[sites]]
@@ -484,6 +506,12 @@ upstream_tls = {{ ca_file = "{ca}" }}
 hosts = ["noca.test"]
 kind = "proxy"
 upstreams = ["https://{up}"]
+
+[[sites]]
+hosts = ["rotate.test"]
+kind = "proxy"
+upstreams = ["https://{up}"]
+upstream_tls = {{ cert_file = "{rotate_cert}", key_file = "{rotate_key}", ca_file = "{ca}" }}
 "#
     ))
     .await;
@@ -495,6 +523,17 @@ upstreams = ["https://{up}"]
     // without the private CA the gateway refuses the upstream.
     assert_eq!(get(&gw, "nocert.test", "/", &[]).await.0, 502);
     assert_eq!(get(&gw, "noca.test", "/", &[]).await.0, 502);
+
+    // Renewed certificate files are picked up without a reload.
+    assert_eq!(get(&gw, "rotate.test", "/", &[]).await.0, 502);
+    std::fs::copy(cert, dir.join("rotate.pem")).unwrap();
+    std::fs::copy(key, dir.join("rotate.key")).unwrap();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(get(&gw, "rotate.test", "/", &[]).await.0, 200);
+    // Files that do not load leave the working certificate in use.
+    std::fs::write(dir.join("rotate.pem"), "half written").unwrap();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(get(&gw, "rotate.test", "/", &[]).await.0, 200);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -521,4 +560,232 @@ async fn keeps_the_gateways_own_credentials_from_upstreams() {
     let (status, seen) = get(&gw, "app.test", "/", &[("api-key", &gw.secret)]).await;
     assert_eq!(status, 200);
     assert_eq!(seen["api-key"], json!([]));
+}
+
+fn b64(bytes: impl AsRef<[u8]>) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// A JWT's header and claims.
+fn jwt(token: &str) -> (Value, Value) {
+    use base64::Engine;
+    let mut parts = token.split('.');
+    let mut part = || -> Value {
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts.next().unwrap())
+            .unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    };
+    (part(), part())
+}
+
+/// Whether an ES256 JWT is signed by the key at `point` (uncompressed).
+fn signed_by(token: &str, point: &[u8]) -> bool {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+    use base64::Engine;
+    let (input, sig) = token.rsplit_once('.').unwrap();
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(sig)
+        .unwrap();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
+        .verify(input.as_bytes(), &sig)
+        .is_ok()
+}
+
+/// The point of an EC JWK.
+fn jwk_point(jwk: &Value) -> Vec<u8> {
+    use base64::Engine;
+    let coordinate = |k: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(jwk[k].as_str().unwrap())
+            .unwrap()
+    };
+    [vec![4u8], coordinate("x"), coordinate("y")].concat()
+}
+
+#[tokio::test]
+async fn authenticates_to_token_endpoints_with_signed_assertions() {
+    let up = serve(echo()).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let idp = token_endpoint(seen.clone()).await;
+    let dir = temp_dir();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["gateway".to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let key_file = write(&dir, "client.key", &key.serialize_pem());
+    let cert_file = write(&dir, "client.pem", &cert.pem());
+    let gw = gateway(&format!(
+        r#"
+[[sites]]
+hosts = ["jwt.test"]
+kind = "proxy"
+upstreams = ["http://{up}"]
+upstream_auth = {{ kind = "oauth", token_url = "http://{idp}/token", client_id = "signer", client_auth = "private_key_jwt", private_key_file = "{key_file}", certificate_file = "{cert_file}", key_id = "k1" }}
+"#
+    ))
+    .await;
+    let (status, body) = get(&gw, "jwt.test", "/", &[]).await;
+    assert_eq!(status, 200);
+    assert!(
+        body["authorization"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Bearer signer-")
+    );
+
+    let request = seen.lock().unwrap()[0].clone();
+    assert_eq!(request.authorization, None, "no secret anywhere");
+    let form: HashMap<String, String> = request.form.into_iter().collect();
+    assert_eq!(form["client_id"], "signer");
+    assert_eq!(
+        form["client_assertion_type"],
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    );
+    assert!(!form.contains_key("client_secret"));
+    let assertion = &form["client_assertion"];
+    assert!(signed_by(assertion, key.public_key_raw()));
+    let (header, claims) = jwt(assertion);
+    assert_eq!(header["alg"], "ES256");
+    assert_eq!(header["kid"], "k1");
+    use aws_lc_rs::digest;
+    let der = cert.der();
+    assert_eq!(
+        header["x5t"],
+        b64(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, der))
+    );
+    assert_eq!(
+        header["x5t#S256"],
+        b64(digest::digest(&digest::SHA256, der))
+    );
+    assert_eq!(claims["iss"], "signer");
+    assert_eq!(claims["sub"], "signer");
+    assert_eq!(claims["aud"], format!("http://{idp}/token"));
+    assert_eq!(
+        claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(),
+        300
+    );
+    assert!(claims["jti"].as_str().is_some_and(|j| j.len() >= 16));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A DPoP proof's header and claims, checked against its own key.
+fn proof(headers: &HeaderMap) -> (Value, Value) {
+    let proof = headers["dpop"].to_str().unwrap();
+    let (header, claims) = jwt(proof);
+    assert_eq!(header["typ"], "dpop+jwt");
+    assert_eq!(header["alg"], "ES256");
+    assert!(
+        signed_by(proof, &jwk_point(&header["jwk"])),
+        "signed by its key"
+    );
+    (header, claims)
+}
+
+#[tokio::test]
+async fn binds_tokens_with_dpop() {
+    // The token endpoint asks for a nonce first; then binds the token to
+    // the proof's key.
+    let bound_to: Arc<Mutex<Option<Value>>> = Arc::default();
+    let idp = {
+        let bound_to = bound_to.clone();
+        serve(Router::new().route(
+            "/token",
+            post(move |uri: Uri, headers: HeaderMap| {
+                let bound_to = bound_to.clone();
+                async move {
+                    let (header, claims) = proof(&headers);
+                    assert_eq!(claims["htm"], "POST");
+                    assert!(claims["htu"].as_str().unwrap().ends_with(uri.path()));
+                    assert!(claims.get("ath").is_none());
+                    if claims["nonce"] != "as-1" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            [("dpop-nonce", "as-1")],
+                            Json(json!({"error": "use_dpop_nonce"})),
+                        );
+                    }
+                    *bound_to.lock().unwrap() = Some(header["jwk"].clone());
+                    (
+                        StatusCode::OK,
+                        [("cache-control", "no-store")],
+                        Json(json!({"access_token": "bound-1", "token_type": "DPoP", "expires_in": 3600})),
+                    )
+                }
+            }),
+        ))
+        .await
+    };
+    // The upstream checks the proof (method, URL, token hash, key) and asks
+    // for a nonce of its own.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let up = {
+        let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
+        serve(Router::new().fallback(
+            move |method: axum::http::Method, uri: Uri, headers: HeaderMap| {
+                let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(headers["authorization"], "DPoP bound-1");
+                    let (header, claims) = proof(&headers);
+                    assert_eq!(
+                        Some(&header["jwk"]),
+                        bound_to.lock().unwrap().as_ref(),
+                        "the key the token is bound to"
+                    );
+                    assert_eq!(claims["htm"], method.as_str());
+                    let htu = claims["htu"].as_str().unwrap();
+                    assert!(htu.ends_with(uri.path()) && !htu.contains('?'), "{htu}");
+                    use aws_lc_rs::digest;
+                    assert_eq!(
+                        claims["ath"],
+                        b64(digest::digest(&digest::SHA256, b"bound-1"))
+                    );
+                    if claims["nonce"] != "rs-1" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            [
+                                ("www-authenticate", "DPoP error=\"use_dpop_nonce\""),
+                                ("dpop-nonce", "rs-1"),
+                            ],
+                            "nonce please",
+                        );
+                    }
+                    (StatusCode::OK, [("x-ok", "1"), ("x-ok2", "1")], "ok")
+                }
+            },
+        ))
+        .await
+    };
+    let dir = temp_dir();
+    let secret = write(&dir, "secret", "s");
+    let gw = gateway(&format!(
+        r#"
+[[sites]]
+hosts = ["dpop.test"]
+kind = "proxy"
+upstreams = ["http://{up}"]
+upstream_auth = {{ kind = "oauth", token_url = "http://{idp}/token", client_id = "c", client_secret_file = "{secret}", dpop = true }}
+"#
+    ))
+    .await;
+    let response = reqwest::Client::new()
+        .get(format!("http://{}/data?x=1", gw.addr))
+        .header("host", "dpop.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "sent again with the upstream's nonce"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    // The nonce is kept for the next requests.
+    let (status, _) = get(&gw, "dpop.test", "/more", &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    std::fs::remove_dir_all(dir).unwrap();
 }

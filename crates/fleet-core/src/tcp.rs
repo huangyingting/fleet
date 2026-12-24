@@ -38,6 +38,8 @@ struct Listener {
     limiter: Arc<ConnectionLimiter>,
     /// TLS termination (ALPN cleared: no HTTP here).
     tls: Option<tokio_rustls::TlsAcceptor>,
+    /// TLS to upstreams with settings (client certificate, private CA).
+    upstream_tls: Option<crate::upstream_tls::TlsClients>,
     next: AtomicUsize,
 }
 
@@ -65,7 +67,16 @@ pub async fn serve(
         .metrics
         .tcp_connections
         .with_label_values(&[proxy.name.as_str(), "limit"]);
+    let upstream_tls = proxy
+        .upstream_tls
+        .settings()
+        .map(|t| {
+            crate::upstream_tls::TlsClients::new(t, Duration::from_millis(proxy.connect_timeout_ms))
+        })
+        .transpose()
+        .with_context(|| format!("tcp {}", proxy.name))?;
     let state = Arc::new(Listener {
+        upstream_tls,
         allow: IpSet::parse(proxy.allow.iter().map(String::as_str))?,
         limiter: ConnectionLimiter::new(
             proxy.max_connections,
@@ -240,7 +251,7 @@ async fn connect(
     let start = state.next.fetch_add(1, Ordering::Relaxed);
     for i in 0..upstreams.len() {
         let spec = &upstreams[(start + i) % upstreams.len()];
-        match connect_one(proxy, spec, client, local).await {
+        match connect_one(state, spec, client, local).await {
             Ok(stream) => return Some(stream),
             Err(e) => {
                 tracing::warn!(tcp = %proxy.name, upstream = %spec, error = %format!("{e:#}"), "upstream unavailable");
@@ -251,11 +262,12 @@ async fn connect(
 }
 
 async fn connect_one(
-    proxy: &TcpProxy,
+    state: &Listener,
     spec: &str,
     client: SocketAddr,
     local: SocketAddr,
 ) -> anyhow::Result<Box<dyn Io>> {
+    let proxy = &state.proxy;
     let (host, port) = host_port(spec).ok_or_else(|| anyhow!("not host:port"))?;
     let mut tcp = tokio::time::timeout(
         Duration::from_millis(proxy.connect_timeout_ms),
@@ -267,12 +279,16 @@ async fn connect_one(
     if proxy.proxy_protocol {
         tcp.write_all(&proxy_v2(client, local)).await?;
     }
-    if !proxy.upstream_tls {
+    if !proxy.upstream_tls.enabled() {
         return Ok(Box::new(tcp));
     }
     let name =
         rustls::pki_types::ServerName::try_from(host.to_string()).context("upstream name")?;
-    let stream = tokio_rustls::TlsConnector::from(upstream_tls()?)
+    let config = match &state.upstream_tls {
+        Some(clients) => clients.current().tcp.clone(),
+        None => upstream_tls()?,
+    };
+    let stream = tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)
         .await
         .context("TLS to the upstream")?;

@@ -137,20 +137,24 @@ fn is_websocket(req: &Request) -> bool {
         && has_token(header::UPGRADE, "websocket")
 }
 
-/// The route's `upstream_auth` in the upstream request's headers (in place
-/// of the client's). False: the credentials could not be had.
+/// The route's `upstream_auth` in the headers of a request (`method` to
+/// `url`), in place of the client's. False: the credentials could not be
+/// had.
 async fn add_credentials(
     app: &App,
     site: &Site,
     route: &ProxyRoute,
+    (method, url): (&str, &str),
     headers: &mut HeaderMap,
 ) -> bool {
     let Some(credentials) = &route.auth else {
         return true;
     };
-    match credentials.header(app).await {
-        Ok((name, value)) => {
-            headers.insert(name, value);
+    match credentials.headers(app, method, url).await {
+        Ok(credentials) => {
+            for (name, value) in credentials {
+                headers.insert(name, value);
+            }
             true
         }
         Err(e) => {
@@ -207,11 +211,13 @@ async fn grpc(
     let (target, stripped) = route.upstream_target(&path_and_query);
     let mut headers = upstream_headers(app, req.headers(), ip, host, false);
     forwarded_prefix(&mut headers, stripped);
-    if !add_credentials(app, site, route, &mut headers).await {
+    let url = format!("{}{}", upstream.base, target);
+    if !add_credentials(app, site, route, ("POST", &url), &mut headers).await {
         log.finish(200, None, "upstream_auth_unavailable");
         return error(code::UNAVAILABLE, "upstream credentials unavailable");
     }
-    let client = match &route.tls {
+    let tls = route.tls.as_ref().map(|t| t.current());
+    let client = match &tls {
         Some(tls) => &tls.grpc,
         None => match crate::grpc::shared_client() {
             Ok(client) => client,
@@ -221,7 +227,6 @@ async fn grpc(
             }
         },
     };
-    let url = format!("{}{}", upstream.base, target);
     match forward(
         client,
         &url,
@@ -234,13 +239,20 @@ async fn grpc(
     {
         Ok(response) => {
             upstream.reset();
-            let refused = response.status() == StatusCode::UNAUTHORIZED
-                || response
+            if let Some(credentials) = &route.auth {
+                // A refusal in gRPC's form counts as a 401. A call cannot
+                // be sent again (its messages stream); a nonce asked for
+                // is used from the next call on.
+                let refused = response
                     .headers()
                     .get("grpc-status")
                     .is_some_and(|s| s.as_bytes() == b"16");
-            if refused && let Some(credentials) = &route.auth {
-                credentials.rejected().await;
+                let status = if refused {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    response.status()
+                };
+                credentials.answered(&url, status, response.headers());
             }
             log.finish(
                 response.status().as_u16(),
@@ -560,29 +572,53 @@ pub async fn handle(
         .to_string();
     let (target, stripped) = route.upstream_target(&path_and_query);
     forwarded_prefix(&mut headers, stripped);
-    if !add_credentials(&app, &site, route, &mut headers).await {
-        log.finish(503, None, "upstream_auth_unavailable");
-        return status(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "upstream credentials unavailable",
-        );
-    }
-    let client = route.tls.as_ref().map_or(&app.proxy_client, |t| &t.http);
+    let tls = route.tls.as_ref().map(|t| t.current());
+    let client = tls.as_ref().map_or(&app.proxy_client, |t| &t.http);
     let open = Duration::from_millis(app.config.circuit.open_ms);
     let upstreams = route.order();
     let last = upstreams.len() - 1;
-    for (i, upstream) in upstreams.iter().enumerate() {
-        let body = match (&buffered, streaming.take()) {
-            (Some(bytes), _) => reqwest::Body::from(bytes.clone()),
-            (None, Some(stream)) => reqwest::Body::wrap_stream(stream),
-            (None, None) => break, // a streamed body cannot be replayed
+    'upstreams: for (i, upstream) in upstreams.iter().enumerate() {
+        let url = format!("{}{}", upstream.base, target);
+        // Sent once more to the same upstream when it asks for a DPoP
+        // nonce (buffered bodies only).
+        let mut nonce_retry = buffered.is_some();
+        let sent = loop {
+            let body = match (&buffered, streaming.take()) {
+                (Some(bytes), _) => reqwest::Body::from(bytes.clone()),
+                (None, Some(stream)) => reqwest::Body::wrap_stream(stream),
+                (None, None) => break 'upstreams, // a streamed body cannot be replayed
+            };
+            let mut headers = headers.clone();
+            if !add_credentials(
+                &app,
+                &site,
+                route,
+                (parts.method.as_str(), &url),
+                &mut headers,
+            )
+            .await
+            {
+                log.finish(503, None, "upstream_auth_unavailable");
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "upstream credentials unavailable",
+                );
+            }
+            let request = client
+                .request(parts.method.clone(), &url)
+                .headers(headers)
+                .body(body);
+            let sent = timeout(app.config.timeouts.first_byte(), request.send()).await;
+            if let (Ok(Ok(resp)), Some(credentials)) = (&sent, &route.auth)
+                && credentials.answered(&url, resp.status(), resp.headers())
+                && std::mem::take(&mut nonce_retry)
+            {
+                continue;
+            }
+            break sent;
         };
-        let request = client
-            .request(parts.method.clone(), format!("{}{}", upstream.base, target))
-            .headers(headers.clone())
-            .body(body);
         let retryable = buffered.is_some() && i < last;
-        match timeout(app.config.timeouts.first_byte(), request.send()).await {
+        match sent {
             Ok(Ok(resp)) if matches!(resp.status().as_u16(), 502..=504) && retryable => {
                 upstream.trip(open);
                 continue;
@@ -590,11 +626,6 @@ pub async fn handle(
             Ok(Ok(resp)) => {
                 upstream.reset();
                 let code = resp.status();
-                if code == StatusCode::UNAUTHORIZED
-                    && let Some(credentials) = &route.auth
-                {
-                    credentials.rejected().await;
-                }
                 let headers = response_headers(resp.headers());
                 let response_type = headers
                     .get(header::CONTENT_TYPE)
@@ -903,7 +934,8 @@ async fn websocket(
         .uri(target.as_ref());
     let mut headers = upstream_headers(&app, req.headers(), ip, &host, true);
     forwarded_prefix(&mut headers, stripped);
-    if !add_credentials(&app, site, route, &mut headers).await {
+    let url = format!("{}{}", upstream.base, target);
+    if !add_credentials(&app, site, route, ("GET", &url), &mut headers).await {
         log.finish(503, Some(&upstream.base), "upstream_auth_unavailable");
         return status(
             StatusCode::SERVICE_UNAVAILABLE,

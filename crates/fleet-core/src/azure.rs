@@ -20,6 +20,17 @@ pub async fn managed_identity_token(
     {
         return Ok(token.clone());
     }
+    let (token, lifetime) = imds_token(imds, resource, client_id).await?;
+    *cached = Some((token.clone(), Instant::now() + lifetime));
+    Ok(token)
+}
+
+/// A token of the VM's managed identity for `resource`, and its lifetime.
+pub async fn imds_token(
+    imds: &reqwest::Client,
+    resource: &str,
+    client_id: Option<&str>,
+) -> anyhow::Result<(String, Duration)> {
     let mut query = vec![("api-version", "2018-02-01"), ("resource", resource)];
     if let Some(id) = client_id {
         query.push(("client_id", id));
@@ -46,9 +57,5 @@ pub async fn managed_identity_token(
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| body["expires_in"].as_u64())
         .unwrap_or(3600);
-    *cached = Some((
-        token.clone(),
-        Instant::now() + Duration::from_secs(lifetime),
-    ));
-    Ok(token)
+    Ok((token, Duration::from_secs(lifetime)))
 }

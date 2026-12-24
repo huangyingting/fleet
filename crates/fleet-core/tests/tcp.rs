@@ -325,3 +325,106 @@ async fn terminates_tls() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn presents_client_certificates_to_upstreams() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    };
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    // A private CA; the upstream's certificate (for 127.0.0.1) and the
+    // gateway's client certificate signed by it.
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf = |name: &str, usage| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![usage];
+        (
+            params.signed_by(&key, &issuer).unwrap().pem(),
+            key.serialize_pem(),
+        )
+    };
+    let (server_cert, server_key) = leaf("127.0.0.1", ExtendedKeyUsagePurpose::ServerAuth);
+    let (client_cert, client_key) = leaf("gateway", ExtendedKeyUsagePurpose::ClientAuth);
+    let dir = std::env::temp_dir().join(format!("fleet-tcp-mtls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, content: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+    let (ca_file, cert_file, key_file) = (
+        file("ca.pem", &ca.pem()),
+        file("client.pem", &client_cert),
+        file("client.key", &client_key),
+    );
+
+    // The upstream answers "mtls" to clients with a certificate of the CA.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap())
+        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            CertificateDer::pem_slice_iter(server_cert.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            PrivateKeyDer::from_pem_slice(server_key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acceptor.accept(socket).await {
+                    let _ = tls.write_all(b"mtls").await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let (addr, _gw) = proxy(
+        &format!(
+            "upstreams = [\"{up}\"]\nupstream_tls = {{ cert_file = \"{cert_file}\", key_file = \"{key_file}\", ca_file = \"{ca_file}\" }}"
+        ),
+        |_| {},
+    )
+    .await;
+    assert_eq!(exchange(addr, b"x").await, b"mtls");
+    // Without the client certificate the upstream refuses the handshake.
+    let (addr, _gw) = proxy(
+        &format!("upstreams = [\"{up}\"]\nupstream_tls = {{ ca_file = \"{ca_file}\" }}"),
+        |_| {},
+    )
+    .await;
+    assert_eq!(exchange(addr, b"x").await, b"");
+    // Plain `upstream_tls = true` checks against the system's roots: the
+    // private CA is not among them.
+    let (addr, _gw) = proxy(
+        &format!("upstreams = [\"{up}\"]\nupstream_tls = true"),
+        |_| {},
+    )
+    .await;
+    assert_eq!(exchange(addr, b"x").await, b"");
+    std::fs::remove_dir_all(dir).unwrap();
+}

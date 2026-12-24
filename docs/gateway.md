@@ -340,6 +340,13 @@ upstreams = ["https://orders.internal:8443"]
   # scope = "orders.read orders.write"
   # params = { audience = "https://orders" }   # Auth0; resource = ... (RFC 8707, Entra v1)
   # client_auth = "client_secret_basic"        # or client_secret_post
+  # client_auth = "private_key_jwt"            # a signed JWT instead of a secret (RFC 7523):
+  # private_key_file = "/etc/fleet/secrets/gateway.key"
+  # certificate_file = "/etc/fleet/secrets/gateway.pem"   # x5t thumbprints (Entra ID)
+  # key_id = "gateway-2026"                    # kid
+  # signing_alg = "PS256"                      # default: RS256, ES256, ES384 or EdDSA by key
+  # assertion_audience = "https://example.auth0.com/"   # default: token_url
+  # dpop = true                                # sender-constrained tokens (RFC 9449)
 
   # kind = "managed_identity"          # Azure: the VM's identity
   # resource = "api://orders"
@@ -366,7 +373,17 @@ upstreams = ["https://orders.internal:8443"]
 * **OAuth tokens (RFC 6749 §4.4).**
   * The client authenticates with HTTP Basic, both parts form-encoded as
     §2.3.1 requires, or in the form (`client_secret_post`).
-  * The secret file is re-read when it changes, like key files.
+  * `private_key_jwt` (RFC 7523, OpenID Connect) needs no shared secret.
+    The gateway signs a short-lived JWT with its private key: `iss` and
+    `sub` are the client, `aud` the token endpoint, with a fresh `jti`, and
+    it expires in 5 minutes.
+    * Keys can be RSA (RS256-512, PS256-512), P-256, P-384 or Ed25519, in
+      PKCS#8, PKCS#1 or SEC1 PEM.
+    * With `certificate_file`, the header carries the certificate's `x5t`
+      and `x5t#S256` thumbprints, which Microsoft Entra ID requires for
+      certificate credentials.
+  * Secret, key and certificate files are re-read when they change, like
+    key files.
   * `token_url` must be `https://`; `http://` is accepted only on
     loopback.
   * Tokens are cached and renewed before they expire: at most 5 minutes,
@@ -377,10 +394,23 @@ upstreams = ["https://orders.internal:8443"]
     endpoint is asked again after 5 seconds.
   * A 401 from the upstream drops the cached token (at most every 10
     seconds), so a token revoked early is replaced on the next request.
-  * Only `Bearer` tokens are accepted (RFC 6750). Without `expires_in`, a
-    token is taken to last 5 minutes.
+  * Only `Bearer` tokens are accepted (RFC 6750), and `DPoP` tokens with
+    `dpop`. Without `expires_in`, a token is taken to last 5 minutes.
+* **DPoP (RFC 9449).** With `dpop = true` tokens are bound to a key of the
+  gateway (P-256, one per process). A token stolen from an upstream or a
+  log is then useless without that key.
+  * Each token request carries a proof for the token endpoint.
+  * Each upstream request carries `Authorization: DPoP <token>` and a proof
+    of its own: method, URL without the query, the token's hash, a fresh
+    `jti`.
+  * A server may answer that it wants a nonce (`use_dpop_nonce`). The token
+    request is then sent again with the nonce, and so is an upstream
+    request whose body was buffered. Nonces are kept per origin for later
+    requests. A gRPC call or a streamed body cannot be sent again; the next
+    request has the nonce.
 * **Managed identity.** Tokens come from the Azure Instance Metadata
-  Service and are cached until 5 minutes before they expire.
+  Service. They are cached and renewed in the background, like OAuth
+  tokens.
 * **No credentials, no request.** If credentials cannot be had, the client
   gets 503 (gRPC: `UNAVAILABLE`). The upstream sees nothing, and the
   failure is not counted against the upstream's health.
@@ -395,7 +425,11 @@ upstreams = ["https://orders.internal:8443"]
   * The client certificate (with its chain) is presented to every
     `https://` upstream of the site or route. Health checks and gRPC use it
     too.
-  * TLS 1.2 or 1.3. Certificates are read at start and on reload.
+  * TLS 1.2 or 1.3.
+  * The files are checked every 2 seconds while in use. Renewed
+    certificates (certbot, cert-manager, Vault) are picked up for new
+    connections; open ones go on. Files that do not load, such as one
+    half written, leave the current certificate in use.
 
 **Plugins.** Filters written for Envoy and Istio, in the proxy-wasm ABI
 (0.2.1), run on any site, in WebAssembly. They can be written with the Rust,
@@ -513,7 +547,10 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
     list.
   * Connections silent both ways for `idle_timeout_secs` are closed.
 * **Upstreams.** `upstream_tls = true` connects to upstreams with TLS,
-  checked against the system's roots.
+  checked against the system's roots. With settings, as for sites, it
+  presents a client certificate and trusts a private CA:
+  `upstream_tls = { cert_file = "...", key_file = "...", ca_file = "..." }`.
+  The files are reloaded when they change.
 * **Reloads.** Listeners are handed over to the new process without
   refusing a connection. Open connections go on in the old process for up
   to `drain_secs`.

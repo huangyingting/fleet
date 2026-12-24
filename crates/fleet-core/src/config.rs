@@ -235,7 +235,8 @@ pub enum UpstreamAuth {
     Oauth {
         token_url: String,
         client_id: String,
-        client_secret_file: PathBuf,
+        /// `client_secret_basic` and `client_secret_post`.
+        client_secret_file: Option<PathBuf>,
         /// Space-separated scopes.
         scope: Option<String>,
         /// More form parameters of the token request (`audience` for
@@ -243,10 +244,31 @@ pub enum UpstreamAuth {
         #[serde(default)]
         params: BTreeMap<String, String>,
         /// How the client authenticates to the token endpoint:
-        /// `client_secret_basic` (HTTP Basic, the RFC's default) or
-        /// `client_secret_post` (in the form).
+        /// `client_secret_basic` (HTTP Basic, the RFC's default),
+        /// `client_secret_post` (in the form), or `private_key_jwt` (a JWT
+        /// signed with `private_key_file`, RFC 7523; no shared secret).
         #[serde(default)]
         client_auth: ClientAuth,
+        /// `private_key_jwt`: the signing key (PEM: PKCS#8, PKCS#1 RSA or
+        /// SEC1 EC), re-read when it changes.
+        private_key_file: Option<PathBuf>,
+        /// `private_key_jwt`: the key's certificate; its thumbprints go in
+        /// the JWT header (`x5t`, `x5t#S256`), as Microsoft Entra ID needs.
+        certificate_file: Option<PathBuf>,
+        /// `private_key_jwt`: `kid` in the JWT header.
+        key_id: Option<String>,
+        /// `private_key_jwt`: RS256 (RSA keys), ES256 (P-256), ES384
+        /// (P-384) or EdDSA (Ed25519) by default; PS256 and others on
+        /// request.
+        signing_alg: Option<String>,
+        /// `private_key_jwt`: the JWT's audience; the token endpoint by
+        /// default (Auth0 wants its issuer URL).
+        assertion_audience: Option<String>,
+        /// Sender-constrained tokens (DPoP, RFC 9449): each token is bound
+        /// to a key of the gateway, and every request carries a proof
+        /// signed with it, so a stolen token is useless elsewhere.
+        #[serde(default)]
+        dpop: bool,
     },
     /// An Entra token of the VM's managed identity for `resource` (Azure
     /// services, apps behind Entra), as `Authorization: Bearer`.
@@ -255,6 +277,57 @@ pub enum UpstreamAuth {
         /// A user-assigned identity.
         client_id: Option<String>,
     },
+}
+
+/// `upstream_tls` of a TCP proxy: on or off, or with settings.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum TcpUpstreamTls {
+    On(bool),
+    With(UpstreamTls),
+}
+
+impl Default for TcpUpstreamTls {
+    fn default() -> Self {
+        Self::On(false)
+    }
+}
+
+impl UpstreamTls {
+    fn check(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.cert_file.is_some() == self.key_file.is_some(),
+            "upstream_tls: cert_file and key_file go together"
+        );
+        ensure!(
+            self.cert_file.is_some() || self.ca_file.is_some(),
+            "upstream_tls: set cert_file and key_file, ca_file, or both"
+        );
+        for file in [&self.cert_file, &self.key_file, &self.ca_file]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                file.is_file(),
+                "upstream_tls: {} is not a file",
+                file.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl TcpUpstreamTls {
+    pub fn enabled(&self) -> bool {
+        matches!(self, Self::On(true) | Self::With(_))
+    }
+
+    pub fn settings(&self) -> Option<&UpstreamTls> {
+        match self {
+            Self::With(tls) => Some(tls),
+            Self::On(_) => None,
+        }
+    }
 }
 
 fn default_credential_header() -> String {
@@ -267,7 +340,13 @@ pub enum ClientAuth {
     #[default]
     ClientSecretBasic,
     ClientSecretPost,
+    PrivateKeyJwt,
 }
+
+/// Algorithms `private_key_jwt` signs with.
+pub const SIGNING_ALGS: &[&str] = &[
+    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA",
+];
 
 /// TLS to `https://` upstreams beyond the defaults (the system's roots, no
 /// client certificate): nginx's `proxy_ssl_certificate` and
@@ -304,9 +383,11 @@ pub struct TcpProxy {
     /// (SNI; `*.example.com` matches one label); others go to `upstreams`.
     #[serde(default)]
     pub routes: BTreeMap<String, Vec<String>>,
-    /// Connect to upstreams with TLS (checked against the system's roots).
+    /// Connect to upstreams with TLS: `true` (checked against the
+    /// system's roots), or the settings of sites' `upstream_tls` (client
+    /// certificate, private CA).
     #[serde(default)]
-    pub upstream_tls: bool,
+    pub upstream_tls: TcpUpstreamTls,
     /// Send upstreams a PROXY protocol v2 header with the client address.
     #[serde(default)]
     pub proxy_protocol: bool,
@@ -1025,6 +1106,9 @@ impl Config {
                     "tcp {name}: upstream {upstream} is not host:port"
                 );
             }
+            if let Some(tls) = tcp.upstream_tls.settings() {
+                tls.check().with_context(|| format!("tcp {name}"))?;
+            }
             match tcp.tls {
                 TcpTls::Passthrough => {
                     ensure!(
@@ -1032,9 +1116,10 @@ impl Config {
                         "tcp {name} has no upstreams or routes"
                     );
                     ensure!(
-                        !tcp.upstream_tls,
+                        !tcp.upstream_tls.enabled(),
                         "tcp {name}: upstream_tls with passthrough would encrypt twice"
                     );
+
                     for host in tcp.routes.keys() {
                         ensure!(
                             crate::acme::valid_hostname(host),
@@ -1247,8 +1332,51 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                 client_id,
                 client_secret_file,
                 params,
+                client_auth,
+                private_key_file,
+                certificate_file,
+                signing_alg,
                 ..
             } => {
+                match client_auth {
+                    ClientAuth::PrivateKeyJwt => {
+                        ensure!(
+                            client_secret_file.is_none(),
+                            "upstream_auth: private_key_jwt uses private_key_file, not client_secret_file"
+                        );
+                        let key = private_key_file
+                            .as_ref()
+                            .context("upstream_auth: private_key_jwt needs private_key_file")?;
+                        for file in std::iter::once(key).chain(certificate_file) {
+                            ensure!(
+                                file.is_file(),
+                                "upstream_auth: {} is not a file",
+                                file.display()
+                            );
+                        }
+                        ensure!(
+                            signing_alg
+                                .as_deref()
+                                .is_none_or(|a| SIGNING_ALGS.contains(&a)),
+                            "upstream_auth.signing_alg: one of {}",
+                            SIGNING_ALGS.join(", ")
+                        );
+                    }
+                    _ => {
+                        let secret = client_secret_file
+                            .as_ref()
+                            .context("upstream_auth: client_secret_file is needed (or client_auth = \"private_key_jwt\")")?;
+                        ensure!(
+                            secret.is_file(),
+                            "upstream_auth.client_secret_file {} is not a file",
+                            secret.display()
+                        );
+                        ensure!(
+                            private_key_file.is_none() && certificate_file.is_none(),
+                            "upstream_auth: private_key_file is for client_auth = \"private_key_jwt\""
+                        );
+                    }
+                }
                 let url = reqwest::Url::parse(token_url)
                     .with_context(|| format!("upstream_auth.token_url {token_url}"))?;
                 // The client secret goes there: TLS, except on this machine.
@@ -1265,16 +1393,16 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                     "upstream_auth.token_url must be https:// (http:// only on loopback)"
                 );
                 ensure!(!client_id.is_empty(), "upstream_auth.client_id is empty");
-                ensure!(
-                    client_secret_file.is_file(),
-                    "upstream_auth.client_secret_file {} is not a file",
-                    client_secret_file.display()
-                );
                 for key in params.keys() {
                     ensure!(
                         !matches!(
                             key.as_str(),
-                            "grant_type" | "client_id" | "client_secret" | "scope"
+                            "grant_type"
+                                | "client_id"
+                                | "client_secret"
+                                | "scope"
+                                | "client_assertion"
+                                | "client_assertion_type"
                         ),
                         "upstream_auth.params: {key} is set by the gateway"
                     );
@@ -1300,24 +1428,7 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
         .iter()
         .chain(site.routes.iter().filter_map(|r| r.upstream_tls.as_ref()))
     {
-        ensure!(
-            tls.cert_file.is_some() == tls.key_file.is_some(),
-            "upstream_tls: cert_file and key_file go together"
-        );
-        ensure!(
-            tls.cert_file.is_some() || tls.ca_file.is_some(),
-            "upstream_tls: set cert_file and key_file, ca_file, or both"
-        );
-        for file in [&tls.cert_file, &tls.key_file, &tls.ca_file]
-            .into_iter()
-            .flatten()
-        {
-            ensure!(
-                file.is_file(),
-                "upstream_tls: {} is not a file",
-                file.display()
-            );
-        }
+        tls.check()?;
         let reaches = uses
             .iter()
             .filter(|(t, _)| std::ptr::eq(*t, tls))
@@ -1484,6 +1595,62 @@ mod tests {
             check("https://u", &tls(""))
                 .unwrap_err()
                 .contains("set cert_file")
+        );
+        let jwt = |extra: &str| {
+            format!(
+                "upstream_auth = {{ kind = \"oauth\", token_url = \"https://idp.test/token\", client_id = \"c\", client_auth = \"private_key_jwt\"{extra} }}"
+            )
+        };
+        assert_eq!(
+            check(
+                "http://u",
+                &jwt(&format!(", private_key_file = \"{file}\", dpop = true"))
+            ),
+            Ok(())
+        );
+        assert!(
+            check("http://u", &jwt(""))
+                .unwrap_err()
+                .contains("needs private_key_file")
+        );
+        assert!(
+            check(
+                "http://u",
+                &jwt(&format!(
+                    ", private_key_file = \"{file}\", client_secret_file = \"{file}\""
+                ))
+            )
+            .unwrap_err()
+            .contains("not client_secret_file")
+        );
+        assert!(
+            check(
+                "http://u",
+                &jwt(&format!(
+                    ", private_key_file = \"{file}\", signing_alg = \"HS256\""
+                ))
+            )
+            .unwrap_err()
+            .contains("signing_alg")
+        );
+        // A secret is needed otherwise.
+        assert!(check("http://u", "upstream_auth = { kind = \"oauth\", token_url = \"https://idp.test/token\", client_id = \"c\" }")
+            .unwrap_err()
+            .contains("client_secret_file"));
+        // TCP proxies: true, or settings checked as for sites.
+        let tcp = |tls: &str| {
+            Config::parse(&format!(
+                "admin_token_file = \"/unused\"\n[[tcp]]\nname = \"t\"\nlisten = \"127.0.0.1:1\"\nupstreams = [\"u:1\"]\nupstream_tls = {tls}\n"
+            ))
+            .and_then(|c| c.validate())
+            .map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(tcp("true"), Ok(()));
+        assert_eq!(tcp(&format!("{{ ca_file = \"{file}\" }}")), Ok(()));
+        assert!(
+            tcp(&format!("{{ cert_file = \"{file}\" }}"))
+                .unwrap_err()
+                .contains("go together")
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

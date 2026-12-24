@@ -97,7 +97,7 @@ pub struct ProxyRoute {
     /// Credentials for the upstreams (`upstream_auth`).
     pub auth: Option<Arc<crate::upstream_auth::Credentials>>,
     /// Clients with the route's `upstream_tls`; None: the shared ones.
-    pub tls: Option<Arc<crate::upstream_tls::Clients>>,
+    pub tls: Option<Arc<crate::upstream_tls::TlsClients>>,
     next: AtomicUsize,
 }
 
@@ -188,7 +188,9 @@ impl Sites {
             let site_tls = site
                 .upstream_tls
                 .as_ref()
-                .map(|t| crate::upstream_tls::clients(config, t).map(Arc::new))
+                .map(|t| {
+                    crate::upstream_tls::TlsClients::new(t, config.timeouts.connect()).map(Arc::new)
+                })
                 .transpose()?;
             let mut routes: Vec<ProxyRoute> = Vec::new();
             for r in &site.routes {
@@ -198,7 +200,10 @@ impl Sites {
                     None => site_auth.clone().filter(|_| upstream),
                 };
                 let tls = match &r.upstream_tls {
-                    Some(t) => Some(Arc::new(crate::upstream_tls::clients(config, t)?)),
+                    Some(t) => Some(Arc::new(crate::upstream_tls::TlsClients::new(
+                        t,
+                        config.timeouts.connect(),
+                    )?)),
                     None => site_tls.clone().filter(|_| upstream),
                 };
                 routes.push(ProxyRoute {
@@ -296,13 +301,11 @@ pub async fn health_checks(
     };
     // Each with its route's client (`upstream_tls`). Probes carry no
     // credentials: health endpoints are expected to be open.
-    let upstreams: Vec<(Arc<Upstream>, reqwest::Client)> = site
+    type Tls = Option<Arc<crate::upstream_tls::TlsClients>>;
+    let upstreams: Vec<(Arc<Upstream>, Tls)> = site
         .routes
         .iter()
-        .flat_map(|r| {
-            let client = r.tls.as_ref().map_or(&client, |t| &t.http).clone();
-            r.upstreams.iter().map(move |u| (u.clone(), client.clone()))
-        })
+        .flat_map(|r| r.upstreams.iter().map(|u| (u.clone(), r.tls.clone())))
         .collect();
     let mut fails = vec![0u32; upstreams.len()];
     let mut passes = vec![0u32; upstreams.len()];
@@ -310,7 +313,10 @@ pub async fn health_checks(
     let mut tick = tokio::time::interval(Duration::from_secs(check.interval_secs));
     loop {
         tick.tick().await;
-        let probes = upstreams.iter().map(|(u, client)| {
+        let probes = upstreams.iter().map(|(u, tls)| {
+            let client = tls
+                .as_ref()
+                .map_or(client.clone(), |t| t.current().http.clone());
             let request = client
                 .get(format!("{}{}", u.base, check.path))
                 .header(header::HOST, host.as_str())
