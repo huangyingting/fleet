@@ -142,6 +142,8 @@ pub struct Site {
     pub compress: bool,
     pub health_check: Option<crate::config::HealthCheck>,
     pub forward_auth: Option<crate::config::ForwardAuth>,
+    /// Forwards gRPC.
+    pub grpc: bool,
 }
 
 impl Site {
@@ -220,6 +222,7 @@ impl Sites {
                 compress: site.compress,
                 health_check: site.health_check.clone(),
                 forward_auth: site.forward_auth.clone(),
+                grpc: site.grpc,
             });
             if site.hosts.is_empty() {
                 default = Some(runtime.clone());
@@ -326,6 +329,9 @@ pub async fn dispatch(
     let app = gw.app.clone();
     let host = request_host(&req);
     let Some(site) = app.sites.find(host.as_deref()) else {
+        if crate::grpc::is_grpc(req.headers()) {
+            return crate::grpc::refusal(StatusCode::MISDIRECTED_REQUEST, "unknown host");
+        }
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     };
     let host = host.unwrap_or_default();

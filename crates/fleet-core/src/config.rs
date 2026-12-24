@@ -147,6 +147,11 @@ pub struct Site {
     pub compress: bool,
     /// Proxy sites: probe every upstream; failing ones get no traffic.
     pub health_check: Option<HealthCheck>,
+    /// Proxy sites: forward gRPC (HTTP/2 to upstreams, streaming both
+    /// ways, trailers). Messages are not WAF-inspected (binary protobuf);
+    /// each is limited to `max_body_bytes`.
+    #[serde(default)]
+    pub grpc: bool,
     /// Proxy and static sites: an external service authorizes every
     /// request first.
     pub forward_auth: Option<ForwardAuth>,
@@ -810,6 +815,11 @@ impl Config {
             {
                 ensure!(root.is_dir(), "root {} is not a directory", root.display());
             }
+            ensure!(
+                !site.grpc || kind == SiteKind::PROXY,
+                "site {:?}: grpc is for proxy sites",
+                site.hosts
+            );
             if let Some(check) = &site.health_check {
                 ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
                 ensure!(

@@ -316,6 +316,7 @@ pub async fn edge_guard(
 ) -> Response {
     let started = Instant::now();
     let app = gw.app.clone();
+    let grpc = crate::grpc::is_grpc(req.headers());
     // Only the gateway names the caller to upstreams.
     req.headers_mut().remove(PRINCIPAL_HEADER);
     req.headers_mut().remove(PRINCIPAL_NAME_HEADER);
@@ -415,6 +416,26 @@ pub async fn edge_guard(
         }
     }
 
+    // gRPC only where the site takes it (refused clearly, not by the WAF
+    // over its content type).
+    if grpc && matches!(decision, Decision::Pass { .. }) && site.as_ref().is_some_and(|s| !s.grpc) {
+        let _ = refused(
+            &gw,
+            handler,
+            &ctx,
+            &req,
+            StatusCode::NOT_IMPLEMENTED.into_response(),
+            "grpc_not_enabled",
+            None,
+            None,
+            started,
+        );
+        return crate::grpc::error(
+            crate::grpc::code::UNIMPLEMENTED,
+            "gRPC is not enabled for this site",
+        );
+    }
+
     // Authentication, before the WAF: requests without valid credentials
     // are refused at the cost of a key lookup or a signature check.
     if let (Decision::Pass { .. }, Some(site), Some(auth)) = (&decision, &site, gw.authenticator())
@@ -448,7 +469,7 @@ pub async fn edge_guard(
                     retry_after: denial.retry_after,
                 };
                 let response = render_error(handler, &error);
-                return refused(
+                let response = refused(
                     &gw,
                     handler,
                     &ctx,
@@ -459,6 +480,7 @@ pub async fn edge_guard(
                     None,
                     started,
                 );
+                return as_grpc(grpc, response, denial.message);
             }
         }
     }
@@ -517,7 +539,8 @@ pub async fn edge_guard(
 
     let (denial, waf_tag) = match (decision, waf_denial) {
         (Decision::Challenge { rule }, _) => {
-            return challenge_response(&app, &ctx, &req, &rule, handler);
+            let response = challenge_response(&app, &ctx, &req, &rule, handler);
+            return as_grpc(grpc, response, "request blocked by security policy");
         }
         (Decision::Deny(denial), _) => {
             let event = SecurityEvent::new(
@@ -555,7 +578,7 @@ pub async fn edge_guard(
         _ => "rule",
     };
     let response = denial_response(&denial, handler);
-    refused(
+    let response = refused(
         &gw,
         handler,
         &ctx,
@@ -565,7 +588,18 @@ pub async fn edge_guard(
         denial.rule.clone(),
         waf_tag,
         started,
-    )
+    );
+    as_grpc(grpc, response, denial_error(&denial).message)
+}
+
+/// A refusal of a gRPC call in gRPC's form (HTTP 200, the status in
+/// `grpc-status`), as gRPC clients expect; logged with its HTTP status.
+fn as_grpc(grpc: bool, response: Response, message: &str) -> Response {
+    if grpc {
+        crate::grpc::refusal(response.status(), message)
+    } else {
+        response
+    }
 }
 
 /// Count and log a request refused before its site served it.

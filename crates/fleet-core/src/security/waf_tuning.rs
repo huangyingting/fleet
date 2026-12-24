@@ -20,6 +20,12 @@ use crate::config::SiteKind;
 /// Pipe-delimited as CRS 4.31+ requires (earlier releases match by
 /// substring and accept it too).
 const CRS_METHODS: &str = "|GET| |HEAD| |POST| |OPTIONS|";
+/// Content types of gRPC requests (sites with `grpc`).
+const GRPC_CONTENT_TYPES: &[&str] = &[
+    "application/grpc",
+    "application/grpc+proto",
+    "application/grpc+json",
+];
 const CRS_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|";
 
 const FIRST_ID: u32 = 9_000_100;
@@ -283,7 +289,21 @@ pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
         if !site.kind.is_web() {
             continue;
         }
-        let defaults = CrsTuning::default();
+        let defaults = if site.grpc {
+            // The CRS content types and gRPC's.
+            CrsTuning {
+                allowed_content_types: Some(
+                    CRS_CONTENT_TYPES
+                        .split_whitespace()
+                        .map(|t| t.trim_matches('|').to_string())
+                        .chain(GRPC_CONTENT_TYPES.iter().map(|t| t.to_string()))
+                        .collect(),
+                ),
+                ..CrsTuning::default()
+            }
+        } else {
+            CrsTuning::default()
+        };
         if site.hosts.is_empty() {
             // The catch-all proxy site serves every host but the LLM sites'.
             if llm_hosts.is_empty() {

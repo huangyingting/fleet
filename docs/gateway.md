@@ -20,7 +20,7 @@ in place of Caddy.
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
 | Authentication | Fleet API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
-| Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, `X-Forwarded-*`, response compression (zstd, br, gzip) |
+| Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
 | TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
@@ -197,9 +197,16 @@ health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails
   path = "/v1/"
   upstreams = ["http://10.0.0.7:8080/legacy"]   # /v1/x -> /legacy/v1/x
 
-  [[sites.routes]]             # files next to proxied paths
+    [[sites.routes]]             # files next to proxied paths
   path = "/assets/"            # /assets/app.js -> /srv/assets/app.js
   root = "/srv/assets"
+
+[[sites]]
+hosts = ["api.example.com"]
+kind = "proxy"
+upstreams = ["http://127.0.0.1:50051"]   # h2c; https:// upstreams over TLS
+grpc = true                    # gRPC calls (HTTP/2 to the upstream)
+max_body_bytes = 4194304       # per gRPC message
 
 [[sites]]
 hosts = ["www.example.com"]
@@ -235,6 +242,33 @@ without `hosts` is the catch-all). Proxy behaviour:
   are. It is off by default, as in Caddy and nginx: compressing pages that
   mix secrets with reflected input can leak them through response sizes
   (BREACH).
+
+**gRPC.** Proxy sites with `grpc = true` forward gRPC calls (requests
+with `content-type: application/grpc`):
+
+* Clients speak HTTP/2: TLS with ALPN `h2`, or h2c without TLS. The gateway
+  speaks HTTP/2 to the upstream: h2c for `http://` upstreams (prior
+  knowledge), TLS with ALPN `h2` and the system's roots for `https://`.
+* Unary calls and client, server and bidirectional streams. Messages pass
+  through as they come; the trailers, where gRPC puts its status, are
+  forwarded.
+* The edge guard checks a call as any request: bans, policy rules, rate
+  limits, authentication (`auth`, `forward_auth`), the WAF on its headers
+  and path. Messages are binary (protobuf), so the WAF does not read them.
+  Each is limited to `max_body_bytes`: a larger one ends the call with
+  `RESOURCE_EXHAUSTED`.
+* Refusals come in gRPC's form (HTTP 200, `grpc-status` and
+  `grpc-message`), which gRPC clients understand: policy and WAF blocks
+  `PERMISSION_DENIED` (7), no or bad credentials `UNAUTHENTICATED` (16),
+  rate limits `RESOURCE_EXHAUSTED` (8), an upstream that cannot be reached
+  `UNAVAILABLE` (14), no answer within `timeouts.first_byte_ms`
+  `DEADLINE_EXCEEDED` (4). The request log keeps the HTTP status.
+* Each call goes to one upstream, round-robin, and is not retried: its
+  messages are streamed. An unreachable upstream is avoided for
+  `circuit.open_ms`.
+* gRPC calls to sites without `grpc` get `UNIMPLEMENTED` (12). gRPC-Web (for
+  browsers, over HTTP/1) is not translated; a gRPC-Web upstream can be
+  proxied as an ordinary site.
 
 Files (`kind = "static"`, or a route with `root`):
 
@@ -1030,6 +1064,7 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 | `handle /api/* { reverse_proxy ... }` | `[[sites.routes]] path = "/api/"` |
 | `handle_path /api/* { reverse_proxy ... }` | the same with `strip_prefix = true` |
 | `forward_auth authelia:9091 { uri ...; copy_headers ... }` | `[sites.forward_auth]` |
+| `reverse_proxy h2c://127.0.0.1:50051` (gRPC) | `upstreams = ["http://127.0.0.1:50051"]`, `grpc = true` |
 | `reverse_proxy a b { lb_policy round_robin }` | several `upstreams` |
 | `request_body { max_size 10MB }` | `max_body_bytes` |
 | coraza-caddy | `[waf]` + per-site `waf`; tuning in the security policy |

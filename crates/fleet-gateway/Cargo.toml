@@ -54,3 +54,5 @@ dashmap.workspace = true
 aws-lc-rs = "1"
 base64 = "0.22"
 serde_urlencoded = "0.7"
+h2 = "0.4"
+http = "1"

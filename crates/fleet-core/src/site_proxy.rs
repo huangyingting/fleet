@@ -159,6 +159,61 @@ impl Logged {
     }
 }
 
+/// A gRPC call: to the route's next upstream over HTTP/2, both ways
+/// streamed. A call is not retried elsewhere (its messages may be under
+/// way); an upstream that cannot be reached is avoided for a while.
+async fn grpc(
+    app: &Arc<App>,
+    site: &Site,
+    route: &ProxyRoute,
+    ip: IpAddr,
+    host: &str,
+    req: Request,
+    log: Logged,
+) -> Response {
+    use crate::grpc::{code, error, forward};
+    let Some(upstream) = route.order().into_iter().next() else {
+        log.finish(200, None, "rejected:no_upstream");
+        return error(code::UNAVAILABLE, "no upstream");
+    };
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_string();
+    let (target, stripped) = route.upstream_target(&path_and_query);
+    let mut headers = upstream_headers(app, req.headers(), ip, host, false);
+    forwarded_prefix(&mut headers, stripped);
+    let url = format!("{}{}", upstream.base, target);
+    match forward(
+        &url,
+        req,
+        headers,
+        site.max_body_bytes,
+        app.config.timeouts.first_byte(),
+    )
+    .await
+    {
+        Ok(response) => {
+            upstream.reset();
+            log.finish(
+                response.status().as_u16(),
+                Some(&upstream.base),
+                "completed",
+            );
+            response
+        }
+        Err((status, message)) => {
+            if status == code::UNAVAILABLE {
+                upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+            }
+            tracing::warn!(site = %site.name, upstream = %upstream.base, %message, "gRPC call failed");
+            log.finish(200, Some(&upstream.base), "upstream_error");
+            error(status, &message)
+        }
+    }
+}
+
 /// `forward_auth`: the site's authentication service decides. None lets
 /// the request go on (with the identity headers the service returned).
 pub async fn forward_auth(
@@ -248,6 +303,16 @@ pub async fn handle(
     };
     if let Some(files) = &route.files {
         return serve_files(files, &route.prefix, req, log).await;
+    }
+    if crate::grpc::is_grpc(req.headers()) {
+        if !site.grpc {
+            log.finish(200, None, "rejected:grpc_not_enabled");
+            return crate::grpc::error(
+                crate::grpc::code::UNIMPLEMENTED,
+                "gRPC is not enabled for this site",
+            );
+        }
+        return grpc(&app, &site, route, ip, &host, req, log).await;
     }
     let policy = app.security.policy.load_full();
     let inspection = policy.sites.get(&site.name).cloned();

@@ -14,6 +14,7 @@ pub mod edge;
 pub mod ext;
 pub mod filters;
 pub mod forward_auth;
+pub mod grpc;
 pub mod guard;
 #[cfg(unix)]
 pub mod handoff;
