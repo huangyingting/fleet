@@ -487,20 +487,26 @@ impl Security {
 
     /// Bans and rules, in policy order. `notes` collects matches that only
     /// record (log rules, dry runs).
+    /// The refusal of a banned source, if it is banned.
+    pub fn ban_decision(&self, ip: IpAddr) -> Option<Decision> {
+        let ban = self.state.banned(ip)?;
+        Some(self.deny(Denial {
+            status: 403,
+            source: "ban",
+            rule: Some(ban.reason),
+            action: "block",
+            retry_after: Some(ban.until.saturating_sub(state::now()).max(1)),
+        }))
+    }
+
     pub async fn evaluate(
         &self,
         policy: &Policy,
         facts: &Facts<'_>,
         notes: &mut Notes,
     ) -> Decision {
-        if let Some(ban) = self.state.banned(facts.ip) {
-            return self.deny(Denial {
-                status: 403,
-                source: "ban",
-                rule: Some(ban.reason),
-                action: "block",
-                retry_after: Some(ban.until.saturating_sub(state::now()).max(1)),
-            });
+        if let Some(decision) = self.ban_decision(facts.ip) {
+            return decision;
         }
         for rule in &policy.rules {
             if !rule.matches(facts, &policy.bots).await {
@@ -624,18 +630,27 @@ impl Security {
         Some(ban)
     }
 
-    /// Audit a refused request and count it toward auto-ban.
-    pub async fn refused(&self, event: SecurityEvent, ip: IpAddr, counts_as_strike: bool) {
-        let template = event.clone();
-        self.audit.record(event);
-        if counts_as_strike && let Some(ban) = self.strike(ip).await {
-            let mut ban_event = template;
-            ban_event.action = "ban".into();
-            ban_event.source = "auto_ban".into();
-            ban_event.rule = None;
-            ban_event.detail = Some(ban.reason);
-            self.audit.record(ban_event);
-        }
+    /// Audit a refused request and count it toward auto-ban. Boxed: a large
+    /// future (strikes may go to Redis), kept out of the request paths'
+    /// state.
+    pub fn refused(
+        &self,
+        event: SecurityEvent,
+        ip: IpAddr,
+        counts_as_strike: bool,
+    ) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let template = event.clone();
+            self.audit.record(event);
+            if counts_as_strike && let Some(ban) = self.strike(ip).await {
+                let mut ban_event = template;
+                ban_event.action = "ban".into();
+                ban_event.source = "auto_ban".into();
+                ban_event.rule = None;
+                ban_event.detail = Some(ban.reason);
+                self.audit.record(ban_event);
+            }
+        })
     }
 }
 

@@ -375,17 +375,17 @@ pub async fn edge_guard(
 
     let origin_ok = app.security.client_ip.origin_ok(req.headers());
     if req.uri().path() == challenge::PATH && origin_ok && app.security.state.banned(ip).is_none() {
-        return solve_challenge(&app, &ctx, req).await;
+        return Box::pin(solve_challenge(&app, &ctx, req)).await;
     }
 
     let mut notes = Notes::new();
-    let mut decision = if origin_ok {
-        // Rules match the normalized path; without rules nothing reads it.
-        let path = if policy.rules.is_empty() {
-            String::new()
-        } else {
-            normalize_path(req.uri().path())
-        };
+    let mut decision = if origin_ok && policy.rules.is_empty() {
+        // No rules: bans only, without the rules' machinery.
+        app.security
+            .ban_decision(ip)
+            .unwrap_or(Decision::Pass { skip_waf: false })
+    } else if origin_ok {
+        let path = normalize_path(req.uri().path());
         let lookups = app.security.lookups();
         let facts = Facts {
             ip,
@@ -398,7 +398,8 @@ pub async fn edge_guard(
             ja4: ctx.ja4.as_deref(),
             lookups: &lookups,
         };
-        app.security.evaluate(&policy, &facts, &mut notes).await
+        // Boxed: a large future, kept out of every request's state.
+        Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
     } else {
         Decision::Deny(Denial {
             status: 403,
@@ -586,14 +587,14 @@ pub async fn edge_guard(
             waf.check_body(&head, b"")
         };
         if let Some(verdict) = verdict {
-            let (tag, denial) = waf_verdict(
+            let (tag, denial) = Box::pin(waf_verdict(
                 &app,
                 &ctx,
                 mode,
                 &verdict,
                 (req.method().as_str(), req.uri(), req.headers()),
                 "waf",
-            )
+            ))
             .await;
             match denial {
                 Some(denial) => waf_denial = Some((tag, denial)),

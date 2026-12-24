@@ -531,7 +531,7 @@ pub async fn handle(
         return status(StatusCode::NOT_FOUND, "not found");
     };
     if let Some(files) = &route.files {
-        return serve_files(files, &route.prefix, req, log).await;
+        return Box::pin(serve_files(files, &route.prefix, req, log)).await;
     }
     if crate::grpc::is_grpc(req.headers()) {
         if !site.grpc {
@@ -541,7 +541,7 @@ pub async fn handle(
                 "gRPC is not enabled for this site",
             );
         }
-        return grpc(&app, &site, route, ip, &host, req, log).await;
+        return Box::pin(grpc(&app, &site, route, ip, &host, req, log)).await;
     }
     let policy = app.security.policy.load_full();
     let inspection = policy.sites.get(&site.name).cloned();
@@ -553,7 +553,7 @@ pub async fn handle(
             let mode = site.waf_mode(waf.as_ref().map(|w| w.mode));
             MessageInspection { rules, waf, mode }
         });
-        return websocket(app, &site, route, &ctx, inspect, host, req, log).await;
+        return Box::pin(websocket(app, &site, route, &ctx, inspect, host, req, log)).await;
     }
 
     let declared = req
@@ -618,7 +618,7 @@ pub async fn handle(
         };
         if let (Some(waf), true) = (&waf, mode != WafMode::Off)
             && let Some((tag, denial)) =
-                body_phase(&app, &ctx, waf, mode, &parts, peer, &bytes).await
+                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, &bytes)).await
         {
             let mut log = log;
             log.record.waf = Some(tag);
@@ -653,7 +653,13 @@ pub async fn handle(
                 .into_response();
         }
         if let Some(av) = antivirus {
-            match crate::security::antivirus::scan_body(av, content_type.as_deref(), &bytes).await {
+            match Box::pin(crate::security::antivirus::scan_body(
+                av,
+                content_type.as_deref(),
+                &bytes,
+            ))
+            .await
+            {
                 Ok(crate::security::antivirus::Scan::Clean) => {}
                 Ok(crate::security::antivirus::Scan::Infected { signature, part }) => {
                     tracing::warn!(%ip, site = %site.name, %signature, %part, "malware upload blocked");
@@ -691,7 +697,8 @@ pub async fn handle(
             .extensions
             .get::<crate::guard::WafBodyPending>()
             .is_some()
-        && let Some((tag, denial)) = body_phase(&app, &ctx, waf, mode, &parts, peer, b"").await
+        && let Some((tag, denial)) =
+            Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
     {
         // The edge guard inspected only the head, and no body was read
         // here: the body phase (where CRS checks arguments) still runs.
@@ -787,14 +794,17 @@ pub async fn handle(
             } else {
                 headers.clone()
             };
-            if !add_credentials(
-                &app,
-                &site,
-                route,
-                (parts.method.as_str(), &url),
-                &mut headers,
-            )
-            .await
+            // Boxed and skipped without credentials: a token fetch is a
+            // large future, kept out of every request's state.
+            if route.auth.is_some()
+                && !Box::pin(add_credentials(
+                    &app,
+                    &site,
+                    route,
+                    (parts.method.as_str(), &url),
+                    &mut headers,
+                ))
+                .await
             {
                 log.finish(503, None, "upstream_auth_unavailable");
                 return status(
@@ -870,7 +880,7 @@ pub async fn handle(
                             peer: SocketAddr::new(ip, peer.port()),
                         };
                         let request_body = buffered.clone().unwrap_or_default();
-                        let inspected = inspect_response(
+                        let inspected = Box::pin(inspect_response(
                             &app,
                             waf,
                             mode,
@@ -879,7 +889,7 @@ pub async fn handle(
                             &headers,
                             response_body,
                             insp.response_limit_bytes,
-                        )
+                        ))
                         .await;
                         match inspected {
                             Ok(body) => body,

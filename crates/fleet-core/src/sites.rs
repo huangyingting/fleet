@@ -466,8 +466,11 @@ pub async fn dispatch(
     let host = host.unwrap_or_default();
     let web = site.kind.is_web();
     if web
-        && let Some(response) =
-            crate::site_proxy::forward_auth(&app, &site, peer, &host, &mut req).await
+        && site.forward_auth.is_some()
+        && let Some(response) = Box::pin(crate::site_proxy::forward_auth(
+            &app, &site, peer, &host, &mut req,
+        ))
+        .await
     {
         return response;
     }
@@ -482,11 +485,10 @@ pub async fn dispatch(
                     // only responses meant for any caller are shared.
                     let authenticated = site.forward_auth.is_some()
                         || req.extensions().get::<crate::ext::Principal>().is_some();
-                    cache
-                        .serve(req, authenticated, |req| {
-                            crate::site_proxy::handle(app, site.clone(), peer, host, req)
-                        })
-                        .await
+                    Box::pin(cache.serve(req, authenticated, |req| {
+                        crate::site_proxy::handle(app, site.clone(), peer, host, req)
+                    }))
+                    .await
                 }
                 (None, None) => crate::site_proxy::handle(app, site, peer, host, req).await,
             }
@@ -496,7 +498,7 @@ pub async fn dispatch(
     let mut response = if filters.is_empty() {
         serve(req).await
     } else {
-        crate::filters::run(&app, &site, filters, peer, req, serve).await
+        Box::pin(crate::filters::run(&app, &site, filters, peer, req, serve)).await
     };
     if web && site.compress {
         response.extensions_mut().insert(Compress);
