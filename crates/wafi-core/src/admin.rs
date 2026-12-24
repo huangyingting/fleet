@@ -1138,7 +1138,6 @@ pub async fn delete_patch(State(gw): State<Arc<Gateway>>, Path(id): Path<String>
 /// The console's front page: what is enforced, traffic totals (the console
 /// turns them into rates), the mode, the XDP guard.
 pub async fn overview(State(gw): State<Arc<Gateway>>) -> Response {
-    use std::sync::atomic::Ordering;
     let app = &gw.app;
     let security = &app.security;
     let bans = security.state.bans();
@@ -1160,8 +1159,8 @@ pub async fn overview(State(gw): State<Arc<Gateway>>) -> Response {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "now": wafi_common::util::unix_now(),
-        "requests_total": security.requests.load(Ordering::Relaxed),
-        "refusals_total": security.refusals.load(Ordering::Relaxed),
+        "requests_total": security.requests.total(),
+        "refusals_total": security.refusals.total(),
         "under_attack": security.state.under_attack().map(|m| (*m).clone()),
         "enforcement": {
             "bans": bans.len() - nets,

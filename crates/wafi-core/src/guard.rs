@@ -383,9 +383,7 @@ where
 {
     let started = Instant::now();
     let app = gw.app.clone();
-    app.security
-        .requests
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    app.security.requests.add(1);
     let grpc = crate::grpc::is_grpc(req.headers());
     // Only the gateway names the caller to upstreams.
     req.headers_mut().remove(PRINCIPAL_HEADER);

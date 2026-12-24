@@ -100,9 +100,12 @@ impl Patch {
                 );
             }
             (None, Some(text)) => {
+                // One directive, one line: nothing else (`SecRuleEngine
+                // Off`, `Include`) rides along.
                 ensure!(
-                    text.trim_start().starts_with("SecRule"),
-                    "patch {}: seclang must be one SecRule",
+                    text.trim_start().starts_with("SecRule ")
+                        && !text.trim().contains(['\n', '\r']),
+                    "patch {}: seclang must be one SecRule, on one line",
                     self.id
                 );
                 ensure!(
@@ -309,6 +312,17 @@ mod tests {
         let s = patch(serde_json::json!({"id": "y", "seclang": rule}));
         assert!(s.validate().is_ok());
         assert_eq!(Patch::seclang_id(rule), Some("9000001"));
+        let smuggled = format!("{rule}\nSecRuleEngine Off");
+        assert!(
+            patch(serde_json::json!({"id": "z", "seclang": smuggled}))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            patch(serde_json::json!({"id": "z", "seclang": "SecRuleEngine Off"}))
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod behavior;
 pub mod bots;
 pub mod challenge;
 pub mod consistency;
+pub mod counter;
 pub mod distribution;
 pub mod export;
 pub mod feeds;
@@ -27,7 +28,7 @@ pub mod waf_tuning;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -246,9 +247,10 @@ pub struct Security {
     /// Virtual patches in force, and where they are kept.
     pub patches: ArcSwap<patches::PatchSet>,
     pub patch_store: patches::PatchStore,
-    /// Requests guarded and refused, for the under-attack trigger.
-    pub requests: AtomicU64,
-    pub refusals: AtomicU64,
+    /// Requests guarded and refused, for the under-attack trigger (per
+    /// thread: every request adds to it).
+    pub requests: counter::Sharded,
+    pub refusals: counter::Sharded,
     dns: ArcSwap<DnsChecks>,
     metrics: SecurityMetrics,
 }
@@ -340,8 +342,8 @@ impl Security {
                 Some(shared) => patches::PatchStore::Redis(shared.clone()),
                 None => patches::PatchStore::Local(patch_file),
             },
-            requests: AtomicU64::new(0),
-            refusals: AtomicU64::new(0),
+            requests: counter::Sharded::default(),
+            refusals: counter::Sharded::default(),
             dns: ArcSwap::from_pointee(DnsChecks::new(Dns::system())),
             policy: ArcSwap::from_pointee(loaded.policy),
             waf: ArcSwapOption::new(loaded.waf.flatten().map(Arc::new)),
@@ -698,10 +700,7 @@ impl Security {
         let (mut requests, mut refusals) = (0u64, 0u64);
         loop {
             tick.tick().await;
-            let (r, f) = (
-                self.requests.load(Ordering::Relaxed),
-                self.refusals.load(Ordering::Relaxed),
-            );
+            let (r, f) = (self.requests.total(), self.refusals.total());
             let (rps, refused) = (r.saturating_sub(requests), f.saturating_sub(refusals));
             (requests, refusals) = (r, f);
             let mode = self.state.under_attack();
@@ -1105,7 +1104,7 @@ impl Security {
                 event.action.as_str(),
                 "detect" | "log" | "dry_run" | "allow"
             ) {
-                self.refusals.fetch_add(1, Ordering::Relaxed);
+                self.refusals.add(1);
             }
             self.audit.record(event);
             if let Some(signal) = signal {
