@@ -30,6 +30,110 @@ use tokio::net::TcpStream;
 use crate::App;
 use crate::config::{Edge, Tls};
 
+/// The TLS side of a connection, for its requests.
+#[derive(Debug, Default)]
+pub struct TlsInfo {
+    /// The name the client asked for (SNI).
+    pub server_name: Option<String>,
+    /// The handshake asked for a client certificate (a site with
+    /// `client_certs`).
+    pub asked: bool,
+    /// The certificate the client presented, verified.
+    pub client_cert: Option<ClientCert>,
+}
+
+/// A verified client certificate, leaf first.
+#[derive(Debug)]
+pub struct ClientCert {
+    pub chain: Vec<CertificateDer<'static>>,
+    pub subject: String,
+}
+
+impl ClientCert {
+    fn new(chain: &[CertificateDer<'_>]) -> Option<Self> {
+        let leaf = chain.first()?;
+        let subject = x509_parser::parse_x509_certificate(leaf)
+            .map(|(_, c)| c.subject().to_string())
+            .unwrap_or_default();
+        Some(Self {
+            chain: chain.iter().map(|c| c.clone().into_owned()).collect(),
+            subject,
+        })
+    }
+
+    /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440): DER as byte
+    /// sequences (`:base64:`).
+    pub fn rfc9440(&self) -> (axum::http::HeaderValue, Option<axum::http::HeaderValue>) {
+        use base64::Engine;
+        let item = |c: &CertificateDer| {
+            format!(":{}:", base64::engine::general_purpose::STANDARD.encode(c))
+        };
+        let leaf = axum::http::HeaderValue::from_str(&item(&self.chain[0])).expect("base64");
+        let chain = (self.chain.len() > 1).then(|| {
+            let list: Vec<String> = self.chain[1..].iter().map(item).collect();
+            axum::http::HeaderValue::from_str(&list.join(", ")).expect("base64")
+        });
+        (leaf, chain)
+    }
+}
+
+/// Connections that may carry TLS details.
+pub trait ConnInfo {
+    fn tls_info(&self) -> Option<Arc<TlsInfo>> {
+        None
+    }
+}
+
+impl ConnInfo for TcpStream {}
+
+/// A TLS connection, with what the handshake established.
+pub struct TlsConn {
+    inner: tokio_rustls::server::TlsStream<TcpStream>,
+    info: Arc<TlsInfo>,
+}
+
+impl ConnInfo for TlsConn {
+    fn tls_info(&self) -> Option<Arc<TlsInfo>> {
+        Some(self.info.clone())
+    }
+}
+
+impl AsyncRead for TlsConn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TlsConn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 pub struct ConnectionLimiter {
     max_total: usize,
     max_per_ip: usize,
@@ -111,6 +215,7 @@ impl Drop for ConnectionGuard {
 /// TLS fingerprint) when closed.
 pub struct GuardedStream<S> {
     inner: S,
+    tls: Option<Arc<TlsInfo>>,
     _guard: ConnectionGuard,
     _ja4: Option<crate::security::ja4::Ja4Guard>,
     activity: Registration,
@@ -529,7 +634,7 @@ impl<A, S> Accept<TcpStream, S> for EdgeAcceptor<A>
 where
     A: Accept<TcpStream, S> + Clone + Send + Sync + 'static,
     A::Future: Send + 'static,
-    A::Stream: AsyncRead + AsyncWrite + Unpin,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + ConnInfo,
     S: Send + 'static,
 {
     type Stream = GuardedStream<A::Stream>;
@@ -576,6 +681,7 @@ where
                 })??;
             Ok((
                 GuardedStream {
+                    tls: stream.tls_info(),
                     inner: stream,
                     _guard: guard,
                     _ja4: fingerprint,
@@ -606,13 +712,17 @@ fn harden(builder: &mut Builder<TokioExecutor>, edge: &Edge) {
 
 fn rustls_config(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+    clients: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 ) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     // Safe defaults: TLS 1.2 and 1.3 with AEAD suites only.
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?;
+    let builder = match clients {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(resolver);
     // `acme-tls/1` is only ever negotiated by ACME validation servers
     // (TLS-ALPN-01); ordinary clients offer h2/http1.1.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"acme-tls/1".to_vec()];
@@ -710,6 +820,85 @@ pub fn check_certificate_files(
 pub struct TlsSetup {
     pub config: Arc<rustls::ServerConfig>,
     pub acme: Option<Arc<crate::acme::Acme>>,
+    /// For the names of sites with `client_certs`: a configuration that
+    /// asks for (and verifies) client certificates.
+    pub client_auth: Option<ClientAuthSetup>,
+}
+
+#[derive(Clone)]
+pub struct ClientAuthSetup {
+    pub config: Arc<rustls::ServerConfig>,
+    /// Names whose handshake asks for a certificate.
+    hosts: std::collections::HashSet<String>,
+    /// Every site name (others go to the default site).
+    known: std::collections::HashSet<String>,
+    /// The default site asks for one.
+    default: bool,
+}
+
+impl ClientAuthSetup {
+    fn asks(&self, name: Option<&str>) -> bool {
+        match name {
+            Some(name) if self.known.contains(name) => self.hosts.contains(name),
+            _ => self.default,
+        }
+    }
+}
+
+/// Client certificates must chain to `[client_certs]` CAs (and not be
+/// revoked); clients without one are let through the handshake, and sites
+/// decide (`required` or `optional`), as nginx's `ssl_verify_client`.
+fn client_verifier(
+    certs: &crate::config::ClientCerts,
+) -> anyhow::Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&certs.ca_file)
+        .with_context(|| format!("client_certs: {}", certs.ca_file.display()))?
+    {
+        roots.add(cert?)?;
+    }
+    anyhow::ensure!(
+        !roots.is_empty(),
+        "client_certs: no CA in {}",
+        certs.ca_file.display()
+    );
+    let mut crls = Vec::new();
+    for file in &certs.crl_files {
+        for crl in rustls::pki_types::CertificateRevocationListDer::pem_file_iter(file)
+            .with_context(|| format!("client_certs: {}", file.display()))?
+        {
+            crls.push(crl?);
+        }
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Ok(
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .with_crls(crls)
+            .allow_unauthenticated()
+            .build()?,
+    )
+}
+
+fn client_auth(
+    app: &App,
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+) -> anyhow::Result<Option<ClientAuthSetup>> {
+    let Some(certs) = &app.config.client_certs else {
+        return Ok(None);
+    };
+    let sites = &app.config.sites;
+    Ok(Some(ClientAuthSetup {
+        config: rustls_config(resolver, Some(client_verifier(certs)?))?,
+        hosts: sites
+            .iter()
+            .filter(|s| s.client_certs.is_some())
+            .flat_map(|s| s.hosts.iter().cloned())
+            .collect(),
+        known: sites.iter().flat_map(|s| s.hosts.iter().cloned()).collect(),
+        default: sites
+            .iter()
+            .any(|s| s.hosts.is_empty() && s.client_certs.is_some()),
+    }))
 }
 
 /// The TLS of the public listeners (certificate files or ACME, whose
@@ -723,9 +912,11 @@ pub fn tls_config(app: &App) -> anyhow::Result<Option<TlsSetup>> {
             key_file,
         }) => {
             tracing::info!(cert = %cert_file.display(), "TLS with certificate files");
+            let resolver = file_resolver(cert_file, key_file)?;
             Some(TlsSetup {
-                config: rustls_config(file_resolver(cert_file, key_file)?)?,
+                config: rustls_config(resolver.clone(), None)?,
                 acme: None,
+                client_auth: client_auth(app, resolver)?,
             })
         }
         Some(
@@ -742,7 +933,8 @@ pub fn tls_config(app: &App) -> anyhow::Result<Option<TlsSetup>> {
             acme.spawn();
             tracing::info!("TLS with automatic certificates");
             Some(TlsSetup {
-                config: rustls_config(acme.clone())?,
+                config: rustls_config(acme.clone(), None)?,
+                client_auth: client_auth(app, acme.clone())?,
                 acme: Some(acme),
             })
         }
@@ -756,18 +948,20 @@ pub fn tls_config(app: &App) -> anyhow::Result<Option<TlsSetup>> {
 pub struct TlsAcceptor {
     config: Arc<rustls::ServerConfig>,
     acme: Option<Arc<crate::acme::Acme>>,
+    client_auth: Option<ClientAuthSetup>,
     /// How long a handshake waits for an on-demand certificate; issuance
     /// goes on after that, for the client's next attempt.
     wait: Duration,
 }
 
 impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
-    type Stream = tokio_rustls::server::TlsStream<TcpStream>;
+    type Stream = TlsConn;
     type Service = S;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, S)>> + Send>>;
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let (config, acme, wait) = (self.config.clone(), self.acme.clone(), self.wait);
+        let client_auth = self.client_auth.clone();
         Box::pin(async move {
             let start =
                 tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
@@ -785,8 +979,30 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
                     let _ = tokio::time::timeout(wait, task).await;
                 }
             }
+            // Sites with client certificates get a handshake that asks for
+            // one; the others are spared the browser's certificate prompt.
+            let name = start
+                .client_hello()
+                .server_name()
+                .map(str::to_ascii_lowercase);
+            let (config, asked) = match &client_auth {
+                Some(auth) if auth.asks(name.as_deref()) => (auth.config.clone(), true),
+                _ => (config, false),
+            };
             let tls = start.into_stream(config).await?;
-            Ok((tls, service))
+            let connection = tls.get_ref().1;
+            let info = TlsInfo {
+                server_name: connection.server_name().map(str::to_string),
+                asked,
+                client_cert: connection.peer_certificates().and_then(ClientCert::new),
+            };
+            Ok((
+                TlsConn {
+                    inner: tls,
+                    info: Arc::new(info),
+                },
+                service,
+            ))
         })
     }
 }
@@ -893,6 +1109,7 @@ pub async fn serve_public(
                 TlsAcceptor {
                     config: tls.config,
                     acme: tls.acme,
+                    client_auth: tls.client_auth,
                     wait: handshake_timeout.saturating_sub(Duration::from_secs(2)),
                 },
                 Some(app.security.ja4.clone())
@@ -913,6 +1130,12 @@ pub async fn serve_public(
 
 /// How long connections may take to finish once the listener stops.
 const DRAIN: Duration = Duration::from_secs(60);
+/// When draining: how long HTTP/1 connections are told to close (each
+/// response carries `Connection: close`, and the client reconnects to the
+/// successor) before idle ones are closed. Closing an idle keep-alive
+/// connection at once races with a request the client is sending on it
+/// (Envoy and HAProxy drain the same way).
+const DRAIN_GRACE: Duration = Duration::from_secs(3);
 
 /// Resolves once the flag is true (never, if its sender is gone).
 pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
@@ -938,7 +1161,7 @@ async fn accept_loop<A>(
 where
     A: Accept<TcpStream, ()> + Clone + Send + Sync + 'static,
     A::Future: Send + 'static,
-    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + ConnInfo + 'static,
 {
     let builder = Arc::new(builder);
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
@@ -970,9 +1193,27 @@ where
                         }
                     };
                     let activity = app.connections.get(&peer);
-                    let service = tower::ServiceExt::map_request(router, move |mut req: axum::http::Request<hyper::body::Incoming>| {
+                    let tls = stream.tls.clone();
+                    let draining = Arc::new(AtomicBool::new(false));
+                    let closing = draining.clone();
+                    let service = tower::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
                         req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
-                        req
+                        if let Some(tls) = &tls {
+                            req.extensions_mut().insert(tls.clone());
+                        }
+                        let http1 = req.version() < axum::http::Version::HTTP_2;
+                        let response = tower::ServiceExt::oneshot(router.clone(), req);
+                        let closing = closing.clone();
+                        async move {
+                            let mut response = response.await?;
+                            if http1 && closing.load(Ordering::Acquire) {
+                                response.headers_mut().insert(
+                                    axum::http::header::CONNECTION,
+                                    axum::http::HeaderValue::from_static("close"),
+                                );
+                            }
+                            Ok::<_, std::convert::Infallible>(response)
+                        }
                     });
                     let service = hyper_util::service::TowerToHyperService::new(service);
                     let conn = builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service);
@@ -981,8 +1222,15 @@ where
                         _ = conn.as_mut() => return,
                         _ = until_set(drain) => {}
                     }
-                    // Draining. A connection accepted just before has its
-                    // request in flight: serve it before closing.
+                    // Draining: HTTP/1 responses ask clients to reconnect
+                    // (to the successor) for a while.
+                    draining.store(true, Ordering::Release);
+                    tokio::select! {
+                        _ = conn.as_mut() => return,
+                        _ = tokio::time::sleep(DRAIN_GRACE) => {}
+                    }
+                    // A connection accepted just before has its request in
+                    // flight: serve it before closing.
                     let first_request = async {
                         while activity.as_ref().is_some_and(|a| a.requests.load(Ordering::Acquire) == 0) {
                             tokio::time::sleep(Duration::from_millis(10)).await;

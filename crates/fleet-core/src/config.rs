@@ -62,6 +62,11 @@ pub struct Config {
     /// MQTT, any TLS service by name).
     #[serde(default)]
     pub tcp: Vec<TcpProxy>,
+    /// Client certificates (mutual TLS) for sites and TCP proxies that ask
+    /// for them: the CAs they must chain to.
+    pub client_certs: Option<ClientCerts>,
+    /// Distributed tracing (OpenTelemetry, exported over OTLP/HTTP).
+    pub tracing: Option<Tracing>,
     /// Top-level settings of extension modules (`keys_file`, `models`,
     /// ...), by key; each module reads its own (see [`Config::section`]).
     #[serde(skip)]
@@ -161,6 +166,33 @@ pub struct Site {
     /// Proxy sites: TLS to `https://` upstreams (client certificate,
     /// trusted CAs); routes may set their own.
     pub upstream_tls: Option<UpstreamTls>,
+    /// Headers set, added or removed on requests (to upstreams) and
+    /// responses; routes add their own.
+    #[serde(default)]
+    pub headers: HeaderRules,
+    /// Cross-origin requests from browsers (CORS).
+    pub cors: Option<Cors>,
+    /// Redirects, in order; the first that matches answers.
+    #[serde(default)]
+    pub redirects: Vec<Redirect>,
+    /// Path rewrites, in order, before anything else sees the request.
+    #[serde(default)]
+    pub rewrites: Vec<Rewrite>,
+    /// Proxy sites: how upstreams are chosen; routes may set their own.
+    pub lb: Option<LoadBalancing>,
+    /// Proxy sites: when a request goes to another upstream.
+    pub retries: Option<Retries>,
+    /// Proxy sites: instead of the global `[timeouts]`.
+    pub timeouts: Option<RouteTimeouts>,
+    /// Proxy sites: responses kept in memory and served again (RFC 9111).
+    pub cache: Option<Cache>,
+    /// Ask TLS clients for a certificate (`[client_certs]`): `required`
+    /// refuses requests without one.
+    pub client_certs: Option<ClientCertMode>,
+    /// Proxy sites: pass the client certificate to the upstream in
+    /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440).
+    #[serde(default)]
+    pub forward_client_cert: bool,
     /// Settings of extension modules in this site (`auth`, `plugins`, ...);
     /// read with [`Config::site_section`].
     #[serde(skip)]
@@ -210,6 +242,297 @@ pub struct SiteRoute {
     pub upstream_auth: Option<UpstreamAuth>,
     /// Instead of the site's `upstream_tls`.
     pub upstream_tls: Option<UpstreamTls>,
+    /// After the site's.
+    #[serde(default)]
+    pub headers: HeaderRules,
+    /// Instead of the site's.
+    pub lb: Option<LoadBalancing>,
+    pub retries: Option<Retries>,
+    pub timeouts: Option<RouteTimeouts>,
+}
+
+/// Header changes: `set` replaces, `add` appends, `default` sets when
+/// absent, `remove` deletes. Values may hold placeholders: `{client_ip}`,
+/// `{host}`, `{method}`, `{path}`, `{query}`, `{uri}`, `{scheme}`,
+/// `{request_id}`, `{trace_id}`, `{principal}`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderOps {
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    #[serde(default)]
+    pub add: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+impl HeaderOps {
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+            && self.add.is_empty()
+            && self.default.is_empty()
+            && self.remove.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderRules {
+    /// Proxy sites: on the request to the upstream.
+    #[serde(default)]
+    pub request: HeaderOps,
+    /// On the response to the client (refusals included).
+    #[serde(default)]
+    pub response: HeaderOps,
+}
+
+/// CORS (the Fetch standard): preflights answered by the gateway, and the
+/// `Access-Control-*` headers on responses to allowed origins.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Cors {
+    /// `https://app.example.com`, `https://*.example.com` (any subdomain),
+    /// or `*`.
+    pub allow_origins: Vec<String>,
+    #[serde(default = "default_cors_methods")]
+    pub allow_methods: Vec<String>,
+    /// Request headers allowed; `*` (the default) allows those a preflight
+    /// asks for.
+    #[serde(default = "default_cors_headers")]
+    pub allow_headers: Vec<String>,
+    /// Response headers scripts may read.
+    #[serde(default)]
+    pub expose_headers: Vec<String>,
+    /// Cookies and credentials (not with `*` origins).
+    #[serde(default)]
+    pub allow_credentials: bool,
+    /// How long browsers keep a preflight's answer.
+    #[serde(default = "default_cors_max_age")]
+    pub max_age_secs: u64,
+}
+
+fn default_cors_methods() -> Vec<String> {
+    ["GET", "HEAD", "POST"].map(String::from).to_vec()
+}
+
+fn default_cors_headers() -> Vec<String> {
+    vec!["*".into()]
+}
+
+fn default_cors_max_age() -> u64 {
+    600
+}
+
+/// Which request paths a redirect or rewrite applies to: `path` (exact,
+/// or a prefix ending in `*`) or `regex` (captures as `$1`...).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Redirect {
+    pub path: Option<String>,
+    pub regex: Option<String>,
+    /// Where to: a path or an absolute URL, with `$1`... and placeholders
+    /// (`{path}`, `{query}`, `{uri}`, `{host}`). The query is kept unless
+    /// `to` has one.
+    pub to: String,
+    /// 301, 302 (default), 303, 307 or 308.
+    #[serde(default = "default_redirect_status")]
+    pub status: u16,
+}
+
+fn default_redirect_status() -> u16 {
+    302
+}
+
+/// An internal rewrite of the path (and query): the request goes on as if
+/// it had been for `to`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Rewrite {
+    pub path: Option<String>,
+    pub regex: Option<String>,
+    pub to: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LbPolicy {
+    /// In turn, by weight (smooth weighted round robin, as nginx).
+    #[default]
+    RoundRobin,
+    /// The fewest requests in flight relative to weight.
+    LeastConn,
+    /// At random, by weight.
+    Random,
+    /// The first healthy one, in the order listed (failover).
+    First,
+    /// By client address (consistent: rendezvous hashing).
+    IpHash,
+    /// By a request header's value (consistent); round robin without it.
+    Header,
+    /// Sticky sessions: a cookie names the upstream a client was given.
+    Cookie,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LoadBalancing {
+    #[serde(default)]
+    pub policy: LbPolicy,
+    /// One per upstream, in order (default 1 each).
+    #[serde(default)]
+    pub weights: Vec<u32>,
+    /// `header`: the header hashed.
+    pub header: Option<String>,
+    /// `cookie`: its name (default `fleet_upstream`).
+    pub cookie: Option<String>,
+    /// `cookie`: lifetime; a session cookie by default.
+    pub cookie_max_age_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryOn {
+    /// The upstream could not be reached (nothing was sent).
+    ConnectFailure,
+    /// No response headers within the first-byte timeout.
+    Timeout,
+    #[serde(rename = "5xx")]
+    Status5xx,
+    #[serde(rename = "502")]
+    Status502,
+    #[serde(rename = "503")]
+    Status503,
+    #[serde(rename = "504")]
+    Status504,
+}
+
+/// Retries go to the next upstream (the same one when there is one), for
+/// requests whose body can be sent again. Methods that are not idempotent
+/// (POST, PATCH) are retried only when nothing was sent, unless
+/// `non_idempotent` (as nginx's `proxy_next_upstream`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Retries {
+    /// Attempts in all (default: one per upstream); 1 means no retries.
+    pub tries: Option<usize>,
+    #[serde(default = "default_retry_on")]
+    pub on: Vec<RetryOn>,
+    #[serde(default)]
+    pub non_idempotent: bool,
+}
+
+impl Default for Retries {
+    fn default() -> Self {
+        Self {
+            tries: None,
+            on: default_retry_on(),
+            non_idempotent: false,
+        }
+    }
+}
+
+fn default_retry_on() -> Vec<RetryOn> {
+    vec![
+        RetryOn::ConnectFailure,
+        RetryOn::Timeout,
+        RetryOn::Status502,
+        RetryOn::Status503,
+        RetryOn::Status504,
+    ]
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RouteTimeouts {
+    pub connect_ms: Option<u64>,
+    /// Until the response headers.
+    pub first_byte_ms: Option<u64>,
+}
+
+/// An in-memory HTTP cache (RFC 9111) for a proxy site.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Cache {
+    /// Memory for the site's entries (least recently used go first).
+    #[serde(default = "default_cache_bytes")]
+    pub max_bytes: u64,
+    /// Larger responses are not kept.
+    #[serde(default = "default_cache_entry_bytes")]
+    pub max_entry_bytes: usize,
+    /// For 200 responses that say nothing of freshness (nginx's
+    /// `proxy_cache_valid`); 0: only what the upstream allows.
+    #[serde(default)]
+    pub default_ttl_secs: u64,
+    /// A stale response served when the upstream fails (beyond what its
+    /// `stale-if-error` allows).
+    #[serde(default)]
+    pub stale_if_error_secs: u64,
+    /// Concurrent misses for one entry: one goes upstream, the others wait
+    /// for its response (up to this long), as nginx's `proxy_cache_lock`.
+    #[serde(default = "default_cache_lock")]
+    pub lock_timeout_ms: u64,
+    /// Honour clients' `Cache-Control: no-cache` (off, as nginx and
+    /// Varnish: clients could otherwise send every request upstream).
+    #[serde(default)]
+    pub honor_client_no_cache: bool,
+}
+
+fn default_cache_bytes() -> u64 {
+    256 << 20
+}
+
+fn default_cache_entry_bytes() -> usize {
+    8 << 20
+}
+
+fn default_cache_lock() -> u64 {
+    5_000
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCertMode {
+    Required,
+    Optional,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCerts {
+    /// CA certificates (PEM) client certificates must chain to.
+    pub ca_file: PathBuf,
+    /// Revocation lists (PEM).
+    #[serde(default)]
+    pub crl_files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Tracing {
+    /// OTLP/HTTP traces endpoint (`http://collector:4318/v1/traces`).
+    pub endpoint: String,
+    /// Sent with each export (an API key, say).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    /// Share of new traces recorded (0 to 1).
+    #[serde(default = "default_sample_ratio")]
+    pub sample_ratio: f64,
+    /// Continue the client's trace (`traceparent`), keeping its sampling
+    /// decision; else every request starts a trace.
+    #[serde(default = "default_true")]
+    pub accept_incoming: bool,
+}
+
+fn default_service_name() -> String {
+    "fleet-gateway".into()
+}
+
+fn default_sample_ratio() -> f64 {
+    1.0
 }
 
 /// Credentials the gateway sends to upstreams, in place of whatever the
@@ -391,6 +714,10 @@ pub struct TcpProxy {
     /// Send upstreams a PROXY protocol v2 header with the client address.
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// `tls = "terminate"`: clients must present a certificate of
+    /// `[client_certs]`.
+    #[serde(default)]
+    pub require_client_cert: bool,
     /// Clients allowed (addresses, CIDR); everyone when empty. Bans apply
     /// either way.
     #[serde(default)]
@@ -806,6 +1133,8 @@ impl Default for Config {
             xdp: None,
             http3: false,
             tcp: Vec::new(),
+            client_certs: None,
+            tracing: None,
             ext: Sections::default(),
         }
     }
@@ -915,6 +1244,32 @@ impl Config {
             self.max_body_bytes >= 1024,
             "max_body_bytes is unreasonably small"
         );
+        if let Some(certs) = &self.client_certs {
+            for file in std::iter::once(&certs.ca_file).chain(&certs.crl_files) {
+                ensure!(
+                    file.is_file(),
+                    "client_certs: {} is not a file",
+                    file.display()
+                );
+            }
+        }
+        if let Some(tracing) = &self.tracing {
+            ensure!(
+                tracing.endpoint.starts_with("http://") || tracing.endpoint.starts_with("https://"),
+                "tracing.endpoint must be an http(s) URL"
+            );
+            ensure!(
+                (0.0..=1.0).contains(&tracing.sample_ratio),
+                "tracing.sample_ratio: 0 to 1"
+            );
+            for (name, value) in &tracing.headers {
+                ensure!(
+                    axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok()
+                        && axum::http::HeaderValue::from_str(value).is_ok(),
+                    "tracing.headers: {name}"
+                );
+            }
+        }
 
         let kinds = crate::ext::known_kinds();
         let mut hosts = HashSet::new();
@@ -1025,6 +1380,8 @@ impl Config {
                 );
             }
             validate_upstream_access(site, kind)?;
+            validate_site_rules(self, site, kind)
+                .with_context(|| format!("site {:?}", site.hosts))?;
             if kind == SiteKind::PROXY {
                 ensure!(
                     !site.upstreams.is_empty() || !site.routes.is_empty(),
@@ -1135,6 +1492,11 @@ impl Config {
                     );
                 }
             }
+            ensure!(
+                !tcp.require_client_cert
+                    || (tcp.tls == TcpTls::Terminate && self.client_certs.is_some()),
+                "tcp {name}: require_client_cert needs tls = \"terminate\" and [client_certs]"
+            );
             if tcp.tls == TcpTls::Terminate {
                 ensure!(
                     self.tls.is_some(),
@@ -1268,6 +1630,208 @@ impl Sections {
             values,
         })
     }
+}
+
+/// Headers, CORS, redirects, rewrites, load balancing, retries, timeouts,
+/// cache and client certificates of a site.
+fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Result<()> {
+    let proxy = kind == SiteKind::PROXY;
+    let rules = std::iter::once(&site.headers).chain(site.routes.iter().map(|r| &r.headers));
+    for rules in rules {
+        ensure!(
+            proxy || rules.request.is_empty(),
+            "headers.request is for proxy sites"
+        );
+        check_header_ops(&rules.request, crate::rules::PROTECTED_REQUEST)
+            .context("headers.request")?;
+        check_header_ops(&rules.response, crate::rules::PROTECTED_RESPONSE)
+            .context("headers.response")?;
+    }
+    if let Some(cors) = &site.cors {
+        ensure!(
+            !cors.allow_origins.is_empty(),
+            "cors.allow_origins is empty"
+        );
+        for origin in &cors.allow_origins {
+            ensure!(
+                crate::rules::valid_origin_pattern(origin),
+                "cors.allow_origins: {origin} is not *, scheme://host[:port] or scheme://*.domain"
+            );
+        }
+        ensure!(
+            !(cors.allow_credentials && cors.allow_origins.iter().any(|o| o == "*")),
+            "cors: allow_credentials cannot go with * origins (browsers refuse it)"
+        );
+        for method in &cors.allow_methods {
+            ensure!(
+                axum::http::Method::from_bytes(method.as_bytes()).is_ok(),
+                "cors.allow_methods: {method}"
+            );
+        }
+        for name in cors.allow_headers.iter().chain(&cors.expose_headers) {
+            ensure!(
+                name == "*" || axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                "cors: {name} is not a header name"
+            );
+        }
+    }
+    for redirect in &site.redirects {
+        crate::rules::check_matcher(redirect.path.as_deref(), redirect.regex.as_deref())
+            .context("redirects")?;
+        crate::rules::check_target(&redirect.to, true).context("redirects.to")?;
+        ensure!(
+            matches!(redirect.status, 301 | 302 | 303 | 307 | 308),
+            "redirects.status {} is not a redirect",
+            redirect.status
+        );
+    }
+    for rewrite in &site.rewrites {
+        crate::rules::check_matcher(rewrite.path.as_deref(), rewrite.regex.as_deref())
+            .context("rewrites")?;
+        crate::rules::check_target(&rewrite.to, false).context("rewrites.to")?;
+    }
+    let proxy_only = site.lb.is_some()
+        || site.retries.is_some()
+        || site.timeouts.is_some()
+        || site.cache.is_some()
+        || site.forward_client_cert
+        || site
+            .routes
+            .iter()
+            .any(|r| r.lb.is_some() || r.retries.is_some() || r.timeouts.is_some());
+    ensure!(
+        proxy || !proxy_only,
+        "lb, retries, timeouts, cache and forward_client_cert are for proxy sites"
+    );
+    let mut balanced: Vec<(&LoadBalancing, usize)> = Vec::new();
+    if let Some(lb) = &site.lb {
+        if !site.upstreams.is_empty() {
+            balanced.push((lb, site.upstreams.len()));
+        }
+        for route in site
+            .routes
+            .iter()
+            .filter(|r| r.lb.is_none() && !r.upstreams.is_empty())
+        {
+            balanced.push((lb, route.upstreams.len()));
+        }
+    }
+    for route in &site.routes {
+        if let Some(lb) = &route.lb {
+            ensure!(
+                !route.upstreams.is_empty(),
+                "route {}: lb without upstreams",
+                route.path
+            );
+            balanced.push((lb, route.upstreams.len()));
+        }
+    }
+    for (lb, upstreams) in balanced {
+        ensure!(
+            lb.weights.is_empty() || lb.weights.len() == upstreams,
+            "lb.weights: one per upstream ({upstreams})"
+        );
+        ensure!(
+            lb.weights.iter().all(|w| *w >= 1 && *w <= 1000),
+            "lb.weights: 1 to 1000"
+        );
+        ensure!(
+            (lb.policy == LbPolicy::Header) == lb.header.is_some(),
+            "lb.header is for (and needed by) policy = \"header\""
+        );
+        if let Some(header) = &lb.header {
+            ensure!(
+                axum::http::HeaderName::from_bytes(header.as_bytes()).is_ok(),
+                "lb.header: {header}"
+            );
+        }
+        ensure!(
+            lb.policy == LbPolicy::Cookie
+                || (lb.cookie.is_none() && lb.cookie_max_age_secs.is_none()),
+            "lb.cookie is for policy = \"cookie\""
+        );
+        if let Some(cookie) = &lb.cookie {
+            ensure!(
+                !cookie.is_empty()
+                    && cookie
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+                "lb.cookie: {cookie} is not a cookie name"
+            );
+        }
+    }
+    let retries = site
+        .retries
+        .iter()
+        .chain(site.routes.iter().filter_map(|r| r.retries.as_ref()));
+    for retries in retries {
+        ensure!(
+            retries.tries.is_none_or(|t| (1..=10).contains(&t)),
+            "retries.tries: 1 to 10"
+        );
+    }
+    let timeouts = site
+        .timeouts
+        .iter()
+        .chain(site.routes.iter().filter_map(|r| r.timeouts.as_ref()));
+    for timeouts in timeouts {
+        ensure!(
+            timeouts.connect_ms.is_none_or(|t| t >= 1)
+                && timeouts.first_byte_ms.is_none_or(|t| t >= 1),
+            "timeouts must be at least 1 ms"
+        );
+    }
+    if let Some(cache) = &site.cache {
+        ensure!(
+            cache.max_bytes >= cache.max_entry_bytes as u64 && cache.max_entry_bytes >= 1,
+            "cache: max_entry_bytes must be at least 1 and at most max_bytes"
+        );
+    }
+    if let Some(_mode) = site.client_certs {
+        ensure!(
+            config.client_certs.is_some(),
+            "client_certs needs the global [client_certs] (its CAs)"
+        );
+        ensure!(config.tls.is_some(), "client_certs needs [tls]");
+    }
+    ensure!(
+        !site.forward_client_cert || site.client_certs.is_some(),
+        "forward_client_cert needs client_certs"
+    );
+    Ok(())
+}
+
+fn check_header_ops(ops: &HeaderOps, protected: &[&str]) -> anyhow::Result<()> {
+    let names = ops
+        .set
+        .keys()
+        .chain(ops.add.keys())
+        .chain(ops.default.keys())
+        .chain(&ops.remove);
+    for name in names {
+        ensure!(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+            "{name} is not a header name"
+        );
+        let lower = name.to_ascii_lowercase();
+        ensure!(
+            !protected.contains(&lower.as_str()),
+            "{name} is managed by the gateway"
+        );
+    }
+    for value in ops
+        .set
+        .values()
+        .chain(ops.add.values())
+        .chain(ops.default.values())
+    {
+        crate::rules::check_template(value)?;
+        ensure!(
+            !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+            "header values cannot hold line breaks"
+        );
+    }
+    Ok(())
 }
 
 /// `upstream_auth` and `upstream_tls` of a site and its routes.
@@ -1653,5 +2217,82 @@ mod tests {
                 .contains("go together")
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn site_rules_are_checked() {
+        let check = |site: &str, extra: &str| {
+            Config::parse(&format!(
+                "admin_token_file = \"/unused\"\n{extra}\n[[sites]]\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u1\", \"http://u2\"]\n{site}\n"
+            ))
+            .and_then(|c| c.validate())
+            .map_err(|e| format!("{e:#}"))
+        };
+        let fails = |site: &str, text: &str| {
+            let error = check(site, "").unwrap_err();
+            assert!(error.contains(text), "{site}: {error}");
+        };
+        assert_eq!(
+            check(
+                "lb = { policy = \"round_robin\", weights = [2, 1] }\nretries = { tries = 2, on = [\"connect_failure\", \"5xx\"] }\ntimeouts = { first_byte_ms = 500 }\ncache = { default_ttl_secs = 10 }\nredirects = [{ path = \"/a\", to = \"https://b.test{uri}\", status = 308 }]\nrewrites = [{ regex = \"^/x/(.*)\", to = \"/y/$1\" }]\n[sites.headers.request]\nset = { \"X-Id\" = \"{request_id}\" }\n[sites.cors]\nallow_origins = [\"https://*.example.com\"]\nallow_credentials = true",
+                ""
+            ),
+            Ok(())
+        );
+        fails("lb = { weights = [1] }", "one per upstream");
+        fails("lb = { policy = \"header\" }", "lb.header");
+        fails(
+            "lb = { policy = \"cookie\", cookie = \"a b\" }",
+            "cookie name",
+        );
+        fails("retries = { tries = 0 }", "retries.tries");
+        fails(
+            "redirects = [{ path = \"/a\", to = \"{path}\" }]",
+            "must start with /",
+        );
+        fails(
+            "redirects = [{ path = \"/a\", to = \"/b\", status = 200 }]",
+            "not a redirect",
+        );
+        fails("rewrites = [{ regex = \"(\", to = \"/b\" }]", "regex");
+        fails(
+            "rewrites = [{ path = \"/a\", to = \"https://b.test/\" }]",
+            "must start with /",
+        );
+        fails(
+            "[sites.headers.request]\nset = { \"X\" = \"{nope}\" }",
+            "unknown placeholder",
+        );
+        fails(
+            "[sites.headers.response]\nremove = [\"Content-Length\"]",
+            "managed by the gateway",
+        );
+        fails(
+            "[sites.headers.request]\nset = { \"X-Fleet-Principal\" = \"admin\" }",
+            "managed by the gateway",
+        );
+        fails(
+            "[sites.cors]\nallow_origins = [\"*\"]\nallow_credentials = true",
+            "allow_credentials",
+        );
+        fails(
+            "[sites.cors]\nallow_origins = [\"https://a.test/path\"]",
+            "allow_origins",
+        );
+        fails("client_certs = \"required\"", "[client_certs]");
+        fails(
+            "forward_client_cert = true",
+            "forward_client_cert needs client_certs",
+        );
+        let tracing = |ratio: &str| {
+            check(
+                "",
+                &format!(
+                    "[tracing]\nendpoint = \"http://c:4318/v1/traces\"\nsample_ratio = {ratio}"
+                ),
+            )
+        };
+        assert_eq!(tracing("0.5"), Ok(()));
+        assert!(tracing("1.5").unwrap_err().contains("sample_ratio"));
     }
 }

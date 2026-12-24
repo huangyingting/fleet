@@ -100,6 +100,8 @@ struct Finalizer {
     admission: Option<Admission>,
     usage: Option<Usage>,
     ttfb: Option<std::time::Duration>,
+    /// The request's trace, continued by upstream requests.
+    trace: Option<fleet_core::trace::TraceContext>,
 }
 
 impl Finalizer {
@@ -114,6 +116,7 @@ impl Finalizer {
             admission: None,
             usage: None,
             ttfb: None,
+            trace: None,
         }
     }
 }
@@ -199,9 +202,14 @@ pub async fn list_models(
         endpoint: "/v1/models".into(),
         client_ip: ip.to_string(),
         ja4: ctx.ja4.as_deref().map(str::to_string),
+        trace_id: ctx.trace_id.clone(),
         ..Default::default()
     };
     let mut fin = Finalizer::new(llm.clone(), record, started);
+    fin.trace = req
+        .extensions()
+        .get::<fleet_core::trace::TraceContext>()
+        .cloned();
     let Some(key) = principal_key(&req) else {
         return unauthenticated(fin);
     };
@@ -236,6 +244,7 @@ pub async fn completions(
         endpoint: path.clone(),
         client_ip: ip.to_string(),
         ja4: ctx.ja4.as_deref().map(str::to_string),
+        trace_id: ctx.trace_id.clone(),
         user_agent: headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
@@ -244,6 +253,10 @@ pub async fn completions(
     };
     let mut fin = Finalizer::new(llm.clone(), record, started);
     fin.record.waf = req.extensions().get::<WafDetected>().map(|d| d.0.clone());
+    fin.trace = req
+        .extensions()
+        .get::<fleet_core::trace::TraceContext>()
+        .cloned();
     let site = req
         .extensions()
         .get::<Arc<fleet_core::sites::Site>>()
@@ -755,6 +768,11 @@ async fn attempt(
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-request-id", fin.record.request_id.as_str())
         .body(payload);
+    if let Some(trace) = &fin.trace {
+        let mut headers = axum::http::HeaderMap::new();
+        trace.propagate(&mut headers, None);
+        builder = builder.headers(headers);
+    }
     match &upstream {
         Upstream::Node(_) => {
             if let Some(key) = &llm.backend_key {

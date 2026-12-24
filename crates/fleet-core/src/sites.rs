@@ -19,20 +19,33 @@ use crate::waf::WafMode;
 /// requests) and active health (probes).
 pub struct Upstream {
     pub base: String,
+    /// Names it in sticky-session cookies without revealing its address.
+    pub id: String,
     circuit_open_until: AtomicU64,
     epoch: Instant,
     /// Failed its health checks.
     down: std::sync::atomic::AtomicBool,
+    /// Requests in flight (`least_conn`).
+    pub(crate) active: AtomicUsize,
 }
 
 impl Upstream {
-    fn new(base: &str) -> Arc<Self> {
+    pub(crate) fn new(base: &str) -> Arc<Self> {
+        use sha2::Digest;
+        let base = base.trim_end_matches('/').to_string();
+        let id = hex::encode(&sha2::Sha256::digest(base.as_bytes())[..8]);
         Arc::new(Self {
-            base: base.trim_end_matches('/').to_string(),
+            base,
+            id,
             circuit_open_until: AtomicU64::new(0),
             epoch: Instant::now(),
             down: std::sync::atomic::AtomicBool::new(false),
+            active: AtomicUsize::new(0),
         })
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
     }
 
     pub fn healthy(&self) -> bool {
@@ -96,9 +109,15 @@ pub struct ProxyRoute {
     pub files: Option<Files>,
     /// Credentials for the upstreams (`upstream_auth`).
     pub auth: Option<Arc<crate::upstream_auth::Credentials>>,
-    /// Clients with the route's `upstream_tls`; None: the shared ones.
+    /// Clients with the route's `upstream_tls` (or its own connect
+    /// timeout); None: the shared ones.
     pub tls: Option<Arc<crate::upstream_tls::TlsClients>>,
-    next: AtomicUsize,
+    pub balancer: crate::balance::Balancer,
+    pub retries: crate::config::Retries,
+    /// Instead of the global first-byte timeout.
+    pub first_byte: Option<Duration>,
+    /// The route's header changes (after the site's).
+    pub headers: crate::rules::Headers,
 }
 
 impl ProxyRoute {
@@ -120,17 +139,15 @@ impl ProxyRoute {
         }
     }
 
-    /// Upstreams in the order to try: round-robin start, healthy first.
+    /// Upstreams in the order to try (by the route's `lb`), healthy
+    /// first.
     pub fn order(&self) -> Vec<Arc<Upstream>> {
-        let n = self.upstreams.len();
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % n.max(1);
-        let rotated: Vec<Arc<Upstream>> = (0..n)
-            .map(|i| self.upstreams[(start + i) % n].clone())
-            .collect();
-        let (mut healthy, unhealthy): (Vec<_>, Vec<_>) =
-            rotated.into_iter().partition(|u| u.healthy());
-        healthy.extend(unhealthy);
-        healthy
+        self.balancer.order(&self.upstreams, None)
+    }
+
+    /// As [`order`](Self::order), for a request (hashing, sticky sessions).
+    pub fn order_for(&self, pick: &crate::balance::Pick) -> Vec<Arc<Upstream>> {
+        self.balancer.order(&self.upstreams, Some(pick))
     }
 }
 
@@ -148,6 +165,11 @@ pub struct Site {
     pub forward_auth: Option<crate::config::ForwardAuth>,
     /// Forwards gRPC.
     pub grpc: bool,
+    /// Rewrites, redirects, header changes, CORS.
+    pub rules: crate::rules::SiteRules,
+    pub cache: Option<Arc<crate::cache::Cache>>,
+    pub client_certs: Option<crate::config::ClientCertMode>,
+    pub forward_client_cert: bool,
 }
 
 impl Site {
@@ -167,6 +189,14 @@ pub struct Sites {
 
 impl Sites {
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+        Self::build(config, None)
+    }
+
+    /// The sites, their caches counted in `metrics`.
+    pub fn build(
+        config: &Config,
+        metrics: Option<&crate::metrics::Metrics>,
+    ) -> anyhow::Result<Self> {
         let mut by_host = HashMap::new();
         let mut default = None;
         let product = crate::ext::product();
@@ -185,66 +215,114 @@ impl Sites {
                 .as_ref()
                 .map(|a| crate::upstream_auth::Credentials::new(a).map(Arc::new))
                 .transpose()?;
-            let site_tls = site
-                .upstream_tls
-                .as_ref()
-                .map(|t| {
-                    crate::upstream_tls::TlsClients::new(t, config.timeouts.connect()).map(Arc::new)
-                })
-                .transpose()?;
-            let mut routes: Vec<ProxyRoute> = Vec::new();
-            for r in &site.routes {
-                let upstream = r.root.is_none();
-                let auth = match &r.upstream_auth {
+            // Clients for `upstream_tls`, or for a connect timeout of the
+            // site's or route's own.
+            let clients =
+                |tls: Option<&crate::config::UpstreamTls>,
+                 timeouts: Option<&crate::config::RouteTimeouts>|
+                 -> anyhow::Result<Option<Arc<crate::upstream_tls::TlsClients>>> {
+                    let connect = timeouts
+                        .and_then(|t| t.connect_ms)
+                        .map(Duration::from_millis);
+                    if tls.is_none() && connect.is_none() {
+                        return Ok(None);
+                    }
+                    let tls = tls.cloned().unwrap_or_default();
+                    Ok(Some(Arc::new(crate::upstream_tls::TlsClients::new(
+                        &tls,
+                        connect.unwrap_or(config.timeouts.connect()),
+                    )?)))
+                };
+            let site_tls = clients(site.upstream_tls.as_ref(), site.timeouts.as_ref())?;
+            let route = |prefix: &str,
+                         strip: bool,
+                         upstreams: &[String],
+                         route: Option<&crate::config::SiteRoute>,
+                         files: Option<Files>|
+             -> anyhow::Result<ProxyRoute> {
+                let has_upstreams = !upstreams.is_empty();
+                let auth = match route.and_then(|r| r.upstream_auth.as_ref()) {
                     Some(a) => Some(Arc::new(crate::upstream_auth::Credentials::new(a)?)),
-                    None => site_auth.clone().filter(|_| upstream),
+                    None => site_auth.clone().filter(|_| has_upstreams),
                 };
-                let tls = match &r.upstream_tls {
-                    Some(t) => Some(Arc::new(crate::upstream_tls::TlsClients::new(
-                        t,
-                        config.timeouts.connect(),
-                    )?)),
-                    None => site_tls.clone().filter(|_| upstream),
-                };
-                routes.push(ProxyRoute {
-                    prefix: r.path.clone(),
-                    strip: r.strip_prefix,
-                    upstreams: r.upstreams.iter().map(|u| Upstream::new(u)).collect(),
-                    files: r.root.as_deref().map(|root| files(root, site.spa)),
+                let own_tls = route.and_then(|r| r.upstream_tls.as_ref());
+                let own_timeouts = route.and_then(|r| r.timeouts.as_ref());
+                let tls =
+                    if own_tls.is_some() || own_timeouts.is_some_and(|t| t.connect_ms.is_some()) {
+                        clients(
+                            own_tls.or(site.upstream_tls.as_ref()),
+                            own_timeouts.or(site.timeouts.as_ref()),
+                        )?
+                    } else {
+                        site_tls.clone().filter(|_| has_upstreams)
+                    };
+                let timeouts = own_timeouts.or(site.timeouts.as_ref());
+                Ok(ProxyRoute {
+                    prefix: prefix.into(),
+                    strip,
+                    upstreams: upstreams.iter().map(|u| Upstream::new(u)).collect(),
+                    files,
                     auth,
                     tls,
-                    next: AtomicUsize::new(0),
-                });
+                    balancer: crate::balance::Balancer::new(
+                        route.and_then(|r| r.lb.as_ref()).or(site.lb.as_ref()),
+                        upstreams.len(),
+                    ),
+                    retries: route
+                        .and_then(|r| r.retries.clone())
+                        .or_else(|| site.retries.clone())
+                        .unwrap_or_default(),
+                    first_byte: timeouts
+                        .and_then(|t| t.first_byte_ms)
+                        .map(Duration::from_millis),
+                    headers: match route {
+                        Some(r) => crate::rules::Headers::new(&r.headers)?,
+                        None => crate::rules::Headers::default(),
+                    },
+                })
+            };
+            let mut routes: Vec<ProxyRoute> = Vec::new();
+            for r in &site.routes {
+                let files = r.root.as_deref().map(|root| files(root, site.spa));
+                routes.push(route(
+                    &r.path,
+                    r.strip_prefix,
+                    &r.upstreams,
+                    Some(r),
+                    files,
+                )?);
             }
             if !site.upstreams.is_empty() {
-                routes.push(ProxyRoute {
-                    prefix: "/".into(),
-                    strip: false,
-                    upstreams: site.upstreams.iter().map(|u| Upstream::new(u)).collect(),
-                    files: None,
-                    auth: site_auth.clone(),
-                    tls: site_tls.clone(),
-                    next: AtomicUsize::new(0),
-                });
+                routes.push(route("/", false, &site.upstreams, None, None)?);
             }
             if let Some(root) = &site.root {
-                routes.push(ProxyRoute {
-                    prefix: "/".into(),
-                    strip: false,
-                    upstreams: Vec::new(),
-                    files: Some(files(root, site.spa)),
-                    auth: None,
-                    tls: None,
-                    next: AtomicUsize::new(0),
-                });
+                routes.push(route("/", false, &[], None, Some(files(root, site.spa)))?);
             }
             routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
+            let name = site
+                .hosts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".into());
+            let cache = site.cache.as_ref().map(|c| {
+                let (lookups, bytes) = match metrics {
+                    Some(m) => (
+                        m.cache_lookups.clone(),
+                        m.cache_bytes.with_label_values(&[name.as_str()]),
+                    ),
+                    None => (
+                        prometheus::IntCounterVec::new(
+                            prometheus::Opts::new("cache_lookups_total", "-"),
+                            &["site", "result"],
+                        )
+                        .expect("metric"),
+                        prometheus::IntGauge::new("cache_bytes", "-").expect("metric"),
+                    ),
+                };
+                Arc::new(crate::cache::Cache::new(c, &name, lookups, bytes))
+            });
             let runtime = Arc::new(Site {
-                name: site
-                    .hosts
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "default".into()),
+                name,
                 kind: if site.kind.0.is_empty() {
                     SiteKind::new(product.default_kind)
                 } else {
@@ -257,6 +335,15 @@ impl Sites {
                 health_check: site.health_check.clone(),
                 forward_auth: site.forward_auth.clone(),
                 grpc: site.grpc,
+                rules: crate::rules::SiteRules::new(
+                    &site.rewrites,
+                    &site.redirects,
+                    &site.headers,
+                    site.cors.as_ref(),
+                )?,
+                cache,
+                client_certs: site.client_certs,
+                forward_client_cert: site.forward_client_cert,
             });
             if site.hosts.is_empty() {
                 default = Some(runtime.clone());
@@ -386,9 +473,20 @@ pub async fn dispatch(
     let serve = {
         let (app, site) = (app.clone(), site.clone());
         move |req: axum::extract::Request| async move {
-            match handler {
-                Some(handler) => handler.handle(site, req).await,
-                None => crate::site_proxy::handle(app, site, peer, host, req).await,
+            match (handler, site.cache.clone()) {
+                (Some(handler), _) => handler.handle(site, req).await,
+                (None, Some(cache)) => {
+                    // A caller the gateway (or forward_auth) authenticated:
+                    // only responses meant for any caller are shared.
+                    let authenticated = site.forward_auth.is_some()
+                        || req.extensions().get::<crate::ext::Principal>().is_some();
+                    cache
+                        .serve(req, authenticated, |req| {
+                            crate::site_proxy::handle(app, site.clone(), peer, host, req)
+                        })
+                        .await
+                }
+                (None, None) => crate::site_proxy::handle(app, site, peer, host, req).await,
             }
         }
     };

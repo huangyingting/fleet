@@ -31,6 +31,19 @@ pub fn client_ip(app: &App, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
     app.security.client_ip.resolve(peer, headers)
 }
 
+/// The request's identifier: the one given before the guard, or a new one.
+fn given_request_id(req: &Request) -> String {
+    req.extensions()
+        .get::<crate::rules::RequestId>()
+        .map_or_else(request_id, |id| id.0.to_string())
+}
+
+fn trace_id(req: &Request) -> Option<String> {
+    req.extensions()
+        .get::<crate::trace::TraceContext>()
+        .map(|t| t.trace_id())
+}
+
 pub fn request_id() -> String {
     format!("req_{:016x}", fastrand::u64(..))
 }
@@ -299,8 +312,9 @@ pub fn context(app: &App, peer: SocketAddr, req: &Request) -> RequestContext {
         .get::<RequestContext>()
         .cloned()
         .unwrap_or_else(|| RequestContext {
-            request_id: request_id(),
+            request_id: given_request_id(req),
             ip: client_ip(app, peer, req.headers()),
+            trace_id: trace_id(req),
             ..Default::default()
         })
 }
@@ -345,7 +359,7 @@ pub async fn edge_guard(
     let handler = handler.as_deref();
     let policy = app.security.policy.load_full();
     let mut ctx = RequestContext {
-        request_id: request_id(),
+        request_id: given_request_id(&req),
         ip,
         geo: if policy.uses_geo() {
             policy.geo.lookup(ip)
@@ -356,6 +370,7 @@ pub async fn edge_guard(
         site: site.as_ref().map(|s| s.name.clone()),
         skip_waf: false,
         ja4: app.security.ja4.get(&peer),
+        trace_id: trace_id(&req),
     };
 
     let origin_ok = app.security.client_ip.origin_ok(req.headers());
@@ -414,6 +429,52 @@ pub async fn edge_guard(
                 retry_after: Some(retry_after),
             });
         }
+    }
+
+    // Client certificates (`client_certs`): a connection that did not ask
+    // for one (HTTP/2 reused for another name, HTTP/3) is sent to make one
+    // that does (421, as nginx); `required` refuses requests without.
+    if let (Decision::Pass { .. }, Some(mode)) =
+        (&decision, site.as_ref().and_then(|s| s.client_certs))
+    {
+        let tls = req.extensions().get::<Arc<crate::edge::TlsInfo>>();
+        let refusal = match tls {
+            Some(tls) if tls.asked => (mode == crate::config::ClientCertMode::Required
+                && tls.client_cert.is_none())
+            .then_some((
+                StatusCode::FORBIDDEN,
+                "client_cert_required",
+                "a client certificate is required",
+            )),
+            _ => Some((
+                StatusCode::MISDIRECTED_REQUEST,
+                "client_cert_misdirected",
+                "this connection cannot be used for this host",
+            )),
+        };
+        if let Some((status, reason, message)) = refusal {
+            let response = refused(
+                &gw,
+                handler,
+                &ctx,
+                &req,
+                (status, message).into_response(),
+                reason,
+                None,
+                None,
+                started,
+            );
+            return as_grpc(grpc, response, message);
+        }
+    }
+
+    // CORS preflights are answered here: after bans, rules and budgets,
+    // before authentication (browsers send them without credentials).
+    if let (Decision::Pass { .. }, Some(cors)) =
+        (&decision, site.as_ref().and_then(|s| s.rules.cors.as_ref()))
+        && crate::rules::is_preflight(&req)
+    {
+        return cors.preflight(req.headers());
     }
 
     // gRPC only where the site takes it (refused clearly, not by the WAF
@@ -629,6 +690,7 @@ fn refused(
             .map(|s| s.chars().take(200).collect()),
         waf,
         ja4: ctx.ja4.as_deref().map(str::to_string),
+        trace_id: ctx.trace_id.clone(),
         status: response.status().as_u16(),
         outcome: format!("rejected:{reason}"),
         security,

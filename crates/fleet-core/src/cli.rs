@@ -583,7 +583,13 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     let mut tcp_tasks = Vec::new();
     for (tcp, listener) in tcp_listeners {
         let (gw, stop) = (gw.clone(), public_stop.clone());
-        let tls = tls.as_ref().map(|t| t.config.clone());
+        // Client certificates: the configuration that asks for them.
+        let tls = tls
+            .as_ref()
+            .map(|t| match (&t.client_auth, tcp.require_client_cert) {
+                (Some(auth), true) => auth.config.clone(),
+                _ => t.config.clone(),
+            });
         tcp_tasks.push(tokio::spawn(async move {
             let name = tcp.name.clone();
             if let Err(e) = crate::tcp::serve(gw, tcp, listener, tls, stop).await {

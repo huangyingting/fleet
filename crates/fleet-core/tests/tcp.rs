@@ -428,3 +428,119 @@ async fn presents_client_certificates_to_upstreams() {
     assert_eq!(exchange(addr, b"x").await, b"");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn requires_client_certificates_when_terminating() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    };
+    let connections = Arc::new(AtomicUsize::new(0));
+    let up = echo_upstream(connections.clone()).await;
+    let dir = std::env::temp_dir().join(format!("fleet-tcp-client-certs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf = |name: &str, usage| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![usage];
+        (
+            params.signed_by(&key, &issuer).unwrap().pem(),
+            key.serialize_pem(),
+        )
+    };
+    let (server_cert, server_key) = leaf("db.example.com", ExtendedKeyUsagePurpose::ServerAuth);
+    let (client_cert, client_key) = leaf("app", ExtendedKeyUsagePurpose::ClientAuth);
+    let file = |name: &str, content: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    let (cert_file, key_file, ca_file) = (
+        file("server.pem", &server_cert),
+        file("server.key", &server_key),
+        file("ca.pem", &ca.pem()),
+    );
+
+    let tcp: TcpProxy = toml::from_str(&format!(
+        "name = \"t\"\nlisten = \"127.0.0.1:0\"\nupstreams = [\"{up}\"]\ntls = \"terminate\"\nrequire_client_cert = true"
+    ))
+    .unwrap();
+    let config = Config {
+        tcp: vec![tcp.clone()],
+        tls: Some(Tls::Files {
+            cert_file,
+            key_file,
+        }),
+        client_certs: Some(fleet_core::config::ClientCerts {
+            ca_file: ca_file.clone(),
+            crl_files: vec![],
+        }),
+        ..Config::default()
+    };
+    config.validate().unwrap();
+    let app = App::new(config, "admin".into()).unwrap();
+    let gw = Gateway::new(app.clone(), vec![]).unwrap();
+    // As the gateway does: the configuration that asks for certificates.
+    let tls = fleet_core::edge::tls_config(&app)
+        .unwrap()
+        .and_then(|t| t.client_auth)
+        .map(|a| a.config);
+    assert!(tls.is_some());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    tokio::spawn(fleet_core::tcp::serve(gw, tcp, listener, tls, stopped));
+
+    let connect = |identity: bool| {
+        let (ca, cert, key) = (ca.pem(), client_cert.clone(), client_key.clone());
+        async move {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in rustls::pki_types::pem::PemObject::pem_slice_iter(ca.as_bytes()) {
+                roots.add(c.unwrap()).unwrap();
+            }
+            let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+            let config = if identity {
+                let chain = rustls::pki_types::pem::PemObject::pem_slice_iter(cert.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let key =
+                    rustls::pki_types::pem::PemObject::from_pem_slice(key.as_bytes()).unwrap();
+                builder.with_client_auth_cert(chain, key).unwrap()
+            } else {
+                builder.with_no_client_auth()
+            };
+            let tcp = TcpStream::connect(addr).await.ok()?;
+            let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect("db.example.com".try_into().unwrap(), tcp)
+                .await
+                .ok()?;
+            tls.write_all(b"hi").await.ok()?;
+            tls.shutdown().await.ok()?;
+            let mut out = String::new();
+            tokio::time::timeout(Duration::from_secs(5), tls.read_to_string(&mut out))
+                .await
+                .ok()?
+                .ok()?;
+            Some(out)
+        }
+    };
+    assert_eq!(connect(true).await.as_deref(), Some("echo:hi"));
+    assert_eq!(
+        connect(false).await.unwrap_or_default(),
+        "",
+        "no certificate, no relay"
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}

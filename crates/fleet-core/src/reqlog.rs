@@ -31,6 +31,9 @@ pub struct RequestRecord {
     /// JA4 TLS client fingerprint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ja4: Option<String>,
+    /// The trace it belongs to (tracing on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     /// Security rule or ban that refused the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<String>,

@@ -40,6 +40,9 @@ const FORWARDING: &[&str] = &[
     "x-forwarded-host",
     "x-forwarded-prefix",
     "x-real-ip",
+    // The client certificate comes from the gateway (RFC 9440), if at all.
+    "client-cert",
+    "client-cert-chain",
 ];
 
 /// Tell the upstream which prefix a route took off the path.
@@ -164,6 +167,100 @@ async fn add_credentials(
     }
 }
 
+/// The rest of what a request to an upstream carries: the client
+/// certificate (RFC 9440, `forward_client_cert`), the trace context, and
+/// the site's and route's header rules.
+fn prepare(
+    app: &App,
+    site: &Site,
+    route: &ProxyRoute,
+    ctx: &RequestContext,
+    host: &str,
+    parts: &axum::http::request::Parts,
+    headers: &mut HeaderMap,
+) {
+    if site.forward_client_cert
+        && let Some(cert) = parts
+            .extensions
+            .get::<Arc<crate::edge::TlsInfo>>()
+            .and_then(|t| t.client_cert.as_ref())
+    {
+        let (leaf, chain) = cert.rfc9440();
+        headers.insert(HeaderName::from_static("client-cert"), leaf);
+        if let Some(chain) = chain {
+            headers.insert(HeaderName::from_static("client-cert-chain"), chain);
+        }
+    }
+    let trace = parts.extensions.get::<crate::trace::TraceContext>();
+    if let Some(trace) = trace {
+        trace.propagate(headers, None);
+    }
+    let trace_id = trace.map(|t| t.trace_id()).unwrap_or_default();
+    let vars = crate::rules::Vars {
+        client_ip: ctx.ip.to_string(),
+        host,
+        method: parts.method.as_str(),
+        path: parts.uri.path(),
+        query: parts.uri.query().unwrap_or(""),
+        scheme: if app.config.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        },
+        request_id: &ctx.request_id,
+        trace_id: &trace_id,
+        principal: parts
+            .extensions
+            .get::<crate::ext::Principal>()
+            .map_or("", |p| p.id.as_str()),
+    };
+    crate::rules::apply_request(site, route, headers, &vars);
+}
+
+/// A client span for an upstream attempt (sampled traces), its
+/// `traceparent` in `headers`.
+fn client_span(
+    app: &App,
+    trace: Option<&crate::trace::TraceContext>,
+    method: &str,
+    url: &str,
+    headers: &mut HeaderMap,
+) -> Option<(Arc<crate::trace::Tracer>, crate::trace::ClientSpan)> {
+    let (tracer, trace) = (app.tracer.as_ref()?, trace?);
+    if !trace.sampled {
+        return None;
+    }
+    let span = tracer.client_span(trace, method, url);
+    trace.propagate(headers, Some(span.span));
+    Some((tracer.clone(), span))
+}
+
+/// A body that holds something (a request in flight) until it ends.
+struct Held<T> {
+    inner: Body,
+    _held: T,
+}
+
+impl<T: Unpin> hyper::body::Body for Held<T> {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 struct Logged {
     app: Arc<App>,
     record: RequestRecord,
@@ -199,7 +296,11 @@ async fn grpc(
     log: Logged,
 ) -> Response {
     use crate::grpc::{code, error, forward};
-    let Some(upstream) = route.order().into_iter().next() else {
+    let pick = crate::balance::Pick {
+        ip,
+        headers: req.headers(),
+    };
+    let Some(upstream) = route.order_for(&pick).into_iter().next() else {
         log.finish(200, None, "rejected:no_upstream");
         return error(code::UNAVAILABLE, "no upstream");
     };
@@ -211,6 +312,14 @@ async fn grpc(
     let (target, stripped) = route.upstream_target(&path_and_query);
     let mut headers = upstream_headers(app, req.headers(), ip, host, false);
     forwarded_prefix(&mut headers, stripped);
+    let ctx = req
+        .extensions()
+        .get::<RequestContext>()
+        .cloned()
+        .unwrap_or_default();
+    let (parts, body) = req.into_parts();
+    prepare(app, site, route, &ctx, host, &parts, &mut headers);
+    let req = Request::from_parts(parts, body);
     let url = format!("{}{}", upstream.base, target);
     if !add_credentials(app, site, route, ("POST", &url), &mut headers).await {
         log.finish(200, None, "upstream_auth_unavailable");
@@ -227,16 +336,27 @@ async fn grpc(
             }
         },
     };
-    match forward(
+    let span = client_span(
+        app,
+        req.extensions().get::<crate::trace::TraceContext>(),
+        "POST",
+        &url,
+        &mut headers,
+    );
+    let in_flight = crate::balance::InFlight::new(&upstream);
+    let sent = forward(
         client,
         &url,
         req,
         headers,
         site.max_body_bytes,
-        app.config.timeouts.first_byte(),
+        route.first_byte.unwrap_or(app.config.timeouts.first_byte()),
     )
-    .await
-    {
+    .await;
+    if let Some((tracer, span)) = span {
+        tracer.finish_client(span, sent.as_ref().ok().map(|r| r.status().as_u16()), 0);
+    }
+    match sent {
         Ok(response) => {
             upstream.reset();
             if let Some(credentials) = &route.auth {
@@ -259,7 +379,14 @@ async fn grpc(
                 Some(&upstream.base),
                 "completed",
             );
-            response
+            let (parts, body) = response.into_parts();
+            Response::from_parts(
+                parts,
+                Body::new(Held {
+                    inner: body,
+                    _held: in_flight,
+                }),
+            )
         }
         Err((status, message)) => {
             if status == code::UNAVAILABLE {
@@ -295,6 +422,7 @@ pub async fn forward_auth(
             ts: fleet_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
+            trace_id: ctx.trace_id.clone(),
             endpoint: format!("{host}{}", path.chars().take(200).collect::<String>()),
             client_ip: ctx.ip.to_string(),
             ..Default::default()
@@ -357,6 +485,7 @@ pub async fn handle(
             ts: fleet_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
+            trace_id: ctx.trace_id.clone(),
             endpoint: format!("{host}{}", path.chars().take(200).collect::<String>()),
             client_ip: ip.to_string(),
             key_id: req
@@ -572,21 +701,54 @@ pub async fn handle(
         .to_string();
     let (target, stripped) = route.upstream_target(&path_and_query);
     forwarded_prefix(&mut headers, stripped);
+    prepare(&app, &site, route, &ctx, &host, &parts, &mut headers);
     let tls = route.tls.as_ref().map(|t| t.current());
     let client = tls.as_ref().map_or(&app.proxy_client, |t| &t.http);
     let open = Duration::from_millis(app.config.circuit.open_ms);
-    let upstreams = route.order();
-    let last = upstreams.len() - 1;
-    'upstreams: for (i, upstream) in upstreams.iter().enumerate() {
+    let pick = crate::balance::Pick {
+        ip,
+        headers: &parts.headers,
+    };
+    let upstreams = route.order_for(&pick);
+    let retries = &route.retries;
+    let tries = retries.tries.unwrap_or(upstreams.len()).max(1);
+    // Sent again after reaching an upstream: idempotent requests only,
+    // unless allowed (nginx's proxy_next_upstream non_idempotent).
+    let resend_allowed = retries.non_idempotent
+        || matches!(
+            parts.method,
+            axum::http::Method::GET
+                | axum::http::Method::HEAD
+                | axum::http::Method::OPTIONS
+                | axum::http::Method::PUT
+                | axum::http::Method::DELETE
+                | axum::http::Method::TRACE
+        );
+    let retry_on = |on: crate::config::RetryOn| retries.on.contains(&on);
+    let first_byte = route.first_byte.unwrap_or(app.config.timeouts.first_byte());
+    let trace = parts
+        .extensions
+        .get::<crate::trace::TraceContext>()
+        .cloned();
+    let retried = |reason: &str| {
+        app.metrics
+            .upstream_retries
+            .with_label_values(&[site.name.as_str(), reason])
+            .inc();
+    };
+    let mut attempt = 0;
+    'attempts: while attempt < tries {
+        let upstream = upstreams[attempt % upstreams.len()].clone();
+        attempt += 1;
         let url = format!("{}{}", upstream.base, target);
         // Sent once more to the same upstream when it asks for a DPoP
         // nonce (buffered bodies only).
         let mut nonce_retry = buffered.is_some();
-        let sent = loop {
+        let (sent, in_flight) = loop {
             let body = match (&buffered, streaming.take()) {
                 (Some(bytes), _) => reqwest::Body::from(bytes.clone()),
                 (None, Some(stream)) => reqwest::Body::wrap_stream(stream),
-                (None, None) => break 'upstreams, // a streamed body cannot be replayed
+                (None, None) => break 'attempts, // a streamed body cannot be replayed
             };
             let mut headers = headers.clone();
             if !add_credentials(
@@ -604,26 +766,49 @@ pub async fn handle(
                     "upstream credentials unavailable",
                 );
             }
+            let span = client_span(
+                &app,
+                trace.as_ref(),
+                parts.method.as_str(),
+                &url,
+                &mut headers,
+            );
+            let in_flight = crate::balance::InFlight::new(&upstream);
             let request = client
                 .request(parts.method.clone(), &url)
                 .headers(headers)
                 .body(body);
-            let sent = timeout(app.config.timeouts.first_byte(), request.send()).await;
+            let sent = timeout(first_byte, request.send()).await;
+            if let Some((tracer, span)) = span {
+                let status = match &sent {
+                    Ok(Ok(r)) => Some(r.status().as_u16()),
+                    _ => None,
+                };
+                tracer.finish_client(span, status, attempt as u32 - 1);
+            }
             if let (Ok(Ok(resp)), Some(credentials)) = (&sent, &route.auth)
                 && credentials.answered(&url, resp.status(), resp.headers())
                 && std::mem::take(&mut nonce_retry)
             {
                 continue;
             }
-            break sent;
+            break (sent, in_flight);
         };
-        let retryable = buffered.is_some() && i < last;
+        let can_retry = buffered.is_some() && attempt < tries;
         match sent {
-            Ok(Ok(resp)) if matches!(resp.status().as_u16(), 502..=504) && retryable => {
-                upstream.trip(open);
-                continue;
-            }
             Ok(Ok(resp)) => {
+                let code = resp.status().as_u16();
+                let listed = retry_on(crate::config::RetryOn::Status5xx) && code >= 500
+                    || code == 502 && retry_on(crate::config::RetryOn::Status502)
+                    || code == 503 && retry_on(crate::config::RetryOn::Status503)
+                    || code == 504 && retry_on(crate::config::RetryOn::Status504);
+                if can_retry && resend_allowed && listed {
+                    if matches!(code, 502..=504) {
+                        upstream.trip(open);
+                    }
+                    retried(&code.to_string());
+                    continue;
+                }
                 upstream.reset();
                 let code = resp.status();
                 let headers = response_headers(resp.headers());
@@ -672,23 +857,43 @@ pub async fn handle(
                     }
                     _ => Body::from_stream(resp.bytes_stream()),
                 };
-                log.finish(code.as_u16(), Some(&upstream.base), "completed");
-                let mut out = Response::new(body);
+                let mut record = log;
+                record.record.attempts = attempt as u32;
+                record.finish(code.as_u16(), Some(&upstream.base), "completed");
+                // In flight (least_conn) until the body is through.
+                let mut out = Response::new(Body::new(Held {
+                    inner: body,
+                    _held: in_flight,
+                }));
                 *out.status_mut() = code;
                 *out.headers_mut() = headers;
+                if let Some(cookie) =
+                    route
+                        .balancer
+                        .set_cookie(&upstream, &parts.headers, app.config.tls.is_some())
+                {
+                    out.headers_mut().append(header::SET_COOKIE, cookie);
+                }
                 return out;
             }
             Ok(Err(e)) => {
                 upstream.trip(open);
                 tracing::warn!(site = %site.name, upstream = %upstream.base, error = %e, "upstream request failed");
-                if retryable {
+                // Not connected: nothing was sent, any method may go on.
+                // Dropped after connecting: idempotent ones only.
+                let again = can_retry
+                    && retry_on(crate::config::RetryOn::ConnectFailure)
+                    && (e.is_connect() || resend_allowed);
+                if again {
+                    retried("connect_failure");
                     continue;
                 }
                 break;
             }
             Err(_) => {
                 upstream.trip(open);
-                if retryable {
+                if can_retry && resend_allowed && retry_on(crate::config::RetryOn::Timeout) {
+                    retried("timeout");
                     continue;
                 }
                 log.finish(504, Some(&upstream.base), "upstream_timeout");
@@ -893,7 +1098,11 @@ async fn websocket(
     log: Logged,
 ) -> Response {
     let ip = ctx.ip;
-    let Some(upstream) = route.order().into_iter().next() else {
+    let pick = crate::balance::Pick {
+        ip,
+        headers: req.headers(),
+    };
+    let Some(upstream) = route.order_for(&pick).into_iter().next() else {
         log.finish(502, None, "upstream_error");
         return status(StatusCode::BAD_GATEWAY, "no upstream");
     };
@@ -934,6 +1143,9 @@ async fn websocket(
         .uri(target.as_ref());
     let mut headers = upstream_headers(&app, req.headers(), ip, &host, true);
     forwarded_prefix(&mut headers, stripped);
+    let (parts, body) = req.into_parts();
+    prepare(&app, site, route, ctx, &host, &parts, &mut headers);
+    let req = Request::from_parts(parts, body);
     let url = format!("{}{}", upstream.base, target);
     if !add_credentials(&app, site, route, ("GET", &url), &mut headers).await {
         log.finish(503, Some(&upstream.base), "upstream_auth_unavailable");

@@ -20,7 +20,7 @@ in place of Caddy.
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
 | Authentication | Fleet API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
-| Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip) |
+| Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
 | TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
@@ -223,10 +223,13 @@ without `hosts` is the catch-all). Proxy behaviour:
   `X-Forwarded-Proto` and `X-Forwarded-Host` are set by the gateway (client
   values are discarded); hop-by-hop headers are removed.
 * Upstream redirects are returned to the client, never followed.
-* Upstreams are used round-robin; an upstream that refuses connections or
-  answers 502–504 is avoided for `circuit.open_ms` (10 s). Requests whose
-  body was buffered (no body, or inspected by the WAF) retry on the next
-  upstream; streamed bodies are sent once.
+* Upstreams are used round-robin unless `lb` says otherwise (below). An
+  upstream that refuses connections or answers 502–504 is avoided for
+  `circuit.open_ms` (10 s).
+* Retries follow `retries` (below). By default, requests whose body was
+  buffered (no body, or inspected by the WAF) go to the next upstream when
+  one cannot be reached; idempotent ones also on a timeout or a 502–504.
+  Streamed bodies are sent once.
 * With `health_check`, every upstream is probed (GET, any 2xx/3xx passes);
   after `fails` failures in a row it gets no traffic until `passes`
   successes (`fleet_gateway_upstream_healthy{site,upstream}`). If every
@@ -279,6 +282,194 @@ Files (`kind = "static"`, or a route with `root`):
 * `file.br` or `file.gz` is sent instead of `file` when present and the
   client accepts it.
 * A route's prefix is taken off the path.
+
+**Headers, redirects, rewrites.** Caddy's `header`, `redir` and `rewrite`;
+nginx's `add_header`, `proxy_set_header`, `return` and `rewrite`.
+
+```toml
+[[sites]]
+hosts = ["www.example.com"]
+kind = "proxy"
+upstreams = ["http://127.0.0.1:3000"]
+rewrites = [{ regex = "^/v1/(.*)$", to = "/api/$1" }]          # the first that matches
+redirects = [
+  { path = "/old/*", to = "https://new.example.com{path}", status = 301 },
+  { regex = "^/blog/(\\d+)$", to = "/posts/$1" },              # 302 by default
+]
+
+  [sites.headers.request]                # to the upstream (proxy sites)
+  set = { "X-Env" = "prod", "X-Request-Id" = "{request_id}" }
+  remove = ["X-Debug"]
+
+  [sites.headers.response]               # to the client, refusals included
+  set = { "Content-Security-Policy" = "default-src 'self'" }
+  remove = ["Server", "X-Powered-By"]
+  default = { "Cache-Control" = "no-store" }   # only when the upstream sent none
+  # add = { ... }                              # appended
+
+  [[sites.routes]]
+  path = "/api/"
+  upstreams = ["http://127.0.0.1:8080"]
+  headers = { response = { set = { "X-Route" = "api" } } }   # after the site's
+```
+
+* **Order.** Rewrites run first, before bans, rules, authentication, the
+  WAF and routing, which all see the new path (nginx's rewrite phase).
+  Redirects come next, answered at once. Header rules apply on the way out.
+* **Matching.** `path` is exact, or a prefix when it ends in `*`. `regex`
+  gives captures as `$1`...`$9`. Matching is on the path as sent.
+* **The query** is kept unless `to` has one, or places it with `{query}` or
+  `{uri}`.
+* **Placeholders:** `{client_ip}`, `{host}`, `{method}`, `{path}`,
+  `{query}`, `{uri}`, `{scheme}`, `{request_id}`, `{trace_id}`, and in
+  request headers `{principal}`.
+* **Safety.**
+  * A redirect target is a path (starting with `/`) or an absolute URL. A
+    path that comes out as `//host` or `/\host` is cut to one slash, so a
+    redirect never sends browsers to another host by accident.
+  * Framing and hop-by-hop headers (`Content-Length`, `Transfer-Encoding`,
+    `Connection`, ...) and the identity headers cannot be set.
+
+**CORS.** Browsers' cross-origin requests, as the Fetch standard has them.
+
+```toml
+  [sites.cors]
+  allow_origins = ["https://app.example.com", "https://*.example.com"]   # or ["*"]
+  allow_methods = ["GET", "POST", "DELETE"]     # default GET, HEAD, POST
+  # allow_headers = ["*"]                       # default: what the preflight asks for
+  expose_headers = ["X-Request-Id"]
+  allow_credentials = true                      # not with "*"
+  max_age_secs = 600
+```
+
+* **Preflights** (`OPTIONS` with `Access-Control-Request-Method`) are
+  answered by the gateway: 204 with the permissions for an allowed origin,
+  204 without them otherwise. They come after bans, rules and rate limits,
+  and before authentication, since browsers send them without
+  credentials.
+* **Other responses**, refusals included, get `Access-Control-Allow-Origin`
+  for allowed origins, so scripts can read a 401. `Vary: Origin` is added
+  whenever the answer depends on the origin.
+* **Origins.** `*.example.com` matches subdomains, not `example.com`
+  itself. `*` with `allow_credentials` is refused, as browsers refuse it.
+  With credentials the origin itself is returned, never `*`.
+
+**Load balancing, retries, timeouts.** Per site, or per route instead.
+
+```toml
+lb = { policy = "least_conn" }                 # round_robin (default), least_conn, random, first,
+                                               # ip_hash, header, cookie
+# lb = { policy = "round_robin", weights = [3, 1] }
+# lb = { policy = "header", header = "x-user-id" }
+# lb = { policy = "cookie", cookie = "fleet_upstream", cookie_max_age_secs = 3600 }
+retries = { tries = 3, on = ["connect_failure", "timeout", "502", "503", "504"] }  # also "5xx"
+# retries = { non_idempotent = true }          # POST/PATCH sent again too
+timeouts = { connect_ms = 2000, first_byte_ms = 30000 }
+```
+
+| Policy | Chooses |
+| --- | --- |
+| `round_robin` | In turn, by weight. nginx's smooth weighted round robin spreads heavy upstreams out: 5:1:1 gives a a b a c a a. |
+| `least_conn` | The fewest requests in flight per unit of weight; ties in turn. A request counts until its response body is through. |
+| `random` | At random, by weight. |
+| `first` | The first healthy upstream in the list (active/standby). |
+| `ip_hash` | By client address (IPv6 by /64), with weighted rendezvous hashing: when an upstream leaves, only its clients move. The same on every gateway instance. |
+| `header` | By a header's value, likewise; round robin without it. |
+| `cookie` | Sticky sessions. A new client gets an upstream in turn and a cookie (HttpOnly, SameSite=Lax, Secure over TLS) naming it by an opaque ID, not its address. If that upstream fails, the client moves and the cookie is renewed. |
+
+* Unhealthy upstreams (failed checks, or avoided after errors) come last
+  under every policy, and are tried only when nothing else is left.
+* **Retries** go to the next upstream in the policy's order (the same one
+  when there is only one), at most `tries` attempts (default: one per
+  upstream).
+  * `connect_failure`: the upstream could not be reached, so nothing was
+    sent and any method may go on. A connection dropped before an answer
+    counts too, for idempotent methods only.
+  * `timeout` and status codes: idempotent methods only (GET, HEAD,
+    OPTIONS, PUT, DELETE), unless `non_idempotent`. This follows nginx's
+    `proxy_next_upstream`: a POST that reached an upstream is not sent
+    twice.
+  * Streamed bodies are never sent again.
+  * `fleet_gateway_upstream_retries_total{site,reason}` counts retries; the
+    request log's `attempts` shows them per request.
+* **Timeouts**, `connect_ms` and `first_byte_ms` (until the response
+  headers), replace `[timeouts]` for the site or route.
+
+**Response cache.** An in-memory shared cache (RFC 9111) per proxy site,
+in place of nginx's `proxy_cache` or Varnish.
+
+```toml
+  [sites.cache]
+  max_bytes = 268435456          # 256 MiB, least recently used dropped first
+  max_entry_bytes = 8388608      # larger responses are not kept
+  default_ttl_secs = 0           # for 200s that say nothing (nginx's proxy_cache_valid)
+  stale_if_error_secs = 0        # serve stale when the upstream fails
+  lock_timeout_ms = 5000         # concurrent misses wait for the first
+  honor_client_no_cache = false  # clients' Cache-Control (off: as nginx, Varnish)
+```
+
+* **What is stored.** GET responses with explicit freshness (`s-maxage`,
+  then `max-age`, then `Expires`), or 200s for `default_ttl_secs`.
+* **What is not.** Anything with `no-store`, `private`, `no-cache`,
+  `Set-Cookie` or `Vary: *`, and anything larger than `max_entry_bytes`.
+  A body is stored only once it has gone through complete.
+* **Variants.** `Vary` keeps up to 8 variants per URL. An encoded body
+  always varies on `Accept-Encoding`, so clients that cannot decode it
+  never receive it.
+* **Authenticated requests** share only responses marked `public`,
+  `s-maxage` or `must-revalidate` (RFC 9111 §3.5). This covers an
+  `Authorization` header, a caller the gateway authenticated, and any
+  request to a `forward_auth` site. Upstreams should still mark per-user
+  pages `private`: cookies alone do not stop sharing, as in nginx.
+* **Staleness.** Stale entries with an `ETag` or `Last-Modified` are
+  revalidated: a 304 renews them without the body coming again.
+  `stale-if-error` (or `stale_if_error_secs`) serves a stale copy when the
+  upstream answers 5xx or cannot be reached.
+* **From the cache:** clients' `If-None-Match` and `If-Modified-Since`
+  are answered 304, HEAD is answered from the GET entry, and Range
+  requests bypass the cache.
+* **Request collapsing.** Concurrent misses for one entry send one request
+  upstream; the others wait (up to `lock_timeout_ms`) and get the stored
+  response.
+* **Reporting.** `Cache-Status` (RFC 9211, e.g. `fleet-gateway; hit;
+  ttl=42` or `fleet-gateway; fwd=miss; stored`) and `Age` show what
+  happened. Metrics: `fleet_gateway_cache_lookups_total{site,result}` and
+  `fleet_gateway_cache_bytes{site}`.
+* **Purge:** `curl -X DELETE -H "Authorization: Bearer $TOKEN"
+  '127.0.0.1:9101/admin/v1/cache?site=www.example.com&prefix=/assets/'`
+  (both parameters optional).
+
+**Client certificates (mutual TLS).** Sites can require (or accept)
+certificates issued by your CA, as nginx's `ssl_verify_client`.
+
+```toml
+[client_certs]
+ca_file = "/etc/fleet/tls/clients-ca.pem"
+crl_files = ["/etc/fleet/tls/clients.crl"]    # revoked certificates
+
+[[sites]]
+hosts = ["partners.example.com"]
+kind = "proxy"
+upstreams = ["http://127.0.0.1:7000"]
+client_certs = "required"        # or "optional"
+forward_client_cert = true       # Client-Cert / Client-Cert-Chain to the upstream (RFC 9440)
+```
+
+* **Who is asked.** Only TLS handshakes for these sites' names ask for a
+  certificate, so other sites' visitors never see a browser certificate
+  prompt.
+* **Bad certificates.** A certificate that does not chain to `ca_file`,
+  is expired or is revoked fails the handshake.
+* **No certificate.** A request without one gets 403 on `required` sites.
+* **Coalesced connections.** A request arriving on a connection made for
+  another name (HTTP/2 reuse) gets 421, so the browser opens a connection
+  that asks. nginx does the same.
+* **HTTP/3** is not offered to these sites (no `Alt-Svc`).
+* **Upstream headers.** `Client-Cert` and `Client-Cert-Chain` carry the
+  DER certificates as RFC 9440 byte sequences. Clients cannot send these
+  headers themselves, on any site.
+* **TCP proxies** with `tls = "terminate"` can set
+  `require_client_cert = true`.
 
 **Forward auth.** An external service can decide on every request to a
 proxy or static site: Authelia, Authentik, oauth2-proxy, or your own. This is
@@ -1161,6 +1352,41 @@ The Azure Monitor table needs the event's columns (`TimeGenerated`,
 `asn`, `site`, `host`, `method`, `path`, `query`, `user_agent`, `ja4`,
 `headers`, `detail`, `request_id`) in the DCR stream declaration.
 
+### Tracing
+
+Requests are traced with OpenTelemetry and exported over OTLP/HTTP (JSON)
+to a collector: the OpenTelemetry Collector, Jaeger, Tempo, Honeycomb,
+Datadog, Azure Monitor through the Collector, and others.
+
+```toml
+[tracing]
+endpoint = "http://otel-collector:4318/v1/traces"
+headers = { "x-honeycomb-team" = "..." }    # sent with each export
+service_name = "fleet-gateway"
+sample_ratio = 1.0                          # share of new traces kept
+accept_incoming = true                      # continue the client's traceparent
+```
+
+* **Context.** W3C Trace Context (`traceparent`, `tracestate`). A client's
+  trace is continued with its sampling decision; without one (or with
+  `accept_incoming = false`) each request starts a trace at
+  `sample_ratio`.
+* **Spans.** Each request gets a server span until its response body ends.
+  Its attributes follow the OpenTelemetry HTTP conventions: method, path,
+  status, client and server address, protocol version, user agent, site.
+  Each upstream attempt gets a client span with the URL without its query,
+  the status and the resend count. Server spans are errors on 5xx; client
+  spans on 4xx and 5xx or a failed connection.
+* **Upstreams** (proxy sites, gRPC, WebSockets, LLM backends) receive the
+  gateway's `traceparent`, so their spans join the trace. Unsampled traces
+  are propagated too.
+* **Logs.** The request log gets `trace_id`, and header rules can pass it
+  on as `{trace_id}`.
+* **Export.** Spans wait in a bounded queue (8,192) and leave in batches
+  (512, or every 2 s). If the collector is slow or down, spans are dropped
+  (`fleet_gateway_trace_spans_dropped_total{reason}`); requests never wait
+  for it.
+
 ## Operations
 
 | Task | Command |
@@ -1180,7 +1406,9 @@ Key metrics: `fleet_gateway_requests_total`, `..._time_to_first_byte_seconds`,
 banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 `..._security_decisions_total{source,action}`,
 `..._security_rule_matches_total{rule,action}`, `..._security_reloads_total`,
-`..._security_exported_total{exporter,result}`, `..._security_redis_errors_total`.
+`..._security_exported_total{exporter,result}`, `..._security_redis_errors_total`,
+`..._upstream_retries_total{site,reason}`, `..._cache_lookups_total{site,result}`,
+`..._cache_bytes{site}`, `..._trace_spans_dropped_total{reason}`.
 
 ## Migrating from Caddy
 
@@ -1194,6 +1422,15 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 | `handle /api/* { reverse_proxy ... }` | `[[sites.routes]] path = "/api/"` |
 | `handle_path /api/* { reverse_proxy ... }` | the same with `strip_prefix = true` |
 | `forward_auth authelia:9091 { uri ...; copy_headers ... }` | `[sites.forward_auth]` |
+| `header`, `header_up`, `header_down` | `[sites.headers]` (`request`, `response`; `set`, `add`, `default`, `remove`) |
+| `redir`, `rewrite`, `uri replace` | `redirects`, `rewrites` |
+| `@cors` matchers + `header Access-Control-*` | `[sites.cors]` |
+| `lb_policy least_conn / ip_hash / header / cookie / first / weighted_round_robin` | `lb = { policy = ... , weights = [...] }` |
+| `lb_retries`, `lb_try_duration` | `retries = { tries, on }` |
+| `transport http { dial_timeout; response_header_timeout }` | `timeouts = { connect_ms, first_byte_ms }` |
+| cache-handler (Souin) | `[sites.cache]` |
+| `tls { client_auth { mode require_and_verify; trust_pool file ca.pem } }` | `[client_certs]` + `client_certs = "required"` |
+| `tracing` | `[tracing]` (OTLP/HTTP) |
 | `reverse_proxy h2c://127.0.0.1:50051` (gRPC) | `upstreams = ["http://127.0.0.1:50051"]`, `grpc = true` |
 | `header_up Authorization "Bearer {env.TOKEN}"` | `upstream_auth = { kind = "api_key", key_file = "..." }` |
 | `transport http { tls_client_auth ...; tls_trusted_ca_certs ... }` | `upstream_tls = { cert_file, key_file, ca_file }` |

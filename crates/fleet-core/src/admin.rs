@@ -33,6 +33,38 @@ pub async fn reload_security(State(gw): State<Arc<Gateway>>) -> Response {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct Purge {
+    /// A site's name (its first host); every site with a cache when absent.
+    site: Option<String>,
+    /// Entries whose path starts with this; all when absent.
+    prefix: Option<String>,
+}
+
+/// Drop response cache entries.
+pub async fn purge_cache(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Query(purge): axum::extract::Query<Purge>,
+) -> Response {
+    let mut purged = Vec::new();
+    for site in gw.app.sites.all() {
+        if let Some(cache) = &site.cache
+            && purge.site.as_ref().is_none_or(|s| *s == site.name)
+        {
+            cache.purge(purge.prefix.as_deref());
+            purged.push(site.name.clone());
+        }
+    }
+    if purged.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no such site with a cache"})),
+        )
+            .into_response();
+    }
+    Json(json!({"purged": purged})).into_response()
+}
+
 pub async fn list_bans(State(gw): State<Arc<Gateway>>) -> Response {
     let app = &gw.app;
     Json(json!({"bans": app.security.state.bans()})).into_response()

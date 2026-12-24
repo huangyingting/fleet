@@ -7,6 +7,8 @@
 pub mod acme;
 pub mod admin;
 pub mod azure;
+pub mod balance;
+pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod crs;
@@ -24,10 +26,12 @@ pub mod metrics;
 pub mod paths;
 pub mod ratelimit;
 pub mod reqlog;
+pub mod rules;
 pub mod security;
 pub mod site_proxy;
 pub mod sites;
 pub mod tcp;
+pub mod trace;
 pub mod upstream_auth;
 pub mod upstream_tls;
 pub mod waf;
@@ -67,6 +71,8 @@ pub struct App {
     pub client: reqwest::Client,
     /// Client for instance metadata (managed identity tokens).
     pub imds: reqwest::Client,
+    /// Distributed tracing (`[tracing]`).
+    pub tracer: Option<Arc<trace::Tracer>>,
     pub admin_token: String,
 }
 
@@ -88,7 +94,11 @@ impl App {
         Ok(Arc::new(Self {
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
             security: Arc::new(Security::new(&config, &metrics)?),
-            sites: sites::Sites::from_config(&config)?,
+            sites: sites::Sites::build(&config, Some(&metrics))?,
+            tracer: config
+                .tracing
+                .as_ref()
+                .map(|t| Arc::new(trace::Tracer::new(t, metrics.trace_dropped.clone()))),
             proxy_client: reqwest::Client::builder()
                 .connect_timeout(config.timeouts.connect())
                 .pool_idle_timeout(std::time::Duration::from_secs(90))
@@ -115,6 +125,9 @@ impl App {
     /// checks, rate-limit sweeps.
     pub fn spawn_maintenance(self: &Arc<Self>) {
         self.security.spawn_tasks(self.client.clone());
+        if let Some(tracer) = &self.tracer {
+            tracer.spawn(self.client.clone());
+        }
         for site in self.sites.all() {
             if site.health_check.is_some() {
                 tokio::spawn(sites::health_checks(
@@ -152,9 +165,14 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
             gw.clone(),
             guard::edge_guard,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            gw.clone(),
+            rules::site_rules,
+        ))
         .layer(axum::middleware::map_response(security_headers))
-        .layer(axum::middleware::map_response({
-            // HTTP/3 offered on the same port, for a day.
+        .layer(axum::middleware::from_fn({
+            // HTTP/3 offered on the same port, for a day; not for sites
+            // with client certificates (HTTP/3 does not ask for them).
             let alt_svc = app
                 .config
                 .http3
@@ -166,9 +184,16 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                     .ok()
                 })
                 .flatten();
-            move |mut response: axum::response::Response| {
-                let alt_svc = alt_svc.clone();
+            let app = app.clone();
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let alt_svc = alt_svc.clone().filter(|_| {
+                    let host = sites::request_host(&req);
+                    app.sites
+                        .find(host.as_deref())
+                        .is_none_or(|s| s.client_certs.is_none())
+                });
                 async move {
+                    let mut response = next.run(req).await;
                     if let Some(value) = alt_svc {
                         response
                             .headers_mut()
@@ -194,6 +219,10 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                     },
                 )),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            trace::trace_requests,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             app,
             edge::track_requests,
@@ -226,6 +255,7 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             "/admin/v1/security/bans/{ip}",
             put(admin::put_ban).delete(admin::delete_ban),
         )
+        .route("/admin/v1/cache", axum::routing::delete(admin::purge_cache))
         .route("/metrics", get(admin::metrics))
         .with_state(gw.clone());
     for ext in &gw.extensions {

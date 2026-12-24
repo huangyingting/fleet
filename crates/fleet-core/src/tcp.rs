@@ -188,6 +188,9 @@ async fn connection(
             let stream = tokio::time::timeout(handshake, acceptor.accept(tcp))
                 .await
                 .context("TLS handshake timed out")??;
+            if proxy.require_client_cert && stream.get_ref().1.peer_certificates().is_none() {
+                return Ok("no_client_cert");
+            }
             server_name = stream.get_ref().1.server_name().map(str::to_string);
             Box::new(stream)
         }

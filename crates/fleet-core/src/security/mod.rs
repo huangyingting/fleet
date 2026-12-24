@@ -52,6 +52,8 @@ pub struct RequestContext {
     pub skip_waf: bool,
     /// JA4 fingerprint of the TLS connection.
     pub ja4: Option<Arc<str>>,
+    /// The request's trace (tracing on).
+    pub trace_id: Option<String>,
 }
 
 impl Default for RequestContext {
@@ -64,6 +66,7 @@ impl Default for RequestContext {
             site: None,
             skip_waf: false,
             ja4: None,
+            trace_id: None,
         }
     }
 }

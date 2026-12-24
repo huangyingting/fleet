@@ -43,6 +43,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p fleet-gateway
       - run: scripts/test-xdp.sh
+      # The proxy features with the release binary over real TLS: client
+      # certificates, rules, CORS, balancing, the cache, tracing, a reload
+      # under load.
+      - run: python3 scripts/proxy-e2e.py
 
   # Certificates from Pebble (Let's Encrypt's test CA): every challenge,
   # wildcards, on-demand issuance, the cache.

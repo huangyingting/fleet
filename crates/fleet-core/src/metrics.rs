@@ -13,6 +13,10 @@ pub struct Metrics {
     pub rejected: IntCounterVec,
     pub log_dropped: prometheus::IntCounter,
     pub upstream_healthy: IntGaugeVec,
+    pub cache_lookups: IntCounterVec,
+    pub cache_bytes: IntGaugeVec,
+    pub trace_dropped: IntCounterVec,
+    pub upstream_retries: IntCounterVec,
     pub connections_rejected: prometheus::IntCounter,
     pub connections_closed: IntCounterVec,
     pub waf: IntCounterVec,
@@ -48,6 +52,32 @@ impl Metrics {
                 "1 when a proxy upstream passes its health checks",
             ),
             &["site", "upstream"],
+        )
+        .unwrap();
+        let cache_lookups = IntCounterVec::new(
+            Opts::new(
+                "cache_lookups_total",
+                "Response cache lookups by result (hit, miss, expired, stale, revalidated)",
+            ),
+            &["site", "result"],
+        )
+        .unwrap();
+        let cache_bytes = IntGaugeVec::new(
+            Opts::new("cache_bytes", "Memory held by a site's response cache"),
+            &["site"],
+        )
+        .unwrap();
+        let trace_dropped = IntCounterVec::new(
+            Opts::new("trace_spans_dropped_total", "Trace spans not exported"),
+            &["reason"],
+        )
+        .unwrap();
+        let upstream_retries = IntCounterVec::new(
+            Opts::new(
+                "upstream_retries_total",
+                "Requests sent again to an upstream, by reason",
+            ),
+            &["site", "reason"],
         )
         .unwrap();
         let connections_rejected = prometheus::IntCounter::new(
@@ -149,6 +179,10 @@ impl Metrics {
             Box::new(rejected.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(log_dropped.clone()),
             Box::new(upstream_healthy.clone()),
+            Box::new(cache_lookups.clone()),
+            Box::new(cache_bytes.clone()),
+            Box::new(trace_dropped.clone()),
+            Box::new(upstream_retries.clone()),
             Box::new(connections_rejected.clone()),
             Box::new(connections_closed.clone()),
             Box::new(waf.clone()),
@@ -172,6 +206,10 @@ impl Metrics {
             rejected,
             log_dropped,
             upstream_healthy,
+            cache_lookups,
+            cache_bytes,
+            trace_dropped,
+            upstream_retries,
             connections_rejected,
             connections_closed,
             waf,
