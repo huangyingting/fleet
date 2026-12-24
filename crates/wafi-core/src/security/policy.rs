@@ -53,6 +53,14 @@ pub struct PolicyFile {
     pub ja4_deny: Vec<String>,
     /// The under-attack mode's settings and automatic trigger.
     pub under_attack: Option<super::under_attack::UnderAttackConfig>,
+    /// Behaviour detectors over responses (failed logins, 404 bursts...).
+    #[serde(default)]
+    pub behavior: Vec<super::behavior::BehaviorConfig>,
+    /// Client consistency checks: a browser User-Agent its TLS fingerprint,
+    /// headers or HTTP/2 settings contradict.
+    pub client_checks: Option<ClientChecks>,
+    /// Threat intelligence export on the public listener (`/.wafi/intel`).
+    pub intel: Option<IntelConfig>,
     /// Sections of extension modules (`[llm]`, ...), compiled by them.
     #[serde(skip)]
     pub ext: BTreeMap<String, toml::Value>,
@@ -131,6 +139,11 @@ pub struct IpSetSource {
     pub url: Option<String>,
     #[serde(default = "default_refresh")]
     pub refresh_secs: u64,
+    /// Request headers for `url`.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// A bearer token for `url` (another deployment's intelligence export).
+    pub bearer_token_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -236,6 +249,47 @@ pub struct Conditions {
     /// DNS blocklist zones (e.g. zen.spamhaus.org); matches when listed in any.
     #[serde(default)]
     pub dnsbl: Vec<String>,
+    /// The client is (true) or is not (false) the browser its User-Agent
+    /// claims, by its TLS fingerprint, headers and HTTP/2 settings.
+    pub client_mismatch: Option<bool>,
+    /// HTTP/2 fingerprints (`SETTINGS|WINDOW_UPDATE`, as
+    /// `1:65536;2:0;4:6291456;6:262144|15663105`).
+    #[serde(default)]
+    pub h2_fingerprint: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntelConfig {
+    /// Bearer token other deployments present (`GET /.wafi/intel`).
+    pub export_token_file: PathBuf,
+    /// Clients listed from this reputation score up.
+    #[serde(default = "default_intel_score")]
+    pub min_score: f64,
+    /// Bans (clients and networks) listed too.
+    #[serde(default = "default_true")]
+    pub include_bans: bool,
+}
+
+/// `[intel]`, with its token read.
+#[derive(Clone, Debug)]
+pub struct IntelExport {
+    pub token: String,
+    pub min_score: f64,
+    pub include_bans: bool,
+}
+
+fn default_intel_score() -> f64 {
+    20.0
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientChecks {
+    /// Signal the reputation (`client_mismatch`) and audit, once per client
+    /// every ten minutes.
+    #[serde(default = "default_true")]
+    pub signal: bool,
 }
 
 /// CRS settings for all sites and per site.
@@ -335,6 +389,10 @@ pub struct Facts<'a> {
     pub ja4: Option<&'a str>,
     /// DNS answers (verified bots, blocklists), looked up on demand.
     pub lookups: &'a Lookups,
+    /// Why the client is not the browser it claims (`client_checks`).
+    pub mismatch: Option<&'a str>,
+    /// The HTTP/2 fingerprint of the client's connection.
+    pub h2: Option<&'a str>,
 }
 
 impl Facts<'_> {
@@ -474,6 +532,8 @@ struct Matcher {
     claimed_bot: Option<bool>,
     bot: Vec<String>,
     dnsbl: Vec<String>,
+    client_mismatch: Option<bool>,
+    h2: HashSet<String>,
 }
 
 impl Matcher {
@@ -547,6 +607,10 @@ impl Matcher {
             })
             && self.query.as_ref().is_none_or(|r| r.is_match(f.query))
             && (self.ja4.is_empty() || f.ja4.is_some_and(|j| self.ja4.contains(j)))
+            && self
+                .client_mismatch
+                .is_none_or(|want| want == f.mismatch.is_some())
+            && (self.h2.is_empty() || f.h2.is_some_and(|h| self.h2.contains(h)))
             && self.claimed_bot.is_none_or(|want| {
                 want == f
                     .user_agent()
@@ -623,6 +687,14 @@ pub struct Policy {
     pub reputation: Option<super::reputation::ReputationPolicy>,
     pub ja4_deny: HashSet<String>,
     pub under_attack: super::under_attack::UnderAttackConfig,
+    pub behavior: Vec<super::behavior::Detector>,
+    /// Signal client mismatches (`[client_checks]`).
+    pub client_checks: Option<ClientChecks>,
+    /// Requests' consistency is checked (signalled, or a rule asks).
+    pub checks_clients: bool,
+    /// A rule asks for HTTP/2 fingerprints.
+    pub uses_h2: bool,
+    pub intel: Option<IntelExport>,
     /// Compiled sections of extension modules, by section name.
     pub parts: std::collections::HashMap<String, crate::ext::PolicyPart>,
 }
@@ -731,6 +803,8 @@ impl Policy {
         config: &crate::config::Config,
     ) -> anyhow::Result<Self> {
         let mut watched = Vec::new();
+        // The export token file is watched: a rotated token reloads.
+        let file_intel_path = file.intel.as_ref().map(|i| i.export_token_file.clone());
         let mut feed_urls = HashSet::new();
         let mut sets: BTreeMap<String, IpMatcher> = BTreeMap::new();
         for (name, source) in &file.ip_sets {
@@ -755,7 +829,17 @@ impl Policy {
                     source.refresh_secs >= 60,
                     "ip_sets.{name}: refresh_secs must be at least 60"
                 );
-                set_feeds.push(feeds.register(url, source.refresh_secs));
+                let mut headers: Vec<(String, String)> = source
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if let Some(file) = &source.bearer_token_file {
+                    let token = wafi_common::util::read_secret(file)
+                        .with_context(|| format!("ip_sets.{name}: bearer_token_file"))?;
+                    headers.push(("authorization".into(), format!("Bearer {token}")));
+                }
+                set_feeds.push(feeds.register_with(url, source.refresh_secs, headers));
                 feed_urls.insert(url.clone());
             }
             ensure!(
@@ -859,6 +943,8 @@ impl Policy {
             }
             m.verified_bot = c.verified_bot;
             m.claimed_bot = c.claimed_bot;
+            m.client_mismatch = c.client_mismatch;
+            m.h2 = c.h2_fingerprint.iter().cloned().collect();
             for name in &c.bot {
                 ensure!(
                     bots.iter().any(|b| &b.name == name),
@@ -1067,13 +1153,57 @@ impl Policy {
             .context("[reputation]")?;
         let under_attack = file.under_attack.unwrap_or_default();
         under_attack.validate()?;
+        let mut behavior = Vec::new();
+        for detector in file.behavior {
+            let detector = super::behavior::Detector::compile(detector)?;
+            ensure!(
+                !behavior
+                    .iter()
+                    .any(|d: &super::behavior::Detector| d.name == detector.name),
+                "behavior: two detectors named {}",
+                detector.name
+            );
+            behavior.push(detector);
+        }
         for ja4 in &file.ja4_deny {
             ensure!(
                 ja4.len() == 36 && ja4.as_bytes()[10] == b'_' && ja4.as_bytes()[23] == b'_',
                 "ja4_deny: {ja4:?} is not a JA4 fingerprint (a_b_c, 36 characters)"
             );
         }
+        let rule_conditions = || {
+            file.rules
+                .iter()
+                .flat_map(|r| std::iter::once(&r.when).chain(r.unless.as_ref()))
+        };
+        let checks_clients =
+            file.client_checks.is_some() || rule_conditions().any(|c| c.client_mismatch.is_some());
+        let uses_h2 = rule_conditions().any(|c| !c.h2_fingerprint.is_empty());
+        let intel = file
+            .intel
+            .map(|i| {
+                let token = wafi_common::util::read_secret(&i.export_token_file)
+                    .context("intel.export_token_file")?;
+                ensure!(
+                    token.len() >= 16,
+                    "intel: the export token needs 16 characters or more"
+                );
+                Ok::<_, anyhow::Error>(IntelExport {
+                    token,
+                    min_score: i.min_score,
+                    include_bans: i.include_bans,
+                })
+            })
+            .transpose()?;
+        if let Some(file) = &file_intel_path {
+            watched.push(file.clone());
+        }
         Ok(Self {
+            intel,
+            client_checks: file.client_checks,
+            checks_clients,
+            uses_h2,
+            behavior,
             reputation,
             ja4_deny: file.ja4_deny.into_iter().collect(),
             under_attack,
@@ -1134,6 +1264,8 @@ mod tests {
             headers,
             ja4: None,
             lookups: lookups(),
+            mismatch: None,
+            h2: None,
         }
     }
 

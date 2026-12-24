@@ -236,13 +236,97 @@ struct H2Meter {
     state: MeterState,
     tokens: f64,
     last: std::time::Instant,
+    fingerprint: H2Fingerprinting,
 }
 
 enum MeterState {
     Preface(usize),
     Header([u8; 9], usize),
-    Payload(usize),
+    /// Bytes left of a frame's payload, kept when the fingerprint wants it.
+    Payload(usize, bool),
     Off,
+}
+
+/// The client's first SETTINGS frame and connection WINDOW_UPDATE, read
+/// as they pass (`SETTINGS|WINDOW_UPDATE`, as `1:65536;2:0;4:6291456|15663105`;
+/// `00` for a WINDOW_UPDATE not sent before the first request).
+#[derive(Default)]
+struct H2Fingerprinting {
+    settings: Option<String>,
+    window: Option<u32>,
+    /// The payload being read (kind, bytes).
+    payload: Option<(u8, Vec<u8>)>,
+    done: bool,
+    ready: Option<String>,
+}
+
+impl H2Fingerprinting {
+    fn frame(&mut self, kind: u8, flags: u8, stream: u32, len: usize) -> bool {
+        if self.done {
+            return false;
+        }
+        match kind {
+            // HEADERS: the first request; what was sent before it is all.
+            1 => {
+                self.finish();
+                false
+            }
+            4 if flags & 1 == 0 && self.settings.is_none() && len <= 120 => {
+                self.payload = Some((4, Vec::with_capacity(len)));
+                true
+            }
+            8 if stream == 0 && self.window.is_none() && len == 4 => {
+                self.payload = Some((8, Vec::with_capacity(4)));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        if let Some((_, buf)) = &mut self.payload {
+            buf.extend_from_slice(data);
+        }
+    }
+
+    fn end(&mut self) {
+        match self.payload.take() {
+            Some((4, buf)) => {
+                let settings: Vec<String> = buf
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{}:{}",
+                            u16::from_be_bytes([s[0], s[1]]),
+                            u32::from_be_bytes([s[2], s[3], s[4], s[5]])
+                        )
+                    })
+                    .collect();
+                self.settings = Some(settings.join(";"));
+            }
+            Some((8, buf)) if buf.len() == 4 => {
+                self.window =
+                    Some(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0x7fff_ffff);
+            }
+            _ => {}
+        }
+        if self.settings.is_some() && self.window.is_some() {
+            self.finish();
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if let Some(settings) = self.settings.take() {
+            let window = self.window.map_or("00".to_string(), |w| w.to_string());
+            self.ready = Some(format!("{settings}|{window}"));
+        }
+    }
 }
 
 impl H2Meter {
@@ -251,7 +335,13 @@ impl H2Meter {
             state: MeterState::Preface(0),
             tokens: H2_CONTROL_BURST,
             last: std::time::Instant::now(),
+            fingerprint: H2Fingerprinting::default(),
         }
+    }
+
+    /// Whether it still reads (an HTTP/2 connection).
+    fn active(&self) -> bool {
+        !matches!(self.state, MeterState::Off)
     }
 
     /// Feed received bytes; false when the client floods control frames.
@@ -279,6 +369,9 @@ impl H2Meter {
                     if *have == 9 {
                         let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
                         let (kind, flags) = (header[3], header[4]);
+                        let stream =
+                            u32::from_be_bytes([header[5], header[6], header[7], header[8]])
+                                & 0x7fff_ffff;
                         let control = match kind {
                             // SETTINGS, PING: not acknowledgements.
                             4 | 6 => flags & 1 == 0,
@@ -291,18 +384,28 @@ impl H2Meter {
                         if control && !self.take() {
                             return false;
                         }
+                        let keep = self.fingerprint.frame(kind, flags, stream, len);
                         self.state = if len > 0 {
-                            MeterState::Payload(len)
+                            MeterState::Payload(len, keep)
                         } else {
+                            if keep {
+                                self.fingerprint.end();
+                            }
                             MeterState::Header([0; 9], 0)
                         };
                     }
                 }
-                MeterState::Payload(left) => {
+                MeterState::Payload(left, keep) => {
                     let take = (*left).min(data.len());
+                    if *keep {
+                        self.fingerprint.bytes(&data[..take]);
+                    }
                     *left -= take;
                     data = &data[take..];
                     if *left == 0 {
+                        if *keep {
+                            self.fingerprint.end();
+                        }
                         self.state = MeterState::Header([0; 9], 0);
                     }
                 }
@@ -341,14 +444,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
         if buf.filled().len() > before {
             activity.last_io.store(now_ms(), Ordering::Relaxed);
-            let fresh = buf.filled()[before..].to_vec();
-            if !self.h2.feed(&fresh) {
-                // An HTTP/2 control-frame flood: drop what was read and end
-                // the connection.
-                buf.set_filled(before);
-                self.flooded.inc();
-                activity.close();
-                return Poll::Ready(Ok(()));
+            if self.h2.active() {
+                if !self.h2.feed(&buf.filled()[before..]) {
+                    // An HTTP/2 control-frame flood: drop what was read and
+                    // end the connection.
+                    buf.set_filled(before);
+                    self.flooded.inc();
+                    activity.close();
+                    return Poll::Ready(Ok(()));
+                }
+                if let Some(fingerprint) = self.h2.fingerprint.ready.take() {
+                    let _ = activity.h2_fingerprint.set(fingerprint.into());
+                }
             }
         }
         result
@@ -428,6 +535,9 @@ pub struct Activity {
     handed: AtomicU64,
     closed: AtomicBool,
     waker: futures_util::task::AtomicWaker,
+    /// The HTTP/2 client's fingerprint: its first SETTINGS and connection
+    /// WINDOW_UPDATE (the first fields of Akamai's HTTP/2 fingerprint).
+    pub h2_fingerprint: std::sync::OnceLock<Arc<str>>,
 }
 
 impl Activity {
@@ -443,6 +553,7 @@ impl Activity {
             handed: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             waker: futures_util::task::AtomicWaker::new(),
+            h2_fingerprint: std::sync::OnceLock::new(),
         }
     }
 
@@ -622,6 +733,10 @@ impl Drop for Tracked {
         }
     }
 }
+
+/// The HTTP/2 fingerprint of a request's connection (request extension).
+#[derive(Clone, Debug)]
+pub struct H2Fingerprint(pub Arc<str>);
 
 /// Whether a TLS client fingerprint (from an address) is refused.
 type RefuseJa4 = Arc<dyn Fn(&str, IpAddr) -> bool + Send + Sync>;
@@ -1335,6 +1450,9 @@ where
                             req.extensions_mut().insert(tls.clone());
                         }
                         let http1 = req.version() < axum::http::Version::HTTP_2;
+                        if !http1 && let Some(fingerprint) = served.h2_fingerprint.get() {
+                            req.extensions_mut().insert(H2Fingerprint(fingerprint.clone()));
+                        }
                         Tracked::start(&served);
                         let response = match &public {
                             crate::PublicService::Router(router) => {
@@ -1502,6 +1620,44 @@ mod tests {
                 Some(rustls::HandshakeKind::FullWithHelloRetryRequest)
             )
         );
+    }
+
+    #[test]
+    fn h2_fingerprints_are_read_as_they_pass() {
+        let on_stream = |kind: u8, flags: u8, stream: u32, payload: &[u8]| {
+            let len = payload.len() as u32;
+            let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags];
+            f.extend_from_slice(&stream.to_be_bytes());
+            f.extend_from_slice(payload);
+            f
+        };
+        let settings: Vec<u8> = [(1u16, 65536u32), (2, 0), (4, 6291456), (6, 262144)]
+            .iter()
+            .flat_map(|(id, v)| id.to_be_bytes().into_iter().chain(v.to_be_bytes()))
+            .collect();
+        let mut stream = H2_PREFACE.to_vec();
+        stream.extend(on_stream(4, 0, 0, &settings));
+        stream.extend(on_stream(8, 0, 0, &15663105u32.to_be_bytes()));
+        stream.extend(on_stream(1, 4, 1, b"headers"));
+        // Fed a few bytes at a time, as reads come.
+        let mut meter = H2Meter::new();
+        assert!(stream.chunks(5).all(|c| meter.feed(c)));
+        assert_eq!(
+            meter.fingerprint.ready.as_deref(),
+            Some("1:65536;2:0;4:6291456;6:262144|15663105")
+        );
+        // Without a connection WINDOW_UPDATE before the first request.
+        let mut stream = H2_PREFACE.to_vec();
+        stream.extend(on_stream(4, 0, 0, &settings[..12]));
+        stream.extend(on_stream(1, 4, 1, b"h"));
+        let mut meter = H2Meter::new();
+        assert!(meter.feed(&stream));
+        assert_eq!(meter.fingerprint.ready.as_deref(), Some("1:65536;2:0|00"));
+        // HTTP/1: none.
+        let mut meter = H2Meter::new();
+        assert!(meter.feed(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!meter.active());
+        assert!(meter.fingerprint.ready.is_none());
     }
 
     #[test]

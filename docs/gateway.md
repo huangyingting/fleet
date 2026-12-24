@@ -1498,6 +1498,93 @@ snapshot every 30 seconds, and every `sync_secs` while the stream is down.
 Throttled sources get their own SYN rate in the driver (counter
 `throttled`).
 
+### Behaviour, client checks, threat intelligence, APIs
+
+**Behaviour detectors** judge what a client does over a window, from the
+responses it gets. A detector that fires adds its points to the client's
+reputation (signal `behavior:<name>`) and writes an audit event.
+
+```toml
+[[behavior]]
+name = "credential_stuffing"
+path = ["/login", "/api/auth/*"]   # exact, or a prefix ending in *
+method = ["POST"]
+status = [401, 403]
+threshold = 10                     # matching responses in window_secs
+window_secs = 60
+points = 15
+
+[[behavior]]
+name = "enumeration"
+status = [404]
+threshold = 30
+points = 10
+
+[[behavior]]
+name = "scraping"
+distinct_paths = 300               # distinct paths in window_secs
+points = 10
+```
+
+Counts are shared through Redis (distinct paths are counted per instance).
+
+**Client checks.** A User-Agent claiming Chrome, Edge, Firefox or Safari
+that its TLS fingerprint (no ALPN, no TLS 1.3, 30 or more cipher suites),
+its headers (Chromium and Firefox from version 90 send `sec-fetch-mode`,
+Chromium `sec-ch-ua`) or its HTTP/2 settings contradict is not that
+browser. Rules can use it (`when = { client_mismatch = true }`), and with
+`[client_checks]` it is audited and signalled (`client_mismatch`) once per
+client every ten minutes. The HTTP/2 fingerprint (`SETTINGS|WINDOW_UPDATE`,
+as `1:65536;2:0;4:6291456;6:262144|15663105`) is in audit events and usable
+in rules (`h2_fingerprint = [...]`). Crawlers that say so are not judged.
+
+```toml
+[client_checks]
+signal = true
+```
+
+**Threat intelligence.** A deployment lists its banned networks and its
+clients from a score up, one CIDR a line, at `/.wafi/intel` (on the public
+listener, with a bearer token) and `GET /admin/v1/security/intel`
+(`?min_score=20&bans=true&format=json`). Another deployment subscribes like
+to any list, and can give the clients in it an initial score:
+
+```toml
+# The exporting deployment
+[intel]
+export_token_file = "/etc/wafi/intel.token"   # 16 characters or more
+min_score = 20
+include_bans = true
+
+# A subscribing deployment
+[ip_sets.partner]
+url = "https://edge-a.example.com/.wafi/intel"
+bearer_token_file = "/etc/wafi/partner.token"  # or headers = { ... }
+refresh_secs = 300
+[reputation]
+seed_ip_sets = { partner = 30 }                # clients in it start at 30
+```
+
+**APIs** (`[sites.api]`, per site): discovery records the endpoints
+clients call, as method and path template (numbers, UUIDs, long hex and
+token segments become `{id}`, `{uuid}`, `{hex}`, `{token}`), with calls,
+status classes, query parameters and content types; validation holds
+requests to an OpenAPI 3 description (YAML or JSON): unknown paths (404),
+methods (405), undeclared or missing query parameters (400), JSON bodies
+against their schema (400, 415). Violations are audited (`source = "api"`)
+and signalled (`api_violation`); `detect` only records them.
+
+```toml
+[[sites]]
+hosts = ["api.example.com"]
+upstreams = ["http://10.0.0.5:8080"]
+api = { discover = true, schema = "/etc/wafi/shop-openapi.yaml", enforce = "block" }
+```
+
+`GET /admin/v1/api/inventory?site=api.example.com` lists what was seen;
+`GET /admin/v1/api/openapi?site=...` exports it as an OpenAPI draft to
+start a description from.
+
 ### Several instances, SIEM, CDNs
 
 ```toml

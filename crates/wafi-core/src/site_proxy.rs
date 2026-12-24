@@ -615,13 +615,25 @@ pub async fn handle(
             i.scan_uploads && crate::security::antivirus::scannable(content_type.as_deref())
         })
         .and(policy.antivirus.as_ref());
+    // The operation of the site's API description, when it has a body
+    // schema.
+    let api_operation = req
+        .extensions()
+        .get::<crate::api::ApiOperation>()
+        .filter(|o| o.0.body.is_some())
+        .cloned();
     let (parts, body) = req.into_parts();
     let mut body = Some(body);
 
     // Bodies are buffered when something must inspect them (and so can be
     // retried); otherwise they stream straight through, size-limited.
     let mut buffered: Option<Bytes> = (!has_body).then(Bytes::new);
-    if has_body && (mode != WafMode::Off || schema.is_some() || antivirus.is_some()) {
+    if has_body
+        && (mode != WafMode::Off
+            || schema.is_some()
+            || antivirus.is_some()
+            || api_operation.is_some())
+    {
         let limited =
             http_body_util::Limited::new(body.take().expect("unread"), site.max_body_bytes);
         let read = timeout(
@@ -733,6 +745,37 @@ pub async fn handle(
         log.record.waf = Some(tag);
         log.finish(denial.status, None, "rejected:waf");
         return crate::guard::denial_response(&denial, None);
+    }
+    if let (Some(operation), Some(bytes)) = (&api_operation, &buffered)
+        && let Err(violation) = operation.0.check_body(content_type.as_deref(), bytes)
+    {
+        let block = site
+            .api
+            .as_ref()
+            .is_some_and(|a| a.config.enforce == crate::api::ApiEnforce::Block);
+        let event = SecurityEvent::new(
+            &ctx,
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            if block { "block" } else { "detect" },
+            "api",
+            if block { violation.status } else { 0 },
+        );
+        app.security
+            .refused(event.detail(violation.reason.clone()), ip, false)
+            .await;
+        if block {
+            log.finish(violation.status, None, "rejected:api");
+            return (
+                StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
+                axum::Json(serde_json::json!({
+                    "error": "request body not in the API description",
+                    "detail": violation.reason,
+                })),
+            )
+                .into_response();
+        }
     }
     let mut streaming = match (&buffered, body.take()) {
         (None, Some(body)) => Some(Body::new(

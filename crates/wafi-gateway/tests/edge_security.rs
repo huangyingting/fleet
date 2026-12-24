@@ -28,8 +28,22 @@ async fn serve(router: axum::Router) -> SocketAddr {
     addr
 }
 
+/// An upstream: a login that always fails, missing pages, and `ok`.
 async fn upstream() -> SocketAddr {
-    serve(axum::Router::new().fallback(|| async { "ok" })).await
+    use axum::http::StatusCode;
+    serve(
+        axum::Router::new()
+            .route(
+                "/login",
+                axum::routing::post(|| async { StatusCode::UNAUTHORIZED }),
+            )
+            .route(
+                "/missing/{page}",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .fallback(|| async { "ok" }),
+    )
+    .await
 }
 
 struct Edge2 {
@@ -669,31 +683,23 @@ async fn our_ja4(edge: &Edge2, client: &reqwest::Client, url: &str) -> String {
         .to_string()
 }
 
-#[tokio::test]
-async fn fingerprints_are_refused_before_the_handshake() {
+/// The gateway with its real TLS listener (`serve_public`), clients
+/// connecting directly (no trusted proxy).
+async fn start_tls(policy: &str) -> (Edge2, String, SocketAddr) {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let dir = std::env::temp_dir().join(format!("wafi-ja4-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-tls-{}", fastrand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
     std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
-    let edge = Edge2::start_with(
-        r#"
-        [[rules]]
-        name = "attack"
-        action = "block"
-        when = { path = ["/attack"] }
-        [reputation.signals]
-        ja4_refused = 7
-        "#,
-        |config| {
-            config.listen = "127.0.0.1:0".parse().unwrap();
-            config.edge.trusted_proxies = vec![];
-            config.tls = Some(Tls::Files {
-                cert_file: dir.join("cert.pem"),
-                key_file: dir.join("key.pem"),
-            });
-        },
-    )
+    let edge = Edge2::start_with(policy, |config| {
+        config.listen = "127.0.0.1:0".parse().unwrap();
+        config.edge.trusted_proxies = vec![];
+        config.sites[0].hosts = vec!["localhost".into()];
+        config.tls = Some(Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        });
+    })
     .await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -713,7 +719,22 @@ async fn fingerprints_are_refused_before_the_handshake() {
         .await
         .unwrap()
     });
-    let url = format!("https://localhost:{}", addr.port());
+    (edge, format!("https://localhost:{}", addr.port()), addr)
+}
+
+#[tokio::test]
+async fn fingerprints_are_refused_before_the_handshake() {
+    let (edge, url, addr) = start_tls(
+        r#"
+        [[rules]]
+        name = "attack"
+        action = "block"
+        when = { path = ["/attack"] }
+        [reputation.signals]
+        ja4_refused = 7
+        "#,
+    )
+    .await;
     let client = || {
         reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
@@ -770,7 +791,7 @@ async fn fingerprints_are_refused_before_the_handshake() {
         )
         .await;
     assert_eq!(status, 204);
-    // Served again (421: the test's name is no site of the gateway).
+    // Served again.
     assert_eq!(
         client()
             .get(format!("{url}/"))
@@ -778,7 +799,7 @@ async fn fingerprints_are_refused_before_the_handshake() {
             .await
             .unwrap()
             .status(),
-        421
+        200
     );
 
     // The policy's static list does the same.
@@ -815,4 +836,536 @@ async fn bad_reputation_policies_are_refused() {
             .await;
         assert_eq!(status, 422, "{policy}");
     }
+}
+
+async fn score(edge: &Edge2, ip: &str) -> Value {
+    edge.admin(
+        reqwest::Method::GET,
+        &format!("/admin/v1/security/reputation/{ip}"),
+        None,
+    )
+    .await
+    .1
+}
+
+/// The client's score once it reaches `at_least` (signals are recorded in
+/// the background).
+async fn wait_score(edge: &Edge2, ip: &str, at_least: f64) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let s = score(edge, ip).await;
+        if s["score"].as_f64().unwrap() >= at_least - 0.01 {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "{ip}: {s}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn behaviour_detectors_judge_responses() {
+    let edge = Edge2::start(
+        r#"
+        [reputation]
+        half_life_secs = 3600
+
+        [[behavior]]
+        name = "credential_stuffing"
+        path = ["/login"]
+        method = ["POST"]
+        status = [401, 403]
+        threshold = 3
+        points = 15
+
+        [[behavior]]
+        name = "enumeration"
+        status = [404]
+        threshold = 5
+        points = 10
+
+        [[behavior]]
+        name = "scraping"
+        distinct_paths = 8
+        points = 5
+        "#,
+    )
+    .await;
+    let post = |ip: &'static str| {
+        edge.http
+            .post(format!("{}/login", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .send()
+    };
+    // Two failed logins: nothing; the third fires.
+    for _ in 0..2 {
+        assert_eq!(post("198.51.100.30").await.unwrap().status(), 401);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(score(&edge, "198.51.100.30").await["score"], 0.0);
+    post("198.51.100.30").await.unwrap();
+    let s = wait_score(&edge, "198.51.100.30", 15.0).await;
+    assert_eq!(s["recent"][0]["signal"], "behavior:credential_stuffing");
+
+    // Five 404s.
+    for i in 0..5 {
+        edge.get("198.51.100.31", &format!("/missing/{i}"), false)
+            .await;
+    }
+    wait_score(&edge, "198.51.100.31", 10.0).await;
+
+    // Eight distinct paths (and the 404s above counted for paths too: a
+    // fresh client here).
+    for i in 0..8 {
+        assert_eq!(
+            edge.get("198.51.100.32", &format!("/page/{i}"), false)
+                .await
+                .status(),
+            200
+        );
+    }
+    wait_score(&edge, "198.51.100.32", 5.0).await;
+
+    // Ordinary traffic fires nothing.
+    for _ in 0..20 {
+        edge.get("198.51.100.33", "/", false).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(score(&edge, "198.51.100.33").await["score"], 0.0);
+
+    let events = edge
+        .audit_until(|e| e["source"] == "behavior" && e["rule"] == "scraping")
+        .await;
+    for name in ["credential_stuffing", "enumeration", "scraping"] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e["source"] == "behavior" && e["rule"] == name),
+            "{name}"
+        );
+    }
+}
+
+const CHROME: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[tokio::test]
+async fn clients_that_are_not_the_browser_they_claim() {
+    let edge = Edge2::start(
+        r#"
+        [client_checks]
+        signal = true
+
+        [[rules]]
+        name = "fake-browsers"
+        action = "block"
+        when = { client_mismatch = true, path = ["/strict"] }
+
+        [reputation.signals]
+        client_mismatch = 4
+        "#,
+    )
+    .await;
+    let get = |ip: &'static str, path: &'static str, browser_headers: bool| {
+        let mut req = edge
+            .http
+            .get(format!("{}{path}", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header("x-forwarded-proto", "https")
+            .header("user-agent", CHROME);
+        if browser_headers {
+            req = req
+                .header("sec-ch-ua", "\"Chromium\";v=\"131\"")
+                .header("sec-fetch-mode", "navigate");
+        }
+        req.send()
+    };
+    // A real Chrome's headers pass; a tool with Chrome's User-Agent does not.
+    assert_eq!(
+        get("198.51.100.40", "/strict", true)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        get("198.51.100.41", "/strict", false)
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    // Elsewhere it passes, but is signalled (once per ten minutes).
+    assert_eq!(
+        get("198.51.100.41", "/", false).await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        get("198.51.100.41", "/", false).await.unwrap().status(),
+        200
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, s) = edge
+            .admin(
+                reqwest::Method::GET,
+                "/admin/v1/security/reputation/198.51.100.41",
+                None,
+            )
+            .await;
+        let mismatches = s["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["signal"] == "client_mismatch")
+            .count();
+        if mismatches > 0 {
+            // Once (the block on /strict gave its own points).
+            assert_eq!(mismatches, 1, "{s}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{s}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let events = edge.audit_until(|e| e["source"] == "consistency").await;
+    let event = events
+        .iter()
+        .find(|e| e["source"] == "consistency")
+        .unwrap();
+    assert_eq!(event["detail"], "headers: no sec-fetch-mode");
+    assert_eq!(event["client_ip"], "198.51.100.41");
+}
+
+#[tokio::test]
+async fn http2_fingerprints_in_rules_and_the_audit_log() {
+    let (edge, url, addr) = start_tls(
+        r#"
+        [[rules]]
+        name = "attack"
+        action = "block"
+        when = { path = ["/attack"] }
+        [[rules]]
+        name = "never"
+        action = "block"
+        when = { h2_fingerprint = ["0:0|0"] }
+        "#,
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve("localhost", addr)
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
+    // The blocked request's audit event carries the connection's HTTP/2
+    // fingerprint.
+    assert_eq!(
+        client
+            .get(format!("{url}/attack"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let events = edge.audit_until(|e| e["h2"].is_string()).await;
+    let h2 = events
+        .iter()
+        .find_map(|e| e["h2"].as_str())
+        .expect("an HTTP/2 fingerprint")
+        .to_string();
+    assert!(h2.contains('|'), "{h2}");
+    assert_eq!(
+        client.get(format!("{url}/")).send().await.unwrap().status(),
+        200
+    );
+    // A rule on it.
+    std::fs::write(
+        edge.dir.join("policy.toml"),
+        format!("[[rules]]\nname = \"this-client\"\naction = \"block\"\nwhen = {{ h2_fingerprint = [\"{h2}\"] }}\n"),
+    )
+    .unwrap();
+    edge.admin(reqwest::Method::POST, "/admin/v1/security/reload", None)
+        .await;
+    assert_eq!(
+        client.get(format!("{url}/")).send().await.unwrap().status(),
+        403
+    );
+    // HTTP/1.1 clients have none.
+    let h1 = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve("localhost", addr)
+        .http1_only()
+        .build()
+        .unwrap();
+    assert_eq!(
+        h1.get(format!("{url}/")).send().await.unwrap().status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn deployments_share_threat_intelligence() {
+    let a = Edge2::start("").await;
+    std::fs::write(a.dir.join("intel.token"), "intel-token-0123456789").unwrap();
+    std::fs::write(
+        a.dir.join("policy.toml"),
+        format!(
+            r#"
+            [[rules]]
+            name = "attack"
+            action = "block"
+            when = {{ path = ["/attack"] }}
+            [reputation.signals]
+            rule_block = 10
+            [intel]
+            export_token_file = "{}"
+            min_score = 20
+            "#,
+            a.dir.join("intel.token").display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        a.admin(reqwest::Method::POST, "/admin/v1/security/reload", None)
+            .await
+            .0,
+        204
+    );
+    // A bans one client and dislikes another (score 20).
+    a.admin(
+        reqwest::Method::PUT,
+        "/admin/v1/security/bans/203.0.113.10",
+        Some(json!({"secs": 600})),
+    )
+    .await;
+    for _ in 0..2 {
+        a.get("203.0.113.20", "/attack", false).await;
+    }
+    a.get("203.0.113.30", "/attack", false).await; // only 10: not listed
+    let intel = format!("{}/.wafi/intel", a.url);
+    let denied = a.http.get(&intel).send().await.unwrap();
+    assert_eq!(denied.status(), 401);
+    let listed = a
+        .http
+        .get(&intel)
+        .bearer_auth("intel-token-0123456789")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(listed.contains("203.0.113.10/32"), "{listed}");
+    assert!(listed.contains("203.0.113.20/32"), "{listed}");
+    assert!(!listed.contains("203.0.113.30"), "{listed}");
+    let (_, json) = a
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/security/intel?format=json",
+            None,
+        )
+        .await;
+    assert_eq!(json["networks"].as_array().unwrap().len(), 2);
+
+    // B subscribes to A's list: blocks those clients and seeds their
+    // reputation.
+    let dir = std::env::temp_dir().join(format!("wafi-intel-b-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("partner.token"), "intel-token-0123456789").unwrap();
+    let b = Edge2::start(&format!(
+        r#"
+        [ip_sets.partner]
+        url = "{intel}"
+        bearer_token_file = "{}"
+        [[rules]]
+        name = "partner-listed"
+        action = "block"
+        when = {{ ip_set = ["partner"], path = ["/admin"] }}
+        [reputation]
+        seed_ip_sets = {{ partner = 30 }}
+        [[reputation.ladder]]
+        score = 25
+        action = "rate_limit"
+        requests_per_minute = 1
+        "#,
+        dir.join("partner.token").display()
+    ))
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while b.get("203.0.113.10", "/admin", false).await.status() != 403 {
+        assert!(Instant::now() < deadline, "B never loaded A's list");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(b.get("198.51.100.99", "/admin", false).await.status(), 200);
+    // Seeded: 30 points from the start, past the rate-limit step.
+    assert_eq!(b.get("203.0.113.20", "/", false).await.status(), 200);
+    assert_eq!(b.get("203.0.113.20", "/", false).await.status(), 429);
+    let (_, s) = b
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/security/reputation/203.0.113.20",
+            None,
+        )
+        .await;
+    assert_eq!(s["recent"][0]["signal"], "seed:partner");
+}
+
+const SHOP_API: &str = r##"
+openapi: 3.0.3
+info: {title: shop, version: "1"}
+paths:
+  /v1/orders:
+    get:
+      parameters: [{name: page, in: query}]
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Order"}
+  /v1/orders/{id}:
+    get: {}
+components:
+  schemas:
+    Order:
+      type: object
+      required: [item, qty]
+      additionalProperties: false
+      properties:
+        item: {type: string}
+        qty: {type: integer, minimum: 1}
+"##;
+
+async fn start_api(enforce: &str) -> Edge2 {
+    let dir = std::env::temp_dir().join(format!("wafi-api-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
+    let enforce = match enforce {
+        "block" => wafi_core::api::ApiEnforce::Block,
+        _ => wafi_core::api::ApiEnforce::Detect,
+    };
+    Edge2::start_with("[reputation.signals]\napi_violation = 3\n", |config| {
+        config.sites[0].api = Some(wafi_core::api::ApiConfig {
+            discover: true,
+            schema: Some(dir.join("shop.yaml")),
+            enforce,
+            max_endpoints: 100,
+        });
+    })
+    .await
+}
+
+#[tokio::test]
+async fn api_requests_are_held_to_the_description() {
+    let edge = start_api("block").await;
+    let ip = "198.51.100.60";
+    let post = |body: &'static str| {
+        edge.http
+            .post(format!("{}/v1/orders", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    assert_eq!(edge.get(ip, "/v1/orders?page=2", false).await.status(), 200);
+    assert_eq!(edge.get(ip, "/v1/orders/17", false).await.status(), 200);
+    assert_eq!(
+        post(r#"{"item":"book","qty":2}"#).await.unwrap().status(),
+        200
+    );
+    let unknown = edge.get(ip, "/v1/users", false).await;
+    assert_eq!(unknown.status(), 404);
+    assert_eq!(
+        unknown.json::<Value>().await.unwrap()["error"],
+        "request not in the API description"
+    );
+    assert_eq!(
+        edge.http
+            .delete(format!("{}/v1/orders/17", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    assert_eq!(
+        edge.get(ip, "/v1/orders?debug=1", false).await.status(),
+        400
+    );
+    let bad = post(r#"{"item":"book","qty":0,"admin":true}"#)
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    assert!(bad.text().await.unwrap().contains("qty"));
+    // Each violation counted against the client (3 points, four times).
+    let s = wait_score(&edge, ip, 12.0).await;
+    assert_eq!(s["recent"][0]["signal"], "api_violation");
+
+    // Discovery saw what passed.
+    let (_, inventory) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app.test",
+            None,
+        )
+        .await;
+    let paths: Vec<String> = inventory["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {}",
+                e["method"].as_str().unwrap(),
+                e["path"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert!(paths.contains(&"GET /v1/orders".to_string()), "{paths:?}");
+    assert!(
+        paths.contains(&"GET /v1/orders/{id}".to_string()),
+        "{paths:?}"
+    );
+    assert!(paths.contains(&"POST /v1/orders".to_string()), "{paths:?}");
+    let (_, draft) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/openapi?site=app.test",
+            None,
+        )
+        .await;
+    let spec = wafi_core::api::Spec::compile(&draft).unwrap();
+    assert!(spec.check("GET", "/v1/orders/5", "").is_ok());
+    assert!(spec.check("GET", "/v1/orders", "page=3").is_ok());
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=nope",
+            None,
+        )
+        .await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn api_violations_are_only_recorded_in_detect_mode() {
+    let edge = start_api("detect").await;
+    assert_eq!(
+        edge.get("198.51.100.61", "/v1/users", false).await.status(),
+        200
+    );
+    let events = edge
+        .audit_until(|e| e["source"] == "api" && e["action"] == "detect")
+        .await;
+    let event = events.iter().find(|e| e["source"] == "api").unwrap();
+    assert!(
+        event["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not in the API description")
+    );
 }

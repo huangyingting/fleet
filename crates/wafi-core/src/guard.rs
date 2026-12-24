@@ -406,8 +406,87 @@ where
         site: site.as_ref().map(|s| s.name.clone()),
         skip_waf: false,
         ja4: app.security.ja4.get(&peer),
+        h2: None,
         trace_id: trace_id(&req),
     };
+
+    // Client consistency (`[client_checks]`, rules on client_mismatch or
+    // h2_fingerprint).
+    let h2 = (policy.uses_h2 || policy.checks_clients)
+        .then(|| {
+            req.extensions()
+                .get::<crate::edge::H2Fingerprint>()
+                .map(|f| f.0.clone())
+        })
+        .flatten();
+    let mismatch = if policy.checks_clients {
+        // The TLS fingerprint is the client's own only when it connected
+        // directly (not through a proxy).
+        let own_ja4 = (ip == peer.ip().to_canonical())
+            .then_some(ctx.ja4.as_deref())
+            .flatten();
+        let secure = app.config.tls.is_some()
+            || req
+                .headers()
+                .get("x-forwarded-proto")
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+        crate::security::consistency::mismatch(req.headers(), own_ja4, secure, h2.as_deref())
+    } else {
+        None
+    };
+    ctx.h2 = h2.clone();
+    if let Some(reason) = mismatch
+        && policy.client_checks.as_ref().is_some_and(|c| c.signal)
+        && app
+            .security
+            .state
+            .hit_local(
+                &format!("mm|{}", crate::security::ipset::client_key(ip)),
+                600,
+            )
+            .count
+            == 1
+    {
+        let event = SecurityEvent::new(
+            &ctx,
+            req.method().as_str(),
+            req.uri(),
+            req.headers(),
+            "detect",
+            "consistency",
+            0,
+        );
+        app.security.audit.record(event.detail(reason));
+        let security = app.security.clone();
+        tokio::spawn(async move { security.signal(ip, "client_mismatch").await });
+    }
+
+    // Threat intelligence for other deployments (`[intel]`).
+    if req.uri().path() == crate::security::INTEL_PATH
+        && let Some(intel) = &policy.intel
+    {
+        let presented = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if !wafi_common::util::bearer_matches(presented, &intel.token) {
+            return (StatusCode::UNAUTHORIZED, "a bearer token is required").into_response();
+        }
+        let list = app.security.intel(intel.min_score, intel.include_bans);
+        let body = format!(
+            "# WaFi threat intelligence, {} networks\n{}\n",
+            list.len(),
+            list.join("\n")
+        );
+        return (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response();
+    }
 
     let origin_ok = app.security.client_ip.origin_ok(req.headers());
     if req.uri().path() == challenge::PATH && origin_ok && app.security.state.banned(ip).is_none() {
@@ -433,6 +512,8 @@ where
             headers: req.headers(),
             ja4: ctx.ja4.as_deref(),
             lookups: &lookups,
+            mismatch,
+            h2: h2.as_deref(),
         };
         // Boxed: a large future, kept out of every request's state.
         Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
@@ -611,6 +692,61 @@ where
         }
     }
 
+    // The site's API description (`[sites.api]`): unknown paths, methods
+    // and query parameters, before the WAF spends anything on them.
+    let api = site.as_ref().and_then(|s| s.api.clone());
+    if let (Decision::Pass { .. }, Some(spec)) =
+        (&decision, api.as_ref().and_then(|a| a.spec.as_ref()))
+    {
+        let path = normalize_path(req.uri().path());
+        match spec.check(
+            req.method().as_str(),
+            &path,
+            req.uri().query().unwrap_or(""),
+        ) {
+            Ok(operation) => {
+                req.extensions_mut()
+                    .insert(crate::api::ApiOperation(operation));
+            }
+            Err(violation) => {
+                let block = api
+                    .as_ref()
+                    .is_some_and(|a| a.config.enforce == crate::api::ApiEnforce::Block);
+                let event = SecurityEvent::new(
+                    &ctx,
+                    req.method().as_str(),
+                    req.uri(),
+                    req.headers(),
+                    if block { "block" } else { "detect" },
+                    "api",
+                    if block { violation.status } else { 0 },
+                )
+                .detail(violation.reason.clone());
+                app.security.refused(event, ip, false).await;
+                if block {
+                    let status =
+                        StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST);
+                    let body = axum::Json(serde_json::json!({
+                        "error": "request not in the API description",
+                        "detail": violation.reason,
+                    }));
+                    let response = refused(
+                        &gw,
+                        handler,
+                        &ctx,
+                        &req,
+                        (status, body).into_response(),
+                        "api",
+                        None,
+                        None,
+                        started,
+                    );
+                    return as_grpc(grpc, response, "request not in the API description");
+                }
+            }
+        }
+    }
+
     let mut waf_denial = None;
     let mode = site.as_ref().map_or(WafMode::Off, |s| {
         s.waf_mode(app.waf().as_ref().map(|w| w.mode))
@@ -692,7 +828,42 @@ where
                 req.extensions_mut().insert(site);
             }
             req.extensions_mut().insert(ctx);
-            return next(req).await;
+            let discover = api.filter(|a| a.config.discover);
+            let observe = !app.security.policy.load().behavior.is_empty();
+            if discover.is_none() && !observe {
+                return next(req).await;
+            }
+            // API discovery and behaviour detectors look at the response.
+            let method = req.method().clone();
+            let path = normalize_path(req.uri().path());
+            let seen = discover.as_ref().map(|_| {
+                let query = req.uri().query().unwrap_or("").to_string();
+                let content_type = req
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                (query, content_type)
+            });
+            let response = next(req).await;
+            let status = response.status().as_u16();
+            if let (Some(api), Some((query, content_type))) = (&discover, &seen) {
+                api.inventory.record(
+                    api.config.max_endpoints,
+                    method.as_str(),
+                    &path,
+                    query,
+                    content_type.as_deref(),
+                    status,
+                );
+            }
+            if observe && app.security.observes(method.as_str(), &path, status) {
+                let security = app.security.clone();
+                tokio::spawn(
+                    async move { security.observe(ip, method.as_str(), &path, status).await },
+                );
+            }
+            return response;
         }
     };
     let reason = match (denial.source, denial.action) {

@@ -20,6 +20,8 @@ const RETRY_SECS: u64 = 300;
 
 pub struct Feed {
     pub url: String,
+    /// Request headers (another deployment's export needs its token).
+    headers: ArcSwap<Vec<(String, String)>>,
     refresh_secs: AtomicU64,
     set: ArcSwap<IpSet>,
     next_due: AtomicU64,
@@ -56,8 +58,19 @@ impl Feeds {
     /// The feed for `url`, created (from the disk cache when present) on
     /// first use.
     pub fn register(&self, url: &str, refresh_secs: u64) -> Arc<Feed> {
+        self.register_with(url, refresh_secs, Vec::new())
+    }
+
+    /// [`register`](Self::register) with request headers.
+    pub fn register_with(
+        &self,
+        url: &str,
+        refresh_secs: u64,
+        headers: Vec<(String, String)>,
+    ) -> Arc<Feed> {
         if let Some(feed) = self.by_url.get(url) {
             feed.refresh_secs.store(refresh_secs, Ordering::Relaxed);
+            feed.headers.store(Arc::new(headers));
             return feed.clone();
         }
         let cache_file = self.cache_dir.as_ref().map(|dir| {
@@ -73,6 +86,7 @@ impl Feeds {
         }
         let feed = Arc::new(Feed {
             url: url.to_string(),
+            headers: ArcSwap::from_pointee(headers),
             refresh_secs: AtomicU64::new(refresh_secs),
             set: ArcSwap::from_pointee(cached.unwrap_or_default()),
             next_due: AtomicU64::new(0),
@@ -98,7 +112,7 @@ impl Feeds {
             if feed.next_due.load(Ordering::Relaxed) > now {
                 continue;
             }
-            let next = match fetch(client, &feed.url).await {
+            let next = match fetch(client, &feed.url, &feed.headers.load()).await {
                 Ok((set, text)) => {
                     tracing::info!(url = %feed.url, ranges = set.ranges(), "IP feed refreshed");
                     feed.set.store(Arc::new(set));
@@ -124,13 +138,16 @@ impl Feeds {
     }
 }
 
-async fn fetch(client: &reqwest::Client, url: &str) -> anyhow::Result<(IpSet, String)> {
-    let response = client
-        .get(url)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await?
-        .error_for_status()?;
+async fn fetch(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+) -> anyhow::Result<(IpSet, String)> {
+    let mut request = client.get(url).timeout(Duration::from_secs(60));
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let response = request.send().await?.error_for_status()?;
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {

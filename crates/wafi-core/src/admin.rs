@@ -627,3 +627,80 @@ pub async fn enforcement_stream(
     );
     Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
 }
+
+#[derive(serde::Deserialize)]
+pub struct IntelQuery {
+    #[serde(default = "default_intel_score")]
+    min_score: f64,
+    #[serde(default = "default_true")]
+    bans: bool,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn default_intel_score() -> f64 {
+    20.0
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Threat intelligence: banned networks and high-score clients, as text
+/// (one CIDR a line, what `[ip_sets]` feeds read) or JSON.
+pub async fn intel(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Query(q): axum::extract::Query<IntelQuery>,
+) -> Response {
+    let list = gw.app.security.intel(q.min_score, q.bans);
+    if q.format.as_deref() == Some("json") {
+        return Json(json!({"networks": list})).into_response();
+    }
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        format!("{}\n", list.join("\n")),
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct SiteQuery {
+    site: String,
+}
+
+fn site_api(gw: &Gateway, name: &str) -> Result<Arc<crate::api::SiteApi>, Response> {
+    gw.app
+        .sites
+        .all()
+        .into_iter()
+        .find(|s| s.name == name)
+        .and_then(|s| s.api.clone())
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "no such site with [sites.api]"})),
+            )
+                .into_response()
+        })
+}
+
+/// The endpoints a site's clients called (`[sites.api] discover`).
+pub async fn api_inventory(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Query(q): axum::extract::Query<SiteQuery>,
+) -> Response {
+    match site_api(&gw, &q.site) {
+        Ok(api) => Json(api.inventory.list()).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// The same as an OpenAPI 3 draft.
+pub async fn api_openapi(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Query(q): axum::extract::Query<SiteQuery>,
+) -> Response {
+    match site_api(&gw, &q.site) {
+        Ok(api) => Json(api.inventory.openapi(&q.site)).into_response(),
+        Err(response) => response,
+    }
+}

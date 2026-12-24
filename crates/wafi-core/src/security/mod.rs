@@ -5,8 +5,10 @@
 
 pub mod antivirus;
 pub mod audit;
+pub mod behavior;
 pub mod bots;
 pub mod challenge;
+pub mod consistency;
 pub mod export;
 pub mod feeds;
 pub mod geo;
@@ -55,6 +57,8 @@ pub struct RequestContext {
     pub skip_waf: bool,
     /// JA4 fingerprint of the TLS connection.
     pub ja4: Option<Arc<str>>,
+    /// HTTP/2 fingerprint of the connection (when the policy uses it).
+    pub h2: Option<Arc<str>>,
     /// The request's trace (tracing on).
     pub trace_id: Option<String>,
 }
@@ -69,6 +73,7 @@ impl Default for RequestContext {
             site: None,
             skip_waf: false,
             ja4: None,
+            h2: None,
             trace_id: None,
         }
     }
@@ -227,12 +232,17 @@ pub struct Security {
     pub ja4: Ja4Registry,
     /// Client reputation scores.
     pub reputation: reputation::Reputation,
+    /// Distinct paths per client, for behaviour detectors.
+    distinct: behavior::DistinctPaths,
     /// Requests guarded and refused, for the under-attack trigger.
     pub requests: AtomicU64,
     pub refusals: AtomicU64,
     dns: ArcSwap<DnsChecks>,
     metrics: SecurityMetrics,
 }
+
+/// Where other deployments read this one's threat intelligence.
+pub const INTEL_PATH: &str = "/.wafi/intel";
 
 /// What a request shows the enforcement checks (`Security::enforce`).
 pub struct Client<'a> {
@@ -281,6 +291,7 @@ impl Security {
             challenger: Challenger::open(state_dir.as_deref())?,
             ja4: Ja4Registry::default(),
             reputation: reputation::Reputation::default(),
+            distinct: behavior::DistinctPaths::default(),
             requests: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             dns: ArcSwap::from_pointee(DnsChecks::new(Dns::system())),
@@ -448,6 +459,7 @@ impl Security {
                     if let Some(rep) = &this.policy.load().reputation {
                         this.reputation.sweep(rep.half_life_ms(), rep.max_clients);
                     }
+                    this.distinct.sweep(state::now());
                     this.gauges();
                 }
                 if n % 15 == 1 {
@@ -931,11 +943,27 @@ impl Security {
         signal: &'a str,
     ) -> futures_util::future::BoxFuture<'a, ()> {
         Box::pin(async move {
+            let points = match &self.policy.load().reputation {
+                Some(rep) => rep.points(signal),
+                None => return,
+            };
+            self.signal_points(ip, signal, points).await;
+        })
+    }
+
+    /// [`signal`](Self::signal) with its points given (behaviour
+    /// detectors carry theirs).
+    pub fn signal_points<'a>(
+        &'a self,
+        ip: IpAddr,
+        signal: &'a str,
+        points: f64,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
             let policy = self.policy.load_full();
             let Some(rep) = &policy.reputation else {
                 return;
             };
-            let points = rep.points(signal);
             if points <= 0.0 || self.client_ip.is_trusted(ip) || self.state.banned(ip).is_some() {
                 return;
             }
@@ -1095,7 +1123,21 @@ impl Security {
             }
         }
         let rep = policy.reputation.as_ref()?;
-        let score = self.reputation.current(ip, rep.half_life_ms());
+        let mut score = self.reputation.current(ip, rep.half_life_ms());
+        // A client first seen in a seeded list (threat intelligence) starts
+        // with its points.
+        if score == 0.0 && !rep.seed_ip_sets.is_empty() {
+            for (name, points) in &rep.seed_ip_sets {
+                if policy.ip_sets.get(name).is_some_and(|set| set.contains(ip)) {
+                    let seed = format!("seed:{name}");
+                    score = self
+                        .reputation
+                        .add(ip, &seed, *points, rep.half_life_ms())
+                        .1;
+                    break;
+                }
+            }
+        }
         let step = rep.step(score)?;
         let rate_limit = |rpm: u32| {
             let hit = self.state.hit_local(&format!("rep|{key}"), 60);
@@ -1115,6 +1157,100 @@ impl Security {
             reputation::StepAction::Throttle | reputation::StepAction::Ban => {
                 rate_limit(step.requests_per_second.saturating_mul(60))
             }
+        }
+    }
+
+    /// Threat intelligence: the networks of banned clients and of clients
+    /// with a high score (never a trusted proxy's), sorted, one each.
+    pub fn intel(&self, min_score: f64, include_bans: bool) -> Vec<String> {
+        let mut nets: std::collections::BTreeSet<ipnet::IpNet> = std::collections::BTreeSet::new();
+        if include_bans {
+            nets.extend(self.state.bans().iter().map(|b| b.network()));
+        }
+        let half = self
+            .policy
+            .load()
+            .reputation
+            .as_ref()
+            .map_or(600_000, |r| r.half_life_ms());
+        nets.extend(
+            self.reputation
+                .top(usize::MAX, half)
+                .into_iter()
+                .take_while(|c| c.score + 0.01 >= min_score)
+                .map(|c| state::client_net(c.client)),
+        );
+        nets.into_iter()
+            .filter(|net| !self.protects(*net))
+            .map(|net| net.to_string())
+            .collect()
+    }
+
+    /// Whether a response to this request counts for a behaviour detector
+    /// (checked before spending anything on it).
+    pub fn observes(&self, method: &str, path: &str, status: u16) -> bool {
+        self.policy
+            .load()
+            .behavior
+            .iter()
+            .any(|d| d.matches(method, path, status))
+    }
+
+    /// Count a response toward the behaviour detectors it matches; a
+    /// detector that fires signals the client's reputation and is audited.
+    pub async fn observe(&self, ip: IpAddr, method: &str, path: &str, status: u16) {
+        if self.client_ip.is_trusted(ip) {
+            return;
+        }
+        let policy = self.policy.load_full();
+        let key = ipset::client_key(ip);
+        for detector in policy
+            .behavior
+            .iter()
+            .filter(|d| d.matches(method, path, status))
+        {
+            let fired = match (detector.threshold, detector.distinct_paths) {
+                (Some(threshold), _) => {
+                    let hit = self
+                        .state
+                        .hit(&format!("bh|{}|{key}", detector.name), detector.window_secs)
+                        .await;
+                    (hit.count == threshold)
+                        .then(|| format!("{} in {}s", hit.count, detector.window_secs))
+                }
+                (None, Some(limit)) => {
+                    let n = self.distinct.add(
+                        &detector.name,
+                        key,
+                        path,
+                        detector.window_secs,
+                        limit,
+                        state::now(),
+                    );
+                    (n == limit).then(|| format!("{n} distinct paths in {}s", detector.window_secs))
+                }
+                (None, None) => None,
+            };
+            let Some(detail) = fired else { continue };
+            tracing::warn!(%ip, detector = %detector.name, %detail, "behaviour detector fired");
+            self.metrics
+                .enforcement
+                .with_label_values(&["detect", "behavior"])
+                .inc();
+            self.audit.record(SecurityEvent {
+                ts: wafi_common::util::unix_now(),
+                action: "detect".into(),
+                source: "behavior".into(),
+                rule: Some(detector.name.clone()),
+                client_ip: ip.to_string(),
+                method: method.to_string(),
+                path: path.chars().take(200).collect(),
+                status,
+                detail: Some(detail),
+                ..Default::default()
+            });
+            self.signal_points(ip, &detector.signal, detector.points)
+                .await;
         }
     }
 

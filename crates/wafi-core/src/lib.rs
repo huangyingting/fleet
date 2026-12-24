@@ -6,6 +6,7 @@
 
 pub mod acme;
 pub mod admin;
+pub mod api;
 pub mod azure;
 pub mod balance;
 pub mod cache;
@@ -338,6 +339,9 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
                 .delete(admin::delete_under_attack),
         )
         .route("/admin/v1/security/enforcement", get(admin::enforcement))
+        .route("/admin/v1/security/intel", get(admin::intel))
+        .route("/admin/v1/api/inventory", get(admin::api_inventory))
+        .route("/admin/v1/api/openapi", get(admin::api_openapi))
         .route(
             "/admin/v1/security/enforcement/stream",
             get(admin::enforcement_stream),

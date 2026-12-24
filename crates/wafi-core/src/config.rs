@@ -193,6 +193,8 @@ pub struct Site {
     /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440).
     #[serde(default)]
     pub forward_client_cert: bool,
+    /// API discovery and validation against an OpenAPI description.
+    pub api: Option<crate::api::ApiConfig>,
     /// Settings of extension modules in this site (`auth`, `plugins`, ...);
     /// read with [`Config::site_section`].
     #[serde(skip)]

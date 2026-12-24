@@ -173,6 +173,8 @@ pub struct Site {
     pub cache: Option<Arc<crate::cache::Cache>>,
     pub client_certs: Option<crate::config::ClientCertMode>,
     pub forward_client_cert: bool,
+    /// API discovery and validation (`[sites.api]`).
+    pub api: Option<Arc<crate::api::SiteApi>>,
 }
 
 impl Site {
@@ -324,6 +326,12 @@ impl Sites {
                 };
                 Arc::new(crate::cache::Cache::new(c, &name, lookups, bytes))
             });
+            let api = site
+                .api
+                .clone()
+                .map(|api| crate::api::SiteApi::new(api).map(Arc::new))
+                .transpose()
+                .map_err(|e| e.context(format!("site {name}: api")))?;
             let runtime = Arc::new(Site {
                 name,
                 kind: if site.kind.0.is_empty() {
@@ -347,6 +355,7 @@ impl Sites {
                 cache,
                 client_certs: site.client_certs,
                 forward_client_cert: site.forward_client_cert,
+                api,
             });
             if site.hosts.is_empty() {
                 default = Some(runtime.clone());

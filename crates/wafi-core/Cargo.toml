@@ -67,6 +67,8 @@ moka = { version = "0.12", features = ["sync"] }
 httpdate = "1"
 
 jsonschema = { version = "0.67", default-features = false, features = ["resolve-file"] }
+# OpenAPI descriptions in YAML (api.rs).
+serde_yaml = "0.9"
 multer = "3"
 tokio-tungstenite = "0.28"
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
