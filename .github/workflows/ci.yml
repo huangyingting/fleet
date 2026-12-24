@@ -11,6 +11,12 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-24.04
+    # Several instances sharing state (tests/shared_state.rs).
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -22,6 +28,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+        env:
+          WAFI_TEST_REDIS_URL: redis://127.0.0.1:6379
 
   # The WAF engine against the OWASP CRS regression corpus (exact-count gate
   # at the pinned commit; crates/wafi-modsec/WAFI.md).
@@ -47,6 +55,8 @@ jobs:
       # certificates, rules, CORS, balancing, the cache, tracing, a reload
       # under load.
       - run: python3 scripts/proxy-e2e.py
+      # The console in headless Chrome (preinstalled on the runner).
+      - run: GW=target/release/wafi-gateway scripts/console-smoke.sh
 
   # Certificates from Pebble (Let's Encrypt's test CA): every challenge,
   # wildcards, on-demand issuance, the cache.
@@ -71,6 +81,8 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
+      # deploy.py's pure parts (NSG rules, DDoS protection, gateway layout).
+      - run: python -m unittest discover -s ../scripts/tests -v
 
   end-to-end:
     runs-on: ubuntu-24.04
