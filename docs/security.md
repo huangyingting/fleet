@@ -8,7 +8,8 @@
 | Credential guessing | Keys are 192-bit random secrets stored as SHA-256; per-IP lockout after repeated failures, each failure audited and counted toward automatic bans; per-IP request budget before authentication |
 | Unauthenticated attack traffic on authenticated sites | Authentication (keys, JWTs) runs before the WAF and the site: requests without valid credentials are refused at the cost of a key lookup or signature check; identity headers to upstreams are set only by the gateway (clients' removed from every request) |
 | Volumetric floods | Azure platform DDoS protection (optionally DDoS IP Protection, or a CDN in front); nothing on the VM can stop a flood that fills its link |
-| SYN floods, handshake floods, banned or listed sources | XDP filter in the network driver: bans and block lists dropped, per-source SYN rate cap (IPv6 per /64); kernel SYN cookies; bans enforced before the TLS handshake |
+| Spoofed SYN floods | SYN cookies answered in the network driver while a listener's queue is full (kernel-compatible cookies, checked by the kernel), so the flood never reaches the stack |
+| SYN floods, handshake floods, banned or listed sources | XDP filter in the network driver: bans, block lists, countries and networks dropped; per-source SYN and QUIC handshake rate caps (IPv6 per /64, extension headers walked); SYNs to closed ports dropped; bans enforced before the TLS handshake |
 | Connection exhaustion | Global and per-IP connection caps; idle connections closed (5 s when the listener is 80% full), including HTTP/2 connections kept alive by PINGs; per-IP request budget; global concurrency cap with fast 503 |
 | Slow-client attacks | TLS handshake, header read and body read timeouts; clients that stop reading a response (including HTTP/2 zero-window) cut off; silent WebSockets closed; header size limit |
 | Address rotation within IPv6 | Connection caps, request budgets, lockouts, bans and IP rate limits count an IPv6 /64 as one client |

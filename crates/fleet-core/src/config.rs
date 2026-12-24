@@ -841,6 +841,47 @@ pub struct Xdp {
     /// How often bans and IP sets are copied into the kernel.
     #[serde(default = "default_xdp_sync")]
     pub sync_secs: u64,
+    /// Drop TCP SYNs to ports the gateway does not listen on (`listen`,
+    /// `http_redirect_listen`, `[[tcp]]`, `open_ports`): scans and floods
+    /// of random ports never reach the stack. Replies to the gateway's own
+    /// connections are not SYNs, and pass.
+    #[serde(default)]
+    pub drop_closed_ports: bool,
+    /// More ports open to new connections (SSH, say).
+    #[serde(default)]
+    pub open_ports: Vec<u16>,
+    /// While a listener's SYN queue is full (a SYN flood, spoofed sources
+    /// included), answer SYNs with SYN cookies in the driver.
+    #[serde(default = "default_true")]
+    pub syn_cookies: bool,
+    /// QUIC handshake packets per second per source to the HTTP/3 port
+    /// (with `http3`); 0 turns the limit off.
+    #[serde(default = "default_quic_per_second")]
+    pub quic_per_second: u32,
+    #[serde(default = "default_quic_burst")]
+    pub quic_burst: u32,
+    /// Countries (ISO codes) dropped outright, from the security policy's
+    /// `[geo]` databases.
+    #[serde(default)]
+    pub deny_countries: Vec<String>,
+    /// Networks (AS numbers) dropped outright.
+    #[serde(default)]
+    pub deny_asns: Vec<u32>,
+    /// Where the guard's counters are written, for the gateway's metrics.
+    #[serde(default = "default_xdp_stats")]
+    pub stats_file: PathBuf,
+}
+
+fn default_quic_per_second() -> u32 {
+    50
+}
+
+fn default_quic_burst() -> u32 {
+    100
+}
+
+fn default_xdp_stats() -> PathBuf {
+    "/run/fleet-xdp/stats.json".into()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -1591,6 +1632,21 @@ impl Config {
                 "xdp.syn_burst must be at least 1"
             );
             ensure!(xdp.sync_secs >= 1, "xdp.sync_secs must be at least 1");
+            ensure!(
+                xdp.quic_per_second == 0 || xdp.quic_burst >= 1,
+                "xdp.quic_burst must be at least 1"
+            );
+            for country in &xdp.deny_countries {
+                ensure!(
+                    country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic()),
+                    "xdp.deny_countries: {country} is not an ISO country code"
+                );
+            }
+            ensure!(
+                (xdp.deny_countries.is_empty() && xdp.deny_asns.is_empty())
+                    || self.security.policy_file.is_some(),
+                "xdp.deny_countries and deny_asns need the security policy's [geo] databases"
+            );
             crate::security::ipset::IpSet::parse(xdp.allow.iter().map(String::as_str))
                 .context("xdp.allow")?;
         }
@@ -2294,5 +2350,34 @@ mod tests {
         };
         assert_eq!(tracing("0.5"), Ok(()));
         assert!(tracing("1.5").unwrap_err().contains("sample_ratio"));
+    }
+
+    #[test]
+    fn xdp_settings_are_checked() {
+        let check = |xdp: &str| {
+            Config::parse(&format!(
+                "admin_token_file = \"/unused\"\n[security]\npolicy_file = \"/unused\"\n[xdp]\ninterface = \"eth0\"\n{xdp}\n"
+            ))
+            .and_then(|c| c.validate())
+            .map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(
+            check(
+                "drop_closed_ports = true\nopen_ports = [22]\nquic_per_second = 10\ndeny_countries = [\"KP\"]\ndeny_asns = [64496]"
+            ),
+            Ok(())
+        );
+        assert!(
+            check("deny_countries = [\"Korea\"]")
+                .unwrap_err()
+                .contains("ISO")
+        );
+        assert!(check("quic_burst = 0").unwrap_err().contains("quic_burst"));
+        let without_policy = Config::parse(
+            "admin_token_file = \"/unused\"\n[xdp]\ninterface = \"eth0\"\ndeny_countries = [\"KP\"]\n",
+        )
+        .and_then(|c| c.validate())
+        .unwrap_err();
+        assert!(format!("{without_policy:#}").contains("[geo]"));
     }
 }

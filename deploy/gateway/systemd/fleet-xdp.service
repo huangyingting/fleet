@@ -10,6 +10,11 @@ Type=simple
 # configuration. When this service stops, for any reason, the filter is
 # detached and traffic flows as without it.
 ExecStart=/usr/local/bin/fleet-gateway xdp run --config /etc/fleet/gateway.toml
+# The configuration is read again on reload (and every 30 s).
+ExecReload=/bin/kill -HUP $MAINPID
+# Its counters, for the gateway's metrics (stats_file).
+RuntimeDirectory=fleet-xdp
+RuntimeDirectoryMode=0755
 Restart=always
 RestartSec=5
 # Root, but only what loading the filter and setting the NIC need.

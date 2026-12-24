@@ -1268,8 +1268,16 @@ driver, before the kernel's TCP stack or the gateway spend anything on a
 packet. In order:
 
 1. sources in `allow` and `edge.trusted_proxies` pass;
-2. the gateway's bans and the listed `[ip_sets]` are dropped;
-3. TCP SYNs beyond `syn_per_second` per source (IPv6: per /64) are dropped.
+2. the gateway's bans, the listed `[ip_sets]`, and `deny_countries` and
+   `deny_asns` are dropped;
+3. with `drop_closed_ports`, TCP SYNs to ports the gateway does not listen
+   on are dropped;
+4. TCP SYNs beyond `syn_per_second` per source (IPv6: per /64) are
+   dropped;
+5. while a listener's SYN queue is full (a SYN flood, spoofed sources
+   included), SYNs are answered in the driver with SYN cookies;
+6. QUIC handshake packets to the HTTP/3 port beyond `quic_per_second` per
+   source are dropped.
 
 ```toml
 [xdp]
@@ -1277,14 +1285,61 @@ interface = "eth0"
 mode = "auto"                      # native (in the driver), generic, or auto
 syn_per_second = 50                # new connections per second per source; 0: off
 syn_burst = 100
+syn_cookies = true                 # answer SYN floods in the driver (default)
+drop_closed_ports = true           # off by default
+open_ports = [22]                  # beyond listen, http_redirect_listen and [[tcp]]
+quic_per_second = 50               # with http3; 0: off
+quic_burst = 100
 deny_ip_sets = ["spamhaus_drop", "spamhaus_drop_v6"]   # names from the security policy
+deny_countries = ["KP"]            # from the policy's [geo] databases
+deny_asns = [64496]
 allow = ["198.51.100.0/24"]        # never dropped (operators); Azure's 168.63.129.16 always is
+# stats_file = "/run/fleet-xdp/stats.json"   # counters for the gateway's /metrics
 ```
 
 ```bash
 sudo systemctl enable --now fleet-xdp
-sudo fleet-gateway xdp status      # passed, allowed, denied, syn_limited, syn
+sudo systemctl reload fleet-xdp    # configuration read again (also every 30 s)
+sudo fleet-gateway xdp status      # passed, allowed, denied, syn_limited, syn,
+                                   # closed_port, syn_cookie, quic_limited
 ```
+
+* **SYN cookies.** The program does what the kernel does under a SYN flood,
+  but in the driver. A spoofed flood (random sources, which no
+  per-source limit can catch) is answered there and never reaches the
+  stack.
+  * It asks the kernel for the listener's cookie
+    (`bpf_tcp_gen_syncookie`), which is issued only while that listener's
+    SYN queue is full. The SYN-ACK goes back from the driver (`XDP_TX`).
+  * The kernel checks the cookie in the client's ACK, as it checks its own.
+  * Without a flood, SYNs go to the kernel as before.
+  * The SYN-ACK carries the MSS only, so connections made during a flood
+    have no window scaling or SACK. Echoing those options would need
+    timestamps that the kernel and the program agree on; getting them wrong
+    would stall connections, which is worse.
+* **IPv6 extension headers.** Up to six are walked to find TCP or UDP. A
+  SYN behind a destination-options header is limited like any other, and
+  packets with more than six extension headers are dropped.
+* **Closed ports.** `drop_closed_ports` drops SYNs only. Replies to the
+  gateway's own connections (to upstreams, identity providers) carry ACK,
+  and pass. UDP is not filtered by port, because answers to the gateway's
+  DNS queries arrive on random ports.
+* **QUIC.** Only long-header packets (the handshake) are limited per
+  source. Packets of established connections pass.
+* **Countries and networks.** The gateway expands `deny_countries` and
+  `deny_asns` into prefixes from the security policy's `[geo]` databases
+  (`/admin/v1/security/geo_networks`). They are read again every 10
+  minutes and on reload, and merged into the deny list (up to 262,144
+  prefixes per family).
+* **Metrics.** The service writes its counters every 5 s to `stats_file`,
+  and the gateway's `/metrics` shows them:
+  * `fleet_gateway_xdp_packets_total{result}`;
+  * `fleet_gateway_xdp_attached{mode}` (0 when the guard stopped);
+  * `fleet_gateway_xdp_deny_entries` and `fleet_gateway_xdp_allow_entries`.
+* **Reload.** `systemctl reload fleet-xdp` (SIGHUP) reads the configuration
+  again, and so does a check every 30 s. A broken configuration is
+  ignored, keeping the current one. Allowed sources, rates, ports and
+  countries change without detaching the filter.
 
 * **Separate service.** The filter runs in its own root service with only
   CAP_BPF and CAP_NET_ADMIN. It reads bans (every 2 s) and IP sets (every
@@ -1296,10 +1351,14 @@ sudo fleet-gateway xdp status      # passed, allowed, denied, syn_limited, syn
   stay as they are; they are never emptied.
 * **Azure.** The netvsc driver runs XDP natively (propagated to the
   Accelerated Networking VF) once LRO is off, which the service does itself.
-* **Measured.** In a namespace test (`scripts/test-xdp.sh`), the filter cut
-  a 250 kpps SYN flood from one source to its 20/s rate while other clients
-  were served normally, and dropped banned and listed sources within 2 s of
-  the ban.
+* **Measured.** In a namespace test (`scripts/test-xdp.sh`, run in CI):
+  * a 250 kpps SYN flood from one source was cut to its 20/s rate while
+    other clients were served normally;
+  * banned and listed sources were dropped within 2 s of the ban;
+  * IPv6 SYNs behind an extension header and QUIC handshake floods were
+    cut to their rates, and SYNs to closed ports were dropped;
+  * a spoofed SYN flood of 30,000 packets was answered with about 29,760
+    cookies in the driver, while real clients connected through them.
 
 **What no VM can do.** Every layer above runs on the VM, so it cannot stop
 an attack that fills the VM's network link or Azure's per-VM packet rate.

@@ -256,6 +256,7 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             put(admin::put_ban).delete(admin::delete_ban),
         )
         .route("/admin/v1/cache", axum::routing::delete(admin::purge_cache))
+        .route("/admin/v1/security/geo_networks", get(admin::geo_networks))
         .route("/metrics", get(admin::metrics))
         .with_state(gw.clone());
     for ext in &gw.extensions {

@@ -46,6 +46,49 @@ impl Geo {
         self.country.is_none() && self.asn.is_none()
     }
 
+    /// The networks of `countries` and `asns` (aggregated), for dropping
+    /// them before the network stack (the XDP guard).
+    pub fn networks(
+        &self,
+        countries: &[String],
+        asns: &[u32],
+    ) -> anyhow::Result<Vec<ipnet::IpNet>> {
+        let mut out = Vec::new();
+        let convert = |n: maxminddb::LookupResult<'_, Vec<u8>>| -> anyhow::Result<ipnet::IpNet> {
+            let network = n.network()?;
+            Ok(ipnet::IpNet::new(network.ip(), network.prefix())?)
+        };
+        if !countries.is_empty() {
+            let db = self
+                .country
+                .as_ref()
+                .context("no country database ([geo] country_database)")?;
+            let wanted: Vec<String> = countries.iter().map(|c| c.to_ascii_uppercase()).collect();
+            for item in db.networks(Default::default())? {
+                let item = item?;
+                let code: Option<&str> = item.decode_path(&path!["country", "iso_code"])?;
+                if code.is_some_and(|c| wanted.iter().any(|w| w.eq_ignore_ascii_case(c))) {
+                    out.push(convert(item)?);
+                }
+            }
+        }
+        if !asns.is_empty() {
+            let db = self
+                .asn
+                .as_ref()
+                .or(self.country.as_ref())
+                .context("no ASN database ([geo] asn_database)")?;
+            for item in db.networks(Default::default())? {
+                let item = item?;
+                let asn: Option<u32> = item.decode_path(&path!["autonomous_system_number"])?;
+                if asn.is_some_and(|a| asns.contains(&a)) {
+                    out.push(convert(item)?);
+                }
+            }
+        }
+        Ok(ipnet::IpNet::aggregate(&out))
+    }
+
     pub fn lookup(&self, ip: IpAddr) -> GeoInfo {
         let ip = ip.to_canonical();
         let country = self.country.as_ref().and_then(|db| {
@@ -201,5 +244,32 @@ mod tests {
             GeoInfo::default()
         );
         assert!(Geo::from_bytes(Some(b"garbage".to_vec()), None).is_err());
+    }
+
+    #[test]
+    fn lists_the_networks_of_countries_and_asns() {
+        let db = testdb::build(&[
+            ("203.0.113.0/25", "JP", 64500),
+            ("203.0.113.128/25", "JP", 64500),
+            ("198.51.100.0/25", "KP", 64501),
+            ("192.0.2.0/24", "SG", 64502),
+        ]);
+        let geo = Geo::from_bytes(Some(db), None).unwrap();
+        let cidrs = |countries: &[&str], asns: &[u32]| -> Vec<String> {
+            let countries: Vec<String> = countries.iter().map(|c| c.to_string()).collect();
+            geo.networks(&countries, asns)
+                .unwrap()
+                .iter()
+                .map(|n| n.to_string())
+                .collect()
+        };
+        // Adjacent networks merged.
+        assert_eq!(cidrs(&["jp"], &[]), ["203.0.113.0/24"]);
+        assert_eq!(
+            cidrs(&["KP"], &[64502]),
+            ["192.0.2.0/24", "198.51.100.0/25"]
+        );
+        assert!(cidrs(&["US"], &[]).is_empty());
+        assert!(Geo::default().networks(&["JP".into()], &[]).is_err());
     }
 }

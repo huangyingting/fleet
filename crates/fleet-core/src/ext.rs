@@ -500,6 +500,10 @@ impl Gateway {
         for ext in &self.extensions {
             ext.before_metrics();
         }
-        self.app.metrics.render()
+        let mut out = self.app.metrics.render();
+        if let Some(xdp) = &self.app.config.xdp {
+            out.push_str(&crate::xdp::metrics(&xdp.stats_file));
+        }
+        out
     }
 }

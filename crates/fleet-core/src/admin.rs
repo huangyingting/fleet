@@ -34,6 +34,54 @@ pub async fn reload_security(State(gw): State<Arc<Gateway>>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
+pub struct GeoQuery {
+    /// Comma-separated ISO country codes.
+    #[serde(default)]
+    countries: String,
+    /// Comma-separated AS numbers.
+    #[serde(default)]
+    asns: String,
+}
+
+/// The networks of countries and ASNs, from the security policy's geo
+/// databases (for the XDP guard's deny list).
+pub async fn geo_networks(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Query(query): axum::extract::Query<GeoQuery>,
+) -> Response {
+    let countries: Vec<String> = query
+        .countries
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .collect();
+    let asns: Vec<u32> = match query
+        .asns
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::parse)
+        .collect()
+    {
+        Ok(asns) => asns,
+        Err(_) => return (StatusCode::BAD_REQUEST, "asns: numbers").into_response(),
+    };
+    let policy = gw.app.security.policy.load_full();
+    // A whole database is walked: off the async threads.
+    let networks =
+        tokio::task::spawn_blocking(move || policy.geo.networks(&countries, &asns)).await;
+    match networks {
+        Ok(Ok(networks)) => {
+            let cidrs: Vec<String> = networks.iter().map(|n| n.to_string()).collect();
+            Json(json!({"cidrs": cidrs})).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::CONFLICT, format!("{e:#}")).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
 pub struct Purge {
     /// A site's name (its first host); every site with a cache when absent.
     site: Option<String>,

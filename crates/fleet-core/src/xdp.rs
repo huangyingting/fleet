@@ -20,6 +20,7 @@ use aya::programs::{Xdp, XdpMode};
 
 use crate::config::{Config, XdpAttach};
 use crate::security::ipset::IpSet;
+use serde_json::json;
 
 static OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/xdp_guard.o"));
 
@@ -29,13 +30,28 @@ const AZURE_PLATFORM: &str = "168.63.129.16/32";
 /// Where the statistics table is pinned for `fleet-gateway xdp status`.
 pub const STATS_PIN: &str = "/sys/fs/bpf/fleet-xdp-stats";
 
-const STATS: [&str; 5] = ["passed", "allowed", "denied", "syn_limited", "syn"];
+const STATS: [&str; 8] = [
+    "passed",
+    "allowed",
+    "denied",
+    "syn_limited",
+    "syn",
+    "closed_port",
+    "syn_cookie",
+    "quic_limited",
+];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Settings {
     syn_interval_ns: u64,
     syn_tolerance_ns: u64,
+    drop_closed_ports: u64,
+    syn_cookies: u64,
+    /// Network byte order.
+    quic_port: u64,
+    quic_interval_ns: u64,
+    quic_tolerance_ns: u64,
 }
 
 // SAFETY: plain integers, the layout of `struct config` in xdp_guard.c.
@@ -144,6 +160,25 @@ impl Gateway {
         Ok(prefixes)
     }
 
+    /// The networks of countries and ASNs, from the gateway's geo databases.
+    async fn geo(&self, countries: &[String], asns: &[u32]) -> anyhow::Result<IpSet> {
+        let asns: Vec<String> = asns.iter().map(u32::to_string).collect();
+        let body = self
+            .get(&format!(
+                "/admin/v1/security/geo_networks?countries={}&asns={}",
+                countries.join(","),
+                asns.join(",")
+            ))
+            .await?;
+        IpSet::parse(
+            body["cidrs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str()),
+        )
+    }
+
     async fn ip_set(&self, name: &str) -> anyhow::Result<IpSet> {
         let body = self
             .get(&format!("/admin/v1/security/ip_sets/{name}"))
@@ -158,60 +193,129 @@ impl Gateway {
     }
 }
 
-pub async fn run(config: &Config) -> anyhow::Result<()> {
-    let settings = config
+/// What the configuration sets in the kernel; compared on reload.
+#[derive(PartialEq)]
+struct Applied {
+    allowed: Prefixes,
+    settings: [u64; 7],
+    open_ports: HashSet<u16>,
+}
+
+fn applied(config: &Config) -> anyhow::Result<Applied> {
+    let xdp = config
         .xdp
         .as_ref()
+        .context("no [xdp] section in the configuration")?;
+    // Allowed sources; Azure's platform address (health probes, DHCP, DNS)
+    // always passes.
+    let allow = IpSet::parse(
+        xdp.allow
+            .iter()
+            .chain(&config.edge.trusted_proxies)
+            .map(String::as_str)
+            .chain([AZURE_PLATFORM]),
+    )?;
+    let interval = |rate: u32| {
+        if rate == 0 {
+            0
+        } else {
+            1_000_000_000 / u64::from(rate)
+        }
+    };
+    let (syn, quic) = (interval(xdp.syn_per_second), interval(xdp.quic_per_second));
+    let quic_port = if config.http3 {
+        u64::from(config.listen.port().to_be())
+    } else {
+        0
+    };
+    let mut open_ports: HashSet<u16> = xdp.open_ports.iter().copied().collect();
+    open_ports.insert(config.listen.port());
+    open_ports.extend(config.http_redirect_listen.map(|a| a.port()));
+    open_ports.extend(config.tcp.iter().map(|t| t.listen.port()));
+    Ok(Applied {
+        allowed: set_prefixes(&allow),
+        settings: [
+            syn,
+            syn * u64::from(xdp.syn_burst),
+            u64::from(xdp.drop_closed_ports),
+            u64::from(xdp.syn_cookies),
+            quic_port,
+            quic,
+            quic * u64::from(xdp.quic_burst),
+        ],
+        open_ports,
+    })
+}
+
+/// The kernel side: the program's tables.
+struct Kernel {
+    deny4: Table<4>,
+    deny6: Table<16>,
+    allow4: Table<4>,
+    allow6: Table<16>,
+    settings: Array<MapData, Settings>,
+    ports: Array<MapData, u8>,
+    open: HashSet<u16>,
+}
+
+impl Kernel {
+    fn apply(&mut self, applied: &Applied) -> anyhow::Result<()> {
+        self.allow4.sync(&applied.allowed.0)?;
+        self.allow6.sync(&applied.allowed.1)?;
+        let s = &applied.settings;
+        self.settings.set(
+            0,
+            &Settings {
+                syn_interval_ns: s[0],
+                syn_tolerance_ns: s[1],
+                drop_closed_ports: s[2],
+                syn_cookies: s[3],
+                quic_port: s[4],
+                quic_interval_ns: s[5],
+                quic_tolerance_ns: s[6],
+            },
+            0,
+        )?;
+        for port in self.open.difference(&applied.open_ports) {
+            self.ports.set(u32::from(*port), &0, 0)?;
+        }
+        for port in &applied.open_ports {
+            self.ports.set(u32::from(*port), &1, 0)?;
+        }
+        self.open = applied.open_ports.clone();
+        Ok(())
+    }
+}
+
+pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
+    let mut config = Config::load(path)?;
+    let settings = config
+        .xdp
+        .clone()
         .context("no [xdp] section in the configuration")?;
     if OBJECT.is_empty() {
         bail!("this fleet-gateway was built without clang, so without the XDP guard");
     }
     let mut ebpf = aya::Ebpf::load(OBJECT)
         .context("loading the XDP guard (needs CAP_BPF and CAP_NET_ADMIN)")?;
-    let mut table4: Vec<Table<4>> = Vec::new();
-    let mut table6: Vec<Table<16>> = Vec::new();
-    for name in ["deny_v4", "allow_v4"] {
-        table4.push(Table::new(ebpf.take_map(name).context(name)?)?);
-    }
-    for name in ["deny_v6", "allow_v6"] {
-        table6.push(Table::new(ebpf.take_map(name).context(name)?)?);
-    }
-    let mut knobs: Array<MapData, Settings> =
-        Array::try_from(ebpf.take_map("settings").context("settings")?)?;
-    let rate = settings.syn_per_second;
-    let interval = if rate == 0 {
-        0
-    } else {
-        1_000_000_000 / rate as u64
+    let map = |ebpf: &mut aya::Ebpf, name: &str| ebpf.take_map(name).context(name.to_string());
+    let mut kernel = Kernel {
+        deny4: Table::new(map(&mut ebpf, "deny_v4")?)?,
+        deny6: Table::new(map(&mut ebpf, "deny_v6")?)?,
+        allow4: Table::new(map(&mut ebpf, "allow_v4")?)?,
+        allow6: Table::new(map(&mut ebpf, "allow_v6")?)?,
+        settings: Array::try_from(map(&mut ebpf, "settings")?)?,
+        ports: Array::try_from(map(&mut ebpf, "open_ports")?)?,
+        open: HashSet::new(),
     };
-    knobs.set(
-        0,
-        &Settings {
-            syn_interval_ns: interval,
-            syn_tolerance_ns: interval * settings.syn_burst as u64,
-        },
-        0,
-    )?;
-    let stats = ebpf.take_map("stats").context("stats")?;
+    let stats = map(&mut ebpf, "stats")?;
     let _ = std::fs::remove_file(STATS_PIN);
     if let Err(e) = stats.pin(STATS_PIN) {
         tracing::warn!(error = %e, "could not pin the statistics for `fleet-gateway xdp status`");
     }
     let stats: PerCpuArray<MapData, u64> = PerCpuArray::try_from(stats)?;
-
-    // Allowed sources: fixed for the life of the process. Azure's platform
-    // address (health probes, DHCP, DNS) always passes.
-    let allow = IpSet::parse(
-        settings
-            .allow
-            .iter()
-            .chain(&config.edge.trusted_proxies)
-            .map(String::as_str)
-            .chain([AZURE_PLATFORM]),
-    )?;
-    let allowed = set_prefixes(&allow);
-    table4[1].sync(&allowed.0)?;
-    table6[1].sync(&allowed.1)?;
+    let mut current = applied(&config)?;
+    kernel.apply(&current)?;
 
     let program: &mut Xdp = ebpf
         .program_mut("xdp_guard")
@@ -245,19 +349,20 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
         XdpAttach::Auto => match program.attach(&name, XdpMode::Driver) {
             Ok(_) => true,
             Err(e) => {
-                // Hyper-V/Azure (netvsc) needs LRO off for native XDP.
                 tracing::warn!(error = %e, interface = iface, "native XDP refused (on Azure: ethtool -K {iface} lro off); using generic XDP");
                 program.attach(&name, XdpMode::Skb)?;
                 false
             }
         },
     };
+    let mode = if native { "native" } else { "generic" };
     tracing::info!(
         interface = iface,
-        mode = if native { "native" } else { "generic" },
-        syn_per_second = rate,
-        syn_burst = settings.syn_burst,
-        allowed = allowed.0.len() + allowed.1.len(),
+        mode,
+        syn_per_second = settings.syn_per_second,
+        syn_cookies = settings.syn_cookies,
+        drop_closed_ports = settings.drop_closed_ports,
+        allowed = current.allowed.0.len() + current.allowed.1.len(),
         "XDP guard attached"
     );
 
@@ -272,19 +377,62 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
     };
     let mut tick = tokio::time::interval(Duration::from_secs(settings.sync_secs));
     let mut reported = std::time::Instant::now();
+    let mut written = std::time::Instant::now() - Duration::from_secs(60);
+    let mut reread = std::time::Instant::now();
     let mut sets: Vec<(String, IpSet)> = Vec::new();
     let mut sets_fetched: Option<std::time::Instant> = None;
+    let mut geo: Prefixes = Prefixes::default();
+    let mut geo_fetched: Option<std::time::Instant> = None;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     loop {
+        let mut reload = false;
         tokio::select! {
             _ = tick.tick() => {}
+            _ = hangup.recv() => reload = true,
             _ = tokio::signal::ctrl_c() => break,
             _ = terminate.recv() => break,
         }
-        // IP sets change at most every few minutes; bans any second.
+        // The configuration (allowed sources, rates, ports, countries) is
+        // read again on SIGHUP and every 30 s; a broken one is ignored.
+        if reload || reread.elapsed() > Duration::from_secs(30) {
+            reread = std::time::Instant::now();
+            match Config::load(path).and_then(|c| applied(&c).map(|a| (c, a))) {
+                Ok((fresh, wanted)) => {
+                    let geo_changed = fresh
+                        .xdp
+                        .as_ref()
+                        .map(|x| (&x.deny_countries, &x.deny_asns))
+                        != config
+                            .xdp
+                            .as_ref()
+                            .map(|x| (&x.deny_countries, &x.deny_asns));
+                    if wanted != current {
+                        kernel.apply(&wanted)?;
+                        tracing::info!("XDP settings reloaded");
+                        current = wanted;
+                    }
+                    let sets_changed = fresh.xdp.as_ref().map(|x| &x.deny_ip_sets)
+                        != config.xdp.as_ref().map(|x| &x.deny_ip_sets);
+                    if sets_changed {
+                        sets_fetched = None;
+                    }
+                    if geo_changed {
+                        geo_fetched = None;
+                    }
+                    config = fresh;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "XDP: configuration not reloaded (keeping the current one)")
+                }
+            }
+        }
+        let xdp = config.xdp.clone().unwrap_or(settings.clone());
+        // IP sets change at most every few minutes; countries with their
+        // databases; bans any second.
         if sets_fetched.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             let mut fresh = Vec::new();
-            for name in &settings.deny_ip_sets {
+            for name in &xdp.deny_ip_sets {
                 match gateway.ip_set(name).await {
                     Ok(set) => fresh.push((name.clone(), set)),
                     Err(e) => {
@@ -292,9 +440,29 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
                     }
                 }
             }
-            if fresh.len() == settings.deny_ip_sets.len() {
+            if fresh.len() == xdp.deny_ip_sets.len() {
                 sets = fresh;
                 sets_fetched = Some(std::time::Instant::now());
+            }
+        }
+        if geo_fetched.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            if xdp.deny_countries.is_empty() && xdp.deny_asns.is_empty() {
+                geo = Prefixes::default();
+                geo_fetched = Some(std::time::Instant::now());
+            } else {
+                match gateway.geo(&xdp.deny_countries, &xdp.deny_asns).await {
+                    Ok(set) => {
+                        geo = set_prefixes(&set);
+                        geo_fetched = Some(std::time::Instant::now());
+                        tracing::info!(
+                            networks = geo.0.len() + geo.1.len(),
+                            "XDP: countries and networks loaded"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "could not read the countries' networks; keeping the last copy")
+                    }
+                }
             }
         }
         let mut deny = match gateway.bans().await {
@@ -310,8 +478,10 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
             deny.0.extend(p.0);
             deny.1.extend(p.1);
         }
-        let (a4, r4) = table4[0].sync(&deny.0)?;
-        let (a6, r6) = table6[0].sync(&deny.1)?;
+        deny.0.extend(geo.0.iter().copied());
+        deny.1.extend(geo.1.iter().copied());
+        let (a4, r4) = kernel.deny4.sync(&deny.0)?;
+        let (a6, r6) = kernel.deny6.sync(&deny.1)?;
         if a4 + r4 + a6 + r6 > 0 {
             tracing::info!(
                 added = a4 + a6,
@@ -320,15 +490,83 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
                 "XDP deny list updated"
             );
         }
-        if reported.elapsed() > Duration::from_secs(60) {
-            reported = std::time::Instant::now();
+        if written.elapsed() >= Duration::from_secs(5) {
+            written = std::time::Instant::now();
             let totals = read_stats(&stats)?;
-            tracing::info!(?totals, "XDP guard counters");
+            let state = json!({
+                "updated": fleet_common::util::unix_now(),
+                "mode": mode,
+                "deny_entries": deny.0.len() + deny.1.len(),
+                "allow_entries": current.allowed.0.len() + current.allowed.1.len(),
+                "counters": totals.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+            });
+            if let Err(e) = write_stats(&xdp.stats_file, &state) {
+                tracing::debug!(error = %format!("{e:#}"), "could not write the XDP statistics file");
+            }
+            if reported.elapsed() > Duration::from_secs(60) {
+                reported = std::time::Instant::now();
+                tracing::info!(?totals, "XDP guard counters");
+            }
         }
     }
     let _ = std::fs::remove_file(STATS_PIN);
+    let _ = std::fs::remove_file(&settings.stats_file);
     tracing::info!("XDP guard detached");
     Ok(())
+}
+
+/// The statistics file, replaced whole (readable by the gateway).
+fn write_stats(path: &std::path::Path, state: &serde_json::Value) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(state)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// The guard's counters for the gateway's `/metrics` (from its statistics
+/// file; nothing when the guard is not running).
+pub fn metrics(path: &std::path::Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(state) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return String::new();
+    };
+    let age = fleet_common::util::unix_now() - state["updated"].as_f64().unwrap_or(0.0);
+    let running = age < 30.0;
+    let mut out = String::from(
+        "# HELP fleet_gateway_xdp_attached 1 while the XDP guard runs (by mode)\n# TYPE fleet_gateway_xdp_attached gauge\n",
+    );
+    out.push_str(&format!(
+        "fleet_gateway_xdp_attached{{mode=\"{}\"}} {}\n",
+        state["mode"].as_str().unwrap_or("unknown"),
+        u8::from(running)
+    ));
+    if !running {
+        return out;
+    }
+    out.push_str("# HELP fleet_gateway_xdp_packets_total Packets seen by the XDP guard, by what it did\n# TYPE fleet_gateway_xdp_packets_total counter\n");
+    if let Some(counters) = state["counters"].as_object() {
+        for (name, value) in counters {
+            out.push_str(&format!(
+                "fleet_gateway_xdp_packets_total{{result=\"{name}\"}} {}\n",
+                value.as_u64().unwrap_or(0)
+            ));
+        }
+    }
+    for (name, help) in [
+        ("deny_entries", "Prefixes in the XDP deny list"),
+        ("allow_entries", "Prefixes in the XDP allow list"),
+    ] {
+        out.push_str(&format!(
+            "# HELP fleet_gateway_xdp_{name} {help}\n# TYPE fleet_gateway_xdp_{name} gauge\nfleet_gateway_xdp_{name} {}\n",
+            state[name].as_u64().unwrap_or(0)
+        ));
+    }
+    out
 }
 
 fn read_stats(stats: &PerCpuArray<MapData, u64>) -> anyhow::Result<Vec<(&'static str, u64)>> {
@@ -347,4 +585,34 @@ pub fn status() -> anyhow::Result<Vec<(&'static str, u64)>> {
     let stats: PerCpuArray<MapData, u64> =
         PerCpuArray::try_from(aya::maps::Map::PerCpuArray(data))?;
     read_stats(&stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_from_the_statistics_file() {
+        let path =
+            std::env::temp_dir().join(format!("fleet-xdp-stats-{}.json", std::process::id()));
+        assert_eq!(metrics(&path), "", "no file, no metrics");
+        let state = |updated: f64| {
+            json!({"updated": updated, "mode": "native", "deny_entries": 1717, "allow_entries": 3,
+                   "counters": {"denied": 42, "syn_cookie": 7}})
+        };
+        write_stats(&path, &state(fleet_common::util::unix_now())).unwrap();
+        let text = metrics(&path);
+        assert!(
+            text.contains("fleet_gateway_xdp_attached{mode=\"native\"} 1"),
+            "{text}"
+        );
+        assert!(text.contains("fleet_gateway_xdp_packets_total{result=\"denied\"} 42"));
+        assert!(text.contains("fleet_gateway_xdp_deny_entries 1717"));
+        // A stale file: the guard stopped.
+        write_stats(&path, &state(fleet_common::util::unix_now() - 120.0)).unwrap();
+        let text = metrics(&path);
+        assert!(text.contains("fleet_gateway_xdp_attached{mode=\"native\"} 0"));
+        assert!(!text.contains("packets_total"));
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -153,7 +153,7 @@ async fn xdp(action: XdpAction) -> anyhow::Result<()> {
     match action {
         XdpAction::Run { config } => {
             fleet_common::util::init_logging();
-            crate::xdp::run(&Config::load(&config)?).await
+            crate::xdp::run(&config).await
         }
         XdpAction::Status => {
             for (name, value) in crate::xdp::status()? {
