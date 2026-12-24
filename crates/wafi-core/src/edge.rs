@@ -623,6 +623,9 @@ impl Drop for Tracked {
     }
 }
 
+/// Whether a TLS client fingerprint (from an address) is refused.
+type RefuseJa4 = Arc<dyn Fn(&str, IpAddr) -> bool + Send + Sync>;
+
 /// Admission control and handshake timeout around an inner (TLS) acceptor.
 #[derive(Clone)]
 pub struct EdgeAcceptor<A> {
@@ -634,6 +637,9 @@ pub struct EdgeAcceptor<A> {
     connections: Connections,
     /// Peers refused before the TLS handshake (banned addresses).
     refuse: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
+    /// TLS client fingerprints refused before the handshake (`ja4_deny`,
+    /// JA4 bans).
+    refuse_ja4: RefuseJa4,
     /// Connections closed for HTTP/2 control-frame floods.
     flooded: prometheus::IntCounter,
 }
@@ -656,6 +662,7 @@ where
         let ja4 = self.ja4.clone();
         let connections = self.connections.clone();
         let refuse = self.refuse.clone();
+        let refuse_ja4 = self.refuse_ja4.clone();
         let flooded = self.flooded.clone();
         Box::pin(async move {
             let peer = stream.peer_addr()?;
@@ -674,9 +681,18 @@ where
             let handshake = async {
                 // Fingerprint the ClientHello before the TLS library reads it.
                 let fingerprint = match &ja4 {
-                    Some(registry) => crate::security::ja4::peek(&stream)
-                        .await
-                        .map(|fp| registry.insert(peer, fp)),
+                    Some(registry) => match crate::security::ja4::peek(&stream).await {
+                        // A refused client gets no ServerHello (and costs no
+                        // signature).
+                        Some(fp) if refuse_ja4(&fp, peer.ip().to_canonical()) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "JA4 fingerprint refused",
+                            ));
+                        }
+                        Some(fp) => Some(registry.insert(peer, fp)),
+                        None => None,
+                    },
                     None => None,
                 };
                 let (stream, service) = inner.accept(stream, service).await?;
@@ -1095,6 +1111,10 @@ pub async fn serve_public(
             }
         });
     }
+    let refuse_ja4: RefuseJa4 = {
+        let security = app.security.clone();
+        Arc::new(move |ja4, ip| security.refuse_ja4(ja4, ip))
+    };
     let mut builder = Builder::new(TokioExecutor::new());
     harden(&mut builder, &edge);
     let listen = listener.local_addr()?;
@@ -1111,6 +1131,7 @@ pub async fn serve_public(
                 ja4: $ja4,
                 connections: app.connections.clone(),
                 refuse,
+                refuse_ja4,
                 flooded,
             }
         };

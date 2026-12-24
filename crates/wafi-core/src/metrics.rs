@@ -31,6 +31,11 @@ pub struct Metrics {
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
+    pub reputation_signals: IntCounterVec,
+    pub reputation_clients: prometheus::IntGauge,
+    pub enforcement: IntCounterVec,
+    pub enforcement_entries: IntGaugeVec,
+    pub under_attack: prometheus::IntGauge,
 }
 
 impl Metrics {
@@ -174,6 +179,31 @@ impl Metrics {
             &["listener", "direction"],
         )
         .unwrap();
+        let reputation_signals = IntCounterVec::new(
+            Opts::new(
+                "reputation_signals_total",
+                "Reputation signals recorded, by signal",
+            ),
+            &["signal"],
+        )
+        .unwrap();
+        let reputation_clients = prometheus::IntGauge::new(
+            "reputation_clients",
+            "Clients with a reputation score on this instance",
+        )
+        .unwrap();
+        let enforcement = IntCounterVec::new(Opts::new("enforcement_total", "Responses the edge escalated to (challenge, rate_limit, throttle, ban, net_ban, asn_flag, ja4_refused)"), &["action", "source"]).unwrap();
+        let enforcement_entries = IntGaugeVec::new(
+            Opts::new(
+                "enforcement_entries",
+                "Enforcement in force, by kind (bans, throttles, ja4_bans, asn_flags)",
+            ),
+            &["kind"],
+        )
+        .unwrap();
+        let under_attack =
+            prometheus::IntGauge::new("under_attack", "1 while the under-attack mode is on")
+                .unwrap();
         let shared = Registry::new();
         for collector in [
             Box::new(rejected.clone()) as Box<dyn prometheus::core::Collector>,
@@ -197,6 +227,11 @@ impl Metrics {
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
             Box::new(tcp_bytes.clone()),
+            Box::new(reputation_signals.clone()),
+            Box::new(reputation_clients.clone()),
+            Box::new(enforcement.clone()),
+            Box::new(enforcement_entries.clone()),
+            Box::new(under_attack.clone()),
         ] {
             registry.register(collector).unwrap();
         }
@@ -224,6 +259,11 @@ impl Metrics {
             tcp_connections,
             tcp_active,
             tcp_bytes,
+            reputation_signals,
+            reputation_clients,
+            enforcement,
+            enforcement_entries,
+            under_attack,
         }
     }
 

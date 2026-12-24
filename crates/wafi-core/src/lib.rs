@@ -311,6 +311,37 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             "/admin/v1/security/bans/{ip}",
             put(admin::put_ban).delete(admin::delete_ban),
         )
+        .route("/admin/v1/security/reputation", get(admin::reputation_top))
+        .route(
+            "/admin/v1/security/reputation/{ip}",
+            get(admin::reputation_get).delete(admin::reputation_reset),
+        )
+        .route("/admin/v1/security/throttles", get(admin::list_throttles))
+        .route(
+            "/admin/v1/security/throttles/{ip}",
+            put(admin::put_throttle).delete(admin::delete_throttle),
+        )
+        .route("/admin/v1/security/ja4_bans", get(admin::list_ja4_bans))
+        .route(
+            "/admin/v1/security/ja4_bans/{ja4}",
+            put(admin::put_ja4_ban).delete(admin::delete_ja4_ban),
+        )
+        .route("/admin/v1/security/asn_flags", get(admin::list_asn_flags))
+        .route(
+            "/admin/v1/security/asn_flags/{asn}",
+            put(admin::put_asn_flag).delete(admin::delete_asn_flag),
+        )
+        .route(
+            "/admin/v1/security/under_attack",
+            get(admin::get_under_attack)
+                .put(admin::put_under_attack)
+                .delete(admin::delete_under_attack),
+        )
+        .route("/admin/v1/security/enforcement", get(admin::enforcement))
+        .route(
+            "/admin/v1/security/enforcement/stream",
+            get(admin::enforcement_stream),
+        )
         .route("/admin/v1/cache", axum::routing::delete(admin::purge_cache))
         .route("/admin/v1/security/geo_networks", get(admin::geo_networks))
         .route("/metrics", get(admin::metrics))

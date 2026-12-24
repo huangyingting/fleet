@@ -46,6 +46,13 @@ pub struct PolicyFile {
     pub sites: BTreeMap<String, SiteInspection>,
     /// ClamAV daemon for `scan_uploads`.
     pub antivirus: Option<AntivirusConfig>,
+    /// Client reputation: signals, the ladder of responses, escalation.
+    pub reputation: Option<super::reputation::ReputationConfig>,
+    /// JA4 fingerprints refused before the TLS handshake.
+    #[serde(default)]
+    pub ja4_deny: Vec<String>,
+    /// The under-attack mode's settings and automatic trigger.
+    pub under_attack: Option<super::under_attack::UnderAttackConfig>,
     /// Sections of extension modules (`[llm]`, ...), compiled by them.
     #[serde(skip)]
     pub ext: BTreeMap<String, toml::Value>,
@@ -613,6 +620,9 @@ pub struct Policy {
     /// Deep inspection by site name.
     pub sites: std::collections::HashMap<String, Arc<SitePolicy>>,
     pub antivirus: Option<AntivirusConfig>,
+    pub reputation: Option<super::reputation::ReputationPolicy>,
+    pub ja4_deny: HashSet<String>,
+    pub under_attack: super::under_attack::UnderAttackConfig,
     /// Compiled sections of extension modules, by section name.
     pub parts: std::collections::HashMap<String, crate::ext::PolicyPart>,
 }
@@ -1048,7 +1058,25 @@ impl Policy {
             );
             ensure!(c.ttl_secs >= 60, "challenge.ttl_secs must be at least 60");
         }
+        let reputation = file
+            .reputation
+            .map(|r| {
+                super::reputation::ReputationPolicy::compile(r, &|name| sets.contains_key(name))
+            })
+            .transpose()
+            .context("[reputation]")?;
+        let under_attack = file.under_attack.unwrap_or_default();
+        under_attack.validate()?;
+        for ja4 in &file.ja4_deny {
+            ensure!(
+                ja4.len() == 36 && ja4.as_bytes()[10] == b'_' && ja4.as_bytes()[23] == b'_',
+                "ja4_deny: {ja4:?} is not a JA4 fingerprint (a_b_c, 36 characters)"
+            );
+        }
         Ok(Self {
+            reputation,
+            ja4_deny: file.ja4_deny.into_iter().collect(),
+            under_attack,
             rules,
             auto_ban: file.auto_ban,
             geo,

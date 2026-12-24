@@ -16,7 +16,7 @@ use anyhow::Context;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 
-use super::state::Ban;
+use super::state::{AsnFlag, Ban, Expiring, Ja4Ban, Throttle, UnderAttack};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,11 +64,65 @@ impl RedisConfig {
 const TOKEN_CONNECTION_TTL: Duration = Duration::from_secs(45 * 60);
 const RESOURCE: &str = "https://redis.azure.com";
 
-#[derive(Serialize, Deserialize)]
+/// A change announced to the other instances.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-pub enum BanMessage {
-    Ban { ban: Ban },
-    Unban { ip: IpAddr },
+pub enum Message {
+    Ban {
+        ban: Ban,
+    },
+    Unban {
+        ip: IpAddr,
+        /// A network ban's prefix length.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_len: Option<u8>,
+    },
+    Throttle {
+        throttle: Throttle,
+    },
+    Unthrottle {
+        ip: IpAddr,
+    },
+    Ja4Ban {
+        ban: Ja4Ban,
+    },
+    Ja4Unban {
+        ja4: String,
+    },
+    Asn {
+        flag: AsnFlag,
+    },
+    AsnClear {
+        asn: u32,
+    },
+    UnderAttack {
+        mode: Option<UnderAttack>,
+    },
+    /// A client's reputation crossed a step of the ladder.
+    Score {
+        ip: IpAddr,
+        value: f64,
+        /// Unix milliseconds.
+        at: u64,
+    },
+}
+
+/// Everything the instances enforce together.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub bans: Vec<Ban>,
+    pub throttles: Vec<Throttle>,
+    pub ja4_bans: Vec<Ja4Ban>,
+    pub asn_flags: Vec<AsnFlag>,
+    pub under_attack: Option<UnderAttack>,
+}
+
+/// The Redis hash field of a ban: the client key, or the network.
+fn ban_field(ban: &Ban) -> String {
+    match ban.prefix_len {
+        Some(_) => ban.network().to_string(),
+        None => super::ipset::client_key(ban.ip).to_string(),
+    }
 }
 
 pub struct Shared {
@@ -78,6 +132,7 @@ pub struct Shared {
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     conn: tokio::sync::Mutex<Option<(redis::aio::ConnectionManager, Instant)>>,
     counter: redis::Script,
+    score: redis::Script,
     pub errors: prometheus::IntCounter,
     /// Unix time of the last warning, so an outage does not flood the log.
     last_warning: std::sync::atomic::AtomicU64,
@@ -101,6 +156,18 @@ impl Shared {
                 "local c = redis.call('INCR', KEYS[1]) \
                  if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end \
                  return c",
+            ),
+            // Decay, add and return the score atomically; a string, as
+            // Redis truncates Lua numbers to integers.
+            score: redis::Script::new(
+                "local v = tonumber(redis.call('HGET', KEYS[1], 'v') or '0') \
+                 local now = tonumber(ARGV[1]) \
+                 local t = tonumber(redis.call('HGET', KEYS[1], 't') or ARGV[1]) \
+                 if now > t then v = v * math.pow(0.5, (now - t) / tonumber(ARGV[2])) end \
+                 v = v + tonumber(ARGV[3]) \
+                 redis.call('HSET', KEYS[1], 'v', tostring(v), 't', tostring(now)) \
+                 redis.call('EXPIRE', KEYS[1], ARGV[4]) \
+                 return tostring(v)",
             ),
             errors,
             last_warning: std::sync::atomic::AtomicU64::new(0),
@@ -199,65 +266,256 @@ impl Shared {
         Ok(count)
     }
 
-    pub async fn ban(&self, ban: &Ban) -> anyhow::Result<()> {
-        let mut conn = self.connection().await?;
+    async fn publish(
+        &self,
+        conn: &mut redis::aio::ConnectionManager,
+        message: &Message,
+    ) -> anyhow::Result<()> {
         let _: () = conn
-            .hset(
-                self.key("bans"),
-                // By client (an IPv6 /64), as bans are matched.
-                super::ipset::client_key(ban.ip).to_string(),
-                serde_json::to_string(ban)?,
-            )
+            .publish(self.channel(), serde_json::to_string(message)?)
             .await?;
-        let message = serde_json::to_string(&BanMessage::Ban { ban: ban.clone() })?;
-        let _: () = conn.publish(self.channel(), message).await?;
         Ok(())
     }
 
-    pub async fn unban(&self, ip: IpAddr) -> anyhow::Result<()> {
+    /// Store an entry in a shared table and announce it.
+    async fn put<T: Serialize>(
+        &self,
+        table: &str,
+        field: &str,
+        value: &T,
+        message: &Message,
+    ) -> anyhow::Result<()> {
         let mut conn = self.connection().await?;
         let _: () = conn
-            .hdel(self.key("bans"), super::ipset::client_key(ip).to_string())
+            .hset(self.key(table), field, serde_json::to_string(value)?)
             .await?;
-        let message = serde_json::to_string(&BanMessage::Unban { ip })?;
-        let _: () = conn.publish(self.channel(), message).await?;
-        Ok(())
+        self.publish(&mut conn, message).await
+    }
+
+    /// Remove an entry from a shared table and announce it.
+    async fn remove(&self, table: &str, field: &str, message: &Message) -> anyhow::Result<()> {
+        let mut conn = self.connection().await?;
+        let _: () = conn.hdel(self.key(table), field).await?;
+        self.publish(&mut conn, message).await
+    }
+
+    /// A shared table's live entries; expired ones are removed from Redis.
+    async fn live<T: serde::de::DeserializeOwned + Expiring>(
+        &self,
+        conn: &mut redis::aio::ConnectionManager,
+        table: &str,
+        now: u64,
+    ) -> anyhow::Result<Vec<T>> {
+        let all: std::collections::HashMap<String, String> = conn.hgetall(self.key(table)).await?;
+        let mut live = Vec::new();
+        let mut expired = Vec::new();
+        for (field, value) in all {
+            match serde_json::from_str::<T>(&value) {
+                Ok(entry) if entry.until() > now => live.push(entry),
+                _ => expired.push(field),
+            }
+        }
+        if !expired.is_empty() {
+            let _: () = conn.hdel(self.key(table), expired).await?;
+        }
+        Ok(live)
+    }
+
+    pub async fn ban(&self, ban: &Ban) -> anyhow::Result<()> {
+        self.put(
+            "bans",
+            &ban_field(ban),
+            ban,
+            &Message::Ban { ban: ban.clone() },
+        )
+        .await
+    }
+
+    /// Lift a client ban (`net` its client network) or a network ban.
+    pub async fn unban(&self, net: ipnet::IpNet, prefix_len: Option<u8>) -> anyhow::Result<()> {
+        let field = match prefix_len {
+            Some(_) => net.to_string(),
+            None => net.addr().to_string(),
+        };
+        self.remove(
+            "bans",
+            &field,
+            &Message::Unban {
+                ip: net.addr(),
+                prefix_len,
+            },
+        )
+        .await
+    }
+
+    pub async fn throttle(&self, throttle: &Throttle) -> anyhow::Result<()> {
+        self.put(
+            "throttles",
+            &super::ipset::client_key(throttle.ip).to_string(),
+            throttle,
+            &Message::Throttle {
+                throttle: throttle.clone(),
+            },
+        )
+        .await
+    }
+
+    pub async fn unthrottle(&self, ip: IpAddr) -> anyhow::Result<()> {
+        self.remove(
+            "throttles",
+            &super::ipset::client_key(ip).to_string(),
+            &Message::Unthrottle { ip },
+        )
+        .await
+    }
+
+    pub async fn ban_ja4(&self, ban: &Ja4Ban) -> anyhow::Result<()> {
+        self.put(
+            "ja4_bans",
+            &ban.ja4,
+            ban,
+            &Message::Ja4Ban { ban: ban.clone() },
+        )
+        .await
+    }
+
+    pub async fn unban_ja4(&self, ja4: &str) -> anyhow::Result<()> {
+        self.remove(
+            "ja4_bans",
+            ja4,
+            &Message::Ja4Unban {
+                ja4: ja4.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn flag_asn(&self, flag: &AsnFlag) -> anyhow::Result<()> {
+        self.put(
+            "asn_flags",
+            &flag.asn.to_string(),
+            flag,
+            &Message::Asn { flag: flag.clone() },
+        )
+        .await
+    }
+
+    pub async fn clear_asn(&self, asn: u32) -> anyhow::Result<()> {
+        self.remove("asn_flags", &asn.to_string(), &Message::AsnClear { asn })
+            .await
+    }
+
+    pub async fn set_under_attack(&self, mode: Option<&UnderAttack>) -> anyhow::Result<()> {
+        let mut conn = self.connection().await?;
+        match mode {
+            Some(mode) => {
+                let ttl = mode.until.saturating_sub(super::state::now()).max(1);
+                let _: () = conn
+                    .set_ex(self.key("under_attack"), serde_json::to_string(mode)?, ttl)
+                    .await?;
+            }
+            None => {
+                let _: () = conn.del(self.key("under_attack")).await?;
+            }
+        }
+        self.publish(
+            &mut conn,
+            &Message::UnderAttack {
+                mode: mode.cloned(),
+            },
+        )
+        .await
     }
 
     /// The shared ban list; expired entries are removed from Redis.
     pub async fn bans(&self, now: u64) -> anyhow::Result<Vec<Ban>> {
         let mut conn = self.connection().await?;
-        let all: std::collections::HashMap<String, String> = conn.hgetall(self.key("bans")).await?;
-        let mut live = Vec::new();
-        let mut expired = Vec::new();
-        for (field, value) in all {
-            match serde_json::from_str::<Ban>(&value) {
-                Ok(ban) if ban.until > now => live.push(ban),
-                _ => expired.push(field),
-            }
-        }
-        if !expired.is_empty() {
-            let _: () = conn.hdel(self.key("bans"), expired).await?;
-        }
-        Ok(live)
+        self.live(&mut conn, "bans", now).await
     }
 
-    /// Upload bans only this instance knows (e.g. from its bans file).
-    pub async fn seed(&self, bans: &[Ban]) -> anyhow::Result<()> {
+    /// Everything shared; expired entries are removed from Redis.
+    pub async fn snapshot(&self, now: u64) -> anyhow::Result<Snapshot> {
         let mut conn = self.connection().await?;
-        for ban in bans {
+        let under_attack: Option<String> = conn.get(self.key("under_attack")).await?;
+        Ok(Snapshot {
+            bans: self.live(&mut conn, "bans", now).await?,
+            throttles: self.live(&mut conn, "throttles", now).await?,
+            ja4_bans: self.live(&mut conn, "ja4_bans", now).await?,
+            asn_flags: self.live(&mut conn, "asn_flags", now).await?,
+            under_attack: under_attack
+                .and_then(|m| serde_json::from_str::<UnderAttack>(&m).ok())
+                .filter(|m| m.until > now),
+        })
+    }
+
+    /// Upload what only this instance knows (e.g. from its state files).
+    pub async fn seed(&self, local: &Snapshot) -> anyhow::Result<()> {
+        let mut conn = self.connection().await?;
+        for ban in &local.bans {
             let _: bool = conn
                 .hset_nx(
                     self.key("bans"),
-                    ban.ip.to_string(),
+                    ban_field(ban),
                     serde_json::to_string(ban)?,
+                )
+                .await?;
+        }
+        for throttle in &local.throttles {
+            let _: bool = conn
+                .hset_nx(
+                    self.key("throttles"),
+                    super::ipset::client_key(throttle.ip).to_string(),
+                    serde_json::to_string(throttle)?,
+                )
+                .await?;
+        }
+        for ban in &local.ja4_bans {
+            let _: bool = conn
+                .hset_nx(self.key("ja4_bans"), &ban.ja4, serde_json::to_string(ban)?)
+                .await?;
+        }
+        for flag in &local.asn_flags {
+            let _: bool = conn
+                .hset_nx(
+                    self.key("asn_flags"),
+                    flag.asn.to_string(),
+                    serde_json::to_string(flag)?,
                 )
                 .await?;
         }
         Ok(())
     }
 
-    /// A pub/sub subscription to ban changes.
+    /// Add to a client's shared reputation; its new value. `now_ms` and
+    /// `half_life_ms` in milliseconds.
+    pub async fn add_score(
+        &self,
+        client: IpAddr,
+        points: f64,
+        now_ms: u64,
+        half_life_ms: u64,
+    ) -> anyhow::Result<f64> {
+        let mut conn = self.connection().await?;
+        let value: String = self
+            .score
+            .key(self.key(&format!("rep:{client}")))
+            .arg(now_ms)
+            .arg(half_life_ms.max(1))
+            .arg(points)
+            // Kept for ten half-lives (a thousandth of what it was).
+            .arg((half_life_ms / 1000 * 10).max(60))
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(value.parse()?)
+    }
+
+    pub async fn announce_score(&self, ip: IpAddr, value: f64, at: u64) -> anyhow::Result<()> {
+        let mut conn = self.connection().await?;
+        self.publish(&mut conn, &Message::Score { ip, value, at })
+            .await
+    }
+
+    /// A pub/sub subscription to changes.
     pub async fn subscribe(&self) -> anyhow::Result<redis::aio::PubSub> {
         let mut pubsub = self.client().await?.get_async_pubsub().await?;
         pubsub.subscribe(self.channel()).await?;

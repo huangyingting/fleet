@@ -185,6 +185,198 @@ async fn instances_share_rate_limits_and_bans() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Polls `check` for up to five seconds.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..50 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{what} did not propagate");
+}
+
+#[tokio::test]
+async fn instances_share_reputation_and_enforcement() {
+    let Ok(url) = std::env::var("WAFI_TEST_REDIS_URL") else {
+        eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("wafi-shared-rep-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
+        std::fs::write(dir.join("redis.pass"), p).unwrap();
+        dir.join("redis.pass")
+    });
+    std::fs::write(
+        dir.join("policy.toml"),
+        r#"
+[[rules]]
+name = "attack"
+action = "block"
+when = { path = ["/attack"] }
+[reputation]
+half_life_secs = 3600
+[reputation.signals]
+rule_block = 10
+[[reputation.ladder]]
+score = 20
+action = "rate_limit"
+requests_per_minute = 1
+[[reputation.ladder]]
+score = 30
+action = "throttle"
+connections_per_second = 5
+"#,
+    )
+    .unwrap();
+    let redis = RedisConfig {
+        url,
+        password_file,
+        managed_identity_object_id: None,
+        managed_identity_client_id: None,
+        key_prefix: format!("wafi-test-{}:", fastrand::u64(..)),
+        timeout_ms: 1000,
+    };
+    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let a = instance(&dir, "a", &redis, upstream).await;
+    let b = instance(&dir, "b", &redis, upstream).await;
+    // Let both subscribe before anything happens.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let http = reqwest::Client::new();
+    let get = |base: &str, path: &str, ip: &str| {
+        http.get(format!("{base}{path}"))
+            .header("x-forwarded-for", ip)
+            .send()
+    };
+    let admin =
+        |method: reqwest::Method, base: &str, path: &str, body: Option<serde_json::Value>| {
+            let mut req = http
+                .request(method, format!("{base}{path}"))
+                .bearer_auth("admin");
+            if let Some(body) = body {
+                req = req.json(&body);
+            }
+            req.send()
+        };
+    let ip = "198.51.100.40";
+    // Ten points on each instance: one score of 20 in Redis.
+    assert_eq!(get(&a.url, "/attack", ip).await.unwrap().status(), 403);
+    assert_eq!(get(&b.url, "/attack", ip).await.unwrap().status(), 403);
+    let score = |inst: &Instance| {
+        inst.app
+            .security
+            .reputation
+            .current(ip.parse().unwrap(), 3_600_000)
+    };
+    eventually("the shared score", || async {
+        score(&a) > 19.9 && score(&b) > 19.9
+    })
+    .await;
+    // The rate-limit step applies on both.
+    for inst in [&a, &b] {
+        let first = get(&inst.url, "/", ip).await.unwrap().status();
+        let second = get(&inst.url, "/", ip).await.unwrap().status();
+        assert!(first == 429 || second == 429, "{first} {second}");
+    }
+    // 30 (a third block, anywhere): throttled everywhere.
+    get(&a.url, "/attack", ip).await.unwrap();
+    eventually("the throttle", || async {
+        b.app
+            .security
+            .state
+            .throttled(ip.parse().unwrap())
+            .is_some()
+    })
+    .await;
+
+    // Network bans, JA4 bans, flagged networks, the under-attack mode.
+    admin(
+        reqwest::Method::PUT,
+        &a.admin,
+        "/admin/v1/security/bans/203.0.113.9",
+        Some(serde_json::json!({"secs": 300, "prefix_len": 24})),
+    )
+    .await
+    .unwrap();
+    eventually("the network ban", || async {
+        get(&b.url, "/", "203.0.113.200").await.unwrap().status() == 403
+    })
+    .await;
+    let ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1";
+    admin(
+        reqwest::Method::PUT,
+        &b.admin,
+        &format!("/admin/v1/security/ja4_bans/{ja4}"),
+        None,
+    )
+    .await
+    .unwrap();
+    eventually("the JA4 ban", || async {
+        a.app.security.state.ja4_banned(ja4).is_some()
+    })
+    .await;
+    admin(
+        reqwest::Method::PUT,
+        &a.admin,
+        "/admin/v1/security/asn_flags/64777",
+        None,
+    )
+    .await
+    .unwrap();
+    eventually("the AS flag", || async {
+        b.app.security.state.asn_flag(64777).is_some()
+    })
+    .await;
+    admin(
+        reqwest::Method::PUT,
+        &b.admin,
+        "/admin/v1/security/under_attack",
+        Some(serde_json::json!({"secs": 300})),
+    )
+    .await
+    .unwrap();
+    eventually("the under-attack mode", || async {
+        a.app.security.state.under_attack().is_some()
+    })
+    .await;
+    admin(
+        reqwest::Method::DELETE,
+        &a.admin,
+        "/admin/v1/security/under_attack",
+        None,
+    )
+    .await
+    .unwrap();
+    eventually("the end of the mode", || async {
+        b.app.security.state.under_attack().is_none()
+    })
+    .await;
+
+    // A later instance loads it all from Redis.
+    let c = instance(&dir, "c", &redis, upstream).await;
+    eventually("the snapshot", || async {
+        c.app.security.state.ja4_banned(ja4).is_some()
+            && c.app.security.state.asn_flag(64777).is_some()
+            && c.app
+                .security
+                .state
+                .throttled(ip.parse().unwrap())
+                .is_some()
+            && c.app
+                .security
+                .state
+                .banned("203.0.113.1".parse().unwrap())
+                .is_some()
+    })
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn redis_outage_falls_back_to_local_state() {
     let dir = std::env::temp_dir().join(format!("wafi-shared-down-{}", fastrand::u64(..)));

@@ -60,17 +60,24 @@ impl IpRateLimiter {
 
     /// Take one request; on refusal returns seconds until one is available.
     pub fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        self.check_scaled(ip, 1.0)
+    }
+
+    /// [`check`](Self::check) with the budget multiplied by `factor` (0-1]:
+    /// each request costs `1 / factor`.
+    pub fn check_scaled(&self, ip: IpAddr, factor: f64) -> Result<(), u64> {
+        let cost = 1.0 / factor.clamp(0.01, 1.0);
         let now = Instant::now();
         let mut bucket = self
             .buckets
             .entry(client_key(ip))
             .or_insert_with(|| Bucket::new(self.per_minute, now));
         bucket.refill(now);
-        if bucket.balance >= 1.0 {
-            bucket.balance -= 1.0;
+        if bucket.balance >= cost {
+            bucket.balance -= cost;
             Ok(())
         } else {
-            Err(((1.0 - bucket.balance) * 60.0 / self.per_minute.max(1.0))
+            Err(((cost - bucket.balance) * 60.0 / self.per_minute.max(1.0))
                 .ceil()
                 .max(1.0) as u64)
         }

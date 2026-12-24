@@ -8,7 +8,8 @@
 //      countries and networks) are dropped;
 //   3. TCP SYNs to ports nothing listens on are dropped (when asked);
 //   4. TCP SYNs over each source's rate are dropped (IPv6 counted per /64);
-//      a token bucket (GCRA) per source, in an LRU table;
+//      a token bucket (GCRA) per source, in an LRU table; sources the
+//      gateway throttles (the throttles table) at their own, lower rate;
 //   5. while a listener's SYN queue is full (a SYN flood, spoofed sources
 //      included), SYNs are answered here with a SYN cookie of the kernel's
 //      own (bpf_tcp_gen_syncookie), so the flood never reaches the stack;
@@ -35,6 +36,7 @@ typedef unsigned long long __u64;
 #define htons(x) __builtin_bswap16(x)
 
 enum {
+	BPF_MAP_TYPE_HASH = 1,
 	BPF_MAP_TYPE_ARRAY = 2,
 	BPF_MAP_TYPE_PERCPU_ARRAY = 6,
 	BPF_MAP_TYPE_LRU_HASH = 9,
@@ -180,7 +182,14 @@ enum {
 	STAT_CLOSED_PORT,
 	STAT_SYN_COOKIE,
 	STAT_QUIC_LIMITED,
+	STAT_THROTTLED,
 	STAT_COUNT,
+};
+
+/* A throttled source's own SYN rate. */
+struct throttle {
+	__u64 interval_ns;
+	__u64 tolerance_ns;
 };
 
 struct {
@@ -222,6 +231,14 @@ struct {
 	__type(key, struct source);
 	__type(value, __u64);
 } syn_rate SEC(".maps");
+
+/* Sources the gateway throttles (its reputation ladder, operators). */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct source);
+	__type(value, struct throttle);
+} throttles SEC(".maps");
 
 /* The same for QUIC handshake packets. */
 struct {
@@ -286,6 +303,16 @@ static __attribute__((always_inline)) int within_rate(void *table, struct source
 		return 0;
 	*tat = t + interval;
 	return 1;
+}
+
+/* A SYN against its source's rate: a throttled source's own, or the
+ * global one. STAT_PASSED when within it, else the counter to drop with. */
+static __attribute__((always_inline)) __u32 syn_rate_check(struct source *src, struct config *cfg)
+{
+	struct throttle *t = bpf_map_lookup_elem(&throttles, src);
+	if (t)
+		return within_rate(&syn_rate, src, t->interval_ns, t->tolerance_ns) ? STAT_PASSED : STAT_THROTTLED;
+	return within_rate(&syn_rate, src, cfg->syn_interval_ns, cfg->syn_tolerance_ns) ? STAT_PASSED : STAT_SYN_LIMITED;
 }
 
 static __attribute__((always_inline)) int is_syn(void *tcp, void *end)
@@ -559,8 +586,9 @@ static __attribute__((always_inline)) int on_syn(struct xdp_md *ctx, struct sour
 		if (!open || !*open)
 			return count(STAT_CLOSED_PORT, XDP_DROP);
 	}
-	if (!within_rate(&syn_rate, src, cfg->syn_interval_ns, cfg->syn_tolerance_ns))
-		return count(STAT_SYN_LIMITED, XDP_DROP);
+	__u32 rate = syn_rate_check(src, cfg);
+	if (rate != STAT_PASSED)
+		return count(rate, XDP_DROP);
 	if (cfg->syn_cookies) {
 		int sent = v6 ? cookie6(ctx, hlen) : cookie4(ctx, hlen);
 		if (sent >= 0)
@@ -706,8 +734,11 @@ int xdp_guard(struct xdp_md *ctx)
 				if (!open || !*open)
 					return count(STAT_CLOSED_PORT, XDP_DROP);
 			}
-			if (cfg && !within_rate(&syn_rate, &src, cfg->syn_interval_ns, cfg->syn_tolerance_ns))
-				return count(STAT_SYN_LIMITED, XDP_DROP);
+			if (cfg) {
+				__u32 rate = syn_rate_check(&src, cfg);
+				if (rate != STAT_PASSED)
+					return count(rate, XDP_DROP);
+			}
 			return count(STAT_PASSED, XDP_PASS);
 		}
 		return on_syn(ctx, &src, tcp->dest, hlen, 1);

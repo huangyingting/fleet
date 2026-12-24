@@ -13,12 +13,15 @@ pub mod geo;
 pub mod ipset;
 pub mod ja4;
 pub mod policy;
+pub mod reputation;
 pub mod shared;
 pub mod state;
+pub mod under_attack;
 pub mod waf_tuning;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -100,7 +103,7 @@ pub type Notes = Vec<(String, &'static str)>;
 
 /// Resolves the real client behind trusted proxies.
 pub struct ClientIp {
-    trusted: IpSet,
+    pub(crate) trusted: IpSet,
     header: HeaderName,
     required: Option<(HeaderName, Vec<String>)>,
 }
@@ -222,8 +225,32 @@ pub struct Security {
     pub challenger: Challenger,
     /// JA4 fingerprints of open TLS connections.
     pub ja4: Ja4Registry,
+    /// Client reputation scores.
+    pub reputation: reputation::Reputation,
+    /// Requests guarded and refused, for the under-attack trigger.
+    pub requests: AtomicU64,
+    pub refusals: AtomicU64,
     dns: ArcSwap<DnsChecks>,
     metrics: SecurityMetrics,
+}
+
+/// What a request shows the enforcement checks (`Security::enforce`).
+pub struct Client<'a> {
+    pub ip: IpAddr,
+    pub asn: Option<u32>,
+    pub headers: &'a HeaderMap,
+    /// The request is a browser's page load (it can solve a challenge).
+    pub browser: bool,
+}
+
+/// Whether a request is a browser loading a page: the challenge is a page,
+/// so only such requests can be sent to it.
+pub fn is_browser_navigation(headers: &HeaderMap) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    match header("sec-fetch-mode") {
+        Some(mode) => mode == "navigate",
+        None => header("accept").is_some_and(|a| a.contains("text/html")),
+    }
 }
 
 #[derive(Clone)]
@@ -231,6 +258,11 @@ struct SecurityMetrics {
     decisions: prometheus::IntCounterVec,
     rule_matches: prometheus::IntCounterVec,
     reloads: prometheus::IntCounterVec,
+    signals: prometheus::IntCounterVec,
+    clients: prometheus::IntGauge,
+    enforcement: prometheus::IntCounterVec,
+    entries: prometheus::IntGaugeVec,
+    under_attack: prometheus::IntGauge,
 }
 
 impl Security {
@@ -248,6 +280,9 @@ impl Security {
             client_ip: ClientIp::from_config(&config)?,
             challenger: Challenger::open(state_dir.as_deref())?,
             ja4: Ja4Registry::default(),
+            reputation: reputation::Reputation::default(),
+            requests: AtomicU64::new(0),
+            refusals: AtomicU64::new(0),
             dns: ArcSwap::from_pointee(DnsChecks::new(Dns::system())),
             policy: ArcSwap::from_pointee(loaded.policy),
             waf: ArcSwapOption::new(loaded.waf.flatten().map(Arc::new)),
@@ -269,9 +304,15 @@ impl Security {
                 decisions: metrics.security_decisions.clone(),
                 rule_matches: metrics.security_rule_matches.clone(),
                 reloads: metrics.security_reloads.clone(),
+                signals: metrics.reputation_signals.clone(),
+                clients: metrics.reputation_clients.clone(),
+                enforcement: metrics.enforcement.clone(),
+                entries: metrics.enforcement_entries.clone(),
+                under_attack: metrics.under_attack.clone(),
             },
             config,
         };
+        *security.state.syn_factor.lock().unwrap() = security.policy.load().under_attack.syn_factor;
         Ok(security)
     }
 
@@ -333,6 +374,7 @@ impl Security {
         match result {
             Ok(loaded) => {
                 let rules = loaded.policy.rules.len();
+                *self.state.syn_factor.lock().unwrap() = loaded.policy.under_attack.syn_factor;
                 self.feeds.retain(&loaded.policy.feed_urls);
                 self.policy.store(Arc::new(loaded.policy));
                 if let Some(waf) = loaded.waf {
@@ -373,10 +415,10 @@ impl Security {
     }
 
     /// Background work: reload on file changes, refresh feeds, expire state,
-    /// persist bans.
+    /// persist enforcement, watch for attacks.
     pub fn spawn_tasks(self: &Arc<Self>, client: reqwest::Client) {
         if self.state.shared.is_some() {
-            self.spawn_ban_sync();
+            self.spawn_sync();
         }
         let this = self.clone();
         tokio::spawn(async move {
@@ -403,32 +445,124 @@ impl Security {
                     this.dns.load().sweep();
                     this.state.sweep();
                     this.state.persist().await;
+                    if let Some(rep) = &this.policy.load().reputation {
+                        this.reputation.sweep(rep.half_life_ms(), rep.max_clients);
+                    }
+                    this.gauges();
                 }
                 if n % 15 == 1 {
                     this.feeds.refresh_due(&client).await;
                 }
             }
         });
+        let this = self.clone();
+        tokio::spawn(async move { this.watch_attacks().await });
     }
 
-    /// Keep the local ban list in step with Redis: an initial sync (which
-    /// also uploads bans only this instance knew), pub/sub updates, and a
-    /// full refresh every 30 seconds in case a message was missed.
-    fn spawn_ban_sync(self: &Arc<Self>) {
+    /// Gauges of what is enforced.
+    fn gauges(&self) {
+        let bans = self.state.bans();
+        let nets = bans.iter().filter(|b| b.prefix_len.is_some()).count();
+        for (kind, n) in [
+            ("bans", bans.len() - nets),
+            ("net_bans", nets),
+            ("throttles", self.state.throttles().len()),
+            ("ja4_bans", self.state.ja4_bans().len()),
+            ("asn_flags", self.state.asn_flags().len()),
+        ] {
+            self.metrics
+                .entries
+                .with_label_values(&[kind])
+                .set(n as i64);
+        }
+        self.metrics.clients.set(self.reputation.len() as i64);
+    }
+
+    /// The under-attack mode's automatic trigger, once a second.
+    async fn watch_attacks(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut monitor = under_attack::Monitor::default();
+        let (mut requests, mut refusals) = (0u64, 0u64);
+        loop {
+            tick.tick().await;
+            let (r, f) = (
+                self.requests.load(Ordering::Relaxed),
+                self.refusals.load(Ordering::Relaxed),
+            );
+            let (rps, refused) = (r.saturating_sub(requests), f.saturating_sub(refusals));
+            (requests, refusals) = (r, f);
+            let mode = self.state.under_attack();
+            self.metrics.under_attack.set(i64::from(mode.is_some()));
+            let policy = self.policy.load();
+            let Some(trigger) = &policy.under_attack.auto else {
+                continue;
+            };
+            let ratio = if rps == 0 {
+                0.0
+            } else {
+                refused as f64 / rps as f64
+            };
+            let now = state::now();
+            match monitor.observe(
+                trigger,
+                now,
+                rps as f64,
+                ratio,
+                mode.is_some(),
+                mode.as_ref().is_some_and(|m| m.auto),
+            ) {
+                Some(true) => {
+                    let reason = format!("auto: {rps} requests/s, {:.0}% refused", ratio * 100.0);
+                    tracing::warn!(%reason, "under attack: mode on");
+                    self.set_under_attack(Some((policy.under_attack.default_secs, reason)), true)
+                        .await;
+                }
+                Some(false) => {
+                    tracing::info!("attack over: under-attack mode off");
+                    self.set_under_attack(None, true).await;
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Turn the under-attack mode on for `secs` (with a reason), or off;
+    /// audited.
+    pub async fn set_under_attack(&self, on: Option<(u64, String)>, auto: bool) {
+        let now = state::now();
+        let mode = on.map(|(secs, reason)| state::UnderAttack {
+            since: now,
+            until: now + secs.max(1),
+            reason,
+            auto,
+        });
+        let event = SecurityEvent {
+            ts: wafi_common::util::unix_now(),
+            action: if mode.is_some() { "on" } else { "off" }.into(),
+            source: "under_attack".into(),
+            detail: mode.as_ref().map(|m| m.reason.clone()),
+            ..Default::default()
+        };
+        self.state.set_under_attack(mode).await;
+        self.audit.record(event);
+    }
+
+    /// Keep the local state in step with Redis: an initial sync (which also
+    /// uploads what only this instance knew), pub/sub updates, and a full
+    /// refresh every 30 seconds in case a message was missed.
+    fn spawn_sync(self: &Arc<Self>) {
         let this = self.clone();
         tokio::spawn(async move {
             let shared = this.state.shared.clone().expect("checked");
-            let local = this.state.bans();
-            if !local.is_empty() {
-                shared::attempt(&shared, "seed bans", shared.seed(&local)).await;
-            }
+            let local = this.state.snapshot();
+            shared::attempt(&shared, "seed", shared.seed(&local)).await;
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
-                if let Some(bans) =
-                    shared::attempt(&shared, "sync bans", shared.bans(state::now())).await
+                if let Some(snapshot) =
+                    shared::attempt(&shared, "sync", shared.snapshot(state::now())).await
                 {
-                    this.state.replace(bans);
+                    this.state.replace(snapshot);
                 }
             }
         });
@@ -440,10 +574,10 @@ impl Security {
                 match shared.subscribe().await {
                     Ok(mut pubsub) => {
                         // Catch up on anything missed while disconnected.
-                        if let Some(bans) =
-                            shared::attempt(&shared, "sync bans", shared.bans(state::now())).await
+                        if let Some(snapshot) =
+                            shared::attempt(&shared, "sync", shared.snapshot(state::now())).await
                         {
-                            this.state.replace(bans);
+                            this.state.replace(snapshot);
                         }
                         let renew = tokio::time::Instant::now() + Duration::from_secs(45 * 60);
                         let mut messages = pubsub.on_message();
@@ -457,19 +591,22 @@ impl Security {
                                 messages.next().await
                             };
                             let Some(message) = next else { break };
-                            match serde_json::from_slice::<shared::BanMessage>(
+                            match serde_json::from_slice::<shared::Message>(
                                 message.get_payload_bytes(),
                             ) {
+                                Ok(shared::Message::Score { ip, value, at }) => {
+                                    this.reputation.set(ip, value, at)
+                                }
                                 Ok(change) => this.state.apply(change),
                                 Err(e) => {
-                                    tracing::warn!(error = %e, "ignoring a malformed ban message")
+                                    tracing::warn!(error = %e, "ignoring a malformed state message")
                                 }
                             }
                         }
                     }
                     Err(e) => {
                         shared.errors.inc();
-                        tracing::warn!(error = %format!("{e:#}"), "Redis ban subscription failed; retrying");
+                        tracing::warn!(error = %format!("{e:#}"), "Redis subscription failed; retrying");
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                 }
@@ -532,9 +669,7 @@ impl Security {
                 }),
                 Action::Ban { secs, status } => {
                     if !rule.dry_run {
-                        self.state
-                            .ban(facts.ip, *secs, &format!("rule:{}", rule.name))
-                            .await;
+                        Box::pin(self.ban(facts.ip, *secs, &format!("rule:{}", rule.name))).await;
                     }
                     Some(Denial {
                         status: *status,
@@ -614,14 +749,12 @@ impl Security {
         if hit.count < auto.threshold || self.state.banned(ip).is_some() {
             return None;
         }
-        let ban = self
-            .state
-            .ban(
-                ip,
-                auto.ban_secs,
-                &format!("auto_ban:{} blocks in {}s", hit.count, auto.window_secs),
-            )
-            .await;
+        let ban = Box::pin(self.ban(
+            ip,
+            auto.ban_secs,
+            &format!("auto_ban:{} blocks in {}s", hit.count, auto.window_secs),
+        ))
+        .await;
         self.metrics
             .decisions
             .with_label_values(&["auto_ban", "ban"])
@@ -641,7 +774,17 @@ impl Security {
     ) -> futures_util::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             let template = event.clone();
+            let signal = signal_of(&event.source, &event.action);
+            if !matches!(
+                event.action.as_str(),
+                "detect" | "log" | "dry_run" | "allow"
+            ) {
+                self.refusals.fetch_add(1, Ordering::Relaxed);
+            }
             self.audit.record(event);
+            if let Some(signal) = signal {
+                self.signal(ip, signal).await;
+            }
             if counts_as_strike && let Some(ban) = self.strike(ip).await {
                 let mut ban_event = template;
                 ban_event.action = "ban".into();
@@ -651,6 +794,353 @@ impl Security {
                 self.audit.record(ban_event);
             }
         })
+    }
+}
+
+/// The reputation signal a refusal or detection gives, by its audit source
+/// and action.
+fn signal_of(source: &str, action: &str) -> Option<&'static str> {
+    let waf = source.starts_with("waf") || source == "websocket";
+    Some(match (source, action) {
+        (_, "block" | "ban") if waf => "waf_block",
+        (_, "detect") if waf => "waf_detect",
+        ("rule", "block" | "ban") => "rule_block",
+        ("rule", "rate_limit") | ("ip_rate", _) => "rate_limited",
+        ("auth", _) => "auth_failure",
+        ("challenge", _) => "challenge_failed",
+        ("antivirus", "block") => "antivirus",
+        ("schema", "block") => "schema",
+        ("api", "block" | "detect") => "api_violation",
+        ("behavior", _) => return None,
+        _ => return None,
+    })
+}
+
+impl Security {
+    /// Ban a client for a policy reason (a rule, automatic bans, the
+    /// reputation ladder), then see whether its network has had enough.
+    pub async fn ban(&self, ip: IpAddr, secs: u64, reason: &str) -> state::Ban {
+        let ban = self.state.ban(ip, secs, reason).await;
+        let source = reason.split(':').next().unwrap_or("policy");
+        self.metrics
+            .enforcement
+            .with_label_values(&["ban", source])
+            .inc();
+        Box::pin(self.escalate(ip)).await;
+        ban
+    }
+
+    /// Whether a network holds a trusted proxy (never banned as a whole).
+    fn protects(&self, net: ipnet::IpNet) -> bool {
+        self.client_ip
+            .trusted
+            .to_cidrs()
+            .iter()
+            .any(|t| net.contains(t) || t.contains(&net))
+    }
+
+    /// Bans spreading over a network or an autonomous system
+    /// (`[reputation.escalation]`).
+    async fn escalate(&self, ip: IpAddr) {
+        let policy = self.policy.load_full();
+        let Some(esc) = policy
+            .reputation
+            .as_ref()
+            .and_then(|r| r.escalation.as_ref())
+        else {
+            return;
+        };
+        let ip = ip.to_canonical();
+        if esc.bans_per_prefix > 0 {
+            let len = if ip.is_ipv4() {
+                esc.prefix_v4
+            } else {
+                esc.prefix_v6
+            };
+            if let Ok(net) = ipnet::IpNet::new(ip, len).map(|n| n.trunc())
+                && !self.state.net_banned(net)
+                && !self.protects(net)
+            {
+                let hit = self.state.hit(&format!("esc|{net}"), esc.window_secs).await;
+                if hit.count >= esc.bans_per_prefix {
+                    let reason = format!("escalation:{} bans in {net}", hit.count);
+                    self.state.ban_net(net, esc.prefix_ban_secs, &reason).await;
+                    self.metrics
+                        .enforcement
+                        .with_label_values(&["net_ban", "escalation"])
+                        .inc();
+                    tracing::warn!(%net, secs = esc.prefix_ban_secs, "network banned after repeated bans");
+                    self.audit.record(SecurityEvent {
+                        ts: wafi_common::util::unix_now(),
+                        action: "ban".into(),
+                        source: "escalation".into(),
+                        client_ip: net.to_string(),
+                        detail: Some(reason),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        if esc.bans_per_asn > 0
+            && let Some(asn) = policy.geo.lookup(ip).asn
+            && self.state.asn_flag(asn).is_none()
+        {
+            let hit = self
+                .state
+                .hit(&format!("esc-asn|{asn}"), esc.window_secs)
+                .await;
+            if hit.count >= esc.bans_per_asn {
+                let now = state::now();
+                let reason = format!("escalation:{} bans in AS{asn}", hit.count);
+                self.state
+                    .flag_asn(state::AsnFlag {
+                        asn,
+                        until: now + esc.asn_secs,
+                        created: now,
+                        reason: reason.clone(),
+                        action: esc.asn_action,
+                        requests_per_minute: esc.asn_requests_per_minute,
+                    })
+                    .await;
+                self.metrics
+                    .enforcement
+                    .with_label_values(&["asn_flag", "escalation"])
+                    .inc();
+                tracing::warn!(
+                    asn,
+                    secs = esc.asn_secs,
+                    "network (AS) flagged after repeated bans"
+                );
+                self.audit.record(SecurityEvent {
+                    ts: wafi_common::util::unix_now(),
+                    action: "flag".into(),
+                    source: "escalation".into(),
+                    asn: Some(asn),
+                    detail: Some(reason),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    /// Record a reputation signal for a client; when its score reaches a
+    /// new step of the ladder, apply it. Boxed: it may go to Redis.
+    pub fn signal<'a>(
+        &'a self,
+        ip: IpAddr,
+        signal: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let policy = self.policy.load_full();
+            let Some(rep) = &policy.reputation else {
+                return;
+            };
+            let points = rep.points(signal);
+            if points <= 0.0 || self.client_ip.is_trusted(ip) || self.state.banned(ip).is_some() {
+                return;
+            }
+            self.metrics.signals.with_label_values(&[signal]).inc();
+            let half = rep.half_life_ms();
+            let (mut before, mut after) = self.reputation.add(ip, signal, points, half);
+            if let Some(shared) = &self.state.shared {
+                let now = reputation::now_ms();
+                if let Some(value) = shared::attempt(
+                    shared,
+                    "reputation",
+                    shared.add_score(ipset::client_key(ip), points, now, half),
+                )
+                .await
+                {
+                    self.reputation.set(ip, value, now);
+                    (before, after) = (value - points, value);
+                }
+            }
+            let reached = rep.step(after);
+            if reached.is_none() || reached == rep.step(before) {
+                return;
+            }
+            let step = reached.expect("checked").clone();
+            self.apply_step(ip, &step, after).await;
+        })
+    }
+
+    /// A client reached a step of the ladder.
+    async fn apply_step(&self, ip: IpAddr, step: &reputation::Step, score: f64) {
+        let reason = format!("reputation:score {score:.0}");
+        let action = match step.action {
+            reputation::StepAction::Challenge => "challenge",
+            reputation::StepAction::RateLimit => "rate_limit",
+            reputation::StepAction::Throttle => "throttle",
+            reputation::StepAction::Ban => "ban",
+        };
+        tracing::warn!(%ip, score, action, "client reached a reputation step");
+        match step.action {
+            reputation::StepAction::Ban => {
+                self.ban(ip, step.secs, &reason).await;
+            }
+            reputation::StepAction::Throttle => {
+                self.state
+                    .throttle(
+                        ip,
+                        step.secs,
+                        step.connections_per_second,
+                        step.requests_per_second,
+                        &reason,
+                    )
+                    .await;
+                self.metrics
+                    .enforcement
+                    .with_label_values(&["throttle", "reputation"])
+                    .inc();
+            }
+            // Applied to requests from the score (`enforce`); other
+            // instances learn the score.
+            _ => {
+                if let Some(shared) = &self.state.shared {
+                    shared::attempt(
+                        shared,
+                        "reputation",
+                        shared.announce_score(ipset::client_key(ip), score, reputation::now_ms()),
+                    )
+                    .await;
+                }
+            }
+        }
+        self.audit.record(SecurityEvent {
+            ts: wafi_common::util::unix_now(),
+            action: action.into(),
+            source: "reputation".into(),
+            client_ip: ip.to_string(),
+            detail: Some(reason),
+            ..Default::default()
+        });
+    }
+
+    fn enforced(&self, action: &'static str, source: &'static str) {
+        self.metrics
+            .enforcement
+            .with_label_values(&[action, source])
+            .inc();
+    }
+
+    fn limited(&self, source: &'static str, rule: String, retry_after: u64) -> Decision {
+        self.enforced("rate_limit", source);
+        self.deny(Denial {
+            status: 429,
+            source,
+            rule: Some(rule),
+            action: "rate_limit",
+            retry_after: Some(retry_after),
+        })
+    }
+
+    fn challenged(&self, source: &'static str) -> Decision {
+        self.enforced("challenge", source);
+        self.metrics
+            .decisions
+            .with_label_values(&[source, "challenge"])
+            .inc();
+        Decision::Challenge {
+            rule: source.to_string(),
+        }
+    }
+
+    /// What enforcement says of a request the rules let pass: a throttled
+    /// client's per-second budget, a flagged network, the under-attack
+    /// mode, the client's step on the reputation ladder.
+    pub fn enforce(&self, client: &Client<'_>) -> Option<Decision> {
+        let ip = client.ip;
+        if self.client_ip.is_trusted(ip) {
+            return None;
+        }
+        let key = ipset::client_key(ip);
+        if let Some(throttle) = self.state.throttled(ip) {
+            let hit = self.state.hit_local(&format!("thr|{key}"), 1);
+            if hit.count > u64::from(throttle.requests_per_second) {
+                return Some(self.limited("throttle", throttle.reason, hit.retry_after));
+            }
+        }
+        let cleared = || {
+            challenge::cookie_value(client.headers).is_some_and(|cookie| {
+                let ua = client
+                    .headers
+                    .get(axum::http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                self.challenger.cleared(cookie, ip, ua, state::now())
+            })
+        };
+        if let Some(asn) = client.asn
+            && let Some(flag) = self.state.asn_flag(asn)
+        {
+            let challenge = flag.action == state::FlagAction::Challenge;
+            if !(challenge && cleared()) {
+                if challenge && client.browser {
+                    return Some(self.challenged("asn"));
+                }
+                let hit = self.state.hit_local(&format!("asn|{key}"), 60);
+                if hit.count > u64::from(flag.requests_per_minute) {
+                    return Some(self.limited("asn", flag.reason, hit.retry_after));
+                }
+            }
+        }
+        let policy = self.policy.load();
+        if self.state.under_attack().is_some() && !cleared() {
+            if client.browser {
+                return Some(self.challenged("under_attack"));
+            }
+            let hit = self.state.hit_local(&format!("ua|{key}"), 60);
+            if hit.count > u64::from(policy.under_attack.api_requests_per_minute) {
+                return Some(self.limited("under_attack", "under attack".into(), hit.retry_after));
+            }
+        }
+        let rep = policy.reputation.as_ref()?;
+        let score = self.reputation.current(ip, rep.half_life_ms());
+        let step = rep.step(score)?;
+        let rate_limit = |rpm: u32| {
+            let hit = self.state.hit_local(&format!("rep|{key}"), 60);
+            (hit.count > u64::from(rpm))
+                .then(|| self.limited("reputation", format!("score {score:.0}"), hit.retry_after))
+        };
+        match step.action {
+            reputation::StepAction::Challenge if cleared() => None,
+            reputation::StepAction::Challenge if client.browser => {
+                Some(self.challenged("reputation"))
+            }
+            reputation::StepAction::Challenge | reputation::StepAction::RateLimit => {
+                rate_limit(step.requests_per_minute)
+            }
+            // Applied when reached (a throttle or a ban, shared); here only
+            // if this instance learned the score but not the enforcement.
+            reputation::StepAction::Throttle | reputation::StepAction::Ban => {
+                rate_limit(step.requests_per_second.saturating_mul(60))
+            }
+        }
+    }
+
+    /// Whether a TLS client fingerprint is refused before the handshake
+    /// (`ja4_deny`, JA4 bans). Refusals are counted, sampled into the audit
+    /// log (five a minute per fingerprint) and signalled.
+    pub fn refuse_ja4(self: &Arc<Self>, ja4: &str, ip: IpAddr) -> bool {
+        let denied =
+            self.policy.load().ja4_deny.contains(ja4) || self.state.ja4_banned(ja4).is_some();
+        if !denied || self.client_ip.is_trusted(ip) {
+            return false;
+        }
+        self.enforced("ja4_refused", "ja4");
+        if self.state.hit_local(&format!("ja4log|{ja4}"), 60).count <= 5 {
+            self.audit.record(SecurityEvent {
+                ts: wafi_common::util::unix_now(),
+                action: "block".into(),
+                source: "ja4".into(),
+                client_ip: ip.to_string(),
+                ja4: Some(ja4.to_string()),
+                ..Default::default()
+            });
+        }
+        let this = self.clone();
+        tokio::spawn(async move { this.signal(ip, "ja4_refused").await });
+        true
     }
 }
 

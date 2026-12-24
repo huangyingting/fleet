@@ -1388,6 +1388,116 @@ For that, traffic has to be absorbed before it reaches the VM:
 The `[edge]` and XDP limits then handle what gets through, and attacks at
 the application layer.
 
+### Reputation, escalation and the under-attack mode
+
+The edge judges at the application layer and enforces as low as it can:
+in the driver (XDP), before the TLS handshake, then in the edge guard.
+
+**Reputation.** Every client (an IPv4 address, an IPv6 /64) has a score
+that signals add to and that halves every `half_life_secs`. A score that
+reaches a step of the ladder gets that step's response; a client that solved
+the challenge passes the challenge step, and its score keeps counting.
+
+```toml
+[reputation]
+half_life_secs = 600
+[reputation.signals]            # points per signal (defaults shown)
+waf_block = 5                   # a WAF block (waf_detect = 1 in detect mode)
+rule_block = 3                  # a rule's block or ban
+rate_limited = 1                # a rule's rate limit, the per-IP budget
+auth_failure = 2                # failed authentication
+challenge_failed = 3            # a wrong proof of work
+ja4_refused = 5                 # a refused TLS fingerprint
+client_mismatch = 4             # client consistency checks
+api_violation = 3               # API positive validation
+antivirus = 10
+schema = 2
+
+[[reputation.ladder]]
+score = 10
+action = "challenge"            # browsers: the challenge; other clients:
+requests_per_minute = 60        #   this rate limit
+[[reputation.ladder]]
+score = 20
+action = "rate_limit"
+requests_per_minute = 30
+[[reputation.ladder]]
+score = 40
+action = "throttle"             # new connections per second in the driver,
+connections_per_second = 2      #   requests per second here
+requests_per_second = 2
+secs = 600
+[[reputation.ladder]]
+score = 80
+action = "ban"
+secs = 3600
+```
+
+**Escalation.** Bans that spread over a network ban the network; over an
+autonomous system (with an ASN database), they flag it: its clients are
+challenged (or rate-limited) for a while, never dropped as a whole. Networks
+holding a trusted proxy are never banned whole.
+
+```toml
+[reputation.escalation]
+window_secs = 600
+prefix_v4 = 24                  # 5 bans in one /24 (IPv6: /48)...
+prefix_v6 = 48
+bans_per_prefix = 5
+prefix_ban_secs = 1800          # ...ban it for 30 minutes
+bans_per_asn = 20               # 0: off
+asn_action = "challenge"        # or "rate_limit"
+asn_requests_per_minute = 60
+asn_secs = 1800
+```
+
+**TLS fingerprints.** `ja4_deny = ["t13d...", ...]` in the policy, and JA4
+bans through the admin API, are refused before the handshake: no
+ServerHello, no signature spent. Refusals are counted, sampled into the
+audit log (five a minute per fingerprint) and signalled.
+
+**The under-attack mode.** On (by an operator or by itself), browsers must
+hold a challenge clearance, other clients without one get
+`api_requests_per_minute`, every client's request budget is multiplied by
+`budget_factor`, and the driver's SYN rates by `syn_factor`.
+
+```toml
+[under_attack]
+budget_factor = 0.25
+syn_factor = 0.5
+api_requests_per_minute = 60
+default_secs = 3600
+[under_attack.auto]             # optional
+requests_per_second = 20000     # this instance, or
+refused_ratio = 0.5             #   half the requests refused
+min_requests_per_second = 50    #   (with at least this traffic)
+for_secs = 30                   # sustained this long: on
+calm_secs = 600                 # calm this long: off (automatic modes only)
+```
+
+With `[security.redis]` all of it is shared: scores (summed in Redis),
+throttles, network bans, JA4 bans, flagged networks and the mode.
+
+**Admin API** (on `admin_listen`, with the admin token):
+
+| | |
+| --- | --- |
+| `GET /admin/v1/security/reputation?top=50` | highest scores |
+| `GET`/`DELETE /admin/v1/security/reputation/{ip}` | a client's score and recent signals; reset it |
+| `PUT`/`DELETE /admin/v1/security/bans/{ip}` | ban (`{"secs", "reason", "prefix_len"}`), lift (`?prefix_len=24` for a network) |
+| `GET /admin/v1/security/throttles`, `PUT`/`DELETE .../throttles/{ip}` | `{"secs", "connections_per_second", "requests_per_second", "reason"}` |
+| `GET /admin/v1/security/ja4_bans`, `PUT`/`DELETE .../ja4_bans/{ja4}` | `{"secs", "reason"}` |
+| `GET /admin/v1/security/asn_flags`, `PUT`/`DELETE .../asn_flags/{asn}` | `{"secs", "action", "requests_per_minute", "reason"}` |
+| `GET`/`PUT`/`DELETE /admin/v1/security/under_attack` | `{"secs", "reason"}` |
+| `GET /admin/v1/security/enforcement` | what the driver must enforce |
+| `GET /admin/v1/security/enforcement/stream` | the same as server-sent events: a `snapshot`, then each `change` |
+
+The XDP guard follows the stream: a ban, a throttle or the mode reaches the
+driver as it is made (about 50 ms in `scripts/test-xdp.sh`), with a full
+snapshot every 30 seconds, and every `sync_secs` while the stream is down.
+Throttled sources get their own SYN rate in the driver (counter
+`throttled`).
+
 ### Several instances, SIEM, CDNs
 
 ```toml

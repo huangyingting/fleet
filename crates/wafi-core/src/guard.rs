@@ -153,13 +153,19 @@ fn challenge_response(
     rule: &str,
     handler: Option<&dyn SiteHandler>,
 ) -> Response {
+    // Challenges of enforcement (reputation, under attack, a flagged
+    // network) carry its name as their source; the rest are rules'.
+    let source = match rule {
+        "reputation" | "under_attack" | "asn" => rule,
+        _ => "rule",
+    };
     let event = SecurityEvent::new(
         ctx,
         req.method().as_str(),
         req.uri(),
         req.headers(),
         "challenge",
-        "rule",
+        source,
         403,
     );
     app.security.audit.record(event.rule(rule));
@@ -357,6 +363,9 @@ where
 {
     let started = Instant::now();
     let app = gw.app.clone();
+    app.security
+        .requests
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let grpc = crate::grpc::is_grpc(req.headers());
     // Only the gateway names the caller to upstreams.
     req.headers_mut().remove(PRINCIPAL_HEADER);
@@ -450,10 +459,28 @@ where
         app.security.audit.record(event.rule(rule));
     }
 
+    // Enforcement past the rules (allow rules exempt): throttles, flagged
+    // networks, the under-attack mode, the reputation ladder.
+    if let Decision::Pass { skip_waf: false } = decision
+        && let Some(enforced) = app.security.enforce(&crate::security::Client {
+            ip,
+            asn: ctx.geo.asn,
+            headers: req.headers(),
+            browser: crate::security::is_browser_navigation(req.headers()),
+        })
+    {
+        decision = enforced;
+    }
     if let Decision::Pass { skip_waf } = decision {
         ctx.skip_waf = skip_waf;
-        // Allow-listed sources are exempt from the per-IP budget too.
-        if !skip_waf && let Err(retry_after) = app.ip_limiter.check(ip) {
+        // Allow-listed sources are exempt from the per-IP budget too; under
+        // attack the budget shrinks.
+        let factor = if app.security.state.under_attack().is_some() {
+            app.security.policy.load().under_attack.budget_factor
+        } else {
+            1.0
+        };
+        if !skip_waf && let Err(retry_after) = app.ip_limiter.check_scaled(ip, factor) {
             decision = Decision::Deny(Denial {
                 status: 429,
                 source: "ip_rate",
@@ -673,6 +700,10 @@ where
         ("ip_rate", _) => "ip_rate_limit",
         ("ban", _) => "banned",
         ("origin", _) => "origin",
+        ("throttle", _) => "throttled",
+        ("reputation", _) => "reputation",
+        ("under_attack", _) => "under_attack",
+        ("asn", _) => "asn_flag",
         (_, "rate_limit") => "rule_rate_limit",
         _ => "rule",
     };
