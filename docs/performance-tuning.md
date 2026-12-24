@@ -1,9 +1,9 @@
 # Performance tuning fleet-gateway: a field course
 
-What we learned taking the gateway from 35,000 to 68,000 proxied requests a
-second, and new TLS connections from 1,482 to 9,297 a second, on the same
-4-vCPU Azure VM. Those figures come from the profiling build; the static
-release measured 65,562 and 8,475 (`bench-results/README.md`). It is written as a course: each lesson is a symptom, how it
+What we learned taking the gateway from 35,000 to 78,000 proxied requests a
+second, and new TLS connections from 1,482 to 8,500 a second, on the same
+4-vCPU Azure VM (static release, median of three rounds;
+`bench-results/README.md`). It is written as a course: each lesson is a symptom, how it
 was found, the cause, the fix and what it bought, then the habit to keep.
 The wrong turns are included, because they cost as much time as the fixes
 and teach as much.
@@ -254,26 +254,128 @@ more from locality.
   peer in tests, that means an XDP program on the peer. The first test
   failed because of this, not because of the cookies.
 
-## 11. What is left
+## 11. Lesson: a future is memory (+3–5%)
 
-The release stands at 66% of nginx on keep-alive HTTP/1.1, 86% with 16 KB
-bodies, and 53% on HTTP/2. It is ahead of nginx on new TLS connections and
-3–4× ahead of Caddy.
+An `async fn`'s future holds the state of everything it awaits, so a
+function that *can* call a large future carries its size in every
+request, even when that branch never runs. Moving such a future (into a
+box, a task, a slot of hyper's dispatcher) is a `memmove` of all of it;
+`memmove` was the largest single user-space entry in the profile.
 
-* **Allocation.** About 7.6% of CPU is in the allocator, after the cuts.
-  nginx allocates per request from a pool and frees it in one go. The next
-  step is fewer allocations in hyper's and http's header types, or an arena
-  per request.
-* **The remaining pipeline.** The edge guard and dispatch still look the
-  site up and copy context strings per request. Hash maps keyed by strings
-  use SipHash, and the per-site metrics are looked up by label for each
-  request.
+* **Measure sizes**: `RUSTFLAGS=-Zprint-type-sizes cargo +nightly build`
+  lists every future's size and its largest variants.
+* **Box the rare branches**: static files, gRPC, WebSockets, the WAF body
+  phase, challenges, forward auth, the cache, upstream credentials. A rare
+  branch then pays one allocation; the common path stops paying for its
+  size.
+* **Skip work the configuration rules out**: a site with no policy rules
+  checks bans only, without the policy evaluation future.
+
+Measured on one machine with pinned cores (`scripts/bench/local.sh`):
+HTTP/1.1 +3.6%, HTTP/2 +4.8%.
+
+**Habit:** in async Rust, size is a cost. Keep the hot path's futures
+small and box what is rare.
+
+## 12. Lesson: one pipeline, not a stack of layers (+11%)
+
+After lesson 7, two `from_fn` layers were left on every request (the edge
+guard and connection tracking), inside axum's router.
+
+* **The guard calls the dispatcher directly.** It is generic over what
+  runs next, so the router's handler is one function: guard, then
+  dispatch.
+* **Track the connection where it is known.** Tracking looked each
+  request's connection up in a concurrent map by peer address, then
+  wrapped the response body in a second box. The connection's own service
+  holds its `Activity`, and the response body *is* the tracking body. An
+  HTTP/1 response notes a stalled client on its connection (one response
+  at a time), so it needs no per-response `Arc` or lock.
+* **No router when nothing needs one.** Without rules, compression,
+  HTTP/3 or tracing, the listener calls the pipeline directly
+  (`PublicService::Direct`): one box per request instead of axum's route,
+  service and handler futures.
+
+Local bench: HTTP/1.1 +7.6% for the merge, +3% more without the router.
+
+## 13. Lesson: own the upstream connections (+8–9%)
+
+A general HTTP client pool, per request:
+
+1. takes a lock to check a connection out;
+2. races the checkout against a new connect;
+3. sends the request through a channel to the connection's task;
+4. spawns a task that waits for the connection to be idle again, to
+   return it.
+
+nginx keeps a plain list of idle upstream connections per worker.
+`upstream_pool.rs` does the same, using hyper only for HTTP:
+
+* Connections are hyper's low-level client connections
+  (`hyper::client::conn::http1`), each driven by a task on the same core
+  as the requests that use it (lesson 9).
+* Idle connections wait in a per-thread list (most recently used first,
+  expired after 90 s), with no lock.
+* A connection goes back to the list when its response body is dropped
+  after its end; a body dropped early closes it.
+* An idle connection the upstream closed is replaced, and a request it
+  could not take (nothing written) is sent on a new one.
+* Origins are parsed once per upstream; the client's own request target is
+  reused when it passes through whole.
+
+Local bench: HTTP/1.1 +8%, HTTP/2 +9%.
+
+**Habit:** a general-purpose component pays for cases you do not have.
+Where it sits on every request, own the part that matters and keep the
+library for the hard part (here, HTTP parsing).
+
+## 14. Lesson: count allocations, not allocator time (47 → 30)
+
+The allocator's share of a profile says little about which allocations
+to remove. Counting them does: a uprobe on the allocator during a fixed
+run, divided by the requests served.
+
+```bash
+sudo bpftrace -e 'uprobe:BIN:mi_malloc_aligned,uprobe:BIN:mi_zalloc_aligned,
+  uprobe:BIN:mi_realloc_aligned /pid == PID/ { @[ustack(perf, 14)] = count(); }'
+```
+
+The stacks, resolved with `addr2line -i` against the frame-pointer build,
+gave 47 allocations per proxied request, about 25 of them ours:
+
+* The request's host was computed twice, three allocations each time
+  (copy, strip the port, lowercase): now once, and once only.
+* The proxy cloned the request context (three strings) where it could
+  take it.
+* Request ids, paths and the log's site name were copied where they could
+  be formatted once or borrowed.
+* `X-Forwarded-For` went through a `String`; empty bodies were boxed;
+  ordering a single upstream built two vectors; every request carried the
+  TLS details only client-certificate sites read.
+
+**Habit:** make the number per request, then go after it line by line.
+Async code makes line attribution coarse (an allocation shows on the
+`await` that polls it), so read the code the stack points to.
+
+## 15. What is left
+
+The release stands at 83% of nginx on keep-alive HTTP/1.1, level with it
+on 16 KB bodies, and 62% on HTTP/2. It is 49% ahead of nginx on new TLS
+connections and 3–5× ahead of Caddy.
+
+* **HTTP/2.** hyper's server runs each stream as a task and shares the
+  connection through locks; nginx handles streams within one worker.
+* **Allocation.** 30 allocations per request, most in hyper, http's header
+  types and rustls. nginx allocates per request from a pool and frees it
+  in one go.
+* **Metrics.** Per-site counters are looked up by label for each request
+  and incremented on a counter shared by all cores.
 * **What nginx does not do.** The gateway checks bans, policy and rate
   limits, tracks every connection against slow-client attacks, counts
   metrics, and can run a WAF on every request. Some of that cost is the
   product.
 
-## 12. Checklist
+## 16. Checklist
 
 1. Same machine, same certificate, same upstream; a reference proxy beside
    yours.
@@ -285,7 +387,11 @@ bodies, and 53% on HTTP/2. It is ahead of nginx on new TLS connections and
    in async code.
 6. Count per request: syscalls, allocations, wakeups.
 7. Install only what the configuration uses.
-8. Prefer locality (a runtime per core) for uniform request work.
-9. After each deploy, prove the binary is the new one.
-10. Change one thing, measure it on the same binary both ways, keep the
-    number.
+8. Prefer locality (a runtime per core, connections per core) for
+   uniform request work.
+9. Keep hot futures small; box rare branches.
+10. Count allocations per request, then remove them one by one.
+11. After each deploy, prove the binary is the new one.
+12. Change one thing, measure it on the same binary both ways, keep the
+    number. On shared (Spot) machines, repeat in alternating order and
+    report the median and range.
