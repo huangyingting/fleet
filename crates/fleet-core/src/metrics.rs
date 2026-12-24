@@ -24,6 +24,9 @@ pub struct Metrics {
     pub audit_dropped: prometheus::IntCounter,
     pub redis_errors: prometheus::IntCounter,
     pub security_exported: IntCounterVec,
+    pub tcp_connections: IntCounterVec,
+    pub tcp_active: IntGaugeVec,
+    pub tcp_bytes: IntCounterVec,
 }
 
 impl Metrics {
@@ -120,6 +123,27 @@ impl Metrics {
             &["exporter", "result"],
         )
         .unwrap();
+        let tcp_connections = IntCounterVec::new(
+            Opts::new(
+                "tcp_connections_total",
+                "TCP proxy connections by listener and outcome",
+            ),
+            &["listener", "outcome"],
+        )
+        .unwrap();
+        let tcp_active = IntGaugeVec::new(
+            Opts::new("tcp_active_connections", "Open TCP proxy connections"),
+            &["listener"],
+        )
+        .unwrap();
+        let tcp_bytes = IntCounterVec::new(
+            Opts::new(
+                "tcp_bytes_total",
+                "Bytes relayed by TCP proxies (upstream: client to upstream)",
+            ),
+            &["listener", "direction"],
+        )
+        .unwrap();
         let shared = Registry::new();
         for collector in [
             Box::new(rejected.clone()) as Box<dyn prometheus::core::Collector>,
@@ -136,6 +160,9 @@ impl Metrics {
             Box::new(audit_dropped.clone()),
             Box::new(redis_errors.clone()),
             Box::new(security_exported.clone()),
+            Box::new(tcp_connections.clone()),
+            Box::new(tcp_active.clone()),
+            Box::new(tcp_bytes.clone()),
         ] {
             registry.register(collector).unwrap();
         }
@@ -156,6 +183,9 @@ impl Metrics {
             audit_dropped,
             redis_errors,
             security_exported,
+            tcp_connections,
+            tcp_active,
+            tcp_bytes,
         }
     }
 

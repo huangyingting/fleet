@@ -25,6 +25,7 @@ pub mod reqlog;
 pub mod security;
 pub mod site_proxy;
 pub mod sites;
+pub mod tcp;
 pub mod waf;
 #[cfg(target_os = "linux")]
 pub mod xdp;

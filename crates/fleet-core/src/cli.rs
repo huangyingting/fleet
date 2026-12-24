@@ -330,6 +330,34 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
             kind => println!("site: {hosts} -> {kind}{extras}"),
         }
     }
+    for tcp in &config.tcp {
+        let tls = match tcp.tls {
+            crate::config::TcpTls::None => String::new(),
+            crate::config::TcpTls::Terminate => ", TLS terminated".into(),
+            crate::config::TcpTls::Passthrough => {
+                format!(
+                    ", TLS passed through ({} route(s) by name)",
+                    tcp.routes.len()
+                )
+            }
+        };
+        println!(
+            "tcp {}: {} -> {}{tls}{}{}",
+            tcp.name,
+            tcp.listen,
+            tcp.upstreams.join(", "),
+            if tcp.proxy_protocol {
+                ", PROXY protocol"
+            } else {
+                ""
+            },
+            if tcp.plugins.is_empty() {
+                String::new()
+            } else {
+                format!(", plugins {}", tcp.plugins.join(", "))
+            }
+        );
+    }
     match &waf {
         Some(w) => {
             let version = config
@@ -405,6 +433,16 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         .http3
         .then(|| handoff::udp_socket("http3", config.listen))
         .transpose()?;
+    // Socket names for a successor (once per process).
+    let tcp_names: Vec<&'static str> = config
+        .tcp
+        .iter()
+        .map(|t| &*Box::leak(format!("tcp:{}", t.name).into_boxed_str()))
+        .collect();
+    let mut tcp_listeners = Vec::new();
+    for (tcp, name) in config.tcp.iter().zip(&tcp_names) {
+        tcp_listeners.push((tcp.clone(), handoff::listener(name, tcp.listen)?));
+    }
     let mut sockets: Vec<(&str, std::os::fd::OwnedFd)> = vec![
         ("public", public.try_clone()?.into()),
         ("admin", admin.try_clone()?.into()),
@@ -414,6 +452,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     }
     if let Some(u) = &http3 {
         sockets.push(("http3", u.try_clone()?.into()));
+    }
+    for ((_, listener), name) in tcp_listeners.iter().zip(&tcp_names) {
+        sockets.push((name, listener.try_clone()?.into()));
     }
 
     // Stopping: SIGTERM, or a successor having taken over.
@@ -530,9 +571,24 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
             }
         });
     }
+    // The process lives until these have drained too.
+    let mut tcp_tasks = Vec::new();
+    for (tcp, listener) in tcp_listeners {
+        let (gw, stop) = (gw.clone(), public_stop.clone());
+        let tls = tls.as_ref().map(|t| t.config.clone());
+        tcp_tasks.push(tokio::spawn(async move {
+            let name = tcp.name.clone();
+            if let Err(e) = crate::tcp::serve(gw, tcp, listener, tls, stop).await {
+                tracing::error!(tcp = %name, error = %format!("{e:#}"), "TCP listener failed");
+            }
+        }));
+    }
     handoff::announce_ready();
     crate::edge::serve_public(app, public_router(gw), public, tls, public_stop).await?;
     admin_task.await??;
+    for task in tcp_tasks {
+        let _ = task.await;
+    }
     Ok(())
 }
 

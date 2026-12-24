@@ -22,7 +22,8 @@ in place of Caddy.
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
 | Reverse proxy | Host and path routing, round-robin with passive and active health checks, streaming, WebSockets, `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
-| Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site |
+| Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
+| TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
 | HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
 | Operations | `fleet-gateway check`; zero-downtime reloads and upgrades (`systemctl reload`: a new process takes over the sockets, bad configurations leave the old one serving); Prometheus metrics; JSON request log |
 
@@ -345,8 +346,62 @@ plugins = ["coraza"]             # in order; responses pass them in reverse
     deadlines are enforced.
   * Root contexts may call too, from `on_vm_start` or on a timer
     (`on_tick`), for example to refresh rules.
+* **TCP.** Plugins whose root context serves streams filter `[[tcp]]`
+  listeners (`plugins = [...]`). They see each new connection, which they
+  can refuse, and the data both ways, which they can change, hold back
+  (for example until a message is complete) or answer by closing the
+  connection.
 * **Not supported.** Foreign functions (Envoy-specific extensions). A plugin
   that calls one fails; it is not given a fake answer.
+
+### TCP (layer 4)
+
+`[[tcp]]` listeners forward connections, not HTTP requests: databases,
+message brokers, or TLS services the gateway does not decrypt.
+
+```toml
+[[tcp]]
+name = "postgres"
+listen = "0.0.0.0:5432"
+upstreams = ["10.0.0.5:5432", "10.0.0.6:5432"]   # in turn; the next when one refuses
+proxy_protocol = true          # PROXY v2 header: the upstream learns the client
+allow = ["10.20.0.0/16"]       # only these clients (bans apply anyway)
+# max_connections = 10000
+# max_connections_per_ip = 100
+# idle_timeout_secs = 600
+# drain_secs = 60              # after a reload, how long open connections go on
+
+[[tcp]]
+name = "mqtts"
+listen = "0.0.0.0:8883"
+tls = "terminate"              # the gateway's certificates (ACME issues them for hosts)
+hosts = ["mqtt.example.com"]
+upstreams = ["127.0.0.1:1883"]
+
+[[tcp]]
+name = "tls-by-name"
+listen = "0.0.0.0:8443"
+tls = "passthrough"            # never decrypted: routed by the ClientHello's name
+upstreams = ["10.0.0.9:443"]   # for names without a route
+  [tcp.routes]
+  "db.example.com" = ["10.0.0.7:443"]
+  "*.apps.example.com" = ["10.0.0.8:443"]   # one label
+```
+
+* **Protection.**
+  * Banned addresses are refused at once, as on the HTTP listeners, and the
+    XDP filter covers every port.
+  * Connection caps apply per client (IPv6 per /64), with an optional allow
+    list.
+  * Connections silent both ways for `idle_timeout_secs` are closed.
+* **Upstreams.** `upstream_tls = true` connects to upstreams with TLS,
+  checked against the system's roots.
+* **Reloads.** Listeners are handed over to the new process without
+  refusing a connection. Open connections go on in the old process for up
+  to `drain_secs`.
+* **Metrics.** `fleet_gateway_tcp_connections_total{listener,outcome}`,
+  `..._tcp_active_connections`, `..._tcp_bytes_total{listener,direction}`.
+* **Plugins.** Plugins filter the data both ways (see Plugins above).
 
 **HTTP/3.** Set `http3 = true` (with `[tls]`) and open UDP on the `listen`
 port. Responses then advertise HTTP/3 (`Alt-Svc`), and browsers switch to
@@ -979,6 +1034,7 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 | `request_body { max_size 10MB }` | `max_body_bytes` |
 | coraza-caddy | `[waf]` + per-site `waf`; tuning in the security policy |
 | caddy-ratelimit | `rate_limit` rules |
+| caddy-l4 (`layer4`) | `[[tcp]]`: plain, TLS terminated, or passed through by SNI |
 | `@blocked remote_ip ...` / geo plugins | `ip`, `ip_set`, `country` conditions |
 | `tls cert.pem key.pem` | `[tls] mode = "files"` |
 | `file_server` / `root * /srv` | `kind = "static"`, `root = "/srv"`; or a route with `root` |

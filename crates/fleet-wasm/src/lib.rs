@@ -30,7 +30,10 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use fleet_core::App;
 use fleet_core::config::Config;
-use fleet_core::ext::{Extension, Filter, FilterContext, FilterStream, Module};
+use fleet_core::ext::{
+    Extension, Filter, FilterContext, FilterStream, Module, StreamContext, StreamFilter, StreamOut,
+    StreamSession,
+};
 use fleet_core::security::policy::Policy;
 use fleet_core::sites::Site;
 use futures_util::future::BoxFuture;
@@ -209,6 +212,15 @@ impl Module for WasmModule {
                 );
             }
         }
+        for tcp in &config.tcp {
+            for name in &tcp.plugins {
+                ensure!(
+                    names.contains(name.as_str()),
+                    "tcp {}: no plugin named {name}",
+                    tcp.name
+                );
+            }
+        }
         Ok(())
     }
 
@@ -341,6 +353,22 @@ impl Extension for Wasm {
                     .get(name)
                     .ok_or_else(|| anyhow!("site {}: no plugin named {name}", site.name))?;
                 Ok(Arc::new(WasmFilter(plugin.clone())) as Arc<dyn Filter>)
+            })
+            .collect()
+    }
+
+    fn stream_filters(
+        &self,
+        tcp: &fleet_core::config::TcpProxy,
+    ) -> anyhow::Result<Vec<Arc<dyn StreamFilter>>> {
+        tcp.plugins
+            .iter()
+            .map(|name| {
+                let plugin = self
+                    .plugins
+                    .get(name)
+                    .ok_or_else(|| anyhow!("tcp {}: no plugin named {name}", tcp.name))?;
+                Ok(Arc::new(WasmStreamFilter(plugin.clone())) as Arc<dyn StreamFilter>)
             })
             .collect()
     }
@@ -542,7 +570,41 @@ impl Filter for WasmFilter {
     }
 
     fn begin(&self, ctx: &FilterContext) -> anyhow::Result<Box<dyn FilterStream>> {
-        let plugin = self.0.clone();
+        let props = Props {
+            request_id: ctx.request_id.clone(),
+            source: ctx.client,
+            site: ctx.site.clone(),
+            principal: ctx.principal.clone(),
+            protocol: String::new(),
+            destination: None,
+            server_name: None,
+        };
+        Ok(Box::new(WasmStream {
+            d: Driver::begin(self.0.clone(), props)?,
+            scheme: ctx.scheme,
+            failed: false,
+            held: Vec::new(),
+        }))
+    }
+}
+
+/// A context in a plugin instance (an HTTP request's or a TCP
+/// connection's), the calls it made, and their answers.
+struct Driver {
+    plugin: Arc<Plugin>,
+    slot: usize,
+    generation: u64,
+    context: u32,
+    /// Answers to the calls this context made.
+    events: mpsc::UnboundedReceiver<Event>,
+    sink: Sink,
+    /// Those calls, stopped if the context ends first.
+    tasks: Vec<AbortHandle>,
+}
+
+impl Driver {
+    /// A new context on the next instance.
+    fn begin(plugin: Arc<Plugin>, props: Props) -> anyhow::Result<Self> {
         let slot = plugin.next.fetch_add(1, Ordering::Relaxed) % plugin.slots.len();
         let generation = {
             let mut s = plugin.slots[slot].lock().unwrap_or_else(|e| e.into_inner());
@@ -551,58 +613,41 @@ impl Filter for WasmFilter {
             }
             s.generation
         };
-        let props = Props {
-            request_id: ctx.request_id.clone(),
-            source: ctx.client,
-            site: ctx.site.clone(),
-            principal: ctx.principal.clone(),
-            protocol: String::new(),
-        };
         let context = plugin.with(slot, generation, |vm| vm.begin(props))?;
         let (tx, events) = mpsc::unbounded_channel();
-        Ok(Box::new(WasmStream {
+        Ok(Self {
             plugin,
             slot,
             generation,
             context,
-            scheme: ctx.scheme,
-            open: true,
-            failed: false,
-            held: Vec::new(),
             events,
             sink: Arc::new(move |event| {
                 let _ = tx.send(event);
             }),
             tasks: Vec::new(),
-        }))
+        })
     }
 }
 
+/// A request's passage through an HTTP plugin.
 struct WasmStream {
-    plugin: Arc<Plugin>,
-    slot: usize,
-    generation: u64,
-    context: u32,
+    d: Driver,
     scheme: &'static str,
-    open: bool,
     /// Failed with `fail_open`: out of the way for the rest of the request.
     failed: bool,
     /// Response data the plugin holds back (it paused).
     held: Vec<u8>,
-    /// Answers to the calls this request's context made.
-    events: mpsc::UnboundedReceiver<Event>,
-    sink: Sink,
-    /// Those calls, stopped if the request ends first.
-    tasks: Vec<AbortHandle>,
 }
 
 /// What a phase came to.
 enum Outcome {
     Continue,
     Respond(Response),
+    /// The plugin closed the stream (`proxy_close_stream`).
+    Close,
 }
 
-impl WasmStream {
+impl Driver {
     fn with<R>(&self, f: impl FnOnce(&mut Vm, u32) -> anyhow::Result<R>) -> anyhow::Result<R> {
         let context = self.context;
         self.plugin
@@ -660,7 +705,9 @@ impl WasmStream {
             if let Some(local) = c.local.take() {
                 return Ok((Outcome::Respond(local_response(local)), paused));
             }
-            ensure!(!c.closed, "the plugin reset the request");
+            if c.closed {
+                return Ok((Outcome::Close, paused));
+            }
             // Pausing for more of a body is fine; pausing on calls without
             // resuming once they are answered would hang the request.
             ensure!(
@@ -682,12 +729,14 @@ impl WasmStream {
         self.tasks.extend(started);
         Ok(more)
     }
+}
 
+impl WasmStream {
     /// With `fail_open`, a failed plugin steps aside for the rest of the
     /// request (`None`); otherwise the request fails.
     fn fail(&mut self, error: anyhow::Error) -> anyhow::Result<Option<Response>> {
-        if self.plugin.config.fail_open {
-            tracing::warn!(plugin = %self.plugin.shared.name, error = %format!("{error:#}"), "plugin failed; request let through (fail_open)");
+        if self.d.plugin.config.fail_open {
+            tracing::warn!(plugin = %self.d.plugin.shared.name, error = %format!("{error:#}"), "plugin failed; request let through (fail_open)");
             self.failed = true;
             Ok(None)
         } else {
@@ -761,7 +810,7 @@ impl WasmStream {
         let has_body = body.as_ref().is_some_and(|b| !b.is_empty())
             || (body.is_none() && declares_body(&parts.headers));
         let protocol = format!("{:?}", parts.version);
-        self.with(|vm, ctx| {
+        self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
                 c.request_headers = pairs;
                 c.props.protocol = protocol;
@@ -769,31 +818,35 @@ impl WasmStream {
             Ok(())
         })?;
         let headers_phase = self
+            .d
             .phase("proxy_on_request_headers", [count, i32::from(!has_body)])
             .await?;
-        if let Outcome::Respond(response) = headers_phase {
-            return Ok(Some(response));
+        match headers_phase {
+            Outcome::Respond(response) => return Ok(Some(response)),
+            Outcome::Close => bail!("the plugin reset the request"),
+            Outcome::Continue => {}
         }
         if let Some(body) = body {
             let (len, bytes) = (body.len() as i32, body.to_vec());
-            self.with(|vm, ctx| {
+            self.d.with(|vm, ctx| {
                 if let Some(c) = vm.ctx(ctx) {
                     c.request_body = Some(bytes);
                 }
                 Ok(())
             })?;
-            if let Outcome::Respond(response) =
-                self.phase("proxy_on_request_body", [len, 1]).await?
-            {
-                return Ok(Some(response));
+            match self.d.phase("proxy_on_request_body", [len, 1]).await? {
+                Outcome::Respond(response) => return Ok(Some(response)),
+                Outcome::Close => bail!("the plugin reset the request"),
+                Outcome::Continue => {}
             }
-            if let Some(new) =
-                self.with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.request_body.take())))?
+            if let Some(new) = self
+                .d
+                .with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.request_body.take())))?
             {
                 *body = Bytes::from(new);
             }
         }
-        let pairs = self.with(|vm, ctx| {
+        let pairs = self.d.with(|vm, ctx| {
             Ok(vm
                 .ctx(ctx)
                 .map(|c| std::mem::take(&mut c.request_headers))
@@ -811,27 +864,30 @@ impl WasmStream {
         pairs.extend(header_pairs(&parts.headers));
         let count = pairs.len() as i32;
         // Without a body to follow, the headers end the response.
-        let end_of_stream = !self.plugin.config.response_body
+        let end_of_stream = !self.d.plugin.config.response_body
             && parts
                 .headers
                 .get(axum::http::header::CONTENT_LENGTH)
                 .is_some_and(|v| v.as_bytes() == b"0");
-        self.with(|vm, ctx| {
+        self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
                 c.response_headers = pairs;
             }
             Ok(())
         })?;
         let headers_phase = self
+            .d
             .phase(
                 "proxy_on_response_headers",
                 [count, i32::from(end_of_stream)],
             )
             .await?;
-        if let Outcome::Respond(response) = headers_phase {
-            return Ok(Some(response));
+        match headers_phase {
+            Outcome::Respond(response) => return Ok(Some(response)),
+            Outcome::Close => bail!("the plugin reset the request"),
+            Outcome::Continue => {}
         }
-        let pairs = self.with(|vm, ctx| {
+        let pairs = self.d.with(|vm, ctx| {
             Ok(vm
                 .ctx(ctx)
                 .map(|c| std::mem::take(&mut c.response_headers))
@@ -850,19 +906,23 @@ impl WasmStream {
         );
         let data = std::mem::take(&mut self.held);
         let len = data.len() as i32;
-        self.with(|vm, ctx| {
+        self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
                 c.response_body = Some(data);
             }
             Ok(())
         })?;
         let (outcome, paused) = self
+            .d
             .phase_paused("proxy_on_response_body", [len, i32::from(end)])
             .await?;
-        if let Outcome::Respond(_) = outcome {
-            bail!("the plugin answered after the response had started");
+        match outcome {
+            Outcome::Respond(_) => bail!("the plugin answered after the response had started"),
+            Outcome::Close => bail!("the plugin reset the response"),
+            Outcome::Continue => {}
         }
         let data = self
+            .d
             .with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.response_body.take())))?
             .unwrap_or_default();
         if paused && !end {
@@ -873,21 +933,196 @@ impl WasmStream {
     }
 }
 
+/// A plugin as a TCP stream filter (its root context says it serves
+/// streams).
+struct WasmStreamFilter(Arc<Plugin>);
+
+impl StreamFilter for WasmStreamFilter {
+    fn name(&self) -> &str {
+        &self.0.shared.name
+    }
+
+    fn begin(&self, ctx: &StreamContext) -> anyhow::Result<Box<dyn StreamSession>> {
+        let props = Props {
+            request_id: String::new(),
+            source: ctx.client,
+            site: ctx.listener.clone(),
+            principal: None,
+            protocol: "TCP".into(),
+            destination: Some(ctx.local),
+            server_name: ctx.server_name.clone(),
+        };
+        Ok(Box::new(WasmSession {
+            d: Driver::begin(self.0.clone(), props)?,
+            failed: false,
+            held_down: Vec::new(),
+            held_up: Vec::new(),
+        }))
+    }
+}
+
+/// A TCP connection's passage through a plugin.
+struct WasmSession {
+    d: Driver,
+    /// Failed with `fail_open`: out of the way for the rest of the
+    /// connection.
+    failed: bool,
+    /// Data the plugin holds back, from the client and from the upstream.
+    held_down: Vec<u8>,
+    held_up: Vec<u8>,
+}
+
+impl WasmSession {
+    fn fail(&mut self, error: anyhow::Error) -> anyhow::Result<()> {
+        if self.d.plugin.config.fail_open {
+            tracing::warn!(plugin = %self.d.plugin.shared.name, error = %format!("{error:#}"), "plugin failed; connection let through (fail_open)");
+            self.failed = true;
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    /// Data one way: what the plugin lets through, holds back, or closes.
+    async fn data(
+        &mut self,
+        downstream: bool,
+        data: Bytes,
+        end: bool,
+    ) -> anyhow::Result<StreamOut> {
+        let held = if downstream {
+            &mut self.held_down
+        } else {
+            &mut self.held_up
+        };
+        held.extend_from_slice(&data);
+        if self.failed {
+            return Ok(StreamOut::pass(Bytes::from(std::mem::take(held))));
+        }
+        let before = held.clone();
+        match self.data_phase(downstream, end).await {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                self.fail(e)?;
+                if downstream {
+                    self.held_down.clear();
+                } else {
+                    self.held_up.clear();
+                }
+                Ok(StreamOut::pass(Bytes::from(before)))
+            }
+        }
+    }
+
+    async fn data_phase(&mut self, downstream: bool, end: bool) -> anyhow::Result<StreamOut> {
+        let held = if downstream {
+            &mut self.held_down
+        } else {
+            &mut self.held_up
+        };
+        ensure!(
+            held.len() <= MAX_HELD,
+            "the plugin held back more than {MAX_HELD} bytes"
+        );
+        let data = std::mem::take(held);
+        let len = data.len() as i32;
+        self.d.with(|vm, ctx| {
+            if let Some(c) = vm.ctx(ctx) {
+                if downstream {
+                    c.downstream_data = Some(data);
+                } else {
+                    c.upstream_data = Some(data);
+                }
+            }
+            Ok(())
+        })?;
+        let callback = if downstream {
+            "proxy_on_downstream_data"
+        } else {
+            "proxy_on_upstream_data"
+        };
+        let (outcome, paused) = self.d.phase_paused(callback, [len, i32::from(end)]).await?;
+        let data = self
+            .d
+            .with(|vm, ctx| {
+                Ok(vm.ctx(ctx).and_then(|c| {
+                    if downstream {
+                        c.downstream_data.take()
+                    } else {
+                        c.upstream_data.take()
+                    }
+                }))
+            })?
+            .unwrap_or_default();
+        if let Outcome::Close = outcome {
+            return Ok(StreamOut {
+                data: Bytes::new(),
+                close: true,
+            });
+        }
+        if paused && !end {
+            if downstream {
+                self.held_down = data;
+            } else {
+                self.held_up = data;
+            }
+            return Ok(StreamOut::pass(Bytes::new()));
+        }
+        Ok(StreamOut::pass(Bytes::from(data)))
+    }
+}
+
+impl StreamSession for WasmSession {
+    fn connect(&mut self) -> BoxFuture<'_, anyhow::Result<bool>> {
+        Box::pin(async move {
+            match self.d.phase("proxy_on_new_connection", [0, 0]).await {
+                Ok(Outcome::Close) => Ok(false),
+                Ok(_) => Ok(true),
+                Err(e) => self.fail(e).map(|()| true),
+            }
+        })
+    }
+
+    fn downstream(&mut self, data: Bytes, end: bool) -> BoxFuture<'_, anyhow::Result<StreamOut>> {
+        Box::pin(self.data(true, data, end))
+    }
+
+    fn upstream(&mut self, data: Bytes, end: bool) -> BoxFuture<'_, anyhow::Result<StreamOut>> {
+        Box::pin(self.data(false, data, end))
+    }
+}
+
+impl Drop for WasmSession {
+    fn drop(&mut self) {
+        let _ = self.d.with(|vm, ctx| {
+            let id = ctx as i32;
+            vm.callback(
+                ctx,
+                "proxy_on_downstream_connection_close",
+                &[id, abi::peer::REMOTE],
+            )?;
+            vm.callback(
+                ctx,
+                "proxy_on_upstream_connection_close",
+                &[id, abi::peer::REMOTE],
+            )?;
+            Ok(())
+        });
+    }
+}
+
 /// Response data a plugin may hold back while it waits for more.
 const MAX_HELD: usize = 16 * 1024 * 1024;
 
-impl Drop for WasmStream {
+impl Drop for Driver {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
         }
-        if self.open {
-            self.open = false;
-            let _ = self.with(|vm, ctx| {
-                vm.end(ctx);
-                Ok(())
-            });
-        }
+        let _ = self.with(|vm, ctx| {
+            vm.end(ctx);
+            Ok(())
+        });
     }
 }
 

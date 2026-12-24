@@ -920,6 +920,14 @@ pub fn domain_groups(config: &crate::config::Config, extra: &[String]) -> Vec<Ve
         .iter()
         .filter(|s| !s.hosts.is_empty())
         .map(|s| s.hosts.clone())
+        .chain(
+            // TCP listeners that terminate TLS.
+            config
+                .tcp
+                .iter()
+                .filter(|t| t.tls == crate::config::TcpTls::Terminate && !t.hosts.is_empty())
+                .map(|t| t.hosts.clone()),
+        )
         .collect();
     let extra: Vec<String> = extra
         .iter()

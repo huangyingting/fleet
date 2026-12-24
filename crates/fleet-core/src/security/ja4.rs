@@ -81,6 +81,44 @@ pub fn record_len(prefix: &[u8]) -> Option<usize> {
     Some(5 + u16::from_be_bytes([prefix[3], prefix[4]]) as usize)
 }
 
+/// The name a ClientHello asks for (SNI), lower case.
+pub fn server_name(record: &[u8]) -> Option<String> {
+    let mut r = Reader(record);
+    if r.u8()? != 0x16 {
+        return None;
+    }
+    r.u16()?;
+    let mut r = Reader(r.vec16()?);
+    if r.u8()? != 0x01 {
+        return None;
+    }
+    let len = r.u24()?;
+    let mut r = Reader(r.take(len)?);
+    r.u16()?;
+    r.take(32)?;
+    r.vec8()?;
+    r.vec16()?;
+    r.vec8()?;
+    let mut e = Reader(r.vec16()?);
+    while !e.0.is_empty() {
+        let kind = e.u16()?;
+        let data = e.vec16()?;
+        if kind != 0 {
+            continue;
+        }
+        let mut list = Reader(Reader(data).vec16()?);
+        while !list.0.is_empty() {
+            let name_type = list.u8()?;
+            let name = list.vec16()?;
+            if name_type == 0 {
+                let name = std::str::from_utf8(name).ok()?.to_ascii_lowercase();
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 /// JA4 of a ClientHello in a TLS record (header included).
 pub fn fingerprint(record: &[u8]) -> Option<String> {
     let mut r = Reader(record);
@@ -223,6 +261,11 @@ impl Drop for Ja4Guard {
 
 /// Peek (without consuming) the first TLS record and fingerprint it.
 pub async fn peek(stream: &tokio::net::TcpStream) -> Option<String> {
+    fingerprint(&peek_hello(stream).await?)
+}
+
+/// The first TLS record of a connection (the ClientHello), not consumed.
+pub async fn peek_hello(stream: &tokio::net::TcpStream) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; MAX_HELLO];
     let mut needed = 5;
     for _ in 0..200 {
@@ -235,7 +278,8 @@ pub async fn peek(stream: &tokio::net::TcpStream) -> Option<String> {
             needed = record_len(&buf[..n])?;
         }
         if n >= needed {
-            return fingerprint(&buf[..needed]);
+            buf.truncate(needed);
+            return Some(buf);
         }
         // Only part of the hello has arrived; peeking again would return
         // the same bytes immediately.

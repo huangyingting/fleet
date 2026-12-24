@@ -19,6 +19,8 @@ pub mod action {
 pub mod buffer {
     pub const HTTP_REQUEST_BODY: i32 = 0;
     pub const HTTP_RESPONSE_BODY: i32 = 1;
+    pub const DOWNSTREAM_DATA: i32 = 2;
+    pub const UPSTREAM_DATA: i32 = 3;
     pub const HTTP_CALL_RESPONSE_BODY: i32 = 4;
     pub const GRPC_RECEIVE_BUFFER: i32 = 5;
     pub const VM_CONFIGURATION: i32 = 6;
@@ -39,6 +41,13 @@ pub mod map {
 pub mod stream {
     pub const HTTP_REQUEST: i32 = 0;
     pub const HTTP_RESPONSE: i32 = 1;
+    pub const DOWNSTREAM: i32 = 2;
+    pub const UPSTREAM: i32 = 3;
+}
+
+/// Who closed a TCP connection (`proxy_on_*_connection_close`).
+pub mod peer {
+    pub const REMOTE: i32 = 2;
 }
 
 pub mod metric {

@@ -36,6 +36,8 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 x509-parser = "0.18"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# TLS to TCP proxy upstreams, against the system's roots.
+rustls-platform-verifier = "0.7"
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service", "http1", "http2"] }
 fleet-modsec = { path = "../fleet-modsec" }

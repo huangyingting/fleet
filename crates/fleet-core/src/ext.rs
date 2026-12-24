@@ -106,6 +106,13 @@ pub trait Extension: Send + Sync + 'static {
     fn filters(&self, _site: &Site) -> anyhow::Result<Vec<Arc<dyn Filter>>> {
         Ok(Vec::new())
     }
+    /// Stream filters for a TCP listener, in order.
+    fn stream_filters(
+        &self,
+        _tcp: &crate::config::TcpProxy,
+    ) -> anyhow::Result<Vec<Arc<dyn StreamFilter>>> {
+        Ok(Vec::new())
+    }
     /// Routes on the admin listener (behind its token).
     fn admin_routes(&self) -> Option<axum::Router> {
         None
@@ -297,6 +304,48 @@ pub trait FilterStream: Send {
     }
 }
 
+/// A filter of TCP connections (a layer-4 plugin).
+pub trait StreamFilter: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    /// One connection's passage through the filter.
+    fn begin(&self, ctx: &StreamContext) -> anyhow::Result<Box<dyn StreamSession>>;
+}
+
+/// What a stream filter knows about a connection.
+#[derive(Clone, Debug)]
+pub struct StreamContext {
+    /// The TCP listener's name.
+    pub listener: String,
+    pub client: std::net::SocketAddr,
+    /// The address the client connected to.
+    pub local: std::net::SocketAddr,
+    /// The name the client asked for (TLS SNI), when known.
+    pub server_name: Option<String>,
+}
+
+/// Data a stream filter lets through, and whether to close the connection.
+pub struct StreamOut {
+    pub data: Bytes,
+    pub close: bool,
+}
+
+impl StreamOut {
+    pub fn pass(data: Bytes) -> Self {
+        Self { data, close: false }
+    }
+}
+
+/// A filter's view of one connection; dropped when it closes.
+pub trait StreamSession: Send {
+    /// A new connection: false refuses it.
+    fn connect(&mut self) -> BoxFuture<'_, anyhow::Result<bool>>;
+    /// Data from the client (`end`: it closed its side); what goes on to
+    /// the upstream now. A filter holding data back returns nothing.
+    fn downstream(&mut self, data: Bytes, end: bool) -> BoxFuture<'_, anyhow::Result<StreamOut>>;
+    /// Data from the upstream; what goes on to the client now.
+    fn upstream(&mut self, data: Bytes, end: bool) -> BoxFuture<'_, anyhow::Result<StreamOut>>;
+}
+
 /// The product: its modules and defaults.
 pub struct Product {
     /// `fleet-gateway`, `fleet-edge`.
@@ -351,6 +400,7 @@ pub struct Gateway {
     handlers: HashMap<String, Arc<dyn SiteHandler>>,
     authenticator: Option<Arc<dyn Authenticator>>,
     filters: HashMap<String, Vec<Arc<dyn Filter>>>,
+    stream_filters: HashMap<String, Vec<Arc<dyn StreamFilter>>>,
 }
 
 impl Gateway {
@@ -398,12 +448,26 @@ impl Gateway {
                 filters.insert(site.name.clone(), chain);
             }
         }
+        let mut stream_filters = HashMap::new();
+        for tcp in &app.config.tcp {
+            let mut chain = Vec::new();
+            for ext in &extensions {
+                chain.extend(ext.stream_filters(tcp)?);
+            }
+            anyhow::ensure!(
+                chain.len() == tcp.plugins.len(),
+                "tcp {}: its plugins need the wasm module",
+                tcp.name
+            );
+            stream_filters.insert(tcp.name.clone(), chain);
+        }
         Ok(Arc::new(Self {
             app,
             extensions,
             handlers,
             authenticator,
             filters,
+            stream_filters,
         }))
     }
 
@@ -417,6 +481,10 @@ impl Gateway {
 
     pub fn filters(&self, site: &Site) -> &[Arc<dyn Filter>] {
         self.filters.get(&site.name).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn stream_filters(&self, listener: &str) -> &[Arc<dyn StreamFilter>] {
+        self.stream_filters.get(listener).map_or(&[], Vec::as_slice)
     }
 
     /// The core's and the extensions' background work.

@@ -120,6 +120,10 @@ pub struct Props {
     pub site: String,
     pub principal: Option<String>,
     pub protocol: String,
+    /// TCP: the address the client connected to.
+    pub destination: Option<SocketAddr>,
+    /// TCP: the name the client asked for (SNI).
+    pub server_name: Option<String>,
 }
 
 /// A request's state in the instance.
@@ -127,6 +131,9 @@ pub struct Ctx {
     pub request_headers: Pairs,
     pub request_trailers: Pairs,
     pub request_body: Option<Vec<u8>>,
+    /// TCP: data from the client, and from the upstream.
+    pub downstream_data: Option<Vec<u8>>,
+    pub upstream_data: Option<Vec<u8>>,
     pub response_headers: Pairs,
     pub response_trailers: Pairs,
     pub response_body: Option<Vec<u8>>,
@@ -155,6 +162,8 @@ impl Ctx {
             request_headers: Vec::new(),
             request_trailers: Vec::new(),
             request_body: None,
+            downstream_data: None,
+            upstream_data: None,
             response_headers: Vec::new(),
             response_trailers: Vec::new(),
             response_body: None,
@@ -268,6 +277,8 @@ impl Vm {
                 site: String::new(),
                 principal: None,
                 protocol: String::new(),
+                destination: None,
+                server_name: None,
             }),
         );
         vm.callback(ROOT, "proxy_on_context_create", &[ROOT as i32, 0])?;
@@ -452,6 +463,8 @@ fn buffer_of(host: &mut Host, buffer_type: i32) -> Option<Vec<u8>> {
                     ctx.call_response.as_ref().map(|r| r.body.clone())
                 }
                 buffer::GRPC_RECEIVE_BUFFER => ctx.grpc_message.clone(),
+                buffer::DOWNSTREAM_DATA => ctx.downstream_data.clone(),
+                buffer::UPSTREAM_DATA => ctx.upstream_data.clone(),
                 _ => None,
             }
         }
@@ -498,6 +511,16 @@ fn property(host: &mut Host, path: &[u8]) -> Option<Vec<u8>> {
             .map(|code| code.to_le_bytes().to_vec()),
         ["plugin_name"] | ["plugin_root_id"] => Some(plugin.into_bytes()),
         ["plugin_vm_id"] => Some(Vec::new()),
+        ["destination", "address"] => ctx.props.destination.map(|a| a.to_string().into_bytes()),
+        ["destination", "port"] => ctx
+            .props
+            .destination
+            .map(|a| u64::from(a.port()).to_le_bytes().to_vec()),
+        ["connection", "requested_server_name"] => ctx
+            .props
+            .server_name
+            .as_ref()
+            .map(|n| n.as_bytes().to_vec()),
         ["fleet", "site"] => Some(ctx.props.site.as_bytes().to_vec()),
         ["fleet", "principal"] => ctx.props.principal.as_ref().map(|p| p.as_bytes().to_vec()),
         _ => None,
@@ -596,6 +619,8 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
             let target = match kind {
                 buffer::HTTP_REQUEST_BODY => &mut ctx.request_body,
                 buffer::HTTP_RESPONSE_BODY => &mut ctx.response_body,
+                buffer::DOWNSTREAM_DATA => &mut ctx.downstream_data,
+                buffer::UPSTREAM_DATA => &mut ctx.upstream_data,
                 _ => return Ok(status::NOT_FOUND),
             };
             let buf = target.get_or_insert_with(Vec::new);
@@ -869,7 +894,13 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
     );
     host_fn!(linker, "proxy_continue_stream", |caller, kind: i32| {
         if let Some(ctx) = caller.data_mut().ctx()
-            && (kind == stream::HTTP_REQUEST || kind == stream::HTTP_RESPONSE)
+            && matches!(
+                kind,
+                stream::HTTP_REQUEST
+                    | stream::HTTP_RESPONSE
+                    | stream::DOWNSTREAM
+                    | stream::UPSTREAM
+            )
         {
             ctx.resumed = true;
         }

@@ -16,6 +16,10 @@
 //!   comes back in `x-grpc-stream-reply`.
 //! * `fetch=<upstream>`: the root context fetches `/config` from it every
 //!   100 ms; responses carry the latest in `x-fetched`.
+//! * `tcp=yes`: a TCP filter instead: client data is held until a line is
+//!   complete, then upper-cased; upstream data gets an `up:` prefix; a
+//!   client line `QUIT` closes the connection; closes are counted in the
+//!   `tcp_closed` metric. `tcp=refuse` refuses every connection.
 //!
 //! Every request gets `x-plugin-request` and `x-plugin-client` (its source
 //! address); request bodies have `secret` replaced; responses get
@@ -24,13 +28,13 @@
 
 use std::time::Duration;
 
-use proxy_wasm::traits::{Context, HttpContext, RootContext};
-use proxy_wasm::types::{Action, ContextType, LogLevel, MetricType};
+use proxy_wasm::traits::{Context, HttpContext, RootContext, StreamContext};
+use proxy_wasm::types::{Action, ContextType, LogLevel, MetricType, PeerType};
 
 proxy_wasm::main! {{
     proxy_wasm::set_log_level(LogLevel::Info);
     proxy_wasm::set_root_context(|_| -> Box<dyn RootContext> {
-                Box::new(Root { config: Config::default(), metric: 0, fetching: false })
+                        Box::new(Root { config: Config::default(), metric: 0, closed_metric: 0, fetching: false })
     });
 }}
 
@@ -39,13 +43,15 @@ struct Config {
     deny: Option<String>,
     auth: Option<String>,
     stream_upper: bool,
-    grpc: Option<String>,
+        grpc: Option<String>,
     fetch: Option<String>,
+    tcp: Option<String>,
 }
 
 struct Root {
     config: Config,
     metric: u32,
+    closed_metric: u32,
     fetching: bool,
 }
 
@@ -60,8 +66,10 @@ impl Context for Root {
 
 impl RootContext for Root {
     fn on_vm_start(&mut self, _size: usize) -> bool {
-        self.metric =
+                self.metric =
             proxy_wasm::hostcalls::define_metric(MetricType::Counter, "plugin_requests").unwrap();
+        self.closed_metric =
+            proxy_wasm::hostcalls::define_metric(MetricType::Counter, "tcp_closed").unwrap();
         true
     }
 
@@ -76,7 +84,8 @@ impl RootContext for Root {
                 Some(("auth", v)) => self.config.auth = Some(v.trim().to_string()),
                                 Some(("stream", "upper")) => self.config.stream_upper = true,
                 Some(("grpc", v)) => self.config.grpc = Some(v.trim().to_string()),
-                Some(("fetch", v)) => self.config.fetch = Some(v.trim().to_string()),
+                                Some(("fetch", v)) => self.config.fetch = Some(v.trim().to_string()),
+                Some(("tcp", v)) => self.config.tcp = Some(v.trim().to_string()),
                 _ => {}
             }
         }
@@ -113,8 +122,65 @@ impl RootContext for Root {
         }))
     }
 
+        fn create_stream_context(&self, _context_id: u32) -> Option<Box<dyn StreamContext>> {
+        Some(Box::new(Conn {
+            refuse: self.config.tcp.as_deref() == Some("refuse"),
+            closed_metric: self.closed_metric,
+        }))
+    }
+
     fn get_type(&self) -> Option<ContextType> {
-        Some(ContextType::HttpContext)
+        Some(if self.config.tcp.is_some() {
+            ContextType::StreamContext
+        } else {
+            ContextType::HttpContext
+        })
+    }
+}
+
+/// A TCP connection.
+struct Conn {
+    refuse: bool,
+    closed_metric: u32,
+}
+
+impl Context for Conn {}
+
+impl StreamContext for Conn {
+    fn on_new_connection(&mut self) -> Action {
+        if self.refuse {
+            self.close_downstream();
+        }
+        Action::Continue
+    }
+
+    fn on_downstream_data(&mut self, size: usize, end_of_stream: bool) -> Action {
+        let data = self.get_downstream_data(0, size).unwrap_or_default();
+        if data.windows(4).any(|w| w == b"QUIT") {
+            self.close_downstream();
+            return Action::Continue;
+        }
+        // Whole lines only.
+        if !end_of_stream && !data.ends_with(b"\n") {
+            return Action::Pause;
+        }
+        let upper = String::from_utf8_lossy(&data).to_uppercase();
+        self.set_downstream_data(0, size, upper.as_bytes());
+        Action::Continue
+    }
+
+    fn on_upstream_data(&mut self, size: usize, _end_of_stream: bool) -> Action {
+        if size > 0 {
+            let data = self.get_upstream_data(0, size).unwrap_or_default();
+            let mut out = b"up:".to_vec();
+            out.extend_from_slice(&data);
+            self.set_upstream_data(0, size, &out);
+        }
+        Action::Continue
+    }
+
+    fn on_downstream_close(&mut self, _peer: PeerType) {
+        proxy_wasm::hostcalls::increment_metric(self.closed_metric, 1).unwrap();
     }
 }
 

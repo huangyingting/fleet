@@ -606,3 +606,110 @@ async fn root_contexts_make_calls_on_their_own() {
     }
     assert_eq!(fetched.as_deref(), Some("version-7"));
 }
+
+/// Echoes each line as it arrives; records what it received.
+async fn line_upstream(received: Arc<Mutex<Vec<u8>>>) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let received = received.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    received.lock().unwrap().extend_from_slice(&buf[..n]);
+                    if socket.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A gateway with one TCP listener through the SDK plugin in TCP mode.
+async fn tcp_gateway(mode: &str, upstream: SocketAddr) -> (SocketAddr, Arc<Gateway>) {
+    install();
+    let text = format!(
+        "admin_token_file = \"/unused\"\n[[plugins]]\nname = \"conn\"\nfile = \"{}\"\ninstances = 1\nconfiguration = \"tcp={mode}\"\n\n[[tcp]]\nname = \"lines\"\nlisten = \"127.0.0.1:0\"\nupstreams = [\"{upstream}\"]\nplugins = [\"conn\"]\n",
+        sdk_plugin().display()
+    );
+    let config = Config::parse(&text).unwrap();
+    config.validate().unwrap();
+    let tcp = config.tcp[0].clone();
+    let app = App::new(config, "admin".into()).unwrap();
+    let gw = Gateway::start(app).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    tokio::spawn(fleet_core::tcp::serve(
+        gw.clone(),
+        tcp,
+        listener,
+        None,
+        stopped,
+    ));
+    (addr, gw)
+}
+
+#[tokio::test]
+async fn plugins_filter_tcp_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let up = line_upstream(received.clone()).await;
+    let (addr, gw) = tcp_gateway("yes", up).await;
+
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // Half a line: held back by the plugin until the rest comes.
+    socket.write_all(b"hel").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(received.lock().unwrap().is_empty(), "partial line held");
+    socket.write_all(b"lo\n").await.unwrap();
+    let mut buf = vec![0u8; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    // Changed both ways: upper-cased to the upstream, prefixed back.
+    assert_eq!(&buf[..n], b"up:HELLO\n");
+    assert_eq!(&received.lock().unwrap()[..], b"HELLO\n");
+
+    // The plugin closes the connection.
+    socket.write_all(b"QUIT\n").await.unwrap();
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(n, 0, "closed by the plugin");
+    assert_eq!(
+        &received.lock().unwrap()[..],
+        b"HELLO\n",
+        "QUIT never sent on"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let metrics = gw.render_metrics();
+    assert!(
+        metrics
+            .contains("fleet_gateway_plugin_counter_total{name=\"tcp_closed\",plugin=\"conn\"} 1"),
+        "{metrics}"
+    );
+
+    // A plugin refusing connections.
+    let (addr, _gw) = tcp_gateway("refuse", up).await;
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _ = socket.write_all(b"x\n").await;
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(n, 0, "refused");
+}

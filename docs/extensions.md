@@ -85,6 +85,11 @@ The site handler finds the compiled section with `policy.part::<T>("mine")`.
   * Request bodies are buffered for filters that ask for them; response
     bodies stream through `response_body`, chunk by chunk.
   * A failing filter stops the request: filters may be security controls.
+* `stream_filters(tcp)`: filters for a `[[tcp]]` listener. Each
+  connection gets a `StreamSession`:
+  * `connect` may refuse the connection;
+  * `downstream` and `upstream` get the data each way and return what goes
+    on: nothing while the filter holds data back, or a request to close.
 * `admin_routes()`: routes on the admin listener, behind its token.
 * `spawn_tasks()` and `before_metrics()`: background work, and refreshing
   gauges before `/metrics` is rendered.
@@ -111,7 +116,8 @@ What the host provides:
 | Calls | `proxy_http_call`, `proxy_grpc_call`, `proxy_grpc_stream` (send, close, cancel) to configured upstreams, from request and root contexts; a paused request waits for the answers (60 s at most) until the plugin resumes or answers |
 | State | properties (request, source, response, plugin, `fleet.*`), shared data with CAS, shared queues, metrics (counter, gauge, histogram) |
 | Logging | `proxy_log` and WASI stdout/stderr go to the gateway's log |
-| Not supported | Foreign functions, TCP stream filters: they trap when called |
+| TCP | `proxy_on_new_connection`, `proxy_on_downstream_data`, `proxy_on_upstream_data` (data buffers, pausing to hold data, `close_stream`), the connection-close callbacks; properties `source.address`, `destination.address`, `connection.requested_server_name` |
+| Not supported | Foreign functions: they trap when called |
 
 Each plugin runs several instances (Envoy runs one per worker). A request
 stays on one instance, and its contexts share that instance's memory. An

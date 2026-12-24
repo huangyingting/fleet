@@ -26,9 +26,29 @@ const READY_FD: &str = "FLEET_READY_FD";
 /// (`FLEET_HANDOFF_STATUS` overrides it).
 const STATUS_FILE: &str = "/run/fleet-gateway/handoff";
 
+/// Where a handoff's outcome is recorded: the service's runtime directory
+/// (systemd's RuntimeDirectory), or, where that cannot be written (a
+/// gateway run by hand), a file of the user's in the temporary directory.
+/// The gateway and `fleet-gateway reload` find the same one.
 fn status_file() -> PathBuf {
-    std::env::var_os("FLEET_HANDOFF_STATUS")
-        .map_or_else(|| PathBuf::from(STATUS_FILE), PathBuf::from)
+    if let Some(path) = std::env::var_os("FLEET_HANDOFF_STATUS") {
+        return PathBuf::from(path);
+    }
+    let default = PathBuf::from(STATUS_FILE);
+    let writable = default.parent().is_some_and(|dir| {
+        let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        // SAFETY: access(2) on a NUL-terminated path.
+        unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
+    });
+    if writable {
+        default
+    } else {
+        // SAFETY: getuid(2) cannot fail.
+        let uid = unsafe { libc::getuid() };
+        std::env::temp_dir().join(format!("fleet-gateway-{uid}-reload-status"))
+    }
 }
 /// How long a successor may take to start (WAF rules and the
 /// prompt-injection model load first).

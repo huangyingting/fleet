@@ -208,3 +208,13 @@ targets = [
 # sha256 = "<sha256 of the file>"
 # configuration = { directives_map = { default = ["Include @demo-conf", "SecRuleEngine On", "Include @crs-setup-conf", "Include @owasp_crs/*.conf"] }, default_directives = "default" }
 # request_body = true
+
+# ---------------------------------------------------------------- TCP
+# Layer-4 listeners: connections forwarded as they are (databases, brokers,
+# TLS services by name).
+# [[tcp]]
+# name = "postgres"
+# listen = "0.0.0.0:5432"
+# upstreams = ["10.0.0.5:5432"]
+# proxy_protocol = true
+# allow = ["10.20.0.0/16"]

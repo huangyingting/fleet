@@ -58,6 +58,10 @@ pub struct Config {
     /// `[tls]` and the UDP port open. Responses advertise it (Alt-Svc).
     #[serde(default)]
     pub http3: bool,
+    /// Layer-4 proxies: TCP listeners forwarding connections (databases,
+    /// MQTT, any TLS service by name).
+    #[serde(default)]
+    pub tcp: Vec<TcpProxy>,
     /// Top-level settings of extension modules (`keys_file`, `models`,
     /// ...), by key; each module reads its own (see [`Config::section`]).
     #[serde(skip)]
@@ -191,6 +195,94 @@ pub struct SiteRoute {
     /// `X-Forwarded-Prefix`. Files routes always strip it.
     #[serde(default)]
     pub strip_prefix: bool,
+}
+
+/// A TCP listener forwarding connections to upstreams (layer 4).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpProxy {
+    /// Names it in logs, metrics and hand-overs.
+    pub name: String,
+    pub listen: SocketAddr,
+    /// `host:port`, in turn (round robin; the next when one refuses).
+    #[serde(default)]
+    pub upstreams: Vec<String>,
+    #[serde(default)]
+    pub tls: TcpTls,
+    /// `tls = "terminate"`: the names its certificate covers (from ACME,
+    /// as for sites).
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// `tls = "passthrough"`: upstreams by the name the client asks for
+    /// (SNI; `*.example.com` matches one label); others go to `upstreams`.
+    #[serde(default)]
+    pub routes: BTreeMap<String, Vec<String>>,
+    /// Connect to upstreams with TLS (checked against the system's roots).
+    #[serde(default)]
+    pub upstream_tls: bool,
+    /// Send upstreams a PROXY protocol v2 header with the client address.
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// Clients allowed (addresses, CIDR); everyone when empty. Bans apply
+    /// either way.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default = "default_tcp_connections")]
+    pub max_connections: usize,
+    #[serde(default = "default_tcp_connections_per_ip")]
+    pub max_connections_per_ip: usize,
+    #[serde(default = "default_tcp_connect_timeout")]
+    pub connect_timeout_ms: u64,
+    /// Silence in both directions after which a connection is closed.
+    #[serde(default = "default_tcp_idle")]
+    pub idle_timeout_secs: u64,
+    /// After a reload or stop, how long open connections may go on.
+    #[serde(default = "default_tcp_drain")]
+    pub drain_secs: u64,
+    /// Stream filters (proxy-wasm plugins), in order.
+    #[serde(default)]
+    pub plugins: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpTls {
+    /// Bytes as they come.
+    #[default]
+    None,
+    /// The gateway terminates TLS (its certificates) and forwards plain
+    /// bytes (or TLS again with `upstream_tls`).
+    Terminate,
+    /// TLS passes through untouched, routed by the name in the
+    /// ClientHello.
+    Passthrough,
+}
+
+fn default_tcp_connections() -> usize {
+    10_000
+}
+fn default_tcp_connections_per_ip() -> usize {
+    100
+}
+fn default_tcp_connect_timeout() -> u64 {
+    5_000
+}
+fn default_tcp_idle() -> u64 {
+    600
+}
+fn default_tcp_drain() -> u64 {
+    60
+}
+
+/// `host:port` (IPv6 hosts in brackets) with a port.
+pub fn host_port(spec: &str) -> Option<(&str, u16)> {
+    let (host, port) = spec.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty()).then_some((host, port))
 }
 
 /// Active health checks of a proxy site's upstreams.
@@ -545,6 +637,7 @@ impl Default for Config {
             sites: Vec::new(),
             xdp: None,
             http3: false,
+            tcp: Vec::new(),
             ext: Sections::default(),
         }
     }
@@ -811,6 +904,85 @@ impl Config {
             );
         }
         ensure!(!self.http3 || self.tls.is_some(), "http3 needs [tls]");
+        let mut tcp_names = HashSet::new();
+        let mut taken = vec![self.listen, self.admin_listen];
+        taken.extend(self.http_redirect_listen);
+        for tcp in &self.tcp {
+            let name = &tcp.name;
+            ensure!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "tcp.name {name:?}: letters, digits, - and _ only"
+            );
+            ensure!(
+                tcp_names.insert(name.as_str()),
+                "tcp {name} is defined twice"
+            );
+            ensure!(
+                !taken.contains(&tcp.listen),
+                "tcp {name}: {} is already a listener",
+                tcp.listen
+            );
+            taken.push(tcp.listen);
+            for upstream in tcp.upstreams.iter().chain(tcp.routes.values().flatten()) {
+                ensure!(
+                    host_port(upstream).is_some(),
+                    "tcp {name}: upstream {upstream} is not host:port"
+                );
+            }
+            match tcp.tls {
+                TcpTls::Passthrough => {
+                    ensure!(
+                        !tcp.upstreams.is_empty() || !tcp.routes.is_empty(),
+                        "tcp {name} has no upstreams or routes"
+                    );
+                    ensure!(
+                        !tcp.upstream_tls,
+                        "tcp {name}: upstream_tls with passthrough would encrypt twice"
+                    );
+                    for host in tcp.routes.keys() {
+                        ensure!(
+                            crate::acme::valid_hostname(host),
+                            "tcp {name}: route {host} is not a host name or *.domain"
+                        );
+                    }
+                }
+                TcpTls::Terminate | TcpTls::None => {
+                    ensure!(!tcp.upstreams.is_empty(), "tcp {name} has no upstreams");
+                    ensure!(
+                        tcp.routes.is_empty(),
+                        "tcp {name}: routes are for tls = \"passthrough\""
+                    );
+                }
+            }
+            if tcp.tls == TcpTls::Terminate {
+                ensure!(
+                    self.tls.is_some(),
+                    "tcp {name}: tls = \"terminate\" needs [tls]"
+                );
+                ensure!(
+                    !tcp.hosts.is_empty() || matches!(self.tls, Some(Tls::Files { .. })),
+                    "tcp {name}: name its certificate's hosts"
+                );
+                for host in &tcp.hosts {
+                    ensure!(
+                        crate::acme::valid_hostname(host) && !host.starts_with("*."),
+                        "tcp {name}: host {host} is not a host name"
+                    );
+                }
+            }
+            crate::security::ipset::IpSet::parse(tcp.allow.iter().map(String::as_str))
+                .with_context(|| format!("tcp {name}: allow"))?;
+            ensure!(
+                tcp.max_connections >= 1
+                    && tcp.max_connections_per_ip >= 1
+                    && tcp.connect_timeout_ms >= 1
+                    && tcp.idle_timeout_secs >= 1,
+                "tcp {name}: limits and timeouts must be at least 1"
+            );
+        }
         if let Some(Tls::Acme {
             domains,
             challenge,
