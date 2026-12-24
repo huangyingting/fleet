@@ -1,4 +1,4 @@
-# Performance tuning fleet-gateway: a field course
+# Performance tuning wafi-gateway: a field course
 
 What we learned taking the gateway from 35,000 to 68,000 proxied requests a
 second, and new TLS connections from 1,482 to 9,297 a second, on the same
@@ -14,7 +14,7 @@ Results and raw data: `bench-results/`. Scripts: `scripts/bench/`.
 
 | Machine | Role | Size |
 | --- | --- | --- |
-| bench-gw | the proxy under test (fleet-gateway, nginx 1.24, Caddy 2.11) | D4s_v5, 4 vCPU |
+| bench-gw | the proxy under test (wafi-gateway, nginx 1.24, Caddy 2.11) | D4s_v5, 4 vCPU |
 | bench-client | load: wrk (HTTP/1.1), h2load (HTTP/2), trafgen (packets) | D8s_v5, 8 vCPU |
 | bench-backend | upstream: nginx serving fixed 1 KB / 16 KB bodies | D4s_v5 |
 
@@ -127,14 +127,14 @@ made profiling possible:
 ```bash
 # symbols, same optimisation
 CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-  cargo build --release -p fleet-gateway --target-dir target/prof
+  cargo build --release -p wafi-gateway --target-dir target/prof
 # call graphs: frame pointers (DWARF unwinding failed in user space)
 RUSTFLAGS="-C force-frame-pointers=yes" CARGO_PROFILE_RELEASE_STRIP=false \
-  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -p fleet-gateway --target-dir target/prof-fp
+  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -p wafi-gateway --target-dir target/prof-fp
 ```
 
 ```bash
-perf record -F 999 -g -p "$(pgrep -f 'fleet-gateway-prof serve')" -- sleep 8
+perf record -F 999 -g -p "$(pgrep -f 'wafi-gateway-prof serve')" -- sleep 8
 perf report --no-children --sort dso        # kernel vs user split
 perf report --no-children --sort symbol     # where the CPU is spent itself
 perf report --children --sort symbol        # inclusive: what a function causes
@@ -204,7 +204,7 @@ The kernel took about 40% of CPU, so the obvious suspect was syscalls:
 perf stat -e raw_syscalls:sys_enter -p <pids> -- sleep 8
 ```
 
-fleet-gateway made 4.3 syscalls per request, nginx 6.3. So the gap was not
+wafi-gateway made 4.3 syscalls per request, nginx 6.3. So the gap was not
 the number of syscalls but user-space CPU per request: about 95 µs against
 nginx's 43 µs.
 

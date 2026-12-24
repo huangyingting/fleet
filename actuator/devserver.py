@@ -21,10 +21,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from fleet_actuator.config import parse_config
-from fleet_actuator.core import Actuator, RequestError
-from fleet_actuator.fake import FakeCompute
-from fleet_actuator.store import MemoryStateStore
+from wafi_actuator.config import parse_config
+from wafi_actuator.core import Actuator, RequestError
+from wafi_actuator.fake import FakeCompute
+from wafi_actuator.store import MemoryStateStore
 
 
 class NodeProcesses:

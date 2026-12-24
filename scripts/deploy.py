@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fleet deployment orchestration (idempotent).
+"""WaFi deployment orchestration (idempotent).
 
     scripts/deploy.py ENV.json up            # infra + configure
     scripts/deploy.py ENV.json infra         # Azure resources only
@@ -30,11 +30,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ADMIN_USER = "fleetadmin"
+ADMIN_USER = "wafiadmin"
 HUB_IP = "10.77.0.1"
 WG_PORT = 51820
-NODE_BINARIES = ["fleet-node-agent", "fleet-mock-llm"]
-GATEWAY_BINARIES = ["fleet-gateway", "fleet-controller"]
+NODE_BINARIES = ["wafi-node-agent", "wafi-mock-llm"]
+GATEWAY_BINARIES = ["wafi-gateway", "wafi-controller"]
 
 
 def log(msg: str) -> None:
@@ -73,7 +73,7 @@ class Node:
 
     @property
     def vm_name(self) -> str:
-        return f"fleet-{self.id}"
+        return f"wafi-{self.id}"
 
 
 class Env:
@@ -134,7 +134,7 @@ class Env:
     def ssh_key(self) -> Path:
         key = self.secrets / "ssh_ed25519"
         if not key.exists():
-            run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"fleet-{self.name}", "-f", str(key)])
+            run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"wafi-{self.name}", "-f", str(key)])
         return key
 
     def admin_token(self) -> str:
@@ -148,7 +148,7 @@ class Env:
 def deploy_template(env: Env, *, subscription: str, resource_group: str, location: str,
                     template: str, name: str, params: dict) -> dict:
     az("group", "create", "-n", resource_group, "-l", location,
-       "--tags", "project=fleet", f"fleet-env={env.name}", subscription=subscription)
+       "--tags", "project=wafi", f"wafi-env={env.name}", subscription=subscription)
     params_file = env.work / f"{name}.parameters.json"
     params_file.write_text(json.dumps({
         "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
@@ -187,7 +187,7 @@ def deploy_gateway(env: Env) -> None:
     log(f"gateway VM in {gw['location']}")
     outputs = deploy_template(env, subscription=gw["subscription"], resource_group=gw["resource_group"],
                               location=gw["location"], template="infra/gateway/main.bicep",
-                              name="fleet-gateway", params=gateway_params(env))
+                              name="wafi-gateway", params=gateway_params(env))
     env.state["gateway_ip"] = outputs["publicIp"]
     env.state["gateway_fqdn"] = outputs["fqdn"]
     # Grant roles to this principal for managed-identity integrations.
@@ -239,7 +239,7 @@ def deploy_node_groups(env: Env) -> None:
             custom = {n.id: base64.b64encode(render_node_cloud_init(env, n).encode()).decode() for n in nodes}
             deploy_template(env, subscription=tenant["subscription"], resource_group=group["resource_group"],
                                       location=group["location"], template="infra/nodes/main.bicep",
-                                      name=f"fleet-nodes-{group['name']}", params={
+                                      name=f"wafi-nodes-{group['name']}", params={
                                           "location": group["location"],
                                           "groupName": group["name"],
                                           "nodeNames": [n.id for n in nodes],
@@ -257,8 +257,8 @@ def actuator_package(env: Env) -> Path:
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for rel in ["function_app.py", "host.json", "requirements.txt"]:
             z.write(src / rel, rel)
-        for file in sorted((src / "fleet_actuator").glob("*.py")):
-            z.write(file, f"fleet_actuator/{file.name}")
+        for file in sorted((src / "wafi_actuator").glob("*.py")):
+            z.write(file, f"wafi_actuator/{file.name}")
     return path
 
 
@@ -278,7 +278,7 @@ def publish_function(subscription: str, base_url: str, package: Path) -> None:
     token = az("account", "get-access-token", "--subscription", subscription, "--query", "accessToken", output="tsv")
     headers = {"Authorization": f"Bearer {token}"}
     for attempt in range(6):
-        req = urllib.request.Request(f"{scm}/api/publish?RemoteBuild=true&Deployer=fleet", data=package.read_bytes(),
+        req = urllib.request.Request(f"{scm}/api/publish?RemoteBuild=true&Deployer=wafi", data=package.read_bytes(),
                                      method="POST", headers={**headers, "Content-Type": "application/zip"})
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
@@ -319,7 +319,7 @@ def deploy_actuators(env: Env) -> None:
         log(f"actuator for tenant {name} ({len(vms)} VMs, network mode {tenant.get('network_mode', 'private')})")
         outputs = deploy_template(env, subscription=sub, resource_group=tenant["resource_group"],
                                   location=tenant["location"], template="infra/actuator/main.bicep",
-                                  name="fleet-actuator", params={
+                                  name="wafi-actuator", params={
                                       "tenantName": name,
                                       "location": tenant["location"],
                                       "actuatorConfig": {"tenant": name, "vms": vms},
@@ -396,33 +396,33 @@ def render_gateway_toml(env: Env) -> str:
 listen = "0.0.0.0:443"
 {http3}
 admin_listen = "127.0.0.1:9101"
-admin_token_file = "/etc/fleet/secrets/gateway-admin.token"
-keys_file = "/var/lib/fleet/gateway/keys.json"
-backend_api_key_file = "/etc/fleet/secrets/backend.key"
-request_log = "/var/log/fleet/requests.jsonl"
-node_table_file = "/var/lib/fleet/gateway/nodes.json"
+admin_token_file = "/etc/wafi/secrets/gateway-admin.token"
+keys_file = "/var/lib/wafi/gateway/keys.json"
+backend_api_key_file = "/etc/wafi/secrets/backend.key"
+request_log = "/var/log/wafi/requests.jsonl"
+node_table_file = "/var/lib/wafi/gateway/nodes.json"
 
 [tls]
 mode = "acme"
 domains = ["{env.state['gateway_fqdn']}"]
-{contact}cache_dir = "/var/lib/fleet/gateway/acme"
+{contact}cache_dir = "/var/lib/wafi/gateway/acme"
 production = {str(gw.get('acme_production', True)).lower()}
 
 [waf]
 mode = "{env.cfg.get('waf_mode', 'block')}"
 rules = [
-  "/etc/fleet/waf/fleet-engine.conf",
-  "/usr/share/fleet/coreruleset/crs-setup.conf.example",
-  "/etc/fleet/waf/fleet-before-crs.conf",
-  "/usr/share/fleet/coreruleset/rules/*.conf",
+  "/etc/wafi/waf/wafi-engine.conf",
+  "/usr/share/wafi/coreruleset/crs-setup.conf.example",
+  "/etc/wafi/waf/wafi-before-crs.conf",
+  "/usr/share/wafi/coreruleset/rules/*.conf",
 ]
 
 [security]
-policy_file = "/etc/fleet/security.toml"
-audit_log = "/var/log/fleet/security.jsonl"
-state_dir = "/var/lib/fleet/gateway/security"
+policy_file = "/etc/wafi/security.toml"
+audit_log = "/var/log/wafi/security.jsonl"
+state_dir = "/var/lib/wafi/gateway/security"
 {entra}
-# Kernel packet filter (fleet-xdp.service): the gateway's bans and the
+# Kernel packet filter (wafi-xdp.service): the gateway's bans and the
 # Spamhaus lists are dropped in the network driver, and each source may open
 # {gw.get('xdp_syn_per_second', 50)} connections a second.
 [xdp]
@@ -438,10 +438,10 @@ def render_controller_toml(env: Env) -> str:
         "# Rendered by scripts/deploy.py",
         f'agent_listen = "{HUB_IP}:7001"',
         'admin_listen = "127.0.0.1:9102"',
-        'state_file = "/var/lib/fleet/controller/state.json"',
-        'artifacts_dir = "/var/lib/fleet/artifacts"',
+        'state_file = "/var/lib/wafi/controller/state.json"',
+        'artifacts_dir = "/var/lib/wafi/artifacts"',
         'gateway_admin_url = "http://127.0.0.1:9101"',
-        'gateway_admin_token_file = "/etc/fleet/secrets/gateway-admin.token"',
+        'gateway_admin_token_file = "/etc/wafi/secrets/gateway-admin.token"',
         "",
         "[timing]",
         *[f"{k} = {v}" for k, v in timing.items()],
@@ -449,7 +449,7 @@ def render_controller_toml(env: Env) -> str:
     ]
     for name, actuator in env.state["actuators"].items():
         lines += ["[[actuators]]", f'name = "{name}"', f'url = "{actuator["url"]}"',
-                  f'key_file = "/etc/fleet/secrets/actuator-{name}.key"', ""]
+                  f'key_file = "/etc/wafi/secrets/actuator-{name}.key"', ""]
     for model in env.cfg["models"]:
         lines += ["[[models]]", f'name = "{model["name"]}"', f"replicas = {model['replicas']}", ""]
     for node in env.nodes():
@@ -468,56 +468,56 @@ def render_wireguard(env: Env) -> str:
 
 
 INSTALL_SCRIPT = r"""#!/bin/bash
-# Installs a Fleet gateway bundle (run as root on the gateway).
+# Installs a WaFi Gateway bundle (run as root on the gateway).
 set -eu
-b=/tmp/fleet-bundle
-install -m 0755 "$b"/bin/fleet-gateway "$b"/bin/fleet-controller /usr/local/bin/
-install -m 0644 "$b"/etc/gateway.toml "$b"/etc/controller.toml /etc/fleet/
-install -m 0644 "$b"/waf/*.conf /etc/fleet/waf/
-install -m 0640 -o root -g fleet "$b"/etc/security.toml /etc/fleet/security.toml
-install -d -m 0750 -o fleet -g fleet /var/lib/fleet/gateway/security
+b=/tmp/wafi-bundle
+install -m 0755 "$b"/bin/wafi-gateway "$b"/bin/wafi-controller /usr/local/bin/
+install -m 0644 "$b"/etc/gateway.toml "$b"/etc/controller.toml /etc/wafi/
+install -m 0644 "$b"/waf/*.conf /etc/wafi/waf/
+install -m 0640 -o root -g wafi "$b"/etc/security.toml /etc/wafi/security.toml
+install -d -m 0750 -o wafi -g wafi /var/lib/wafi/gateway/security
 # OWASP CRS in a versioned directory behind a symlink; a newer CRS installed
-# with `fleet-gateway waf update-crs` is kept.
-crs=/usr/share/fleet/coreruleset
+# with `wafi-gateway waf update-crs` is kept.
+crs=/usr/share/wafi/coreruleset
 bundled=$(sed -n "s/.*ver:'OWASP_CRS\/\([0-9.]*\)'.*/\1/p" "$b"/coreruleset/rules/REQUEST-901-INITIALIZATION.conf | head -1)
-current=$(/usr/local/bin/fleet-gateway waf version --dir "$crs" 2>/dev/null || true)
+current=$(/usr/local/bin/wafi-gateway waf version --dir "$crs" 2>/dev/null || true)
 if [ -z "$current" ] || { [ "$current" != "$bundled" ] && [ "$(printf '%s\n%s\n' "$current" "$bundled" | sort -V | head -1)" = "$current" ]; }; then
   rm -rf "$crs-$bundled" && cp -r "$b"/coreruleset "$crs-$bundled" && chmod -R a+rX "$crs-$bundled"
   if [ -d "$crs" ] && [ ! -L "$crs" ]; then rm -rf "$crs"; fi
   ln -sfn "coreruleset-$bundled" "$crs.tmp" && mv -Tf "$crs.tmp" "$crs"
 fi
-for f in "$b"/secrets/*; do install -m 0640 -o root -g fleet "$f" /etc/fleet/secrets/; done
+for f in "$b"/secrets/*; do install -m 0640 -o root -g wafi "$f" /etc/wafi/secrets/; done
 install -m 0600 -o root -g root "$b"/wg0.conf /etc/wireguard/wg0.conf
-install -m 0644 -o fleet -g fleet "$b"/artifacts/* /var/lib/fleet/artifacts/
+install -m 0644 -o wafi -g wafi "$b"/artifacts/* /var/lib/wafi/artifacts/
 install -m 0644 "$b"/systemd/*.service "$b"/systemd/*.timer /etc/systemd/system/
-install -m 0644 "$b"/etc/logrotate-fleet /etc/logrotate.d/fleet
+install -m 0644 "$b"/etc/logrotate-wafi /etc/logrotate.d/wafi
 install -d -m 0755 /etc/systemd/system/logrotate.timer.d
-install -m 0644 "$b"/etc/logrotate-hourly.conf /etc/systemd/system/logrotate.timer.d/fleet-hourly.conf
-[ -f /var/lib/fleet/gateway/keys.json ] || install -m 0640 -o fleet -g fleet /dev/null /var/lib/fleet/gateway/keys.json
-[ -s /var/lib/fleet/gateway/keys.json ] || echo '{"keys":[]}' > /var/lib/fleet/gateway/keys.json
+install -m 0644 "$b"/etc/logrotate-hourly.conf /etc/systemd/system/logrotate.timer.d/wafi-hourly.conf
+[ -f /var/lib/wafi/gateway/keys.json ] || install -m 0640 -o wafi -g wafi /dev/null /var/lib/wafi/gateway/keys.json
+[ -s /var/lib/wafi/gateway/keys.json ] || echo '{"keys":[]}' > /var/lib/wafi/gateway/keys.json
 # The prompt-injection model security.toml names (downloaded once, verified
 # by SHA-256 on every install; the policy does not load without it).
-install -d -m 0755 -o fleet -g fleet /var/lib/fleet/models
-runuser -u fleet -- /usr/local/bin/fleet-gateway guard fetch-model --dir /var/lib/fleet/models/prompt-injection
+install -d -m 0755 -o wafi -g wafi /var/lib/wafi/models
+runuser -u wafi -- /usr/local/bin/wafi-gateway guard fetch-model --dir /var/lib/wafi/models/prompt-injection
 systemctl daemon-reload
 if systemctl is-active --quiet wg-quick@wg0; then
   wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null || systemctl restart wg-quick@wg0
 else
   systemctl enable --now wg-quick@wg0
 fi
-systemctl enable fleet-gateway fleet-controller fleet-xdp
+systemctl enable wafi-gateway wafi-controller wafi-xdp
 # A gateway started by the current unit hands over to the new binary and
 # configuration without dropping a connection; one started by an older unit
-# (no /run/fleet-gateway) cannot, and restarts once.
-if systemctl is-active --quiet fleet-gateway && [ -d /run/fleet-gateway ]; then
-  systemctl reload fleet-gateway || systemctl restart fleet-gateway
+# (no /run/wafi-gateway) cannot, and restarts once.
+if systemctl is-active --quiet wafi-gateway && [ -d /run/wafi-gateway ]; then
+  systemctl reload wafi-gateway || systemctl restart wafi-gateway
 else
-  systemctl restart fleet-gateway
+  systemctl restart wafi-gateway
 fi
-systemctl restart fleet-controller
-systemctl restart fleet-xdp || echo "fleet-xdp did not start; the gateway runs without the kernel filter"
+systemctl restart wafi-controller
+systemctl restart wafi-xdp || echo "wafi-xdp did not start; the gateway runs without the kernel filter"
 sleep 2
-systemctl --no-pager --lines=0 status fleet-gateway fleet-controller wg-quick@wg0 | grep -E "Active:|●" || true
+systemctl --no-pager --lines=0 status wafi-gateway wafi-controller wg-quick@wg0 | grep -E "Active:|●" || true
 """
 
 
@@ -571,12 +571,12 @@ def deploy_storage(env: Env) -> str:
     account = env.state.get("deploy_storage")
     if not account:
         digest = hashlib.sha256(f"{gw['subscription']}/{gw['resource_group']}".encode()).hexdigest()[:8]
-        account = f"fleetdeploy{digest}"
+        account = f"wafideploy{digest}"
         log(f"creating storage account {account} for deployment bundles")
         az("storage", "account", "create", "-n", account, "-g", gw["resource_group"], "-l", gw["location"],
            "--sku", "Standard_LRS", "--kind", "StorageV2", "--allow-blob-public-access", "false",
            "--allow-shared-key-access", "false", "--min-tls-version", "TLS1_2",
-           "--tags", "project=fleet", f"fleet-env={env.name}", subscription=gw["subscription"])
+           "--tags", "project=wafi", f"wafi-env={env.name}", subscription=gw["subscription"])
         env.state["deploy_storage"] = account
         env.save_state()
     scope = az("storage", "account", "show", "-n", account, "-g", gw["resource_group"], "--query", "id",
@@ -617,11 +617,11 @@ def install_via_run_command(env: Env, archive: Path) -> str:
         expiry = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() + 3600))
         url = az("storage", "blob", "generate-sas", "-c", "bundles", "-n", blob, "--permissions", "r",
                  "--expiry", expiry, "--https-only", "--full-uri", "--as-user", *auth)
-        script = ("set -e; cd /tmp && rm -rf fleet-bundle fleet-bundle.tgz; "
-                  f"curl -fsSL '{url}' -o fleet-bundle.enc; "
-                  f"openssl enc -d -aes-256-cbc -pbkdf2 -in fleet-bundle.enc -out fleet-bundle.tgz -pass pass:{secret}; "
-                  "rm fleet-bundle.enc; tar -xzf fleet-bundle.tgz && rm fleet-bundle.tgz; "
-                  "bash /tmp/fleet-bundle/install.sh; rm -rf /tmp/fleet-bundle")
+        script = ("set -e; cd /tmp && rm -rf wafi-bundle wafi-bundle.tgz; "
+                  f"curl -fsSL '{url}' -o wafi-bundle.enc; "
+                  f"openssl enc -d -aes-256-cbc -pbkdf2 -in wafi-bundle.enc -out wafi-bundle.tgz -pass pass:{secret}; "
+                  "rm wafi-bundle.enc; tar -xzf wafi-bundle.tgz && rm wafi-bundle.tgz; "
+                  "bash /tmp/wafi-bundle/install.sh; rm -rf /tmp/wafi-bundle")
         return run_command(env, script)
     finally:
         sealed.unlink(missing_ok=True)
@@ -632,7 +632,7 @@ def install_via_run_command(env: Env, archive: Path) -> str:
 def wait_for_ssh(env: Env) -> None:
     for _ in range(60):
         if subprocess.run(["ssh", *ssh_base(env), f"{ADMIN_USER}@{env.state['gateway_ip']}",
-                           "cloud-init status --wait >/dev/null 2>&1; test -d /etc/fleet/secrets"],
+                           "cloud-init status --wait >/dev/null 2>&1; test -d /etc/wafi/secrets"],
                           capture_output=True).returncode == 0:
             return
         time.sleep(10)
@@ -664,7 +664,7 @@ def configure(env: Env) -> None:
                  *(ROOT / "deploy/gateway/systemd").glob("*.timer")]:
         shutil.copy2(unit, bundle / "systemd" / unit.name)
     shutil.copy2(ROOT / "deploy/gateway/security.toml", bundle / "etc" / "security.toml")
-    shutil.copy2(ROOT / "deploy/gateway/logrotate-fleet", bundle / "etc" / "logrotate-fleet")
+    shutil.copy2(ROOT / "deploy/gateway/logrotate-wafi", bundle / "etc" / "logrotate-wafi")
     shutil.copy2(ROOT / "deploy/gateway/logrotate-hourly.conf", bundle / "etc" / "logrotate-hourly.conf")
     (bundle / "secrets" / "gateway-admin.token").write_text(env.admin_token() + "\n")
     (bundle / "secrets" / "backend.key").write_text(env.backend_key() + "\n")
@@ -674,7 +674,7 @@ def configure(env: Env) -> None:
     (bundle / "install.sh").write_text(INSTALL_SCRIPT)
     archive = env.work / "bundle.tgz"
     with tarfile.open(archive, "w:gz") as tar:
-        tar.add(bundle, arcname="fleet-bundle")
+        tar.add(bundle, arcname="wafi-bundle")
     os.chmod(archive, 0o600)
     shutil.rmtree(bundle)
 
@@ -688,10 +688,10 @@ def configure(env: Env) -> None:
             archive.unlink(missing_ok=True)
         return
     wait_for_ssh(env)
-    run(["scp", *ssh_base(env), str(archive), f"{ADMIN_USER}@{env.state['gateway_ip']}:/tmp/fleet-bundle.tgz"])
+    run(["scp", *ssh_base(env), str(archive), f"{ADMIN_USER}@{env.state['gateway_ip']}:/tmp/wafi-bundle.tgz"])
     archive.unlink()
-    out = ssh(env, "set -e; cd /tmp && rm -rf fleet-bundle && tar -xzf fleet-bundle.tgz && rm fleet-bundle.tgz && "
-                   "sudo bash /tmp/fleet-bundle/install.sh; sudo rm -rf /tmp/fleet-bundle")
+    out = ssh(env, "set -e; cd /tmp && rm -rf wafi-bundle && tar -xzf wafi-bundle.tgz && rm wafi-bundle.tgz && "
+                   "sudo bash /tmp/wafi-bundle/install.sh; sudo rm -rf /tmp/wafi-bundle")
     print(out)
 
 
@@ -700,7 +700,7 @@ def status(env: Env) -> None:
 
 
 def create_key(env: Env, args) -> None:
-    cmd = (f"sudo -u fleet /usr/local/bin/fleet-gateway keys --file /var/lib/fleet/gateway/keys.json create "
+    cmd = (f"sudo -u wafi /usr/local/bin/wafi-gateway keys --file /var/lib/wafi/gateway/keys.json create "
            f"--name {args.key_name} --rpm {args.rpm} --tpm {args.tpm} --max-concurrency {args.concurrency}")
     print(remote(env, cmd))
 

@@ -1,31 +1,31 @@
 # Architecture
 
-Fleet serves OpenAI-compatible LLM APIs from Azure Spot VMs in several Asian
+WaFi serves OpenAI-compatible LLM APIs from Azure Spot VMs in several Asian
 regions and several Microsoft Entra tenants. Spot capacity disappears without
-warning; Fleet keeps each model at its replica target by draining evicted
+warning; WaFi keeps each model at its replica target by draining evicted
 nodes and starting replacements elsewhere.
 
 ## Components
 
 ```
 clients ── HTTPS :443 ──▶ gateway VM (on-demand, fixed public IP)
-                          ├─ fleet-gateway     TLS, WAF, auth, quotas, routing, SSE
-                          ├─ fleet-controller  capacity planner
+                          ├─ wafi-gateway     TLS, WAF, auth, quotas, routing, SSE
+                          ├─ wafi-controller  capacity planner
                           └─ WireGuard hub     10.77.0.1, UDP 51820
                                   ▲                      │ HTTPS + function key
              tunnel (nodes dial out)                     ▼
-  Spot node (per tenant/region)              fleet-actuator Function (per tenant)
-  ├─ fleet-node-agent  :9100                 managed identity → ARM start/deallocate
-  └─ model backend     :8000 (vLLM; phase 1: fleet-mock-llm)
+  Spot node (per tenant/region)              wafi-actuator Function (per tenant)
+  ├─ wafi-node-agent  :9100                 managed identity → ARM start/deallocate
+  └─ model backend     :8000 (vLLM; phase 1: wafi-mock-llm)
 ```
 
 | Component | Runs on | Responsibility |
 | --- | --- | --- |
-| `fleet-gateway` | gateway VM | TLS (ACME), WAF (OWASP CRS), API keys, per-key and per-IP limits, request validation, backend selection, streaming, metrics, request log. Built from `fleet-core` (proxy, WAF, edge) with the `fleet-auth` and `fleet-llm` modules ([extensions.md](extensions.md)) |
-| `fleet-controller` | gateway VM | Desired capacity per model, eviction handling, region/quota backoff, replacement, node table for the gateway, desired power state for actuators |
-| `fleet-actuator` | Azure Function, one per tenant | The only principal that changes VM power state in its tenant, using the Function's managed identity |
-| `fleet-node-agent` | every node | Watches Azure Scheduled Events, probes the local backend, heartbeats to the controller |
-| `fleet-mock-llm` | every node (phase 1) | OpenAI-compatible simulator with vLLM's streaming, usage and abort behaviour |
+| `wafi-gateway` | gateway VM | TLS (ACME), WAF (OWASP CRS), API keys, per-key and per-IP limits, request validation, backend selection, streaming, metrics, request log. Built from `wafi-core` (proxy, WAF, edge) with the `wafi-auth` and `wafi-llm` modules ([extensions.md](extensions.md)) |
+| `wafi-controller` | gateway VM | Desired capacity per model, eviction handling, region/quota backoff, replacement, node table for the gateway, desired power state for actuators |
+| `wafi-actuator` | Azure Function, one per tenant | The only principal that changes VM power state in its tenant, using the Function's managed identity |
+| `wafi-node-agent` | every node | Watches Azure Scheduled Events, probes the local backend, heartbeats to the controller |
+| `wafi-mock-llm` | every node (phase 1) | OpenAI-compatible simulator with vLLM's streaming, usage and abort behaviour |
 
 Managed identities are tenant-bound and some tenants forbid app registrations,
 so no central process can control every VM. The controller therefore decides
@@ -91,7 +91,7 @@ The gateway keeps routing with its last node table. Each actuator's timer
 re-applies the last desired state every two minutes, restarting evicted VMs
 that should run. After `controller_silence_limit_seconds` (default one day)
 without controller contact, the timer stops starting VMs but still
-deallocates, so an abandoned fleet stops costing money.
+deallocates, so an abandoned wafi stops costing money.
 
 ## Actuator
 

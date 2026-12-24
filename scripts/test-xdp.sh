@@ -12,11 +12,11 @@
 # spoofed SYN flood the guard answers with SYN cookies and real clients
 # still connect; the filter disappears when its process stops.
 #
-#   cargo build --release -p fleet-gateway && scripts/test-xdp.sh
+#   cargo build --release -p wafi-gateway && scripts/test-xdp.sh
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-GW="${GW:-$ROOT/target/release/fleet-gateway}"
+GW="${GW:-$ROOT/target/release/wafi-gateway}"
 WORK=$(mktemp -d)
 NS=xdpt
 LOADER=""
@@ -195,8 +195,8 @@ echo "ok: QUIC handshake flood cut ($limited of 3000 dropped)"
 
 sleep 6
 metrics=$(curl -s -H "Authorization: Bearer $(cat "$WORK/admin.token")" http://127.0.0.1:19190/metrics)
-echo "$metrics" | grep -q 'fleet_gateway_xdp_packets_total{result="quic_limited"}' || fail "XDP counters not in the gateway's metrics"
-echo "$metrics" | grep -q 'fleet_gateway_xdp_attached{mode=' || fail "XDP state not in the gateway's metrics"
+echo "$metrics" | grep -q 'wafi_gateway_xdp_packets_total{result="quic_limited"}' || fail "XDP counters not in the gateway's metrics"
+echo "$metrics" | grep -q 'wafi_gateway_xdp_attached{mode=' || fail "XDP state not in the gateway's metrics"
 echo "ok: counters in the gateway's metrics"
 
 # Reload: no per-source SYN limit, so a spoofed flood fills the queue.

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Benchmark fleet-gateway on Azure against nginx and Caddy, from the
+"""Benchmark wafi-gateway on Azure against nginx and Caddy, from the
 local machine, through `az vm run-command` (no SSH).
 
-Machines (resource group rg-fleet-bench, japaneast, Accelerated
+Machines (resource group rg-wafi-bench, japaneast, Accelerated
 Networking): bench-gw (D4s_v5, the proxy under test), bench-client
 (D8s_v5: wrk, h2load, trafgen), bench-backend (D4s_v5: nginx upstream).
 The scripts next to this one set them up.
@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-RG = "rg-fleet-bench"
+RG = "rg-wafi-bench"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(os.path.dirname(HERE)), "bench-results")
 
@@ -33,7 +33,7 @@ def run(vm: str, script: str, files: tuple[str, ...] = ()) -> str:
         body = open(os.path.join(HERE, f)).read()
         parts.append(f"cat > /tmp/bench/{f} <<'BENCHEOF'\n{body}BENCHEOF\nchmod +x /tmp/bench/{f}")
     parts.append(script)
-    path = f"/tmp/fleet-bench-{vm}.sh"
+    path = f"/tmp/wafi-bench-{vm}.sh"
     with open(path, "w") as fh:
         fh.write("\n".join(parts))
     for attempt in range(3):
@@ -90,13 +90,13 @@ def proxies() -> list[dict]:
     # The upstream alone, for reference.
     print("backend (direct, plain HTTP)")
     results += measure("backend", [("h1", "/1k", 256)], "SCHEME=http TARGET=10.80.1.30:8080")
-    for proxy in ["fleet", "nginx", "caddy"]:
+    for proxy in ["wafi", "nginx", "caddy"]:
         print(proxy, stdout(run("bench-gw", f"bench-proxy {proxy}")))
         results += measure(proxy, common)
-    print("fleet-waf", stdout(run("bench-gw", "bench-proxy fleet-waf")))
-    results += measure("fleet-waf", [("h1", "/1k", 256), ("h2", "/1k", 64)])
-    print("fleet-cache", stdout(run("bench-gw", "bench-proxy fleet-cache")))
-    results += measure("fleet-cache", [("h1", "/cached/1k", 256), ("h2", "/cached/1k", 64)])
+    print("wafi-waf", stdout(run("bench-gw", "bench-proxy wafi-waf")))
+    results += measure("wafi-waf", [("h1", "/1k", 256), ("h2", "/1k", 64)])
+    print("wafi-cache", stdout(run("bench-gw", "bench-proxy wafi-cache")))
+    results += measure("wafi-cache", [("h1", "/cached/1k", 256), ("h2", "/cached/1k", 64)])
     return results
 
 

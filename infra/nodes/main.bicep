@@ -9,12 +9,12 @@ param location string = resourceGroup().location
 @description('Group name, e.g. "jpe"; used in resource names.')
 param groupName string
 
-@description('Node names; VM names are fleet-<name>.')
+@description('Node names; VM names are wafi-<name>.')
 param nodeNames array
 
 @description('Spot size; GPU sizes in production. B2ats_v2 is the cheapest simulator.')
 param vmSize string = 'Standard_B2ats_v2'
-param adminUsername string = 'fleetadmin'
+param adminUsername string = 'wafiadmin'
 
 @description('Break-glass key; nodes accept no inbound connections.')
 param sshPublicKey string
@@ -34,12 +34,12 @@ param vnetPrefix string = '10.79.0.0/24'
 param osDiskSizeGB int = 32
 
 param tags object = {
-  project: 'fleet'
+  project: 'wafi'
   component: 'nodes'
 }
 
 resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
-  name: 'fleet-${groupName}-nsg'
+  name: 'wafi-${groupName}-nsg'
   location: location
   tags: tags
   properties: {
@@ -63,7 +63,7 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
 }
 
 resource nodeIps 'Microsoft.Network/publicIPAddresses@2024-05-01' = [for node in nodeNames: if (outboundMode == 'publicIp') {
-  name: 'fleet-${node}-pip'
+  name: 'wafi-${node}-pip'
   location: location
   tags: tags
   sku: {
@@ -76,7 +76,7 @@ resource nodeIps 'Microsoft.Network/publicIPAddresses@2024-05-01' = [for node in
 }]
 
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
-  name: 'fleet-${groupName}-vnet'
+  name: 'wafi-${groupName}-vnet'
   location: location
   tags: tags
   properties: {
@@ -102,7 +102,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
 }
 
 resource nics 'Microsoft.Network/networkInterfaces@2024-05-01' = [for (node, i) in nodeNames: {
-  name: 'fleet-${node}-nic'
+  name: 'wafi-${node}-nic'
   location: location
   tags: tags
   properties: {
@@ -124,10 +124,10 @@ resource nics 'Microsoft.Network/networkInterfaces@2024-05-01' = [for (node, i) 
 }]
 
 resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [for (node, i) in nodeNames: {
-  name: 'fleet-${node}'
+  name: 'wafi-${node}'
   location: location
   tags: union(tags, {
-    'fleet-node': node
+    'wafi-node': node
   })
   properties: {
     priority: 'Spot'
@@ -154,7 +154,7 @@ resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [for (node, i) in 
         version: 'latest'
       }
       osDisk: {
-        name: 'fleet-${node}-osdisk'
+        name: 'wafi-${node}-osdisk'
         createOption: 'FromImage'
         diskSizeGB: osDiskSizeGB
         managedDisk: {
@@ -164,7 +164,7 @@ resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [for (node, i) in 
       }
     }
     osProfile: {
-      computerName: 'fleet-${node}'
+      computerName: 'wafi-${node}'
       adminUsername: adminUsername
       customData: nodeCustomData[node]
       linuxConfiguration: {

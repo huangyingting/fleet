@@ -1,0 +1,13 @@
+# Gateway logs: daily, and as soon as a file passes 512 MB (an attack can
+# write the request and security logs fast); logrotate is run hourly
+# (logrotate.timer.d/hourly.conf).
+/var/log/wafi/*.jsonl {
+  daily
+  maxsize 512M
+  rotate 14
+  compress
+  delaycompress
+  missingok
+  notifempty
+  create 0640 wafi wafi
+}

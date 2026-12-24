@@ -1,4 +1,4 @@
-"""Azure Functions entry points for the Fleet actuator (one per tenant).
+"""Azure Functions entry points for the WaFi actuator (one per tenant).
 
 HTTP routes require a function key; the platform access restriction admits
 only the gateway's public IP. The timer re-applies the last desired state
@@ -13,13 +13,13 @@ import threading
 
 import azure.functions as func
 
-from fleet_actuator.arm import ArmCompute
-from fleet_actuator.config import parse_config
-from fleet_actuator.core import Actuator, RequestError
-from fleet_actuator.store import BlobStateStore
+from wafi_actuator.arm import ArmCompute
+from wafi_actuator.config import parse_config
+from wafi_actuator.core import Actuator, RequestError
+from wafi_actuator.store import BlobStateStore
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
-log = logging.getLogger("fleet.actuator")
+log = logging.getLogger("wafi.actuator")
 
 _MAX_BODY = 256 * 1024
 _actuator: Actuator | None = None
@@ -33,11 +33,11 @@ def actuator() -> Actuator:
             from azure.identity import ManagedIdentityCredential
 
             credential = ManagedIdentityCredential()
-            config = parse_config(os.environ["FLEET_ACTUATOR_CONFIG_JSON"])
+            config = parse_config(os.environ["WAFI_ACTUATOR_CONFIG_JSON"])
             store = BlobStateStore(
-                os.environ["FLEET_STATE_ACCOUNT_URL"],
-                os.environ.get("FLEET_STATE_CONTAINER", "actuator-state"),
-                os.environ.get("FLEET_STATE_BLOB", "state.json"),
+                os.environ["WAFI_STATE_ACCOUNT_URL"],
+                os.environ.get("WAFI_STATE_CONTAINER", "actuator-state"),
+                os.environ.get("WAFI_STATE_BLOB", "state.json"),
                 credential,
             )
             _actuator = Actuator(config, ArmCompute(credential), store)
@@ -75,7 +75,7 @@ def desired(req: func.HttpRequest) -> func.HttpResponse:
     return _handle(lambda: actuator().put_desired(body))
 
 
-@app.timer_trigger(schedule="%FLEET_RECONCILE_SCHEDULE%", arg_name="timer", run_on_startup=False)
+@app.timer_trigger(schedule="%WAFI_RECONCILE_SCHEDULE%", arg_name="timer", run_on_startup=False)
 def reconcile(timer: func.TimerRequest) -> None:
     result = actuator().timer()
     log.info(

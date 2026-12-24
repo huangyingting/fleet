@@ -1,17 +1,17 @@
-// Fleet gateway VM: on-demand (never Spot), the only public entry point.
+// WaFi Gateway VM: on-demand (never Spot), the only public entry point.
 // Inbound: 443 from the internet; WireGuard (key-authenticated, silent to
 // unauthenticated packets); SSH only from operator CIDRs. Everything else is
 // denied.
 
 param location string = resourceGroup().location
-param name string = 'fleet-gw'
+param name string = 'wafi-gw'
 
 @description('DNS label; the gateway answers on <label>.<region>.cloudapp.azure.com.')
 param dnsLabel string
 
 @description('Production: a D-series size. Burstable B2als_v2 suits tests.')
 param vmSize string = 'Standard_B2als_v2'
-param adminUsername string = 'fleetadmin'
+param adminUsername string = 'wafiadmin'
 
 @description('OpenSSH public key for the administrator account.')
 param sshPublicKey string
@@ -37,7 +37,7 @@ param http3 bool = false
 param osDiskType string = 'StandardSSD_LRS'
 
 param tags object = {
-  project: 'fleet'
+  project: 'wafi'
   component: 'gateway'
 }
 

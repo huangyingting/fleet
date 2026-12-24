@@ -1,5 +1,5 @@
 #cloud-config
-# Base host preparation for the Fleet gateway. Binaries, configuration and
+# Base host preparation for the WaFi Gateway. Binaries, configuration and
 # secrets are installed afterwards by scripts/deploy.py over SSH.
 package_update: true
 package_upgrade: true
@@ -10,7 +10,7 @@ packages:
   - unattended-upgrades
 
 write_files:
-  - path: /etc/ssh/sshd_config.d/10-fleet.conf
+  - path: /etc/ssh/sshd_config.d/10-wafi.conf
     permissions: "0644"
     content: |
       PasswordAuthentication no
@@ -19,7 +19,7 @@ write_files:
       X11Forwarding no
       AllowTcpForwarding no
       MaxAuthTries 3
-  - path: /etc/sysctl.d/90-fleet.conf
+  - path: /etc/sysctl.d/90-wafi.conf
     permissions: "0644"
     content: |
       # The WireGuard hub must not route between nodes.
@@ -56,24 +56,24 @@ write_files:
           type filter hook output priority 0; policy accept;
         }
       }
-  - path: /etc/logrotate.d/fleet
+  - path: /etc/logrotate.d/wafi
     permissions: "0644"
     content: |
-      /var/log/fleet/*.jsonl {
+      /var/log/wafi/*.jsonl {
         daily
         rotate 14
         compress
         delaycompress
         missingok
         notifempty
-        create 0640 fleet fleet
+        create 0640 wafi wafi
       }
 
 runcmd:
-  - useradd --system --home-dir /var/lib/fleet --shell /usr/sbin/nologin fleet || true
-  - install -d -m 0755 /etc/fleet /etc/fleet/waf /usr/share/fleet
-  - install -d -m 0750 -o root -g fleet /etc/fleet/secrets
-  - install -d -m 0750 -o fleet -g fleet /var/lib/fleet /var/lib/fleet/gateway /var/lib/fleet/controller /var/lib/fleet/artifacts /var/log/fleet
+  - useradd --system --home-dir /var/lib/wafi --shell /usr/sbin/nologin wafi || true
+  - install -d -m 0755 /etc/wafi /etc/wafi/waf /usr/share/wafi
+  - install -d -m 0750 -o root -g wafi /etc/wafi/secrets
+  - install -d -m 0750 -o wafi -g wafi /var/lib/wafi /var/lib/wafi/gateway /var/lib/wafi/controller /var/lib/wafi/artifacts /var/log/wafi
   - sysctl --system
   - systemctl enable --now nftables
   - systemctl restart ssh

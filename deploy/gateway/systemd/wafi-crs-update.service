@@ -1,0 +1,17 @@
+[Unit]
+Description=Update the OWASP Core Rule Set used by the WaFi Gateway
+Documentation=file:///usr/share/doc/wafi/gateway.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Downloads the latest CRS release, verifies its digest, proves it loads with
+# this gateway's configuration, switches to it and reloads the gateway (or
+# leaves everything as it was).
+ExecStart=/usr/local/bin/wafi-gateway waf update-crs --config /etc/wafi/gateway.toml
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/usr/share/wafi

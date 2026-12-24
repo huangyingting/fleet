@@ -1,7 +1,7 @@
-# fleet-gateway performance report
+# wafi-gateway performance report
 
 Measured 2026-12-24 on Azure japaneast. Release: static musl build of
-commit 6cd1208 (`dist/fleet-gateway-0.1.0-linux-x86_64.tar.gz`, sha256 of
+commit 6cd1208 (`dist/wafi-gateway-0.1.0-linux-x86_64.tar.gz`, sha256 of
 the binary `2387df5d…`).
 
 * Raw data: `proxies.json` (proxies) and `xdp.json` (floods).
@@ -12,7 +12,7 @@ the binary `2387df5d…`).
 
 | Machine | Role | Size |
 | --- | --- | --- |
-| bench-gw | proxy under test: fleet-gateway, nginx 1.24.0, Caddy 2.11.9 | Standard_D4s_v5, 4 vCPU, 16 GB |
+| bench-gw | proxy under test: wafi-gateway, nginx 1.24.0, Caddy 2.11.9 | Standard_D4s_v5, 4 vCPU, 16 GB |
 | bench-client | load: wrk 4.1 (HTTP/1.1), h2load (HTTP/2) | Standard_D8s_v5, 8 vCPU |
 | bench-backend | upstream: nginx, fixed 1 KB and 16 KB bodies | Standard_D4s_v5 |
 
@@ -24,7 +24,7 @@ the binary `2387df5d…`).
   * 5 s warm-up, then 30 s measured; the gateway's CPU logged every second
     and averaged over each run.
 * **Proxy configuration.**
-  * fleet-gateway: `[[sites]] kind = "proxy"`, WAF off unless stated.
+  * wafi-gateway: `[[sites]] kind = "proxy"`, WAF off unless stated.
   * nginx: `worker_processes auto`, upstream keepalive 1024, HTTP/2.
   * Caddy: `reverse_proxy` with defaults.
 * **The upstream alone** served 184,469 req/s (plain HTTP, 256
@@ -32,7 +32,7 @@ the binary `2387df5d…`).
 
 ## Throughput and latency
 
-| Test | fleet-gateway | nginx | Caddy |
+| Test | wafi-gateway | nginx | Caddy |
 | --- | --- | --- | --- |
 | HTTP/1.1 keep-alive, 1 KB, 256 connections | **65,562 req/s**, p50 3.42 ms, p99 6.50 ms | 99,040 req/s, p99 3.69 ms | 19,761 req/s, p99 31.42 ms |
 | HTTP/1.1 keep-alive, 16 KB, 256 connections | **45,513 req/s**, p99 9.89 ms | 52,694 req/s, p99 7.24 ms | 15,640 req/s, p99 40.49 ms |

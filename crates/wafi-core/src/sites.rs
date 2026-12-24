@@ -1,0 +1,632 @@
+//! Sites: which hostnames are served and how (reverse proxy, files, or an
+//! extension's kind such as the LLM API), and the dispatch of requests to
+//! them.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::http::{Request, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+use crate::config::{Config, SiteKind};
+use crate::ext::Gateway;
+use crate::waf::WafMode;
+
+/// One upstream server of a proxy route, with passive health (failed
+/// requests) and active health (probes).
+pub struct Upstream {
+    pub base: String,
+    /// `base` parsed (None: not an http(s) URL).
+    pub(crate) origin: Option<Arc<crate::upstream_pool::Origin>>,
+    /// Names it in sticky-session cookies without revealing its address.
+    pub id: String,
+    circuit_open_until: AtomicU64,
+    epoch: Instant,
+    /// Failed its health checks.
+    down: std::sync::atomic::AtomicBool,
+    /// Requests in flight (`least_conn`).
+    pub(crate) active: AtomicUsize,
+}
+
+impl Upstream {
+    pub(crate) fn new(base: &str) -> Arc<Self> {
+        use sha2::Digest;
+        let base = base.trim_end_matches('/').to_string();
+        let id = hex::encode(&sha2::Sha256::digest(base.as_bytes())[..8]);
+        Arc::new(Self {
+            origin: crate::upstream_pool::Origin::parse(&base).map(Arc::new),
+            base,
+            id,
+            circuit_open_until: AtomicU64::new(0),
+            epoch: Instant::now(),
+            down: std::sync::atomic::AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn healthy(&self) -> bool {
+        !self.down.load(Ordering::Relaxed)
+            && (self.epoch.elapsed().as_millis() as u64)
+                >= self.circuit_open_until.load(Ordering::Relaxed)
+    }
+
+    /// Set by health checks.
+    pub fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::Relaxed);
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down.load(Ordering::Relaxed)
+    }
+
+    pub fn trip(&self, duration: Duration) {
+        let until = self.epoch.elapsed().as_millis() as u64 + duration.as_millis() as u64;
+        self.circuit_open_until.store(until, Ordering::Relaxed);
+    }
+
+    pub fn reset(&self) {
+        self.circuit_open_until.store(0, Ordering::Relaxed);
+    }
+}
+
+/// A directory served as files.
+pub type Files = tower::util::BoxCloneSyncService<
+    Request<axum::body::Body>,
+    axum::response::Response,
+    std::convert::Infallible,
+>;
+
+fn files(root: &std::path::Path, spa: bool) -> Files {
+    use tower::ServiceExt;
+    // Percent-decoding and `..` handling are ServeDir's; pre-compressed
+    // `.br`/`.gz` siblings are served when the client accepts them.
+    let dir = tower_http::services::ServeDir::new(root)
+        .precompressed_br()
+        .precompressed_gzip();
+    type Body = tower_http::services::fs::ServeFileSystemResponseBody;
+    let map = |r: axum::http::Response<Body>| r.map(axum::body::Body::new);
+    if spa {
+        let index = tower_http::services::ServeFile::new(root.join("index.html"));
+        let service =
+            ServiceExt::<Request<axum::body::Body>>::map_response(dir.fallback(index), map);
+        tower::util::BoxCloneSyncService::new(service)
+    } else {
+        let service = ServiceExt::<Request<axum::body::Body>>::map_response(dir, map);
+        tower::util::BoxCloneSyncService::new(service)
+    }
+}
+
+pub struct ProxyRoute {
+    pub prefix: String,
+    /// Upstreams get the path without the prefix.
+    pub strip: bool,
+    pub upstreams: Vec<Arc<Upstream>>,
+    /// Instead of upstreams: files.
+    pub files: Option<Files>,
+    /// Credentials for the upstreams (`upstream_auth`).
+    pub auth: Option<Arc<crate::upstream_auth::Credentials>>,
+    /// Clients with the route's `upstream_tls` (or its own connect
+    /// timeout); None: the shared ones.
+    pub tls: Option<Arc<crate::upstream_tls::TlsClients>>,
+    pub balancer: crate::balance::Balancer,
+    pub retries: crate::config::Retries,
+    /// Instead of the global first-byte timeout.
+    pub first_byte: Option<Duration>,
+    /// The route's header changes (after the site's).
+    pub headers: crate::rules::Headers,
+}
+
+impl ProxyRoute {
+    /// The path (and query) the upstream gets for `path_and_query`, and the
+    /// prefix taken off, if any.
+    pub fn upstream_target<'a>(&self, path_and_query: &'a str) -> (Cow<'a, str>, Option<&str>) {
+        let prefix = self.prefix.trim_end_matches('/');
+        match path_and_query.strip_prefix(prefix) {
+            Some(rest) if self.strip && !prefix.is_empty() => {
+                let rest = if rest.starts_with('/') {
+                    Cow::Borrowed(rest)
+                } else {
+                    // "/api" -> "/", "/api?x" -> "/?x"
+                    Cow::Owned(format!("/{rest}"))
+                };
+                (rest, Some(prefix))
+            }
+            _ => (Cow::Borrowed(path_and_query), None),
+        }
+    }
+
+    /// Upstreams in the order to try (by the route's `lb`), healthy
+    /// first.
+    pub fn order(&self) -> Vec<Arc<Upstream>> {
+        self.balancer.order(&self.upstreams, None)
+    }
+
+    /// As [`order`](Self::order), for a request (hashing, sticky sessions).
+    pub fn order_for(&self, pick: &crate::balance::Pick) -> Vec<Arc<Upstream>> {
+        self.balancer.order(&self.upstreams, Some(pick))
+    }
+}
+
+pub struct Site {
+    /// Name for logs and metrics: the first host, or "default".
+    pub name: String,
+    pub kind: SiteKind,
+    /// None: the global WAF mode.
+    pub waf: Option<WafMode>,
+    pub max_body_bytes: usize,
+    /// Longest prefix first.
+    pub routes: Vec<ProxyRoute>,
+    pub compress: bool,
+    pub health_check: Option<crate::config::HealthCheck>,
+    pub forward_auth: Option<crate::config::ForwardAuth>,
+    /// Forwards gRPC.
+    pub grpc: bool,
+    /// Rewrites, redirects, header changes, CORS.
+    pub rules: crate::rules::SiteRules,
+    pub cache: Option<Arc<crate::cache::Cache>>,
+    pub client_certs: Option<crate::config::ClientCertMode>,
+    pub forward_client_cert: bool,
+}
+
+impl Site {
+    pub fn waf_mode(&self, global: Option<WafMode>) -> WafMode {
+        self.waf.or(global).unwrap_or(WafMode::Off)
+    }
+
+    pub fn route(&self, path: &str) -> Option<&ProxyRoute> {
+        self.routes.iter().find(|r| path.starts_with(&r.prefix))
+    }
+}
+
+pub struct Sites {
+    by_host: HashMap<String, Arc<Site>>,
+    default: Option<Arc<Site>>,
+}
+
+impl Sites {
+    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+        Self::build(config, None)
+    }
+
+    /// The sites, their caches counted in `metrics`.
+    pub fn build(
+        config: &Config,
+        metrics: Option<&crate::metrics::Metrics>,
+    ) -> anyhow::Result<Self> {
+        let mut by_host = HashMap::new();
+        let mut default = None;
+        let product = crate::ext::product();
+        let sites: Vec<crate::config::Site> = if config.sites.is_empty() && product.implicit_site {
+            vec![crate::config::Site {
+                kind: SiteKind::new(product.default_kind),
+                ..Default::default()
+            }]
+        } else {
+            config.sites.clone()
+        };
+        for site in sites {
+            // Routes without their own share the site's (and its tokens).
+            let site_auth = site
+                .upstream_auth
+                .as_ref()
+                .map(|a| crate::upstream_auth::Credentials::new(a).map(Arc::new))
+                .transpose()?;
+            // Clients for `upstream_tls`, or for a connect timeout of the
+            // site's or route's own.
+            let clients =
+                |tls: Option<&crate::config::UpstreamTls>,
+                 timeouts: Option<&crate::config::RouteTimeouts>|
+                 -> anyhow::Result<Option<Arc<crate::upstream_tls::TlsClients>>> {
+                    let connect = timeouts
+                        .and_then(|t| t.connect_ms)
+                        .map(Duration::from_millis);
+                    if tls.is_none() && connect.is_none() {
+                        return Ok(None);
+                    }
+                    let tls = tls.cloned().unwrap_or_default();
+                    Ok(Some(Arc::new(crate::upstream_tls::TlsClients::new(
+                        &tls,
+                        connect.unwrap_or(config.timeouts.connect()),
+                    )?)))
+                };
+            let site_tls = clients(site.upstream_tls.as_ref(), site.timeouts.as_ref())?;
+            let route = |prefix: &str,
+                         strip: bool,
+                         upstreams: &[String],
+                         route: Option<&crate::config::SiteRoute>,
+                         files: Option<Files>|
+             -> anyhow::Result<ProxyRoute> {
+                let has_upstreams = !upstreams.is_empty();
+                let auth = match route.and_then(|r| r.upstream_auth.as_ref()) {
+                    Some(a) => Some(Arc::new(crate::upstream_auth::Credentials::new(a)?)),
+                    None => site_auth.clone().filter(|_| has_upstreams),
+                };
+                let own_tls = route.and_then(|r| r.upstream_tls.as_ref());
+                let own_timeouts = route.and_then(|r| r.timeouts.as_ref());
+                let tls =
+                    if own_tls.is_some() || own_timeouts.is_some_and(|t| t.connect_ms.is_some()) {
+                        clients(
+                            own_tls.or(site.upstream_tls.as_ref()),
+                            own_timeouts.or(site.timeouts.as_ref()),
+                        )?
+                    } else {
+                        site_tls.clone().filter(|_| has_upstreams)
+                    };
+                let timeouts = own_timeouts.or(site.timeouts.as_ref());
+                Ok(ProxyRoute {
+                    prefix: prefix.into(),
+                    strip,
+                    upstreams: upstreams.iter().map(|u| Upstream::new(u)).collect(),
+                    files,
+                    auth,
+                    tls,
+                    balancer: crate::balance::Balancer::new(
+                        route.and_then(|r| r.lb.as_ref()).or(site.lb.as_ref()),
+                        upstreams.len(),
+                    ),
+                    retries: route
+                        .and_then(|r| r.retries.clone())
+                        .or_else(|| site.retries.clone())
+                        .unwrap_or_default(),
+                    first_byte: timeouts
+                        .and_then(|t| t.first_byte_ms)
+                        .map(Duration::from_millis),
+                    headers: match route {
+                        Some(r) => crate::rules::Headers::new(&r.headers)?,
+                        None => crate::rules::Headers::default(),
+                    },
+                })
+            };
+            let mut routes: Vec<ProxyRoute> = Vec::new();
+            for r in &site.routes {
+                let files = r.root.as_deref().map(|root| files(root, site.spa));
+                routes.push(route(
+                    &r.path,
+                    r.strip_prefix,
+                    &r.upstreams,
+                    Some(r),
+                    files,
+                )?);
+            }
+            if !site.upstreams.is_empty() {
+                routes.push(route("/", false, &site.upstreams, None, None)?);
+            }
+            if let Some(root) = &site.root {
+                routes.push(route("/", false, &[], None, Some(files(root, site.spa)))?);
+            }
+            routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
+            let name = site
+                .hosts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".into());
+            let cache = site.cache.as_ref().map(|c| {
+                let (lookups, bytes) = match metrics {
+                    Some(m) => (
+                        m.cache_lookups.clone(),
+                        m.cache_bytes.with_label_values(&[name.as_str()]),
+                    ),
+                    None => (
+                        prometheus::IntCounterVec::new(
+                            prometheus::Opts::new("cache_lookups_total", "-"),
+                            &["site", "result"],
+                        )
+                        .expect("metric"),
+                        prometheus::IntGauge::new("cache_bytes", "-").expect("metric"),
+                    ),
+                };
+                Arc::new(crate::cache::Cache::new(c, &name, lookups, bytes))
+            });
+            let runtime = Arc::new(Site {
+                name,
+                kind: if site.kind.0.is_empty() {
+                    SiteKind::new(product.default_kind)
+                } else {
+                    site.kind
+                },
+                waf: site.waf,
+                max_body_bytes: site.max_body_bytes.unwrap_or(config.max_body_bytes),
+                routes,
+                compress: site.compress,
+                health_check: site.health_check.clone(),
+                forward_auth: site.forward_auth.clone(),
+                grpc: site.grpc,
+                rules: crate::rules::SiteRules::new(
+                    &site.rewrites,
+                    &site.redirects,
+                    &site.headers,
+                    site.cors.as_ref(),
+                )?,
+                cache,
+                client_certs: site.client_certs,
+                forward_client_cert: site.forward_client_cert,
+            });
+            if site.hosts.is_empty() {
+                default = Some(runtime.clone());
+            }
+            for host in site.hosts {
+                by_host.insert(host, runtime.clone());
+            }
+        }
+        Ok(Self { by_host, default })
+    }
+
+    /// Every site once.
+    pub fn all(&self) -> Vec<Arc<Site>> {
+        let mut all: Vec<Arc<Site>> = Vec::new();
+        for site in self.by_host.values().chain(self.default.iter()) {
+            if !all.iter().any(|s| Arc::ptr_eq(s, site)) {
+                all.push(site.clone());
+            }
+        }
+        all
+    }
+
+    pub fn find(&self, host: Option<&str>) -> Option<Arc<Site>> {
+        host.and_then(|h| self.by_host.get(h))
+            .or(self.default.as_ref())
+            .cloned()
+    }
+}
+
+/// Active health checks of one proxy site: every upstream is probed each
+/// `interval_secs`; `fails` failures in a row take it out of rotation,
+/// `passes` successes bring it back. When every upstream is out, requests
+/// still try them (in rotation order): checks never take a site down by
+/// themselves.
+pub async fn health_checks(
+    client: reqwest::Client,
+    site: Arc<Site>,
+    gauge: prometheus::IntGaugeVec,
+) {
+    let Some(check) = site.health_check.clone() else {
+        return;
+    };
+    // Each with its route's client (`upstream_tls`). Probes carry no
+    // credentials: health endpoints are expected to be open.
+    type Tls = Option<Arc<crate::upstream_tls::TlsClients>>;
+    let upstreams: Vec<(Arc<Upstream>, Tls)> = site
+        .routes
+        .iter()
+        .flat_map(|r| r.upstreams.iter().map(|u| (u.clone(), r.tls.clone())))
+        .collect();
+    let mut fails = vec![0u32; upstreams.len()];
+    let mut passes = vec![0u32; upstreams.len()];
+    let host = site.name.clone();
+    let mut tick = tokio::time::interval(Duration::from_secs(check.interval_secs));
+    loop {
+        tick.tick().await;
+        let probes = upstreams.iter().map(|(u, tls)| {
+            let client = tls
+                .as_ref()
+                .map_or(client.clone(), |t| t.current().http.clone());
+            let request = client
+                .get(format!("{}{}", u.base, check.path))
+                .header(header::HOST, host.as_str())
+                .header(header::USER_AGENT, "wafi-gateway-health-check")
+                .timeout(Duration::from_millis(check.timeout_ms));
+            async move {
+                request
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success() || r.status().is_redirection())
+            }
+        });
+        let results = futures_util::future::join_all(probes).await;
+        for (i, ok) in results.into_iter().enumerate() {
+            let upstream = &upstreams[i].0;
+            if ok {
+                fails[i] = 0;
+                passes[i] += 1;
+                if upstream.is_down() && passes[i] >= check.passes {
+                    upstream.set_down(false);
+                    tracing::info!(site = %site.name, upstream = %upstream.base, "upstream passes its health checks again");
+                }
+            } else {
+                passes[i] = 0;
+                fails[i] += 1;
+                if !upstream.is_down() && fails[i] >= check.fails {
+                    upstream.set_down(true);
+                    tracing::warn!(site = %site.name, upstream = %upstream.base, "upstream fails its health checks: out of rotation");
+                }
+            }
+            gauge
+                .with_label_values(&[site.name.as_str(), upstream.base.as_str()])
+                .set(i64::from(!upstream.is_down()));
+        }
+    }
+}
+
+/// Marks a response the site wants compressed.
+#[derive(Clone, Copy)]
+pub struct Compress;
+
+/// Serve a request that passed the edge guard: its site's `forward_auth`,
+/// request filters, the site (proxy, files or an extension's handler), then
+/// response filters.
+pub async fn dispatch(
+    gw: Arc<Gateway>,
+    peer: std::net::SocketAddr,
+    mut req: axum::extract::Request,
+) -> Response {
+    let app = gw.app.clone();
+    // The edge guard found the host and the site already.
+    let host = match req.extensions().get::<crate::security::RequestContext>() {
+        Some(ctx) if !ctx.host.is_empty() => Some(ctx.host.clone()),
+        _ => request_host(&req),
+    };
+    let found = req.extensions().get::<Arc<Site>>().cloned();
+    let Some(site) = found.or_else(|| app.sites.find(host.as_deref())) else {
+        if crate::grpc::is_grpc(req.headers()) {
+            return crate::grpc::refusal(StatusCode::MISDIRECTED_REQUEST, "unknown host");
+        }
+        return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
+    };
+    let host = host.unwrap_or_default();
+    let web = site.kind.is_web();
+    if web
+        && site.forward_auth.is_some()
+        && let Some(response) = Box::pin(crate::site_proxy::forward_auth(
+            &app, &site, peer, &host, &mut req,
+        ))
+        .await
+    {
+        return response;
+    }
+    let handler = gw.handler(&site).cloned();
+    let serve = {
+        let (app, site) = (app.clone(), site.clone());
+        move |req: axum::extract::Request| async move {
+            match (handler, site.cache.clone()) {
+                (Some(handler), _) => handler.handle(site, req).await,
+                (None, Some(cache)) => {
+                    // A caller the gateway (or forward_auth) authenticated:
+                    // only responses meant for any caller are shared.
+                    let authenticated = site.forward_auth.is_some()
+                        || req.extensions().get::<crate::ext::Principal>().is_some();
+                    Box::pin(cache.serve(req, authenticated, |req| {
+                        crate::site_proxy::handle(app, site.clone(), peer, host, req)
+                    }))
+                    .await
+                }
+                (None, None) => crate::site_proxy::handle(app, site, peer, host, req).await,
+            }
+        }
+    };
+    let filters = gw.filters(&site);
+    let mut response = if filters.is_empty() {
+        serve(req).await
+    } else {
+        Box::pin(crate::filters::run(&app, &site, filters, peer, req, serve)).await
+    };
+    if web && site.compress {
+        response.extensions_mut().insert(Compress);
+    }
+    response
+}
+
+/// Host of a request (HTTP/2 authority or Host header), lower case, no port.
+pub fn request_host<B>(req: &Request<B>) -> Option<String> {
+    let raw = req.uri().host().or_else(|| {
+        req.headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+    })?;
+    // Without the port; an IPv6 literal keeps its brackets.
+    if raw.starts_with('[') {
+        return Some(match raw.find(']') {
+            Some(end) => raw[..=end].to_ascii_lowercase(),
+            None => format!("{}]", raw.to_ascii_lowercase()),
+        });
+    }
+    Some(
+        raw.rsplit_once(':')
+            .map_or(raw, |(h, _)| h)
+            .to_ascii_lowercase(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Site as SiteConfig, SiteRoute};
+
+    fn config() -> Config {
+        Config {
+            sites: vec![
+                SiteConfig {
+                    hosts: vec!["llm.example.com".into()],
+                    kind: SiteKind::new("llm"),
+                    upstreams: vec![],
+                    routes: vec![],
+                    waf: None,
+                    max_body_bytes: None,
+                    ..Default::default()
+                },
+                SiteConfig {
+                    hosts: vec!["app.example.com".into()],
+                    kind: SiteKind::proxy(),
+                    upstreams: vec!["http://root".into()],
+                    routes: vec![SiteRoute {
+                        path: "/api/".into(),
+                        upstreams: vec!["http://api1".into(), "http://api2".into()],
+                        ..Default::default()
+                    }],
+                    waf: Some(WafMode::Detect),
+                    max_body_bytes: Some(10),
+                    ..Default::default()
+                },
+            ],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn finds_sites_by_host_and_routes_by_longest_prefix() {
+        let sites = Sites::from_config(&config()).unwrap();
+        assert!(
+            sites.find(Some("unknown.example.com")).is_none(),
+            "no default site configured"
+        );
+        let app = sites.find(Some("app.example.com")).unwrap();
+        assert_eq!(app.route("/api/users").unwrap().prefix, "/api/");
+        assert_eq!(app.route("/index.html").unwrap().prefix, "/");
+        assert_eq!(app.waf_mode(Some(WafMode::Block)), WafMode::Detect);
+        assert_eq!(
+            sites.find(Some("llm.example.com")).unwrap().kind,
+            SiteKind::new("llm")
+        );
+    }
+
+    #[test]
+    fn round_robin_prefers_healthy_upstreams() {
+        let sites = Sites::from_config(&config()).unwrap();
+        let app = sites.find(Some("app.example.com")).unwrap();
+        let route = app.route("/api/x").unwrap();
+        let first: Vec<String> = (0..4).map(|_| route.order()[0].base.clone()).collect();
+        assert_eq!(
+            first,
+            ["http://api1", "http://api2", "http://api1", "http://api2"]
+        );
+        route.upstreams[0].trip(Duration::from_secs(60));
+        for _ in 0..4 {
+            assert_eq!(route.order()[0].base, "http://api2");
+        }
+    }
+
+    #[test]
+    fn host_parsing() {
+        let req = |host: &str| {
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, host)
+                .body(())
+                .unwrap()
+        };
+        assert_eq!(
+            request_host(&req("App.Example.com:8443")).unwrap(),
+            "app.example.com"
+        );
+        assert_eq!(request_host(&req("[::1]:443")).unwrap(), "[::1]");
+        let h2 = Request::builder()
+            .uri("https://llm.example.com/v1/models")
+            .body(())
+            .unwrap();
+        assert_eq!(request_host(&h2).unwrap(), "llm.example.com");
+    }
+
+    #[test]
+    fn without_sites_the_bare_core_serves_nothing() {
+        // Products with an implicit site (wafi-gateway: the LLM API) get one
+        // catch-all site; the bare core has none.
+        let sites = Sites::from_config(&Config::default()).unwrap();
+        assert!(sites.find(Some("anything")).is_none());
+    }
+}
