@@ -42,7 +42,8 @@ Documentation: [architecture](docs/architecture.md),
 [gateway guide](docs/gateway.md) — the gateway also runs standalone on any
 Linux VM as a Caddy replacement (automatic HTTPS, WAF, reverse proxy, LLM API
 with API key, OAuth / OpenID Connect and Entra ID auth, and model routing). Release package:
-`scripts/package-gateway.sh`.
+`scripts/package-gateway.sh`. How its performance was measured and tuned
+against nginx and Caddy: [performance tuning](docs/performance-tuning.md).
 
 Development:
 

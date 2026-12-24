@@ -1221,7 +1221,19 @@ send_timeout_ms = 60000            # client stopped reading the response
 websocket_idle_timeout_ms = 600000 # no WebSocket traffic either way
 max_header_bytes = 32768           # request line + headers (431 beyond)
 http2_max_concurrent_streams = 128
+per_core_runtime = true            # a single-threaded runtime per core, as nginx's workers
 ```
+
+* **A runtime per core.** With `per_core_runtime` (the default), each core
+  runs its own single-threaded runtime and accepts connections from the
+  shared listening socket.
+  * A connection, and the upstream connections its requests use, stay on
+    one core: no cross-core wakeups, warm caches.
+  * On Azure this gave 18% more throughput than one work-stealing runtime.
+  * Background work (health checks, exporters, HTTP/3, TCP proxies) runs on
+    the main runtime.
+  * How the gateway was tuned, step by step, and the measurements:
+    [performance-tuning.md](performance-tuning.md).
 
 * **Idle connections.** A connection with no request in flight is closed
   after `idle_timeout_ms`. HTTP/2 clients otherwise keep a connection

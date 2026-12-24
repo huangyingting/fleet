@@ -1,0 +1,387 @@
+[
+ {
+  "scenario": "baseline (no flood)",
+  "flood": null,
+  "xdp": false,
+  "setup": [
+   "detached"
+  ],
+  "attack": {
+   "requests": 1153867,
+   "seconds": 30.099,
+   "errors": 0,
+   "p50_us": 1656,
+   "p99_us": 2569,
+   "rps": 38335,
+   "new_conn_ok": 20,
+   "new_conn_avg_ms": 1,
+   "sent_pps": 38628,
+   "t0": 1798093455.3402722,
+   "t1": 1798093485.5842009
+  },
+  "gateway": {
+   "cpu_busy_pct": 96.4,
+   "cpu_softirq_pct": 15.6,
+   "passed_per_s": 0,
+   "allowed_per_s": 0,
+   "denied_per_s": 0,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 0,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 111949,
+   "vf_rx_xdp_drop_per_s": 0,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 0
+  }
+ },
+ {
+  "scenario": "banned source, UDP, one flow",
+  "flood": "udp-one-flow",
+  "xdp": true,
+  "setup": [
+   "prog/xdp id 94"
+  ],
+  "attack": {
+   "requests": 1034181,
+   "seconds": 30.1,
+   "errors": 0,
+   "p50_us": 1844,
+   "p99_us": 2930,
+   "rps": 34358,
+   "new_conn_ok": 20,
+   "new_conn_avg_ms": 1,
+   "sent_pps": 2197875,
+   "t0": 1798093583.6912587,
+   "t1": 1798093613.9245389
+  },
+  "gateway": {
+   "cpu_busy_pct": 97.1,
+   "cpu_softirq_pct": 22.4,
+   "passed_per_s": 99675,
+   "allowed_per_s": 3,
+   "denied_per_s": 2165578,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 2,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 99678,
+   "vf_rx_xdp_drop_per_s": 2165612,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 0
+  }
+ },
+ {
+  "scenario": "banned source, UDP, one flow",
+  "flood": "udp-one-flow",
+  "xdp": false,
+  "setup": [
+   "detached"
+  ],
+  "attack": {
+   "requests": 873987,
+   "seconds": 30.1,
+   "errors": 40,
+   "p50_us": 1316,
+   "p99_us": 806945,
+   "rps": 29036,
+   "new_conn_ok": 20,
+   "new_conn_avg_ms": 54,
+   "sent_pps": 2163581,
+   "t0": 1798093706.0640254,
+   "t1": 1798093737.3849077
+  },
+  "gateway": {
+   "cpu_busy_pct": 95.2,
+   "cpu_softirq_pct": 36.7,
+   "passed_per_s": 0,
+   "allowed_per_s": 0,
+   "denied_per_s": 0,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 0,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 613578,
+   "vf_rx_xdp_drop_per_s": 0,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 0
+  }
+ },
+ {
+  "scenario": "banned source, SYN, one flow",
+  "flood": "syn-one-flow",
+  "xdp": true,
+  "setup": [
+   "prog/xdp id 96"
+  ],
+  "attack": {
+   "requests": 1127282,
+   "seconds": 30.099,
+   "errors": 0,
+   "p50_us": 1430,
+   "p99_us": 2249,
+   "rps": 37452,
+   "new_conn_ok": 20,
+   "new_conn_avg_ms": 1,
+   "sent_pps": 1868625,
+   "t0": 1798093834.4658113,
+   "t1": 1798093867.7784493
+  },
+  "gateway": {
+   "cpu_busy_pct": 87.3,
+   "cpu_softirq_pct": 14.8,
+   "passed_per_s": 99622,
+   "allowed_per_s": 3,
+   "denied_per_s": 136,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 2,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 99625,
+   "vf_rx_xdp_drop_per_s": 136,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 0
+  }
+ },
+ {
+  "scenario": "banned source, SYN, one flow",
+  "flood": "syn-one-flow",
+  "xdp": false,
+  "setup": [
+   "detached"
+  ],
+  "attack": {
+   "requests": 1179148,
+   "seconds": 30.099,
+   "errors": 0,
+   "p50_us": 1622,
+   "p99_us": 2501,
+   "rps": 39175,
+   "new_conn_ok": 20,
+   "new_conn_avg_ms": 1,
+   "sent_pps": 982975,
+   "t0": 1798093959.8737502,
+   "t1": 1798094026.1759434
+  },
+  "gateway": {
+   "cpu_busy_pct": 57.3,
+   "cpu_softirq_pct": 9.1,
+   "passed_per_s": 0,
+   "allowed_per_s": 0,
+   "denied_per_s": 0,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 0,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 0,
+   "vf_rx_xdp_drop_per_s": 0,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 0
+  }
+ },
+ {
+  "scenario": "baseline (no flood)",
+  "flood": null,
+  "xdp": true,
+  "setup": [
+   "prog/xdp id 102"
+  ],
+  "attack": {
+   "requests": 1058108,
+   "seconds": 30.1,
+   "errors": 0,
+   "p50_us": 1803,
+   "p99_us": 2873,
+   "rps": 35153,
+   "new_conn_ok": 20,
+   "new_conn_avg_ms": 1,
+   "sent_pps": 35370,
+   "t0": 1798094870.2948956,
+   "t1": 1798094900.5428808
+  },
+  "gateway": {
+   "cpu_busy_pct": 97.7,
+   "cpu_softirq_pct": 16.1,
+   "passed_per_s": 102265,
+   "allowed_per_s": 3,
+   "denied_per_s": 0,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 2,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 102268,
+   "vf_rx_xdp_drop_per_s": 0,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 0,
+   "listen_overflows_per_s": 0,
+   "listen_drops_per_s": 0,
+   "reqq_full_drops_per_s": 0
+  }
+ },
+ {
+  "scenario": "SYN flood, new flows (cookies)",
+  "flood": "syn-new-flows",
+  "xdp": false,
+  "setup": [
+   "detached"
+  ],
+  "attack": {
+   "requests": 0,
+   "seconds": 30,
+   "errors": -1,
+   "p50_us": 0,
+   "p99_us": 0,
+   "rps": 0,
+   "new_conn_ok": 15,
+   "new_conn_avg_ms": 870,
+   "sent_pps": 1949330,
+   "t0": 1798095088.832186,
+   "t1": 1798095120.659096
+  },
+  "gateway": {
+   "cpu_busy_pct": 1.7,
+   "cpu_softirq_pct": 1.0,
+   "passed_per_s": 0,
+   "allowed_per_s": 0,
+   "denied_per_s": 0,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 0,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 11737,
+   "vf_rx_xdp_drop_per_s": 0,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 10644,
+   "listen_overflows_per_s": 0,
+   "listen_drops_per_s": 0,
+   "reqq_full_drops_per_s": 0
+  }
+ },
+ {
+  "scenario": "SYN flood, new flows (cookies)",
+  "flood": "syn-new-flows",
+  "xdp": true,
+  "setup": [
+   "prog/xdp id 105"
+  ],
+  "attack": {
+   "requests": 0,
+   "seconds": 30,
+   "errors": -1,
+   "p50_us": 0,
+   "p99_us": 0,
+   "rps": 0,
+   "new_conn_ok": 20,
+   "new_conn_avg_ms": 1,
+   "sent_pps": 1563221,
+   "t0": 1798095308.5303497,
+   "t1": 1798095348.671641
+  },
+  "gateway": {
+   "cpu_busy_pct": 9.7,
+   "cpu_softirq_pct": 1.8,
+   "passed_per_s": 12025,
+   "allowed_per_s": 1,
+   "denied_per_s": 0,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 9301,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 8366,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 12027,
+   "vf_rx_xdp_drop_per_s": 0,
+   "vf_rx_xdp_tx_xmit_per_s": 8366,
+   "kernel_syncookies_per_s": 1,
+   "listen_overflows_per_s": 0,
+   "listen_drops_per_s": 0,
+   "reqq_full_drops_per_s": 0
+  }
+ },
+ {
+  "scenario": "SYNs to a closed port, new flows",
+  "flood": "syn-closed-port",
+  "xdp": false,
+  "setup": [
+   "detached"
+  ],
+  "attack": {
+   "requests": 0,
+   "seconds": 30,
+   "errors": -1,
+   "p50_us": 0,
+   "p99_us": 0,
+   "rps": 0,
+   "new_conn_ok": 17,
+   "new_conn_avg_ms": 854,
+   "sent_pps": 1989229,
+   "t0": 1798095528.229228,
+   "t1": 1798095559.70787
+  },
+  "gateway": {
+   "cpu_busy_pct": 1.9,
+   "cpu_softirq_pct": 1.1,
+   "passed_per_s": 0,
+   "allowed_per_s": 0,
+   "denied_per_s": 0,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 0,
+   "closed_port_per_s": 0,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 10312,
+   "vf_rx_xdp_drop_per_s": 0,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 0,
+   "listen_overflows_per_s": 0,
+   "listen_drops_per_s": 0,
+   "reqq_full_drops_per_s": 0
+  }
+ },
+ {
+  "scenario": "SYNs to a closed port, new flows",
+  "flood": "syn-closed-port",
+  "xdp": true,
+  "setup": [
+   "prog/xdp id 107"
+  ],
+  "attack": {
+   "requests": 0,
+   "seconds": 30,
+   "errors": -1,
+   "p50_us": 0,
+   "p99_us": 0,
+   "rps": 0,
+   "new_conn_ok": 20,
+   "new_conn_avg_ms": 1,
+   "sent_pps": 1546027,
+   "t0": 1798095742.9361918,
+   "t1": 1798095783.0783443
+  },
+  "gateway": {
+   "cpu_busy_pct": 10.8,
+   "cpu_softirq_pct": 1.8,
+   "passed_per_s": 10420,
+   "allowed_per_s": 1,
+   "denied_per_s": 0,
+   "syn_limited_per_s": 0,
+   "syn_per_s": 7645,
+   "closed_port_per_s": 7643,
+   "syn_cookie_per_s": 0,
+   "quic_limited_per_s": 0,
+   "vf_rx_packets_per_s": 10422,
+   "vf_rx_xdp_drop_per_s": 7643,
+   "vf_rx_xdp_tx_xmit_per_s": 0,
+   "kernel_syncookies_per_s": 0,
+   "listen_overflows_per_s": 0,
+   "listen_drops_per_s": 0,
+   "reqq_full_drops_per_s": 0
+  }
+ }
+]
