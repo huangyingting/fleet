@@ -346,6 +346,8 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
         )
         .route("/admin/v1/security/enforcement", get(admin::enforcement))
         .route("/admin/v1/security/intel", get(admin::intel))
+        .route("/admin/v1/security/overview", get(admin::overview))
+        .route("/admin/v1/security/events", get(admin::events))
         .route(
             "/admin/v1/security/policy",
             get(admin::get_policy).post(admin::publish_policy),
@@ -413,7 +415,13 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
     let mut router = router.route("/admin/v1/whoami", get(admin::whoami)).layer(
         axum::middleware::from_fn_with_state(gw.clone(), admin::require_admin),
     );
-    // Sign-in routes are open (they start and finish the sign-in).
+    // The console's files and the sign-in routes are open (the files hold
+    // no data; the sign-in starts and finishes there).
+    router = router
+        .route("/admin/ui", get(admin::ui_root))
+        .route("/admin/ui/", get(admin::ui_index))
+        .route("/admin/ui/app.js", get(admin::ui_script))
+        .route("/admin/ui/app.css", get(admin::ui_style));
     for ext in &gw.extensions {
         if let Some(login) = ext.admin_authenticator().and_then(|a| a.login_routes()) {
             router = router.merge(login);

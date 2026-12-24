@@ -1134,3 +1134,115 @@ pub async fn delete_patch(State(gw): State<Arc<Gateway>>, Path(id): Path<String>
             .into_response(),
     }
 }
+
+/// The console's front page: what is enforced, traffic totals (the console
+/// turns them into rates), the mode, the XDP guard.
+pub async fn overview(State(gw): State<Arc<Gateway>>) -> Response {
+    use std::sync::atomic::Ordering;
+    let app = &gw.app;
+    let security = &app.security;
+    let bans = security.state.bans();
+    let nets = bans.iter().filter(|b| b.prefix_len.is_some()).count();
+    let xdp = app
+        .config
+        .xdp
+        .as_ref()
+        .and_then(|x| std::fs::read(&x.stats_file).ok())
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+    let policy = security.distribution.as_ref().map(|d| {
+        json!({
+            "node": d.node,
+            "channel": d.channel,
+            "applied": d.applied.lock().unwrap().clone(),
+        })
+    });
+    let sites: Vec<String> = app.sites.all().iter().map(|s| s.name.clone()).collect();
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "now": wafi_common::util::unix_now(),
+        "requests_total": security.requests.load(Ordering::Relaxed),
+        "refusals_total": security.refusals.load(Ordering::Relaxed),
+        "under_attack": security.state.under_attack().map(|m| (*m).clone()),
+        "enforcement": {
+            "bans": bans.len() - nets,
+            "net_bans": nets,
+            "throttles": security.state.throttles().len(),
+            "ja4_bans": security.state.ja4_bans().len(),
+            "asn_flags": security.state.asn_flags().len(),
+        },
+        "reputation_clients": security.reputation.len(),
+        "patches": security.patches.load().patches.len(),
+        "policy": policy,
+        "xdp": xdp,
+        "sites": sites,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct EventsQuery {
+    #[serde(default = "default_events")]
+    limit: usize,
+    ip: Option<String>,
+    source: Option<String>,
+    action: Option<String>,
+    /// Unix seconds: only later events.
+    since: Option<f64>,
+}
+
+fn default_events() -> usize {
+    100
+}
+
+/// The latest security events (this instance), newest first.
+pub async fn events(
+    State(gw): State<Arc<Gateway>>,
+    axum::extract::Query(q): axum::extract::Query<EventsQuery>,
+) -> Response {
+    let list = gw.app.security.audit.recent(q.limit.min(1000), |e| {
+        q.ip.as_deref().is_none_or(|ip| e.client_ip == ip)
+            && q.source.as_deref().is_none_or(|s| e.source == s)
+            && q.action.as_deref().is_none_or(|a| e.action == a)
+            && q.since.is_none_or(|t| e.ts > t)
+    });
+    Json(json!({"events": list})).into_response()
+}
+
+/// The console's files (compiled in), with a strict policy: its own script
+/// and styles only, no framing.
+fn ui_file(content_type: &'static str, body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn ui_index() -> Response {
+    ui_file("text/html; charset=utf-8", include_str!("../ui/index.html"))
+}
+
+pub async fn ui_script() -> Response {
+    ui_file(
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/app.js"),
+    )
+}
+
+pub async fn ui_style() -> Response {
+    ui_file("text/css; charset=utf-8", include_str!("../ui/app.css"))
+}
+
+pub async fn ui_root() -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, "/admin/ui/")]).into_response()
+}

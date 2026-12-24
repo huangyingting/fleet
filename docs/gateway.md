@@ -1587,6 +1587,17 @@ start a description from.
 
 ### Operators, policy versions, false positives, virtual patches
 
+**The console** (`/admin/ui/` on `admin_listen`): an overview (requests
+and refusals per second, what is enforced, the under-attack switch, the XDP
+guard), reputation, enforcement (bans, network bans, throttles, JA4 bans,
+flagged networks), security events (filtered by client, source, action;
+refreshed every five seconds), rule hits and exclusion suggestions, the
+policy (edit, validate, publish to all or canary, versions, rollback,
+instances), virtual patches, and discovered APIs. Sign in through
+`[admin_auth]`, or with the admin token (kept for the browser tab only).
+Buttons follow the operator's role. `scripts/console-smoke.sh` renders every
+tab in headless Chrome.
+
 **Operators.** The admin token can do everything. With `[admin_auth]`,
 operators sign in with Microsoft Entra ID or any OpenID Connect provider,
 and their token's role claim decides what they may do: `WaFi.Reader`

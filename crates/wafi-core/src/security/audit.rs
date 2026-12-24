@@ -141,11 +141,37 @@ impl SecurityEvent {
 pub struct AuditLog {
     tx: Option<mpsc::Sender<SecurityEvent>>,
     dropped: prometheus::IntCounter,
+    /// The latest events, for the console (with or without a log file).
+    recent: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<SecurityEvent>>>,
 }
+
+/// Events kept in memory for the console.
+const RECENT: usize = 1000;
 
 impl AuditLog {
     pub fn disabled(dropped: prometheus::IntCounter) -> Self {
-        Self { tx: None, dropped }
+        Self {
+            tx: None,
+            dropped,
+            recent: Default::default(),
+        }
+    }
+
+    /// The latest events, newest first, that `keep` keeps.
+    pub fn recent(
+        &self,
+        limit: usize,
+        keep: impl Fn(&SecurityEvent) -> bool,
+    ) -> Vec<SecurityEvent> {
+        self.recent
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|e| keep(e))
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     /// Write events to `path` (JSON lines) and/or hand them to exporters.
@@ -196,10 +222,18 @@ impl AuditLog {
         Ok(Self {
             tx: Some(tx),
             dropped,
+            recent: Default::default(),
         })
     }
 
     pub fn record(&self, event: SecurityEvent) {
+        {
+            let mut recent = self.recent.lock().unwrap();
+            if recent.len() == RECENT {
+                recent.pop_front();
+            }
+            recent.push_back(event.clone());
+        }
         if let Some(tx) = &self.tx
             && tx.try_send(event).is_err()
         {

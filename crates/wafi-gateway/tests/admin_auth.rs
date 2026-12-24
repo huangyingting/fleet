@@ -437,3 +437,59 @@ async fn the_console_signs_operators_in() {
             .any(|e| e["action"] == "sign_in" && e["detail"] == "operator")
     );
 }
+
+#[tokio::test]
+async fn the_console_is_served_with_a_strict_policy() {
+    let idp = Idp::start().await;
+    let admin = start(&idp).await;
+    let page = admin
+        .http
+        .get(format!("{}/admin/ui/", admin.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    let csp = page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        csp.contains("script-src 'self'") && csp.contains("frame-ancestors 'none'"),
+        "{csp}"
+    );
+    assert_eq!(page.headers()["x-frame-options"], "DENY");
+    assert!(page.text().await.unwrap().contains("/admin/ui/app.js"));
+    for (path, kind) in [
+        ("/admin/ui/app.js", "text/javascript"),
+        ("/admin/ui/app.css", "text/css"),
+    ] {
+        let file = admin
+            .http
+            .get(format!("{}{path}", admin.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(file.status(), 200);
+        assert!(
+            file.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with(kind)
+        );
+    }
+    let bare = admin
+        .http
+        .get(format!("{}/admin/ui", admin.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare.headers()["location"], "/admin/ui/");
+    // The data behind it is not open.
+    let data = admin
+        .http
+        .get(format!("{}/admin/v1/security/overview", admin.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(data.status(), 401);
+}

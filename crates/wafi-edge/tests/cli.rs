@@ -129,7 +129,8 @@ async fn serves_proxy_sites() {
     let client = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{port}/hello?x=1");
     let mut response = None;
-    for _ in 0..100 {
+    // A debug binary under a loaded test run may take a while to listen.
+    for _ in 0..300 {
         if let Ok(r) = client.get(&url).header("host", "app.test").send().await {
             response = Some(r);
             break;
