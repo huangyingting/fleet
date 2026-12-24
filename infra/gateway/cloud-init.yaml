@@ -1,0 +1,79 @@
+#cloud-config
+# Base host preparation for the Fleet gateway. Binaries, configuration and
+# secrets are installed afterwards by scripts/deploy.py over SSH.
+package_update: true
+package_upgrade: true
+packages:
+  - wireguard-tools
+  - nftables
+  - jq
+  - unattended-upgrades
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-fleet.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      X11Forwarding no
+      AllowTcpForwarding no
+      MaxAuthTries 3
+  - path: /etc/sysctl.d/90-fleet.conf
+    permissions: "0644"
+    content: |
+      # The WireGuard hub must not route between nodes.
+      net.ipv4.ip_forward = 0
+      net.ipv4.conf.all.rp_filter = 1
+      net.ipv4.tcp_syncookies = 1
+      net.core.somaxconn = 4096
+      net.ipv4.ip_local_port_range = 10240 65000
+  - path: /etc/nftables.conf
+    permissions: "0644"
+    content: |
+      #!/usr/sbin/nft -f
+      flush ruleset
+      table inet filter {
+        chain input {
+          type filter hook input priority 0; policy drop;
+          ct state established,related accept
+          ct state invalid drop
+          iif lo accept
+          ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept
+          # Azure platform services (DHCP, DNS, VM agent).
+          ip saddr 168.63.129.16 accept
+          udp sport 67 udp dport 68 accept
+          tcp dport 22 accept
+          tcp dport 443 accept
+          udp dport 51820 accept
+          # Nodes may only reach the controller's agent API.
+          iifname "wg0" ip saddr 10.77.0.0/16 tcp dport 7001 accept
+        }
+        chain forward {
+          type filter hook forward priority 0; policy drop;
+        }
+        chain output {
+          type filter hook output priority 0; policy accept;
+        }
+      }
+  - path: /etc/logrotate.d/fleet
+    permissions: "0644"
+    content: |
+      /var/log/fleet/*.jsonl {
+        daily
+        rotate 14
+        compress
+        delaycompress
+        missingok
+        notifempty
+        create 0640 fleet fleet
+      }
+
+runcmd:
+  - useradd --system --home-dir /var/lib/fleet --shell /usr/sbin/nologin fleet || true
+  - install -d -m 0755 /etc/fleet /etc/fleet/waf /usr/share/fleet
+  - install -d -m 0750 -o root -g fleet /etc/fleet/secrets
+  - install -d -m 0750 -o fleet -g fleet /var/lib/fleet /var/lib/fleet/gateway /var/lib/fleet/controller /var/lib/fleet/artifacts /var/log/fleet
+  - sysctl --system
+  - systemctl enable --now nftables
+  - systemctl restart ssh

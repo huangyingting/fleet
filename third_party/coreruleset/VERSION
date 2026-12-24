@@ -1,0 +1,4 @@
+OWASP CRS v4.32.0: rules/, crs-setup.conf.example and LICENSE from the
+coreruleset-4.32.0-minimal.tar.gz release
+(sha256 becbc0aee4c02ef34916127292805b6cc0fcb3f6335dbf1cfa82dbf8e0576f9c).
+Update with `fleet-gateway waf update-crs` on hosts, or replace these files.

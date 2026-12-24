@@ -1,0 +1,327 @@
+//! Fleet gateway core: a reverse proxy and WAF. Listeners (HTTP/1, HTTP/2,
+//! HTTP/3), TLS with automatic certificates, the XDP packet filter, the edge
+//! guard (bans, policy rules, rate limits, OWASP CRS), sites (reverse proxy,
+//! files) and the extension API ([`ext`]) through which authentication, the
+//! LLM API and plugins are added.
+
+pub mod acme;
+pub mod admin;
+pub mod azure;
+pub mod balance;
+pub mod cache;
+pub mod cli;
+pub mod config;
+pub mod crs;
+pub mod edge;
+pub mod ext;
+pub mod filters;
+pub mod forward_auth;
+pub mod grpc;
+pub mod guard;
+#[cfg(unix)]
+pub mod handoff;
+pub mod http3;
+pub mod jws;
+pub mod metrics;
+pub mod paths;
+pub mod ratelimit;
+pub mod reqlog;
+pub mod rules;
+pub mod security;
+pub mod site_proxy;
+pub mod sites;
+pub mod tcp;
+pub mod trace;
+pub mod upstream_auth;
+pub mod upstream_pool;
+pub mod upstream_tls;
+pub mod waf;
+#[cfg(target_os = "linux")]
+pub mod xdp;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::ConnectInfo;
+use axum::http::StatusCode;
+use axum::routing::{get, post, put};
+
+use crate::config::Config;
+use crate::ext::Gateway;
+use crate::metrics::Metrics;
+use crate::ratelimit::IpRateLimiter;
+use crate::reqlog::RequestLog;
+use crate::security::Security;
+use crate::waf::Waf;
+
+/// The core's state, shared by every request.
+pub struct App {
+    pub config: Config,
+    pub ip_limiter: IpRateLimiter,
+    /// Policy, bans, audit and the (reloadable) WAF.
+    pub security: Arc<Security>,
+    pub sites: sites::Sites,
+    /// Client for side requests of proxy sites (forward_auth, token
+    /// endpoints, health checks): never follows redirects, no overall
+    /// timeout.
+    pub proxy_client: reqwest::Client,
+    /// Dials the upstreams of proxied requests (without `upstream_tls`);
+    /// their connections are kept per thread (`upstream_pool`).
+    pub upstream: upstream_pool::Connector,
+    /// Open public connections and what they are doing.
+    pub connections: edge::Connections,
+    pub metrics: Metrics,
+    pub reqlog: RequestLog,
+    /// General outbound client (feeds, identity providers, APIs).
+    pub client: reqwest::Client,
+    /// Client for instance metadata (managed identity tokens).
+    pub imds: reqwest::Client,
+    /// Distributed tracing (`[tracing]`).
+    pub tracer: Option<Arc<trace::Tracer>>,
+    pub admin_token: String,
+}
+
+impl App {
+    pub fn new(mut config: Config, admin_token: String) -> anyhow::Result<Arc<Self>> {
+        config.resolve_kinds();
+        let metrics = Metrics::new();
+        let reqlog = match &config.request_log {
+            Some(path) => RequestLog::spawn(path.clone(), metrics.log_dropped.clone())?,
+            None => RequestLog::disabled(metrics.log_dropped.clone()),
+        };
+        let client = reqwest::Client::builder()
+            .connect_timeout(config.timeouts.connect())
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_max_idle_per_host(256)
+            .tcp_nodelay(true)
+            .no_proxy()
+            .build()?;
+        Ok(Arc::new(Self {
+            ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
+            security: Arc::new(Security::new(&config, &metrics)?),
+            sites: sites::Sites::build(&config, Some(&metrics))?,
+            tracer: config
+                .tracing
+                .as_ref()
+                .map(|t| Arc::new(trace::Tracer::new(t, metrics.trace_dropped.clone()))),
+            proxy_client: reqwest::Client::builder()
+                .connect_timeout(config.timeouts.connect())
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            imds: reqwest::Client::builder().no_proxy().build()?,
+            upstream: upstream_tls::default_connector(config.timeouts.connect())?,
+            connections: edge::Connections::default(),
+            config,
+            metrics,
+            reqlog,
+            client,
+            admin_token,
+        }))
+    }
+
+    /// The WAF currently in force.
+    pub fn waf(&self) -> Option<Arc<Waf>> {
+        self.security.waf()
+    }
+
+    /// Periodic housekeeping: security policy reloads and feeds, health
+    /// checks, rate-limit sweeps.
+    pub fn spawn_maintenance(self: &Arc<Self>) {
+        self.security.spawn_tasks(self.client.clone());
+        if let Some(tracer) = &self.tracer {
+            tracer.spawn(self.client.clone());
+        }
+        for site in self.sites.all() {
+            if site.health_check.is_some() {
+                tokio::spawn(sites::health_checks(
+                    self.proxy_client.clone(),
+                    site,
+                    self.metrics.upstream_healthy.clone(),
+                ));
+            }
+        }
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                app.ip_limiter.sweep();
+            }
+        });
+    }
+}
+
+/// What a public listener serves (`edge::serve_public`).
+#[derive(Clone)]
+pub enum PublicService {
+    /// The router, with the stages the configuration uses.
+    Router(Router),
+    /// The request pipeline called directly ([`serve_request`]): no stage
+    /// configured, so no router (its routing, boxed service and handler
+    /// futures) either.
+    Direct(Arc<Gateway>),
+}
+
+impl From<Router> for PublicService {
+    fn from(router: Router) -> Self {
+        Self::Router(router)
+    }
+}
+
+/// The public listeners' service: [`public_router`], or the pipeline
+/// directly when the configuration uses none of its optional stages.
+pub fn public_service(gw: Arc<Gateway>) -> PublicService {
+    let (rules, compress) = stages(&gw.app.config);
+    if rules || compress || gw.app.config.http3 || gw.app.tracer.is_some() {
+        PublicService::Router(public_router(gw))
+    } else {
+        PublicService::Direct(gw)
+    }
+}
+
+/// The optional per-site stages the configuration uses: site rules
+/// (rewrites, redirects, CORS, response headers) and compression.
+fn stages(config: &config::Config) -> (bool, bool) {
+    let sites = &config.sites;
+    let rules = sites.iter().any(|s| {
+        !s.rewrites.is_empty()
+            || !s.redirects.is_empty()
+            || s.cors.is_some()
+            || !s.headers.response.is_empty()
+            || s.routes.iter().any(|r| !r.headers.response.is_empty())
+    });
+    (rules, sites.iter().any(|s| s.compress))
+}
+
+/// The request pipeline: the edge guard, then the site's handler; HSTS and
+/// nosniff on every response (`rules::site_rules` sets them on its own
+/// responses). Connection activity is tracked by the connection's service
+/// (`edge::accept_loop`).
+pub async fn serve_request(
+    gw: Arc<Gateway>,
+    peer: std::net::SocketAddr,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    let next = gw.clone();
+    let mut response =
+        guard::guarded(gw, peer, req, move |req| sites::dispatch(next, peer, req)).await;
+    security_headers(response.headers_mut());
+    response
+}
+
+/// The public listener: requests pass the edge guard (bans, policy, budget,
+/// authentication, WAF on headers), then go to their site by host.
+pub fn public_router(gw: Arc<Gateway>) -> Router {
+    let app = gw.app.clone();
+    // Each stage costs every request something (a boxed future, a service
+    // clone): only those the configuration uses are put in.
+    let (rules, compress) = stages(&app.config);
+    let handler_gw = gw.clone();
+    let mut router = Router::new().fallback(
+        move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, req: axum::extract::Request| {
+            serve_request(handler_gw.clone(), peer, req)
+        },
+    );
+    if rules {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            gw.clone(),
+            rules::site_rules,
+        ));
+    }
+    if app.config.http3 {
+        // HTTP/3 offered on the same port, for a day; not for sites with
+        // client certificates (HTTP/3 does not ask for them).
+        let alt_svc = axum::http::HeaderValue::from_str(&format!(
+            "h3=\":{}\"; ma=86400",
+            app.config.listen.port()
+        ))
+        .ok();
+        let app = app.clone();
+        router = router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let alt_svc = alt_svc.clone().filter(|_| {
+                    let host = sites::request_host(&req);
+                    app.sites
+                        .find(host.as_deref())
+                        .is_none_or(|s| s.client_certs.is_none())
+                });
+                async move {
+                    let mut response = next.run(req).await;
+                    if let Some(value) = alt_svc {
+                        response
+                            .headers_mut()
+                            .insert(axum::http::header::ALT_SVC, value);
+                    }
+                    response
+                }
+            },
+        ));
+    }
+    if compress {
+        router = router.layer(
+            // Responses of sites with `compress`, when the client accepts it;
+            // not event streams, images or tiny bodies (the default
+            // predicate), nor what the upstream already compressed.
+            tower_http::compression::CompressionLayer::new()
+                .no_deflate()
+                .compress_when(tower_http::compression::Predicate::and(
+                    tower_http::compression::predicate::DefaultPredicate::new(),
+                    |_: StatusCode,
+                     _: axum::http::Version,
+                     _: &axum::http::HeaderMap,
+                     extensions: &axum::http::Extensions| {
+                        extensions.get::<sites::Compress>().is_some()
+                    },
+                )),
+        );
+    }
+    if app.tracer.is_some() {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            trace::trace_requests,
+        ));
+    }
+    router
+}
+
+/// Every response: HSTS and no MIME sniffing.
+pub(crate) fn security_headers(headers: &mut axum::http::HeaderMap) {
+    use axum::http::{HeaderValue, header};
+    headers.insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+}
+
+/// The loopback admin API: the core's routes and the extensions', behind
+/// the admin token.
+pub fn admin_router(gw: Arc<Gateway>) -> Router {
+    let mut router = Router::new()
+        .route("/admin/v1/security/reload", post(admin::reload_security))
+        .route("/admin/v1/security/bans", get(admin::list_bans))
+        .route("/admin/v1/security/ip_sets/{name}", get(admin::ip_set))
+        .route(
+            "/admin/v1/security/bans/{ip}",
+            put(admin::put_ban).delete(admin::delete_ban),
+        )
+        .route("/admin/v1/cache", axum::routing::delete(admin::purge_cache))
+        .route("/admin/v1/security/geo_networks", get(admin::geo_networks))
+        .route("/metrics", get(admin::metrics))
+        .with_state(gw.clone());
+    for ext in &gw.extensions {
+        if let Some(routes) = ext.admin_routes() {
+            router = router.merge(routes);
+        }
+    }
+    router.layer(axum::middleware::from_fn_with_state(
+        gw.app.clone(),
+        admin::require_token,
+    ))
+}

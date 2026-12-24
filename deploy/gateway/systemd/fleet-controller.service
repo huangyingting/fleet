@@ -1,0 +1,41 @@
+[Unit]
+Description=Fleet capacity controller
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+Requires=wg-quick@wg0.service
+
+[Service]
+User=fleet
+Group=fleet
+ExecStart=/usr/local/bin/fleet-controller --config /etc/fleet/controller.toml
+Environment=FLEET_LOG_FORMAT=json RUST_LOG=info
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+ReadWritePaths=/var/lib/fleet/controller
+ReadOnlyPaths=/var/lib/fleet/artifacts
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

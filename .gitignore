@@ -11,3 +11,4 @@
 /dist/
 *.local.json
 local.settings.json
+__pycache__/
