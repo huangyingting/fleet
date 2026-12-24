@@ -1340,335 +1340,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fleet-auth"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "aws-lc-rs",
- "axum",
- "base64 0.22.1",
- "bytes",
- "clap",
- "dashmap",
- "fastrand",
- "fleet-common",
- "fleet-core",
- "futures-util",
- "getrandom 0.3.4",
- "hex",
- "prometheus",
- "reqwest",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2",
- "tokio",
- "tokio-stream",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "fleet-common"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "subtle",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "fleet-controller"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "clap",
- "fastrand",
- "fleet-common",
- "prometheus",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "fleet-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "aws-lc-rs",
- "axum",
- "axum-server",
- "aya",
- "base64 0.22.1",
- "bytes",
- "clap",
- "dashmap",
- "fastrand",
- "flate2",
- "fleet-common",
- "fleet-modsec",
- "form_urlencoded",
- "futures-util",
- "getrandom 0.3.4",
- "h3",
- "h3-quinn",
- "hex",
- "hickory-resolver",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "instant-acme",
- "ipnet",
- "jsonschema",
- "libc",
- "maxminddb 0.34.1",
- "moka",
- "multer",
- "prometheus",
- "quinn",
- "rcgen",
- "redis",
- "regex",
- "reqwest",
- "rustls",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2",
- "tar",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-tungstenite 0.28.0",
- "toml",
- "tower",
- "tower-http",
- "tracing",
- "x509-parser",
-]
-
-[[package]]
-name = "fleet-edge"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "fastrand",
- "fleet-auth",
- "fleet-core",
- "fleet-wasm",
- "mimalloc",
- "reqwest",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "fleet-gateway"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "aws-lc-rs",
- "axum",
- "base64 0.22.1",
- "bytes",
- "dashmap",
- "fastrand",
- "flate2",
- "fleet-auth",
- "fleet-common",
- "fleet-core",
- "fleet-llm",
- "fleet-mock-llm",
- "fleet-wasm",
- "futures-util",
- "h2",
- "h3",
- "h3-quinn",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "mimalloc",
- "prometheus",
- "quinn",
- "rcgen",
- "reqwest",
- "rustls",
- "serde_json",
- "serde_urlencoded",
- "sha2",
- "tar",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.28.0",
- "toml",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "fleet-guard"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "gemm",
- "half",
- "libm",
- "memmap2",
- "rayon",
- "safetensors",
- "serde_json",
- "tokenizers",
-]
-
-[[package]]
-name = "fleet-llm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "axum",
- "base64 0.22.1",
- "bytes",
- "clap",
- "dashmap",
- "fastrand",
- "fleet-auth",
- "fleet-common",
- "fleet-core",
- "fleet-guard",
- "futures-util",
- "getrandom 0.3.4",
- "hex",
- "http-body-util",
- "prometheus",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-stream",
- "toml",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "fleet-mock-llm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "clap",
- "fleet-common",
- "futures-util",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tracing",
-]
-
-[[package]]
-name = "fleet-modsec"
-version = "0.20.0"
-dependencies = [
- "aho-corasick",
- "base64 0.22.1",
- "chrono",
- "clap",
- "criterion",
- "glob",
- "hex",
- "html-escape",
- "indexmap",
- "ipnetwork",
- "maxminddb 0.27.3",
- "md-5",
- "memchr",
- "once_cell",
- "percent-encoding",
- "phf",
- "quick-xml",
- "regex",
- "regex-syntax",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha1",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "tracing-subscriber",
- "walkdir",
-]
-
-[[package]]
-name = "fleet-node-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "fleet-common",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "fleet-wasm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "fastrand",
- "fleet-common",
- "fleet-core",
- "futures-util",
- "getrandom 0.3.4",
- "h2",
- "hex",
- "http",
- "prometheus",
- "reqwest",
- "rustls",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-rustls",
- "toml",
- "tracing",
- "wasmtime",
- "wat",
-]
-
-[[package]]
 name = "fluent-uri"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3644,6 +3315,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -4864,6 +4536,336 @@ name = "vsimd"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
+
+[[package]]
+name = "wafi-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "dashmap",
+ "fastrand",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hex",
+ "prometheus",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tracing",
+ "wafi-common",
+ "wafi-core",
+]
+
+[[package]]
+name = "wafi-common"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "wafi-controller"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "fastrand",
+ "prometheus",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "wafi-common",
+]
+
+[[package]]
+name = "wafi-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "axum-server",
+ "aya",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "dashmap",
+ "fastrand",
+ "flate2",
+ "form_urlencoded",
+ "futures-util",
+ "getrandom 0.3.4",
+ "h3",
+ "h3-quinn",
+ "hex",
+ "hickory-resolver",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "instant-acme",
+ "ipnet",
+ "jsonschema",
+ "libc",
+ "maxminddb 0.34.1",
+ "moka",
+ "multer",
+ "prometheus",
+ "quinn",
+ "rcgen",
+ "redis",
+ "regex",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "serde_yaml",
+ "sha2",
+ "tar",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-tungstenite 0.28.0",
+ "toml",
+ "tower",
+ "tower-http",
+ "tracing",
+ "wafi-common",
+ "wafi-modsec",
+ "x509-parser",
+]
+
+[[package]]
+name = "wafi-edge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "fastrand",
+ "mimalloc",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "wafi-auth",
+ "wafi-core",
+ "wafi-wasm",
+]
+
+[[package]]
+name = "wafi-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "dashmap",
+ "fastrand",
+ "flate2",
+ "futures-util",
+ "h2",
+ "h3",
+ "h3-quinn",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mimalloc",
+ "prometheus",
+ "quinn",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tar",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.28.0",
+ "toml",
+ "tower",
+ "tracing",
+ "wafi-auth",
+ "wafi-common",
+ "wafi-core",
+ "wafi-llm",
+ "wafi-mock-llm",
+ "wafi-wasm",
+]
+
+[[package]]
+name = "wafi-guard"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gemm",
+ "half",
+ "libm",
+ "memmap2",
+ "rayon",
+ "safetensors",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
+name = "wafi-llm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "dashmap",
+ "fastrand",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hex",
+ "http-body-util",
+ "prometheus",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tower",
+ "tracing",
+ "wafi-auth",
+ "wafi-common",
+ "wafi-core",
+ "wafi-guard",
+]
+
+[[package]]
+name = "wafi-mock-llm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "wafi-common",
+]
+
+[[package]]
+name = "wafi-modsec"
+version = "0.20.0"
+dependencies = [
+ "aho-corasick",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "criterion",
+ "glob",
+ "hex",
+ "html-escape",
+ "indexmap",
+ "ipnetwork",
+ "maxminddb 0.27.3",
+ "md-5",
+ "memchr",
+ "once_cell",
+ "percent-encoding",
+ "phf",
+ "quick-xml",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
+]
+
+[[package]]
+name = "wafi-node-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "wafi-common",
+]
+
+[[package]]
+name = "wafi-wasm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "getrandom 0.3.4",
+ "h2",
+ "hex",
+ "http",
+ "prometheus",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "wafi-common",
+ "wafi-core",
+ "wasmtime",
+ "wat",
+]
 
 [[package]]
 name = "walkdir"

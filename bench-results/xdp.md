@@ -8,7 +8,7 @@ Measured 2026-12-24, japaneast. Raw data: `xdp.json`. Runner:
 * **Gateway:** bench-xgw, Standard_D4s_v5 (4 vCPU), Spot, Accelerated
   Networking. Ubuntu 24.04, kernel 7.0.0-1027-azure.
   * `eth0` is hv_netvsc; its VF `enP33893s1` is mlx5_core.
-  * fleet-gateway release (static musl) proxies plain HTTP to nginx on
+  * wafi-gateway release (static musl) proxies plain HTTP to nginx on
     bench-backend (`/1k`).
   * The `[xdp]` guard runs with `mode = "auto"` (attached native),
     `syn_cookies = true`, `drop_closed_ports = true` and

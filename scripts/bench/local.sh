@@ -4,7 +4,7 @@
 #   scripts/bench/local.sh [gateway binary] [seconds]
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-GW=${1:-$ROOT/target/release/fleet-gateway}
+GW=${1:-$ROOT/target/release/wafi-gateway}
 SECS=${2:-10}
 W=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$W"' EXIT

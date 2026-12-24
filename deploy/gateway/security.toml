@@ -1,11 +1,11 @@
-# Security policy of the Fleet gateway (installed as /etc/fleet/security.toml
+# Security policy of the WaFi Gateway (installed as /etc/wafi/security.toml
 # by scripts/deploy.py). The gateway reloads it when it changes; validate with
-#   fleet-gateway check --config /etc/fleet/gateway.toml
+#   wafi-gateway check --config /etc/wafi/gateway.toml
 # Every setting is described in docs/gateway.md ("Security policy").
 
 # Addresses that keep getting blocked (WAF, block rules) are banned for an
 # hour. Lift a ban: curl -X DELETE -H "Authorization: Bearer $(cat
-# /etc/fleet/secrets/gateway-admin.token)" 127.0.0.1:9101/admin/v1/security/bans/<ip>
+# /etc/wafi/secrets/gateway-admin.token)" 127.0.0.1:9101/admin/v1/security/bans/<ip>
 [auto_ban]
 threshold = 20
 window_secs = 60
@@ -48,7 +48,7 @@ output = { secrets = "redact" }
 # the 2-vCPU gateway VM: one batch at a time, on both cores; weights in f16
 # (verdicts as f32, a third less memory).
 [llm.injection_model]
-model_dir = "/var/lib/fleet/models/prompt-injection"
+model_dir = "/var/lib/wafi/models/prompt-injection"
 action = "block"
 threads = 2
 max_concurrency = 1

@@ -7,7 +7,7 @@ Upstreams, the OTLP collector and the load generator are Python
 (standard library); certificates come from openssl; requests from curl
 and Python. Ports 18443 and 19101 on loopback.
 
-Usage: scripts/proxy-e2e.py [--binary target/release/fleet-gateway] [--keep]
+Usage: scripts/proxy-e2e.py [--binary target/release/wafi-gateway] [--keep]
 """
 from __future__ import annotations
 
@@ -187,10 +187,10 @@ WORK = ""
 def main() -> int:
     global WORK
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default=os.path.join(ROOT, "target", "release", "fleet-gateway"))
+    parser.add_argument("--binary", default=os.path.join(ROOT, "target", "release", "wafi-gateway"))
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
-    WORK = tempfile.mkdtemp(prefix="fleet-proxy-e2e-")
+    WORK = tempfile.mkdtemp(prefix="wafi-proxy-e2e-")
     pki(WORK)
     ups = [upstream(n, p) for n, p in [("a", 18101), ("b", 18102), ("c", 18103)]]
     collector = ThreadingHTTPServer(("127.0.0.1", 18104), Collector)
@@ -251,11 +251,11 @@ forward_client_cert = true
     subprocess.run([args.binary, "keys", "--file", f"{WORK}/keys.json", "create", "--name", "e2e"],
                    check=True, capture_output=True)
     check_run = subprocess.run([args.binary, "check", "--config", f"{WORK}/gateway.toml"], capture_output=True, text=True)
-    print("fleet-gateway check:", "ok" if check_run.returncode == 0 else check_run.stderr)
+    print("wafi-gateway check:", "ok" if check_run.returncode == 0 else check_run.stderr)
     log = open(f"{WORK}/gateway.log", "w")
     gateway = subprocess.Popen([args.binary, "serve", "--config", f"{WORK}/gateway.toml"],
                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                               env={**os.environ, "FLEET_HANDOFF_STATUS": f"{WORK}/handoff", "RUST_LOG": "info"})
+                               env={**os.environ, "WAFI_HANDOFF_STATUS": f"{WORK}/handoff", "RUST_LOG": "info"})
     try:
         for _ in range(100):
             if curl(url("app.test", "/"))[0]:
@@ -323,7 +323,7 @@ forward_client_cert = true
         t.start()
         time.sleep(0.3)
         reload = subprocess.run([args.binary, "reload", "--config", f"{WORK}/gateway.toml", "--pid", str(gateway.pid)],
-                                capture_output=True, text=True, env={**os.environ, "FLEET_HANDOFF_STATUS": f"{WORK}/handoff"})
+                                capture_output=True, text=True, env={**os.environ, "WAFI_HANDOFF_STATUS": f"{WORK}/handoff"})
         t.join()
         check("reload succeeded", reload.returncode == 0, reload.stderr[-300:])
         check("no request failed during the reload", set(results) == {200}, dict(results))

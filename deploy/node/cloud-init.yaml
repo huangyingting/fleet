@@ -1,5 +1,5 @@
 #cloud-config
-# Fleet Spot node. Rendered per node by scripts/deploy.py; placeholder markers
+# WaFi Spot node. Rendered per node by scripts/deploy.py; placeholder markers
 # are substituted. Contains the node's WireGuard private key: delivered only
 # through the VM's protected custom data.
 package_update: true
@@ -18,7 +18,7 @@ write_files:
       Address = @@TUNNEL_IP@@/32
 
       [Peer]
-      # Fleet gateway (hub). Only the hub address is routed into the tunnel.
+      # WaFi Gateway (hub). Only the hub address is routed into the tunnel.
       PublicKey = @@HUB_PUBLIC_KEY@@
       Endpoint = @@HUB_ENDPOINT@@
       AllowedIPs = 10.77.0.1/32
@@ -49,28 +49,28 @@ write_files:
           type filter hook output priority 0; policy accept;
         }
       }
-  - path: /etc/fleet/node-agent.toml
+  - path: /etc/wafi/node-agent.toml
     permissions: "0644"
     content: |
       node_id = "@@NODE_ID@@"
       controller_url = "http://10.77.0.1:7001"
       listen = "@@TUNNEL_IP@@:9100"
       backend_health_url = "http://@@TUNNEL_IP@@:8000/health"
-  - path: /etc/fleet/mock-llm.env
+  - path: /etc/wafi/mock-llm.env
     permissions: "0644"
     content: |
       MOCK_LISTEN=@@TUNNEL_IP@@:8000
       MOCK_MODEL=@@MODEL@@
       MOCK_NODE_ID=@@NODE_ID@@
-      MOCK_API_KEY_FILE=/etc/fleet/backend.key
+      MOCK_API_KEY_FILE=/etc/wafi/backend.key
       MOCK_TOKENS_PER_SECOND=40
       MOCK_DEFAULT_MAX_TOKENS=64
-      FLEET_LOG_FORMAT=json
-  - path: /etc/fleet/backend.key
+      WAFI_LOG_FORMAT=json
+  - path: /etc/wafi/backend.key
     permissions: "0640"
     content: |
       @@BACKEND_KEY@@
-  - path: /usr/local/sbin/fleet-bootstrap
+  - path: /usr/local/sbin/wafi-bootstrap
     permissions: "0755"
     content: |
       #!/bin/sh
@@ -78,13 +78,13 @@ write_files:
       # Runs on every boot, so a reboot picks up new releases.
       set -eu
       hub=http://10.77.0.1:7001/v1/artifacts
-      dir=/var/lib/fleet/artifacts
+      dir=/var/lib/wafi/artifacts
       mkdir -p "$dir"
       # Nodes may boot before the gateway is configured: wait as long as it takes.
       until curl -fsS --max-time 10 -o "$dir/manifest.json" "$hub/manifest.json"; do
         sleep 10
       done
-      for name in fleet-node-agent fleet-mock-llm; do
+      for name in wafi-node-agent wafi-mock-llm; do
         want=$(jq -r --arg n "$name" '.files[$n]' "$dir/manifest.json")
         have=$(sha256sum "/usr/local/bin/$name" 2>/dev/null | cut -d' ' -f1 || true)
         if [ "$want" != "$have" ]; then
@@ -95,11 +95,11 @@ write_files:
           echo "installed $name $want"
         fi
       done
-  - path: /etc/systemd/system/fleet-bootstrap.service
+  - path: /etc/systemd/system/wafi-bootstrap.service
     permissions: "0644"
     content: |
       [Unit]
-      Description=Fetch Fleet node binaries from the gateway
+      Description=Fetch WaFi node binaries from the gateway
       After=network-online.target wg-quick@wg0.service
       Wants=network-online.target
       Requires=wg-quick@wg0.service
@@ -108,23 +108,23 @@ write_files:
       Type=oneshot
       RemainAfterExit=yes
       TimeoutStartSec=infinity
-      ExecStart=/usr/local/sbin/fleet-bootstrap
+      ExecStart=/usr/local/sbin/wafi-bootstrap
 
       [Install]
       WantedBy=multi-user.target
-  - path: /etc/systemd/system/fleet-mock-llm.service
+  - path: /etc/systemd/system/wafi-mock-llm.service
     permissions: "0644"
     content: |
       [Unit]
-      Description=Fleet mock LLM backend (stands in for vLLM)
-      After=fleet-bootstrap.service wg-quick@wg0.service
-      Requires=fleet-bootstrap.service wg-quick@wg0.service
+      Description=WaFi mock LLM backend (stands in for vLLM)
+      After=wafi-bootstrap.service wg-quick@wg0.service
+      Requires=wafi-bootstrap.service wg-quick@wg0.service
 
       [Service]
-      User=fleet
-      Group=fleet
-      EnvironmentFile=/etc/fleet/mock-llm.env
-      ExecStart=/usr/local/bin/fleet-mock-llm
+      User=wafi
+      Group=wafi
+      EnvironmentFile=/etc/wafi/mock-llm.env
+      ExecStart=/usr/local/bin/wafi-mock-llm
       NoNewPrivileges=yes
       ProtectSystem=strict
       ProtectHome=yes
@@ -137,19 +137,19 @@ write_files:
 
       [Install]
       WantedBy=multi-user.target
-  - path: /etc/systemd/system/fleet-node-agent.service
+  - path: /etc/systemd/system/wafi-node-agent.service
     permissions: "0644"
     content: |
       [Unit]
-      Description=Fleet node agent
-      After=fleet-bootstrap.service wg-quick@wg0.service
-      Requires=fleet-bootstrap.service wg-quick@wg0.service
+      Description=WaFi node agent
+      After=wafi-bootstrap.service wg-quick@wg0.service
+      Requires=wafi-bootstrap.service wg-quick@wg0.service
 
       [Service]
-      User=fleet
-      Group=fleet
-      Environment=FLEET_LOG_FORMAT=json
-      ExecStart=/usr/local/bin/fleet-node-agent --config /etc/fleet/node-agent.toml
+      User=wafi
+      Group=wafi
+      Environment=WAFI_LOG_FORMAT=json
+      ExecStart=/usr/local/bin/wafi-node-agent --config /etc/wafi/node-agent.toml
       NoNewPrivileges=yes
       ProtectSystem=strict
       ProtectHome=yes
@@ -164,10 +164,10 @@ write_files:
       WantedBy=multi-user.target
 
 runcmd:
-  - useradd --system --home-dir /var/lib/fleet --shell /usr/sbin/nologin fleet || true
-  - chown root:fleet /etc/fleet/backend.key
-  - install -d -m 0755 -o root -g root /run/fleet
+  - useradd --system --home-dir /var/lib/wafi --shell /usr/sbin/nologin wafi || true
+  - chown root:wafi /etc/wafi/backend.key
+  - install -d -m 0755 -o root -g root /run/wafi
   - systemctl enable --now nftables
   - systemctl enable --now wg-quick@wg0
   - systemctl daemon-reload
-  - systemctl enable --now fleet-bootstrap fleet-mock-llm fleet-node-agent
+  - systemctl enable --now wafi-bootstrap wafi-mock-llm wafi-node-agent

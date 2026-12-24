@@ -1,8 +1,8 @@
-# Fleet gateway security policy — standalone example, installed as
-# /etc/fleet/security.toml on first install.
+# WaFi Gateway security policy — standalone example, installed as
+# /etc/wafi/security.toml on first install.
 #
 # The gateway reloads this file (and files it references) when they change.
-# Validate:  fleet-gateway check --config /etc/fleet/gateway.toml
+# Validate:  wafi-gateway check --config /etc/wafi/gateway.toml
 # Reference: docs/gateway.md, "Security policy".
 #
 # Evaluation order for every request: origin check ([edge] require_header),
@@ -30,14 +30,14 @@ refresh_secs = 43200
 # addresses = ["203.0.113.0/24", "2001:db8:1::/48"]
 #
 # [ip_sets.blocklist]
-# file = "/etc/fleet/blocklist.txt"
+# file = "/etc/wafi/blocklist.txt"
 
 # ------------------------------------------------------------- Geography
 # MaxMind GeoLite2 or DB-IP Lite databases (free; download them yourself and
 # keep them current). Enables country and asn conditions.
 # [geo]
-# country_database = "/var/lib/fleet/geo/dbip-country-lite.mmdb"
-# asn_database = "/var/lib/fleet/geo/dbip-asn-lite.mmdb"
+# country_database = "/var/lib/wafi/geo/dbip-country-lite.mmdb"
+# asn_database = "/var/lib/wafi/geo/dbip-asn-lite.mmdb"
 
 # ------------------------------------------------------------- Rules
 # Conditions (all must hold; a list matches any entry): ip, ip_set, country,
@@ -131,7 +131,7 @@ unless = { verified_bot = true }
 # [sites."app.example.com"]
 # inspect_responses = true              # CRS data-leakage / error-page / web-shell rules
 # scan_uploads = true                   # needs [antivirus]
-# schemas = [{ path = "/api/orders", methods = ["POST"], schema_file = "/etc/fleet/schemas/order.json" }]
+# schemas = [{ path = "/api/orders", methods = ["POST"], schema_file = "/etc/wafi/schemas/order.json" }]
 # websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
 #
 # [antivirus]
@@ -154,7 +154,7 @@ unless = { verified_bot = true }
 # scope = "input"                     # input | output | both
 #
 # [llm.injection_model]               # local prompt-injection classifier
-# model_dir = "/var/lib/fleet/models/prompt-injection"   # fleet-gateway guard fetch-model --dir ...
+# model_dir = "/var/lib/wafi/models/prompt-injection"   # wafi-gateway guard fetch-model --dir ...
 # action = "block"                    # log | block
 # threshold = 0.5
 # latin_only = true                   # the model is English-trained
@@ -168,7 +168,7 @@ unless = { verified_bot = true }
 #
 # [llm.content_safety]                # Azure AI Content Safety
 # endpoint = "https://<resource>.cognitiveservices.azure.com"
-# auth = { kind = "managed_identity" }  # or { kind = "api_key", key_file = "/etc/fleet/secrets/content-safety.key" }
+# auth = { kind = "managed_identity" }  # or { kind = "api_key", key_file = "/etc/wafi/secrets/content-safety.key" }
 # prompt_shields = "block"
 # harm = "block"
 # harm_threshold = 4

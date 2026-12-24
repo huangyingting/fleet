@@ -1,9 +1,9 @@
 # Gateway extensions
 
-The gateway is a core (`crates/fleet-core`) with modules compiled in. The core
+The gateway is a core (`crates/wafi-core`) with modules compiled in. The core
 serves `proxy` and `static` sites behind the edge guard. Modules add
-authentication (`fleet-auth`), the LLM API (`fleet-llm`) and plugins
-(`fleet-wasm`). This document is for writing a module. For configuring the
+authentication (`wafi-auth`), the LLM API (`wafi-llm`) and plugins
+(`wafi-wasm`). This document is for writing a module. For configuring the
 ones that exist, see [gateway.md](gateway.md).
 
 Modules are Rust crates, compiled into a product: no plugin loading at run
@@ -19,11 +19,11 @@ The core fixes the order, so a module cannot skip a security stage:
 | --- | --- | --- |
 | 1 | Connection limits, bans in the kernel (XDP) and before TLS, TLS | core |
 | 2 | Host checks, policy rules and bans, per-address budget | core |
-| 3 | Authentication | an [`Authenticator`](../crates/fleet-core/src/ext.rs) (fleet-auth) |
+| 3 | Authentication | an [`Authenticator`](../crates/wafi-core/src/ext.rs) (wafi-auth) |
 | 4 | WAF on the request line and headers | core |
 | 5 | `forward_auth` (an external service, so after the WAF) | core |
-| 6 | Request filters, in order | [`Filter`](../crates/fleet-core/src/ext.rs)s (plugins) |
-| 7 | The site: proxy or files (WAF on the body), or a module's [`SiteHandler`](../crates/fleet-core/src/ext.rs) | core or module |
+| 6 | Request filters, in order | [`Filter`](../crates/wafi-core/src/ext.rs)s (plugins) |
+| 7 | The site: proxy or files (WAF on the body), or a module's [`SiteHandler`](../crates/wafi-core/src/ext.rs) | core or module |
 | 8 | Response filters, in reverse order | `Filter`s |
 
 Refusals at stages 2–3 are audited, counted toward automatic bans when they
@@ -34,9 +34,9 @@ the LLM API, text for web sites).
 
 A module has two parts:
 
-* a static [`Module`](../crates/fleet-core/src/ext.rs), which describes it
+* a static [`Module`](../crates/wafi-core/src/ext.rs), which describes it
   before anything runs;
-* the [`Extension`](../crates/fleet-core/src/ext.rs) that `Module::start`
+* the [`Extension`](../crates/wafi-core/src/ext.rs) that `Module::start`
   returns for a running gateway.
 
 ```rust
@@ -52,7 +52,7 @@ impl Module for MyModule {
     fn validate(&self, config: &Config) -> anyhow::Result<()> { ... }  // when loading, and for `check`
     fn check(&self, config: &Config, policy: &Policy) -> anyhow::Result<Vec<String>> { ... }
     fn start(&self, app: &Arc<App>) -> anyhow::Result<Arc<dyn Extension>> { ... }
-    fn command(&self) -> Option<clap::Command> { ... }                 // `fleet-gateway mine ...`
+    fn command(&self) -> Option<clap::Command> { ... }                 // `wafi-gateway mine ...`
 }
 ```
 
@@ -77,7 +77,7 @@ The site handler finds the compiled section with `policy.part::<T>("mine")`.
   requests refused before they reached it, for metrics.
 * `authenticator()`: at most one per product. It answers `Skip`,
   `Allow(Principal)` or `Deny`. The principal reaches the site as a request
-  extension. Only the gateway may set `X-Fleet-Principal` headers; the core
+  extension. Only the gateway may set `X-WaFi-Principal` headers; the core
   removes clients' copies first.
 * `filters(site)`: request and response filters for a site, run in order.
   Each request gets its own `FilterStream` from `Filter::begin`.
@@ -95,14 +95,14 @@ The site handler finds the compiled section with `policy.part::<T>("mine")`.
   gauges before `/metrics` is rendered.
 
 **Metrics** are registered in the core's registry (`app.metrics.registry`),
-so they keep the `fleet_gateway_` prefix.
+so they keep the `wafi_gateway_` prefix.
 
 **The request log** is the core's `RequestRecord`. Module fields go in
 `record.ext`, and `reqlog.set_defaults` gives every record the same keys.
 
-## WebAssembly plugins (fleet-wasm)
+## WebAssembly plugins (wafi-wasm)
 
-`fleet-wasm` is itself a module: it implements the `Filter` API by running
+`wafi-wasm` is itself a module: it implements the `Filter` API by running
 proxy-wasm plugins (ABI 0.2.1) in Wasmtime. Operators configure them as
 described in [gateway.md](gateway.md#sites) (`[[plugins]]`); no Rust is
 needed to write one.
@@ -114,7 +114,7 @@ What the host provides:
 | Lifecycle | `_initialize`/`_start`, then `main` (as Envoy); `proxy_on_vm_start`, `proxy_on_configure`, `proxy_on_context_create`, `proxy_on_log`, `proxy_on_done`, `proxy_on_delete`, `proxy_on_tick` |
 | HTTP | request and response headers (pseudo-headers `:method`, `:path`, `:authority`, `:scheme`, `:status`), bodies (buffered when the plugin asks), `send_local_response`, `continue_stream`, `close_stream` |
 | Calls | `proxy_http_call`, `proxy_grpc_call`, `proxy_grpc_stream` (send, close, cancel) to configured upstreams, from request and root contexts; a paused request waits for the answers (60 s at most) until the plugin resumes or answers |
-| State | properties (request, source, response, plugin, `fleet.*`), shared data with CAS, shared queues, metrics (counter, gauge, histogram) |
+| State | properties (request, source, response, plugin, `wafi.*`), shared data with CAS, shared queues, metrics (counter, gauge, histogram) |
 | Logging | `proxy_log` and WASI stdout/stderr go to the gateway's log |
 | TCP | `proxy_on_new_connection`, `proxy_on_downstream_data`, `proxy_on_upstream_data` (data buffers, pausing to hold data, `close_stream`), the connection-close callbacks; properties `source.address`, `destination.address`, `connection.requested_server_name` |
 | Not supported | Foreign functions: they trap when called |
@@ -122,7 +122,7 @@ What the host provides:
 Each plugin runs several instances (Envoy runs one per worker). A request
 stays on one instance, and its contexts share that instance's memory. An
 instance that traps is replaced, with a new generation, so requests it was
-serving cannot touch its successor. `crates/fleet-wasm/tests` runs a plugin
+serving cannot touch its successor. `crates/wafi-wasm/tests` runs a plugin
 built with the official Rust SDK (`tests/plugin`) and hand-written ones
 that loop, exhaust memory or refuse their configuration. Coraza's
 proxy-wasm build (TinyGo, OWASP CRS) was also run in the gateway: it blocks
@@ -134,10 +134,10 @@ A product is a `main` that lists its modules:
 
 ```rust
 fn main() -> anyhow::Result<()> {
-    fleet_core::cli::main(Product {
-        name: "fleet-edge",
-        about: "Fleet edge: reverse proxy and WAF",
-        modules: vec![&fleet_auth::MODULE],
+    wafi_core::cli::main(Product {
+        name: "wafi-edge",
+        about: "WaFi Edge: reverse proxy and WAF",
+        modules: vec![&wafi_auth::MODULE],
         default_kind: SiteKind::PROXY,
         implicit_site: false,
     })
@@ -145,16 +145,16 @@ fn main() -> anyhow::Result<()> {
 ```
 
 The command line (`serve`, `check`, `reload`, `waf`, `xdp`, `version`, and
-the modules' commands) is the core's. `fleet-gateway`
-(`crates/fleet-gateway`) and `fleet-edge` (`crates/fleet-edge`) are the two
+the modules' commands) is the core's. `wafi-gateway`
+(`crates/wafi-gateway`) and `wafi-edge` (`crates/wafi-edge`) are the two
 products.
 
 ## Testing
 
 * The core's unit tests run without modules.
 * A module tests its configuration and logic on its own.
-* The products' integration tests (`crates/fleet-gateway/tests`,
-  `crates/fleet-edge/tests`) run whole gateways on loopback sockets. A test
-  that builds a gateway in code uses `fleet_gateway::build` with typed
+* The products' integration tests (`crates/wafi-gateway/tests`,
+  `crates/wafi-edge/tests`) run whole gateways on loopback sockets. A test
+  that builds a gateway in code uses `wafi_gateway::build` with typed
   `Settings`; a test that starts from configuration text calls
-  `fleet_gateway::install()` and then `Config::parse`.
+  `wafi_gateway::install()` and then `Config::parse`.
