@@ -34,7 +34,7 @@ const AZURE_PLATFORM: &str = "168.63.129.16/32";
 /// Where the statistics table is pinned for `wafi-gateway xdp status`.
 pub const STATS_PIN: &str = "/sys/fs/bpf/wafi-xdp-stats";
 
-const STATS: [&str; 9] = [
+const STATS: [&str; 10] = [
     "passed",
     "allowed",
     "denied",
@@ -44,6 +44,7 @@ const STATS: [&str; 9] = [
     "syn_cookie",
     "quic_limited",
     "throttled",
+    "udp_limited",
 ];
 
 /// How often the whole enforcement is read even while the stream runs.
@@ -153,6 +154,8 @@ struct Settings {
     quic_port: u64,
     quic_interval_ns: u64,
     quic_tolerance_ns: u64,
+    udp_interval_ns: u64,
+    udp_tolerance_ns: u64,
 }
 
 // SAFETY: plain integers, the layout of `struct config` in xdp_guard.c.
@@ -375,8 +378,10 @@ impl Gateway {
 #[derive(PartialEq)]
 struct Applied {
     allowed: Prefixes,
-    settings: [u64; 7],
+    settings: [u64; 9],
     open_ports: HashSet<u16>,
+    /// The `[[udp]]` proxies' ports.
+    udp_ports: HashSet<u16>,
 }
 
 fn applied(config: &Config) -> anyhow::Result<Applied> {
@@ -400,7 +405,11 @@ fn applied(config: &Config) -> anyhow::Result<Applied> {
             1_000_000_000 / u64::from(rate)
         }
     };
-    let (syn, quic) = (interval(xdp.syn_per_second), interval(xdp.quic_per_second));
+    let (syn, quic, udp) = (
+        interval(xdp.syn_per_second),
+        interval(xdp.quic_per_second),
+        interval(xdp.udp_per_second),
+    );
     let quic_port = if config.http3 {
         u64::from(config.listen.port().to_be())
     } else {
@@ -420,8 +429,11 @@ fn applied(config: &Config) -> anyhow::Result<Applied> {
             quic_port,
             quic,
             quic * u64::from(xdp.quic_burst),
+            udp,
+            udp * u64::from(xdp.udp_burst),
         ],
         open_ports,
+        udp_ports: config.udp.iter().map(|u| u.listen.port()).collect(),
     })
 }
 
@@ -434,6 +446,8 @@ struct Kernel {
     settings: Array<MapData, Settings>,
     ports: Array<MapData, u8>,
     open: HashSet<u16>,
+    udp_ports: Array<MapData, u8>,
+    udp_open: HashSet<u16>,
     throttles: BpfHashMap<MapData, Source, ThrottleRate>,
     throttled: std::collections::HashMap<Source, u32>,
     /// The SYN factor the settings were applied with.
@@ -462,6 +476,8 @@ impl Kernel {
                 quic_port: s[4],
                 quic_interval_ns: scale(s[5]),
                 quic_tolerance_ns: scale(s[6]),
+                udp_interval_ns: scale(s[7]),
+                udp_tolerance_ns: scale(s[8]),
             },
             0,
         )?;
@@ -473,6 +489,13 @@ impl Kernel {
             self.ports.set(u32::from(*port), &1, 0)?;
         }
         self.open = applied.open_ports.clone();
+        for port in self.udp_open.difference(&applied.udp_ports) {
+            self.udp_ports.set(u32::from(*port), &0, 0)?;
+        }
+        for port in &applied.udp_ports {
+            self.udp_ports.set(u32::from(*port), &1, 0)?;
+        }
+        self.udp_open = applied.udp_ports.clone();
         Ok(())
     }
 
@@ -531,6 +554,8 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
         settings: Array::try_from(map(&mut ebpf, "settings")?)?,
         ports: Array::try_from(map(&mut ebpf, "open_ports")?)?,
         open: HashSet::new(),
+        udp_ports: Array::try_from(map(&mut ebpf, "udp_ports")?)?,
+        udp_open: HashSet::new(),
         throttles: BpfHashMap::try_from(map(&mut ebpf, "throttles")?)?,
         throttled: std::collections::HashMap::new(),
         factor: 1.0,

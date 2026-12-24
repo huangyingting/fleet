@@ -8,6 +8,7 @@
     scripts/deploy.py ENV.json create-key NAME [--rpm N --tpm N --concurrency N]
     scripts/deploy.py ENV.json ssh [COMMAND...]
     scripts/deploy.py ENV.json lock-origin --nsg-resource-group RG --nsg NSG --ports 443,8080 [--source CIDR ...] [--dry-run]
+    scripts/deploy.py ENV.json ddos enable|disable|status [--yes] [--dry-run]
     scripts/deploy.py ENV.json destroy --yes
 
 Secrets (SSH key, WireGuard keys, tokens, function keys) live in
@@ -180,6 +181,13 @@ def gateway_params(env: Env) -> dict:
         # unless the environment asks.
         "ddosIpProtection": bool(gw.get("ddos_ip_protection", False)),
         "http3": bool(gw.get("http3", False)),
+        # Resources already deployed keep their names.
+        **({"name": gw["name"]} if gw.get("name") else {}),
+        # Several gateways (docs/high-availability.md): they need
+        # [security.redis] to share state.
+        "instanceCount": int(gw.get("instances", 1)),
+        "zones": [str(z) for z in gw.get("zones", [])],
+        "loadBalancer": gw.get("load_balancer", "none"),
     }
 
 
@@ -193,6 +201,7 @@ def deploy_gateway(env: Env) -> None:
     env.state["gateway_fqdn"] = outputs["fqdn"]
     # Grant roles to this principal for managed-identity integrations.
     env.state["gateway_principal_id"] = outputs.get("principalId", "")
+    env.state["gateway_instances"] = outputs.get("instances", [])
     env.save_state()
     log(f"gateway {outputs['fqdn']} ({outputs['publicIp']})")
 
@@ -546,11 +555,12 @@ def gateway_vm(env: Env) -> str:
     return names[0]
 
 
-def run_command(env: Env, script: str) -> str:
-    """Run a shell script on the gateway through Azure (no SSH: for
-    networks whose policies close port 22). Returns its output."""
+def run_command(env: Env, script: str, vm: str | None = None) -> str:
+    """Run a shell script on the gateway (or one of several, `vm`) through
+    Azure (no SSH: for networks whose policies close port 22). Returns its
+    output."""
     gw = env.gateway
-    result = az("vm", "run-command", "invoke", "-g", gw["resource_group"], "-n", gateway_vm(env),
+    result = az("vm", "run-command", "invoke", "-g", gw["resource_group"], "-n", vm or gateway_vm(env),
                 "--command-id", "RunShellScript", "--scripts", script, subscription=gw["subscription"])
     return "\n".join(v.get("message", "") for v in (result or {}).get("value", []))
 
@@ -600,6 +610,12 @@ def deploy_storage(env: Env) -> str:
     raise SystemExit(f"cannot use storage account {account}: {result.stderr.strip()}")
 
 
+def gateway_vms(env: Env) -> list[str]:
+    """Every gateway VM (several with `instances`)."""
+    names = [i["name"] for i in env.state.get("gateway_instances") or []]
+    return names or [gateway_vm(env)]
+
+
 def install_via_run_command(env: Env, archive: Path) -> str:
     """Install a bundle without SSH: encrypted with a one-time key, uploaded
     to private storage, fetched by the gateway through a read-only link that
@@ -623,7 +639,8 @@ def install_via_run_command(env: Env, archive: Path) -> str:
                   f"openssl enc -d -aes-256-cbc -pbkdf2 -in wafi-bundle.enc -out wafi-bundle.tgz -pass pass:{secret}; "
                   "rm wafi-bundle.enc; tar -xzf wafi-bundle.tgz && rm wafi-bundle.tgz; "
                   "bash /tmp/wafi-bundle/install.sh; rm -rf /tmp/wafi-bundle")
-        return run_command(env, script)
+        # Every gateway gets the same bundle.
+        return "\n".join(f"== {vm}\n{run_command(env, script, vm)}" for vm in gateway_vms(env))
     finally:
         sealed.unlink(missing_ok=True)
         subprocess.run(["az", "storage", "blob", "delete", "-c", "bundles", "-n", blob, *auth,
@@ -680,7 +697,7 @@ def configure(env: Env) -> None:
     shutil.rmtree(bundle)
 
     log(f"installing on gateway {env.state['gateway_fqdn']}")
-    if not ssh_reachable(env):
+    if len(gateway_vms(env)) > 1 or not ssh_reachable(env):
         # Port 22 closed (by policy, say): through Azure instead.
         log("SSH unreachable; installing through Azure run-command")
         try:
@@ -756,6 +773,41 @@ def lock_origin(env: Env, args) -> None:
         log(f"{args.nsg}: only {', '.join(sources)} reach ports {args.ports}")
 
 
+DDOS_PRICE = "about US$199 a month per public IP, plus overage"
+
+
+def ddos_command(resource_group: str, public_ip: str, enable: bool,
+                 subscription: str | None = None) -> list[str]:
+    """The `az` command that turns Azure DDoS IP Protection on or off for the
+    gateway's public IP."""
+    cmd = ["az", "network", "public-ip", "update", "--resource-group", resource_group,
+           "--name", public_ip, "--ddos-protection-mode", "Enabled" if enable else "Disabled"]
+    if subscription:
+        cmd += ["--subscription", subscription]
+    return cmd
+
+
+def ddos(env: Env, args) -> None:
+    gw = env.gateway
+    public_ip = f"{gw.get('name', 'wafi-gw')}-pip"
+    if args.action == "status":
+        ip = az("network", "public-ip", "show", "--resource-group", gw["resource_group"], "--name", public_ip,
+                subscription=gw.get("subscription"))
+        mode = ((ip or {}).get("ddosSettings") or {}).get("protectionMode", "Disabled")
+        print(f"{public_ip}: DDoS IP Protection {mode}")
+        return
+    enable = args.action == "enable"
+    cmd = ddos_command(gw["resource_group"], public_ip, enable, gw.get("subscription"))
+    if args.dry_run:
+        print(" ".join(cmd))
+        return
+    if enable and not args.yes:
+        raise SystemExit(f"DDoS IP Protection costs {DDOS_PRICE}. Run again with --yes to turn it on.")
+    log(f"{public_ip}: DDoS IP Protection {'on' if enable else 'off'}")
+    run(cmd + ["--only-show-errors", "-o", "none"])
+    print("Also set \"ddos_ip_protection\" in the environment's gateway, or the next infra run reverts it.")
+
+
 def destroy(env: Env) -> None:
     groups = [(env.gateway["subscription"], env.gateway["resource_group"])]
     for tenant in env.cfg["tenants"]:
@@ -788,6 +840,10 @@ def main() -> None:
     lock.add_argument("--subscription")
     lock.add_argument("--load-balancer", action="store_true", help="also allow Azure load balancer probes")
     lock.add_argument("--dry-run", action="store_true")
+    shield = sub.add_parser("ddos", help="Azure DDoS IP Protection for the gateway's public IP")
+    shield.add_argument("action", choices=["enable", "disable", "status"])
+    shield.add_argument("--yes", action="store_true", help=f"accept the cost ({DDOS_PRICE})")
+    shield.add_argument("--dry-run", action="store_true")
     gone = sub.add_parser("destroy")
     gone.add_argument("--yes", action="store_true", required=True)
     args = parser.parse_args()
@@ -807,6 +863,8 @@ def main() -> None:
             os.execvp("ssh", ["ssh", *ssh_base(env), f"{ADMIN_USER}@{env.state['gateway_ip']}"])
     if args.command == "lock-origin":
         lock_origin(env, args)
+    if args.command == "ddos":
+        ddos(env, args)
     if args.command == "destroy":
         destroy(env)
 

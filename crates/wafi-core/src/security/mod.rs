@@ -22,6 +22,7 @@ pub mod rule_stats;
 pub mod shared;
 pub mod state;
 pub mod under_attack;
+pub mod volumetric;
 pub mod waf_tuning;
 
 use std::net::{IpAddr, SocketAddr};
@@ -284,6 +285,10 @@ struct SecurityMetrics {
     enforcement: prometheus::IntCounterVec,
     entries: prometheus::IntGaugeVec,
     under_attack: prometheus::IntGauge,
+    nic_rx_bits: prometheus::IntGauge,
+    nic_rx_packets: prometheus::IntGauge,
+    nic_rx_dropped: prometheus::IntGauge,
+    nic_utilization: prometheus::IntGauge,
 }
 
 impl Security {
@@ -355,6 +360,10 @@ impl Security {
                 enforcement: metrics.enforcement.clone(),
                 entries: metrics.enforcement_entries.clone(),
                 under_attack: metrics.under_attack.clone(),
+                nic_rx_bits: metrics.nic_rx_bits.clone(),
+                nic_rx_packets: metrics.nic_rx_packets.clone(),
+                nic_rx_dropped: metrics.nic_rx_dropped.clone(),
+                nic_utilization: metrics.nic_utilization.clone(),
             },
             config,
         };
@@ -517,6 +526,10 @@ impl Security {
         });
         let this = self.clone();
         tokio::spawn(async move { this.watch_attacks().await });
+        if let Some(config) = self.config.volumetric.clone() {
+            let this = self.clone();
+            tokio::spawn(async move { this.watch_link(config).await });
+        }
         if self.distribution.is_some() {
             let this = self.clone();
             tokio::spawn(async move {
@@ -722,6 +735,65 @@ impl Security {
                     self.set_under_attack(None, true).await;
                 }
                 None => {}
+            }
+        }
+    }
+
+    /// The network link, once a second: rates for the metrics, and a flood
+    /// filling it audited (and the under-attack mode turned on).
+    async fn watch_link(self: Arc<Self>, config: volumetric::VolumetricConfig) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let mut watch = volumetric::Watch::default();
+        let mut previous: Option<volumetric::Sample> = None;
+        let capacity = config.capacity_mbps as f64 * 1_000_000.0;
+        loop {
+            tick.tick().await;
+            let at = started.elapsed().as_secs_f64();
+            let sample = match volumetric::read(&config.statistics_dir, &config.interface, at) {
+                Ok(sample) => sample,
+                Err(e) => {
+                    tracing::debug!(error = %e, interface = %config.interface, "interface counters unavailable");
+                    continue;
+                }
+            };
+            let Some(before) = previous.replace(sample) else {
+                continue;
+            };
+            let rates = volumetric::rates(&before, &sample);
+            let utilization = rates.bits_per_second / capacity;
+            self.metrics.nic_rx_bits.set(rates.bits_per_second as i64);
+            self.metrics
+                .nic_rx_packets
+                .set(rates.packets_per_second as i64);
+            self.metrics
+                .nic_rx_dropped
+                .set(rates.dropped_per_second as i64);
+            self.metrics
+                .nic_utilization
+                .set((utilization * 100.0) as i64);
+            if !watch.observe(&config, utilization, state::now()) {
+                continue;
+            }
+            let detail = format!(
+                "{:.0}% of the link ({:.0} Mbit/s, {:.0} packets/s, {:.0} dropped/s)",
+                utilization * 100.0,
+                rates.bits_per_second / 1e6,
+                rates.packets_per_second,
+                rates.dropped_per_second
+            );
+            tracing::error!(%detail, "volumetric attack suspected: see docs/ddos-runbook.md");
+            self.audit.record(SecurityEvent {
+                ts: wafi_common::util::unix_now(),
+                action: "detect".into(),
+                source: "volumetric_suspected".into(),
+                detail: Some(detail.clone()),
+                ..Default::default()
+            });
+            if config.under_attack && self.state.under_attack().is_none() {
+                let secs = self.policy.load().under_attack.default_secs;
+                self.set_under_attack(Some((secs, format!("volumetric: {detail}"))), true)
+                    .await;
             }
         }
     }

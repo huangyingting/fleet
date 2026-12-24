@@ -30,6 +30,21 @@ param ddosIpProtection bool = false
 @description('Open UDP 443 for HTTP/3 (the gateway needs http3 = true).')
 param http3 bool = false
 
+@description('Gateway VMs. More than one needs shared state ([security.redis]); see docs/high-availability.md.')
+@minValue(1)
+@maxValue(10)
+param instanceCount int = 1
+
+@description('Availability zones to spread the VMs over (e.g. [\'1\', \'2\', \'3\']); none: regional.')
+param zones array = []
+
+@description('none: one public IP per VM (DNS round robin, no extra cost); standard: an Azure Standard Load Balancer in front (billed per rule and data processed).')
+@allowed([
+  'none'
+  'standard'
+])
+param loadBalancer string = 'none'
+
 @allowed([
   'StandardSSD_LRS'
   'Premium_LRS'
@@ -40,6 +55,12 @@ param tags object = {
   project: 'wafi'
   component: 'gateway'
 }
+
+// Instance 0 keeps the single gateway's names, so existing deployments
+// are unchanged.
+var instanceNames = [for i in range(0, instanceCount): i == 0 ? name : '${name}-${i}']
+var balanced = loadBalancer == 'standard'
+var lbName = '${name}-lb'
 
 var wireguardSource = empty(wireguardSourceIps) ? {
   sourceAddressPrefix: 'Internet'
@@ -151,8 +172,8 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   }
 }
 
-resource publicIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = {
-  name: '${name}-pip'
+resource publicIps 'Microsoft.Network/publicIPAddresses@2024-05-01' = [for (instance, i) in instanceNames: {
+  name: '${instance}-pip'
   location: location
   tags: tags
   sku: {
@@ -162,17 +183,112 @@ resource publicIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = {
     publicIPAllocationMethod: 'Static'
     publicIPAddressVersion: 'IPv4'
     dnsSettings: {
-      domainNameLabel: dnsLabel
+      // Behind a load balancer the label is the balancer's.
+      domainNameLabel: (i == 0 && !balanced) ? dnsLabel : '${dnsLabel}-${i}'
     }
     // Only set when enabled (the API refuses ddosSettings otherwise).
     ddosSettings: ddosIpProtection ? {
       protectionMode: 'Enabled'
     } : null
   }
+}]
+
+resource lbIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = if (balanced) {
+  name: '${lbName}-pip'
+  location: location
+  tags: tags
+  sku: {
+    name: 'Standard'
+  }
+  zones: empty(zones) ? null : zones
+  properties: {
+    publicIPAllocationMethod: 'Static'
+    publicIPAddressVersion: 'IPv4'
+    dnsSettings: {
+      domainNameLabel: dnsLabel
+    }
+    ddosSettings: ddosIpProtection ? {
+      protectionMode: 'Enabled'
+    } : null
+  }
 }
 
-resource nic 'Microsoft.Network/networkInterfaces@2024-05-01' = {
-  name: '${name}-nic'
+var lbRules = concat([
+  {
+    port: 443
+    protocol: 'Tcp'
+  }
+  {
+    port: 80
+    protocol: 'Tcp'
+  }
+], http3 ? [
+  {
+    port: 443
+    protocol: 'Udp'
+  }
+] : [])
+
+resource lb 'Microsoft.Network/loadBalancers@2024-05-01' = if (balanced) {
+  name: lbName
+  location: location
+  tags: tags
+  sku: {
+    name: 'Standard'
+  }
+  properties: {
+    frontendIPConfigurations: [
+      {
+        name: 'frontend'
+        properties: {
+          publicIPAddress: {
+            id: lbIp.id
+          }
+        }
+      }
+    ]
+    backendAddressPools: [
+      {
+        name: 'gateways'
+      }
+    ]
+    probes: [
+      {
+        name: 'https'
+        properties: {
+          protocol: 'Tcp'
+          port: 443
+          intervalInSeconds: 5
+          numberOfProbes: 2
+        }
+      }
+    ]
+    loadBalancingRules: [for rule in lbRules: {
+      name: '${toLower(rule.protocol)}-${rule.port}'
+      properties: {
+        frontendIPConfiguration: {
+          id: resourceId('Microsoft.Network/loadBalancers/frontendIPConfigurations', lbName, 'frontend')
+        }
+        backendAddressPool: {
+          id: resourceId('Microsoft.Network/loadBalancers/backendAddressPools', lbName, 'gateways')
+        }
+        probe: {
+          id: resourceId('Microsoft.Network/loadBalancers/probes', lbName, 'https')
+        }
+        protocol: rule.protocol
+        frontendPort: rule.port
+        backendPort: rule.port
+        idleTimeoutInMinutes: 15
+        enableTcpReset: rule.protocol == 'Tcp'
+        // The VMs keep their own public IPs for outbound traffic.
+        disableOutboundSnat: true
+      }
+    }]
+  }
+}
+
+resource nics 'Microsoft.Network/networkInterfaces@2024-05-01' = [for (instance, i) in instanceNames: {
+  name: '${instance}-nic'
   location: location
   tags: tags
   properties: {
@@ -185,18 +301,27 @@ resource nic 'Microsoft.Network/networkInterfaces@2024-05-01' = {
           }
           privateIPAllocationMethod: 'Dynamic'
           publicIPAddress: {
-            id: publicIp.id
+            id: publicIps[i].id
           }
+          loadBalancerBackendAddressPools: balanced ? [
+            {
+              id: resourceId('Microsoft.Network/loadBalancers/backendAddressPools', lbName, 'gateways')
+            }
+          ] : []
         }
       }
     ]
   }
-}
+  dependsOn: [
+    lb
+  ]
+}]
 
-resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
-  name: name
+resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [for (instance, i) in instanceNames: {
+  name: instance
   location: location
   tags: tags
+  zones: empty(zones) ? null : [zones[i % length(zones)]]
   // For managed-identity integrations (Azure OpenAI providers, Content
   // Safety, Azure Monitor export, Redis); it has no roles until granted.
   identity: {
@@ -221,7 +346,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
         version: 'latest'
       }
       osDisk: {
-        name: '${name}-osdisk'
+        name: '${instance}-osdisk'
         createOption: 'FromImage'
         diskSizeGB: osDiskSizeGB
         managedDisk: {
@@ -231,7 +356,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
       }
     }
     osProfile: {
-      computerName: name
+      computerName: instance
       adminUsername: adminUsername
       customData: base64(loadTextContent('cloud-init.yaml'))
       linuxConfiguration: {
@@ -258,7 +383,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
     networkProfile: {
       networkInterfaces: [
         {
-          id: nic.id
+          id: nics[i].id
         }
       ]
     }
@@ -268,9 +393,16 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
       }
     }
   }
-}
+}]
 
-output publicIp string = publicIp.properties.ipAddress
-output fqdn string = publicIp.properties.dnsSettings.fqdn
+// The entry point: the load balancer's, or the first VM's.
+output publicIp string = balanced ? lbIp!.properties.ipAddress : publicIps[0].properties.ipAddress
+output fqdn string = balanced ? lbIp!.properties.dnsSettings.fqdn : publicIps[0].properties.dnsSettings.fqdn
 output adminUsername string = adminUsername
-output principalId string = vm.identity.principalId
+output principalId string = vms[0].identity.principalId
+output instances array = [for (instance, i) in instanceNames: {
+  name: instance
+  publicIp: publicIps[i].properties.ipAddress
+  fqdn: publicIps[i].properties.dnsSettings.fqdn
+  principalId: vms[i].identity.principalId
+}]

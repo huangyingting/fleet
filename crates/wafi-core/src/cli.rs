@@ -687,6 +687,18 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
             }
         }));
     }
+    for udp in app.config.udp.clone() {
+        let (gw, stop) = (gw.clone(), public_stop.clone());
+        let socket = tokio::net::UdpSocket::bind(udp.listen)
+            .await
+            .map_err(|e| anyhow::anyhow!("udp {}: binding {}: {e}", udp.name, udp.listen))?;
+        tcp_tasks.push(tokio::spawn(async move {
+            let name = udp.name.clone();
+            if let Err(e) = crate::udp::serve(gw, udp, socket, stop).await {
+                tracing::error!(udp = %name, error = %format!("{e:#}"), "UDP listener failed");
+            }
+        }));
+    }
     handoff::announce_ready();
     crate::edge::serve_public(app, crate::public_service(gw), public, tls, public_stop).await?;
     admin_task.await??;

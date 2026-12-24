@@ -15,6 +15,8 @@
 //      own (bpf_tcp_gen_syncookie), so the flood never reaches the stack;
 //      the kernel checks the cookie in the client's ACK;
 //   6. QUIC handshake packets (long header) to the HTTP/3 port over each
+//      source's rate are dropped;
+//   7. UDP datagrams to the UDP proxies' ports (udp_ports) over each
 //      source's rate are dropped.
 //
 // Everything else passes: the program only ever removes traffic that the
@@ -171,6 +173,9 @@ struct config {
 	/* QUIC handshake packets per source, as for SYNs. */
 	__u64 quic_interval_ns;
 	__u64 quic_tolerance_ns;
+	/* Datagrams per source to the UDP proxies' ports; 0 disables. */
+	__u64 udp_interval_ns;
+	__u64 udp_tolerance_ns;
 };
 
 enum {
@@ -183,6 +188,7 @@ enum {
 	STAT_SYN_COOKIE,
 	STAT_QUIC_LIMITED,
 	STAT_THROTTLED,
+	STAT_UDP_LIMITED,
 	STAT_COUNT,
 };
 
@@ -247,6 +253,22 @@ struct {
 	__type(key, struct source);
 	__type(value, __u64);
 } quic_rate SEC(".maps");
+
+/* Per source: datagrams to the UDP proxies' ports (GCRA). */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 262144);
+	__type(key, struct source);
+	__type(value, __u64);
+} udp_rate SEC(".maps");
+
+/* UDP ports of the gateway's UDP proxies (host order index). */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 65536);
+	__type(key, __u32);
+	__type(value, __u8);
+} udp_ports SEC(".maps");
 
 /* TCP ports something listens on (host order index), for
  * drop_closed_ports. */
@@ -602,13 +624,22 @@ static __attribute__((always_inline)) int on_syn(struct xdp_md *ctx, struct sour
 static __attribute__((always_inline)) int on_udp(struct source *src, struct udphdr *udp, void *end)
 {
 	struct config *cfg = config();
-	if (!cfg || !cfg->quic_port || udp->dest != (__u16)cfg->quic_port)
+	if (!cfg)
 		return count(STAT_PASSED, XDP_PASS);
-	__u8 *first = (__u8 *)(udp + 1);
-	if ((void *)(first + 1) > end || !(*first & 0x80))
+	if (cfg->quic_port && udp->dest == (__u16)cfg->quic_port) {
+		__u8 *first = (__u8 *)(udp + 1);
+		if ((void *)(first + 1) > end || !(*first & 0x80))
+			return count(STAT_PASSED, XDP_PASS);
+		if (!within_rate(&quic_rate, src, cfg->quic_interval_ns, cfg->quic_tolerance_ns))
+			return count(STAT_QUIC_LIMITED, XDP_DROP);
 		return count(STAT_PASSED, XDP_PASS);
-	if (!within_rate(&quic_rate, src, cfg->quic_interval_ns, cfg->quic_tolerance_ns))
-		return count(STAT_QUIC_LIMITED, XDP_DROP);
+	}
+	if (cfg->udp_interval_ns) {
+		__u32 port = htons(udp->dest);
+		__u8 *proxied = bpf_map_lookup_elem(&udp_ports, &port);
+		if (proxied && *proxied && !within_rate(&udp_rate, src, cfg->udp_interval_ns, cfg->udp_tolerance_ns))
+			return count(STAT_UDP_LIMITED, XDP_DROP);
+	}
 	return count(STAT_PASSED, XDP_PASS);
 }
 

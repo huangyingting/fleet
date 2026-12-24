@@ -36,6 +36,12 @@ pub struct Metrics {
     pub enforcement: IntCounterVec,
     pub enforcement_entries: IntGaugeVec,
     pub under_attack: prometheus::IntGauge,
+    pub udp_packets: IntCounterVec,
+    pub udp_sessions: IntGaugeVec,
+    pub nic_rx_bits: prometheus::IntGauge,
+    pub nic_rx_packets: prometheus::IntGauge,
+    pub nic_rx_dropped: prometheus::IntGauge,
+    pub nic_utilization: prometheus::IntGauge,
 }
 
 impl Metrics {
@@ -204,6 +210,32 @@ impl Metrics {
         let under_attack =
             prometheus::IntGauge::new("under_attack", "1 while the under-attack mode is on")
                 .unwrap();
+        let udp_packets = IntCounterVec::new(Opts::new("udp_packets_total", "UDP proxy datagrams by result (forwarded, returned, banned, rate_limited, full, not_allowed, error)"), &["listener", "result"]).unwrap();
+        let udp_sessions = IntGaugeVec::new(
+            Opts::new("udp_sessions", "Open UDP proxy sessions"),
+            &["listener"],
+        )
+        .unwrap();
+        let nic_rx_bits = prometheus::IntGauge::new(
+            "nic_rx_bits_per_second",
+            "Incoming bandwidth on the public interface",
+        )
+        .unwrap();
+        let nic_rx_packets = prometheus::IntGauge::new(
+            "nic_rx_packets_per_second",
+            "Incoming packets per second on the public interface",
+        )
+        .unwrap();
+        let nic_rx_dropped = prometheus::IntGauge::new(
+            "nic_rx_dropped_per_second",
+            "Incoming packets the interface dropped per second",
+        )
+        .unwrap();
+        let nic_utilization = prometheus::IntGauge::new(
+            "nic_utilization_percent",
+            "Share of the link capacity in use, incoming",
+        )
+        .unwrap();
         let shared = Registry::new();
         for collector in [
             Box::new(rejected.clone()) as Box<dyn prometheus::core::Collector>,
@@ -232,6 +264,12 @@ impl Metrics {
             Box::new(enforcement.clone()),
             Box::new(enforcement_entries.clone()),
             Box::new(under_attack.clone()),
+            Box::new(udp_packets.clone()),
+            Box::new(udp_sessions.clone()),
+            Box::new(nic_rx_bits.clone()),
+            Box::new(nic_rx_packets.clone()),
+            Box::new(nic_rx_dropped.clone()),
+            Box::new(nic_utilization.clone()),
         ] {
             registry.register(collector).unwrap();
         }
@@ -264,6 +302,12 @@ impl Metrics {
             enforcement,
             enforcement_entries,
             under_attack,
+            udp_packets,
+            udp_sessions,
+            nic_rx_bits,
+            nic_rx_packets,
+            nic_rx_dropped,
+            nic_utilization,
         }
     }
 

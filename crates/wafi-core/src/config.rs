@@ -62,6 +62,12 @@ pub struct Config {
     /// MQTT, any TLS service by name).
     #[serde(default)]
     pub tcp: Vec<TcpProxy>,
+    /// UDP proxies: datagrams forwarded to upstreams, replies sent back
+    /// (DNS, games, VoIP).
+    #[serde(default)]
+    pub udp: Vec<UdpProxy>,
+    /// Watch the network link for floods that fill it.
+    pub volumetric: Option<crate::security::volumetric::VolumetricConfig>,
     /// Client certificates (mutual TLS) for sites and TCP proxies that ask
     /// for them: the CAs they must chain to.
     pub client_certs: Option<ClientCerts>,
@@ -690,6 +696,35 @@ pub struct UpstreamTls {
     pub ca_file: Option<PathBuf>,
 }
 
+/// A UDP listener forwarding datagrams to upstreams.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpProxy {
+    /// Names it in logs and metrics.
+    pub name: String,
+    pub listen: SocketAddr,
+    /// `host:port`, in turn for new sessions.
+    pub upstreams: Vec<String>,
+    /// A session ends after this long without a datagram either way.
+    #[serde(default = "default_udp_idle")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_udp_sessions")]
+    pub max_sessions: usize,
+    /// Datagrams per second from one source (IPv6: per /64); 0: no limit.
+    #[serde(default)]
+    pub packets_per_second_per_source: u32,
+    /// Sources allowed (addresses, CIDR); everyone when empty.
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+fn default_udp_idle() -> u64 {
+    60
+}
+fn default_udp_sessions() -> usize {
+    100_000
+}
+
 /// A TCP listener forwarding connections to upstreams (layer 4).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -864,6 +899,12 @@ pub struct Xdp {
     pub quic_per_second: u32,
     #[serde(default = "default_quic_burst")]
     pub quic_burst: u32,
+    /// Datagrams per second per source to the `[[udp]]` proxies' ports; 0
+    /// turns the limit off.
+    #[serde(default)]
+    pub udp_per_second: u32,
+    #[serde(default = "default_quic_burst")]
+    pub udp_burst: u32,
     /// Countries (ISO codes) dropped outright, from the security policy's
     /// `[geo]` databases.
     #[serde(default)]
@@ -1187,6 +1228,8 @@ impl Default for Config {
             xdp: None,
             http3: false,
             tcp: Vec::new(),
+            udp: Vec::new(),
+            volumetric: None,
             client_certs: None,
             tracing: None,
             ext: Sections::default(),
@@ -1492,6 +1535,42 @@ impl Config {
         let mut tcp_names = HashSet::new();
         let mut taken = vec![self.listen, self.admin_listen];
         taken.extend(self.http_redirect_listen);
+        if let Some(v) = &self.volumetric {
+            v.validate()?;
+        }
+        let mut udp_names = HashSet::new();
+        for udp in &self.udp {
+            let name = &udp.name;
+            ensure!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "udp.name {name:?}: letters, digits, - and _ only"
+            );
+            ensure!(
+                udp_names.insert(name.as_str()),
+                "udp {name} is defined twice"
+            );
+            ensure!(!udp.upstreams.is_empty(), "udp {name} has no upstreams");
+            for upstream in &udp.upstreams {
+                ensure!(
+                    host_port(upstream).is_some(),
+                    "udp {name}: upstream {upstream} is not host:port"
+                );
+            }
+            ensure!(
+                udp.max_sessions >= 1,
+                "udp {name}: max_sessions must be at least 1"
+            );
+            crate::security::ipset::IpSet::parse(udp.allow.iter().map(String::as_str))
+                .with_context(|| format!("udp {name}: allow"))?;
+            ensure!(
+                !(self.http3 && udp.listen.port() == self.listen.port()),
+                "udp {name}: port {} is HTTP/3's",
+                udp.listen.port()
+            );
+        }
         for tcp in &self.tcp {
             let name = &tcp.name;
             ensure!(
@@ -1648,6 +1727,10 @@ impl Config {
             ensure!(
                 xdp.quic_per_second == 0 || xdp.quic_burst >= 1,
                 "xdp.quic_burst must be at least 1"
+            );
+            ensure!(
+                xdp.udp_per_second == 0 || xdp.udp_burst >= 1,
+                "xdp.udp_burst must be at least 1"
             );
             for country in &xdp.deny_countries {
                 ensure!(

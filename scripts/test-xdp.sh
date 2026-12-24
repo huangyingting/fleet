@@ -2,7 +2,7 @@
 # End-to-end test of the XDP guard in a network namespace (needs sudo and
 # clang; touches no real interface):
 #
-#   veth vxdp0 (10.199.0.1, gateway) <-> vxdp1 in netns xdpt (clients .2-.5)
+#   veth vxdp0 (10.199.0.1, gateway) <-> vxdp1 in netns xdpt (clients .2-.6)
 #
 # Checks: allowed traffic passes; deny-listed and banned sources are dropped
 # in the driver; a SYN flood from one source is cut to its rate while other
@@ -10,8 +10,8 @@
 # closed ports are dropped; QUIC handshake floods are cut; bans reach the
 # driver through the enforcement stream within a second; a throttled
 # source gets its own SYN rate, and the under-attack mode scales the
-# rates; the counters
-# reach the gateway's metrics; a reload (SIGHUP) takes effect; under a
+# rates; UDP floods to a UDP proxy's port are cut; the counters reach the
+# gateway's metrics; a reload (SIGHUP) takes effect; under a
 # spoofed SYN flood the guard answers with SYN cookies and real clients
 # still connect; the filter disappears when its process stops.
 #
@@ -84,12 +84,18 @@ state_dir = "$WORK/state"
 [[pools]]
 name = "m"
 backends = ["http://127.0.0.1:1"]
+[[udp]]
+name = "dns"
+listen = "10.199.0.1:5353"
+upstreams = ["127.0.0.1:5354"]
 [xdp]
 interface = "vxdp0"
 syn_per_second = 20
 syn_burst = 20
 quic_per_second = 20
 quic_burst = 20
+udp_per_second = 20
+udp_burst = 20
 drop_closed_ports = true
 deny_ip_sets = ["blocked"]
 stats_file = "$WORK/xdp-stats.json"
@@ -206,6 +212,13 @@ for i in range(count):
         tcp = tcp[:16] + struct.pack("!H", csum(src + dst + struct.pack("!LxxxB", 20, 6) + tcp)) + tcp[18:]
         ext = bytes([6, 0, 1, 4, 0, 0, 0, 0])
         frame = eth(b"\x86\xdd") + struct.pack("!LHBB", 6 << 28, len(ext) + len(tcp), 60, 64) + src + dst + ext + tcp
+    elif kind == "udp":
+        # Datagrams to the UDP proxy's port.
+        src, dst = socket.inet_aton("10.199.0.4"), socket.inet_aton("10.199.0.1")
+        payload = os.urandom(64)
+        udp = struct.pack("!HHHH", random.randint(1024, 65535), 5353, 8 + len(payload), 0) + payload
+        ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), i & 0xffff, 0, 64, 17, 0, src, dst)
+        frame = eth(b"\x08\x00") + ip[:10] + struct.pack("!H", csum(ip)) + ip[12:] + udp
     elif kind == "quic":
         # QUIC long-header (Initial) packets to the HTTP/3 port.
         src, dst = socket.inet_aton("10.199.0.4"), socket.inet_aton("10.199.0.1")
@@ -245,6 +258,12 @@ frames quic 3000
 limited=$(( $(counter quic_limited) - before ))
 [ "$limited" -gt 2900 ] || fail "QUIC handshake flood: only $limited of 3000 dropped"
 echo "ok: QUIC handshake flood cut ($limited of 3000 dropped)"
+
+before=$(counter udp_limited)
+frames udp 3000
+limited=$(( $(counter udp_limited) - before ))
+[ "$limited" -gt 2900 ] || fail "UDP flood to the UDP proxy: only $limited of 3000 dropped"
+echo "ok: UDP flood to a UDP proxy's port cut ($limited of 3000 dropped)"
 
 sleep 6
 metrics=$(curl -s -H "Authorization: Bearer $(cat "$WORK/admin.token")" http://127.0.0.1:19190/metrics)

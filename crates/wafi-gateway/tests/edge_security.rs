@@ -1772,3 +1772,63 @@ async fn upstreams_can_tell_requests_came_through_wafi() {
         300
     ));
 }
+
+#[tokio::test]
+async fn a_full_link_is_reported_and_turns_the_mode_on() {
+    let dir = std::env::temp_dir().join(format!("wafi-link-{}", fastrand::u64(..)));
+    let stats = dir.join("eth9/statistics");
+    std::fs::create_dir_all(&stats).unwrap();
+    let write = |bytes: u64, packets: u64| {
+        std::fs::write(stats.join("rx_bytes"), bytes.to_string()).unwrap();
+        std::fs::write(stats.join("rx_packets"), packets.to_string()).unwrap();
+        std::fs::write(stats.join("rx_dropped"), "0").unwrap();
+    };
+    write(0, 0);
+    let edge = Edge2::start_with("", |config| {
+        config.volumetric = Some(wafi_core::security::volumetric::VolumetricConfig {
+            interface: "eth9".into(),
+            capacity_mbps: 1000,
+            threshold: 0.8,
+            for_secs: 2,
+            under_attack: true,
+            statistics_dir: dir.clone(),
+        });
+    })
+    .await;
+    // About 950 Mbit/s for six seconds: the counters as a flood moves them.
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(8);
+    let mut on = false;
+    while Instant::now() < deadline {
+        let secs = started.elapsed().as_secs_f64();
+        write((secs * 118_750_000.0) as u64, (secs * 1_500_000.0) as u64);
+        let (_, mode) = edge
+            .admin(
+                reqwest::Method::GET,
+                "/admin/v1/security/under_attack",
+                None,
+            )
+            .await;
+        if mode["on"] == true {
+            assert!(
+                mode["mode"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("volumetric:")
+            );
+            on = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(on, "the full link did not turn the mode on");
+    let metrics = edge.app.metrics.render();
+    let utilization: i64 = metrics
+        .lines()
+        .find(|l| l.starts_with("wafi_gateway_nic_utilization_percent "))
+        .and_then(|l| l.rsplit(' ').next()?.parse().ok())
+        .unwrap();
+    assert!((80..=110).contains(&utilization), "{utilization}%");
+    edge.audit_until(|e| e["source"] == "volumetric_suspected")
+        .await;
+}

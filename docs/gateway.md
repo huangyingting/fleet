@@ -763,6 +763,28 @@ At the connection level, HTTP/3 has the same protections as TCP:
 * under load, new clients must first prove their address (a stateless
   Retry), so spoofed sources cannot use the gateway to amplify traffic.
 
+### UDP
+
+```toml
+[[udp]]
+name = "dns"
+listen = "0.0.0.0:53"
+upstreams = ["10.0.0.5:53", "10.0.0.6:53"]   # in turn, per new session
+idle_timeout_secs = 60       # a session ends after this long without traffic
+max_sessions = 100000
+packets_per_second_per_source = 200   # 0: no limit (IPv6 per /64)
+# allow = ["10.0.0.0/8"]     # sources allowed; everyone when empty
+```
+
+One session per client address, with its own upstream socket so replies
+find their way back. Bans and network bans apply (and throttles, their
+requests per second as packets per second). In the driver, `[xdp]
+udp_per_second` and `udp_burst` cap each source's datagrams to these ports
+(counter `udp_limited`). Metrics: `wafi_gateway_udp_packets_total`
+(forwarded, returned, banned, rate_limited, full, not_allowed, error),
+`wafi_gateway_udp_sessions`. A reload starts the listener again (UDP
+sessions are not handed over).
+
 ### WAF
 
 ```toml
@@ -1667,6 +1689,23 @@ Matches are audited with `source = "patch"`; a patch may expire.
 **Origins** should only answer the gateway: see `origin-lockdown.md`
 (`origin_auth` on a site signs every upstream request; `deploy.py
 lock-origin` restricts the network).
+
+### Floods that fill the link
+
+```toml
+[volumetric]
+interface = "eth0"
+capacity_mbps = 12500        # the VM size's bandwidth
+threshold = 0.8
+for_secs = 3
+under_attack = true          # also turn the under-attack mode on
+```
+
+Metrics `wafi_gateway_nic_rx_bits_per_second`, `..._packets_per_second`,
+`..._dropped_per_second`, `wafi_gateway_nic_utilization_percent`; a
+`volumetric_suspected` audit event. Escalation (Azure DDoS IP Protection
+with `deploy.py ENV.json ddos enable --yes`, a scrubbing front) is in
+`ddos-runbook.md`; several gateways in `high-availability.md`.
 
 ### Several instances, SIEM, CDNs
 
