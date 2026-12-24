@@ -325,9 +325,25 @@ pub fn context(app: &App, peer: SocketAddr, req: &Request) -> RequestContext {
 pub async fn edge_guard(
     State(gw): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Response {
+    guarded(gw, peer, req, |req| next.run(req)).await
+}
+
+/// [`edge_guard`] with the rest of the pipeline as a plain function: the
+/// public router calls it with the dispatcher directly, without a
+/// middleware layer (a boxed future and a service clone per request).
+pub(crate) async fn guarded<F, Fut>(
+    gw: Arc<Gateway>,
+    peer: SocketAddr,
+    mut req: Request,
+    next: F,
+) -> Response
+where
+    F: FnOnce(Request) -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
     let started = Instant::now();
     let app = gw.app.clone();
     let grpc = crate::grpc::is_grpc(req.headers());
@@ -638,7 +654,7 @@ pub async fn edge_guard(
                 req.extensions_mut().insert(site);
             }
             req.extensions_mut().insert(ctx);
-            return next.run(req).await;
+            return next(req).await;
         }
     };
     let reason = match (denial.source, denial.action) {

@@ -422,9 +422,11 @@ pub struct Activity {
     last_io: AtomicU64,
     /// Upgraded to a WebSocket: judged by traffic, not by requests.
     upgraded: AtomicBool,
-    /// Per response: when it last handed data over without being asked for
-    /// more (0: not waiting on the client).
+    /// Per HTTP/2 response: when it last handed data over without being
+    /// asked for more (0: not waiting on the client).
     streams: Mutex<Vec<Weak<AtomicU64>>>,
+    /// The same for the HTTP/1 response (one at a time).
+    handed: AtomicU64,
     closed: AtomicBool,
     waker: futures_util::task::AtomicWaker,
 }
@@ -439,6 +441,7 @@ impl Activity {
             last_io: AtomicU64::new(now),
             upgraded: AtomicBool::new(false),
             streams: Mutex::new(Vec::new()),
+            handed: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             waker: futures_util::task::AtomicWaker::new(),
         }
@@ -488,6 +491,7 @@ impl Connections {
         } else {
             limits.idle_ms
         };
+        let stalled = |since: u64| since != 0 && now.saturating_sub(since) > limits.send_ms;
         let mut closed = [0; 3];
         for entry in self.0.iter() {
             let a = entry.value();
@@ -499,14 +503,15 @@ impl Connections {
                     .then_some(2)
             } else if a.active.load(Ordering::Acquire) == 0 {
                 (now.saturating_sub(a.idle_since.load(Ordering::Relaxed)) > idle_limit).then_some(0)
+            } else if stalled(a.handed.load(Ordering::Relaxed)) {
+                Some(1)
             } else {
                 let mut streams = a.streams.lock().unwrap();
                 streams.retain(|s| s.strong_count() > 0);
                 streams
                     .iter()
                     .filter_map(Weak::upgrade)
-                    .map(|s| s.load(Ordering::Relaxed))
-                    .any(|since| since != 0 && now.saturating_sub(since) > limits.send_ms)
+                    .any(|s| stalled(s.load(Ordering::Relaxed)))
                     .then_some(1)
             };
             if let Some(reason) = reason {
@@ -542,48 +547,46 @@ impl Drop for Registration {
     }
 }
 
-/// Request middleware: counts the connection's requests in flight until
-/// their responses finish, and notes responses waiting on the client.
-pub async fn track_requests(
-    axum::extract::State(app): axum::extract::State<Arc<App>>,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let Some(activity) = app.connections.get(&peer) else {
-        let mut response = next.run(req).await;
-        crate::security_headers(response.headers_mut());
-        return response;
-    };
-    activity.active.fetch_add(1, Ordering::AcqRel);
-    activity.requests.fetch_add(1, Ordering::AcqRel);
-    let mut tracked = Tracked {
-        inner: axum::body::Body::empty(),
-        activity: activity.clone(),
-        handed: Arc::new(AtomicU64::new(0)),
-    };
-    let mut response = next.run(req).await;
-    crate::security_headers(response.headers_mut());
-    if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
-        activity.upgraded.store(true, Ordering::Release);
-    }
-    activity
-        .streams
-        .lock()
-        .unwrap()
-        .push(Arc::downgrade(&tracked.handed));
-    let (parts, body) = response.into_parts();
-    tracked.inner = body;
-    axum::response::Response::from_parts(parts, axum::body::Body::new(tracked))
-}
-
-/// A response body that reports to its connection's [`Activity`].
-struct Tracked {
+/// A response body that reports to its connection's [`Activity`]: the
+/// request counts as in flight until it is dropped, and a body waiting on
+/// the client is noted for the sweep.
+pub(crate) struct Tracked {
     inner: axum::body::Body,
     activity: Arc<Activity>,
     /// When data was last handed over without the next frame being asked
-    /// for (0: not waiting on the client).
-    handed: Arc<AtomicU64>,
+    /// for (0: not waiting on the client): the connection's own slot for
+    /// HTTP/1, one per stream for HTTP/2.
+    handed: Option<Arc<AtomicU64>>,
+}
+
+impl Tracked {
+    /// Counts a request in flight on the connection.
+    fn start(activity: &Activity) {
+        activity.active.fetch_add(1, Ordering::AcqRel);
+        activity.requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Tracks a response's body (its request counted by [`Tracked::start`]).
+    fn new(activity: Arc<Activity>, inner: axum::body::Body, http1: bool) -> Self {
+        let handed = (!http1).then(|| {
+            let handed = Arc::new(AtomicU64::new(0));
+            activity
+                .streams
+                .lock()
+                .unwrap()
+                .push(Arc::downgrade(&handed));
+            handed
+        });
+        Self {
+            inner,
+            activity,
+            handed,
+        }
+    }
+
+    fn handed(&self) -> &AtomicU64 {
+        self.handed.as_deref().unwrap_or(&self.activity.handed)
+    }
 }
 
 impl hyper::body::Body for Tracked {
@@ -596,7 +599,7 @@ impl hyper::body::Body for Tracked {
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
         let result = Pin::new(&mut self.inner).poll_frame(cx);
         let waiting = matches!(&result, Poll::Ready(Some(Ok(_))));
-        self.handed
+        self.handed()
             .store(if waiting { now_ms() } else { 0 }, Ordering::Relaxed);
         result
     }
@@ -612,6 +615,9 @@ impl hyper::body::Body for Tracked {
 
 impl Drop for Tracked {
     fn drop(&mut self) {
+        if self.handed.is_none() {
+            self.activity.handed.store(0, Ordering::Relaxed);
+        }
         if self.activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.activity.idle_since.store(now_ms(), Ordering::Relaxed);
         }
@@ -1171,23 +1177,13 @@ where
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     if !app.config.edge.per_core_runtime || cores <= 1 {
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        return accept_loop(
-            app,
-            router,
-            listener,
-            acceptor,
-            builder,
-            header_timeout,
-            stop,
-        )
-        .await;
+        return accept_loop(router, listener, acceptor, builder, header_timeout, stop).await;
     }
     tracing::info!(threads = cores, "serving on one runtime per core");
     let mut finished = Vec::with_capacity(cores);
     for i in 0..cores {
         let listener = listener.try_clone()?;
-        let (app, router, acceptor, builder, stop) = (
-            app.clone(),
+        let (router, acceptor, builder, stop) = (
             router.clone(),
             acceptor.clone(),
             builder.clone(),
@@ -1204,16 +1200,8 @@ where
                     .and_then(|runtime| {
                         runtime.block_on(async move {
                             let listener = tokio::net::TcpListener::from_std(listener)?;
-                            accept_loop(
-                                app,
-                                router,
-                                listener,
-                                acceptor,
-                                builder,
-                                header_timeout,
-                                stop,
-                            )
-                            .await
+                            accept_loop(router, listener, acceptor, builder, header_timeout, stop)
+                                .await
                         })
                     });
                 let _ = done.send(result);
@@ -1249,7 +1237,6 @@ pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
 }
 
 async fn accept_loop<A>(
-    app: Arc<App>,
     router: Router,
     listener: tokio::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
@@ -1281,7 +1268,7 @@ where
                         continue;
                     }
                 };
-                let (acceptor, router, builder, app) = (acceptor.clone(), router.clone(), builder.clone(), app.clone());
+                let (acceptor, router, builder) = (acceptor.clone(), router.clone(), builder.clone());
                 let drain = drain_rx.clone();
                 connections.spawn(async move {
                     let stream = match acceptor.accept(tcp, ()).await {
@@ -1291,18 +1278,20 @@ where
                             return;
                         }
                     };
-                    let activity = app.connections.get(&peer);
+                    let activity = stream.activity.activity.clone();
                     let tls = stream.tls.clone();
                     let draining = Arc::new(AtomicBool::new(false));
                     let closing = draining.clone();
+                    let served = activity.clone();
                     let service = tower::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
                         req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
                         if let Some(tls) = &tls {
                             req.extensions_mut().insert(tls.clone());
                         }
                         let http1 = req.version() < axum::http::Version::HTTP_2;
+                        Tracked::start(&served);
                         let response = tower::ServiceExt::oneshot(router.clone(), req);
-                        let closing = closing.clone();
+                        let (closing, activity) = (closing.clone(), served.clone());
                         async move {
                             let mut response = response.await?;
                             if http1 && closing.load(Ordering::Acquire) {
@@ -1311,7 +1300,12 @@ where
                                     axum::http::HeaderValue::from_static("close"),
                                 );
                             }
-                            Ok::<_, std::convert::Infallible>(response)
+                            if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
+                                activity.upgraded.store(true, Ordering::Release);
+                            }
+                            let (parts, body) = response.into_parts();
+                            let body = Tracked::new(activity, body, http1);
+                            Ok::<_, std::convert::Infallible>(axum::http::Response::from_parts(parts, body))
                         }
                     });
                     let service = hyper_util::service::TowerToHyperService::new(service);
@@ -1331,7 +1325,7 @@ where
                     // A connection accepted just before has its request in
                     // flight: serve it before closing.
                     let first_request = async {
-                        while activity.as_ref().is_some_and(|a| a.requests.load(Ordering::Acquire) == 0) {
+                        while activity.requests.load(Ordering::Acquire) == 0 {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     };

@@ -19,6 +19,8 @@ use crate::waf::WafMode;
 /// requests) and active health (probes).
 pub struct Upstream {
     pub base: String,
+    /// `base` parsed (None: not an http(s) URL).
+    pub(crate) origin: Option<Arc<crate::upstream_pool::Origin>>,
     /// Names it in sticky-session cookies without revealing its address.
     pub id: String,
     circuit_open_until: AtomicU64,
@@ -35,6 +37,7 @@ impl Upstream {
         let base = base.trim_end_matches('/').to_string();
         let id = hex::encode(&sha2::Sha256::digest(base.as_bytes())[..8]);
         Arc::new(Self {
+            origin: crate::upstream_pool::Origin::parse(&base).map(Arc::new),
             base,
             id,
             circuit_open_until: AtomicU64::new(0),

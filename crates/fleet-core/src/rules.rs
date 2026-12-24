@@ -543,6 +543,19 @@ fn safe_path(target: String) -> String {
 pub async fn site_rules(
     State(gw): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // Also on redirects and preflights answered here, and over any header
+    // rule.
+    let mut response = apply_site_rules(&gw, peer, req, next).await;
+    crate::security_headers(response.headers_mut());
+    response
+}
+
+async fn apply_site_rules(
+    gw: &Arc<Gateway>,
+    peer: std::net::SocketAddr,
     mut req: Request,
     next: Next,
 ) -> Response {

@@ -33,6 +33,7 @@ pub mod sites;
 pub mod tcp;
 pub mod trace;
 pub mod upstream_auth;
+pub mod upstream_pool;
 pub mod upstream_tls;
 pub mod waf;
 #[cfg(target_os = "linux")]
@@ -64,8 +65,9 @@ pub struct App {
     /// endpoints, health checks): never follows redirects, no overall
     /// timeout.
     pub proxy_client: reqwest::Client,
-    /// The client proxied requests go through (hyper, pooled keep-alive).
-    pub upstream: upstream_tls::HttpClient,
+    /// Dials the upstreams of proxied requests (without `upstream_tls`);
+    /// their connections are kept per thread (`upstream_pool`).
+    pub upstream: upstream_pool::Connector,
     /// Open public connections and what they are doing.
     pub connections: edge::Connections,
     pub metrics: Metrics,
@@ -110,7 +112,7 @@ impl App {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             imds: reqwest::Client::builder().no_proxy().build()?,
-            upstream: upstream_tls::default_http_client(config.timeouts.connect())?,
+            upstream: upstream_tls::default_connector(config.timeouts.connect())?,
             connections: edge::Connections::default(),
             config,
             metrics,
@@ -168,18 +170,23 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
             || s.routes.iter().any(|r| !r.headers.response.is_empty())
     });
     let compress = sites.iter().any(|s| s.compress);
-    let mut router = Router::new()
-        .fallback(
-            move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-                  req: axum::extract::Request| {
-                let gw = dispatch_gw.clone();
-                async move { sites::dispatch(gw, peer, req).await }
-            },
-        )
-        .layer(axum::middleware::from_fn_with_state(
-            gw.clone(),
-            guard::edge_guard,
-        ));
+    // The guard and the dispatcher in one handler; HSTS and nosniff on
+    // every response (`rules::site_rules` sets them on its own responses).
+    // Connection activity is tracked by the connection's service
+    // (`edge::accept_loop`).
+    let mut router = Router::new().fallback(
+        move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, req: axum::extract::Request| {
+            let gw = dispatch_gw.clone();
+            async move {
+                let next = gw.clone();
+                let mut response =
+                    guard::guarded(gw, peer, req, move |req| sites::dispatch(next, peer, req))
+                        .await;
+                security_headers(response.headers_mut());
+                response
+            }
+        },
+    );
     if rules {
         router = router.layer(axum::middleware::from_fn_with_state(
             gw.clone(),
@@ -239,12 +246,7 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
             trace::trace_requests,
         ));
     }
-    // Outermost: connection activity, and HSTS and nosniff on every
-    // response.
-    router.layer(axum::middleware::from_fn_with_state(
-        app,
-        edge::track_requests,
-    ))
+    router
 }
 
 /// Every response: HSTS and no MIME sniffing.

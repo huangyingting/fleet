@@ -26,47 +26,37 @@ const CHECK_EVERY: Duration = Duration::from_secs(2);
 /// keep-alive connections, plain or TLS (hyper-rustls) by the URL's scheme.
 /// No redirects followed, no overall timeout (the proxy times the first
 /// byte).
-pub type HttpClient = hyper_util::client::legacy::Client<
-    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    axum::body::Body,
->;
+pub type HttpClient =
+    hyper_util::client::legacy::Client<crate::upstream_pool::Connector, axum::body::Body>;
 
 pub fn http_client(tls: rustls::ClientConfig, connect_timeout: Duration) -> HttpClient {
+    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_timer(hyper_util::rt::TokioTimer::new())
+        .build(connector(tls, connect_timeout))
+}
+
+/// Dials upstreams: plain or TLS by the URL's scheme, HTTP/1.1.
+pub fn connector(
+    tls: rustls::ClientConfig,
+    connect_timeout: Duration,
+) -> crate::upstream_pool::Connector {
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_connect_timeout(Some(connect_timeout));
-    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+    hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
         .https_or_http()
         .enable_http1()
-        .wrap_connector(http);
-    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_timer(hyper_util::rt::TokioTimer::new())
-        .build(connector)
+        .wrap_connector(http)
 }
 
-/// The proxy client for upstreams without `upstream_tls`, one per thread:
-/// with a runtime per core, an upstream connection (and its task) stays on
-/// the core of the requests that use it.
-pub fn local_client(app: &crate::App) -> HttpClient {
-    thread_local! {
-        static CLIENT: std::cell::OnceCell<HttpClient> = const { std::cell::OnceCell::new() };
-    }
-    CLIENT.with(|client| {
-        client
-            .get_or_init(|| {
-                default_http_client(app.config.timeouts.connect())
-                    .unwrap_or_else(|_| app.upstream.clone())
-            })
-            .clone()
-    })
-}
-
-/// The proxy client for upstreams without `upstream_tls` (the system's
-/// roots).
-pub fn default_http_client(connect_timeout: Duration) -> anyhow::Result<HttpClient> {
+/// The connector for upstreams without `upstream_tls` (the system's roots;
+/// connections kept per thread, `upstream_pool`).
+pub fn default_connector(
+    connect_timeout: Duration,
+) -> anyhow::Result<crate::upstream_pool::Connector> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
     let tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -74,7 +64,7 @@ pub fn default_http_client(connect_timeout: Duration) -> anyhow::Result<HttpClie
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    Ok(http_client(tls, connect_timeout))
+    Ok(connector(tls, connect_timeout))
 }
 
 pub struct Clients {

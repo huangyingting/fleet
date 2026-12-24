@@ -250,6 +250,23 @@ fn client_span(
     Some((tracer.clone(), span))
 }
 
+/// The request target for an upstream from its pool: the base URL's path,
+/// then the (possibly stripped) path and query. The client's own target is
+/// reused when it is all of it.
+fn origin_form(
+    origin: &crate::upstream_pool::Origin,
+    target: &str,
+    client: &axum::http::Uri,
+) -> Option<axum::http::Uri> {
+    if !origin.path.is_empty() {
+        return format!("{}{}", origin.path, target).parse().ok();
+    }
+    match client.path_and_query() {
+        Some(own) if own.as_str() == target => Some(own.clone().into()),
+        _ => target.parse().ok(),
+    }
+}
+
 /// A body that holds something (a request in flight) until it ends.
 struct Held<T> {
     inner: Body,
@@ -733,15 +750,9 @@ pub async fn handle(
     let (target, stripped) = route.upstream_target(&path_and_query);
     forwarded_prefix(&mut headers, stripped);
     prepare(&app, &site, route, &ctx, &host, &parts, &mut headers);
+    // Upstreams with `upstream_tls` go through their own client; the rest
+    // through this thread's connections (`upstream_pool`).
     let tls = route.tls.as_ref().map(|t| t.current());
-    let local;
-    let client = match &tls {
-        Some(tls) => &tls.upstream,
-        None => {
-            local = crate::upstream_tls::local_client(&app);
-            &local
-        }
-    };
     let open = Duration::from_millis(app.config.circuit.open_ms);
     let pick = crate::balance::Pick {
         ip,
@@ -778,7 +789,16 @@ pub async fn handle(
     'attempts: while attempt < tries {
         let upstream = upstreams[attempt % upstreams.len()].clone();
         attempt += 1;
-        let url = format!("{}{}", upstream.base, target);
+        // The full URL only where it is used.
+        let url = if route.auth.is_some()
+            || trace.is_some()
+            || tls.is_some()
+            || upstream.origin.is_none()
+        {
+            format!("{}{}", upstream.base, target)
+        } else {
+            String::new()
+        };
         // Sent once more to the same upstream when it asks for a DPoP
         // nonce (buffered bodies only).
         let mut nonce_retry = buffered.is_some() && route.auth.is_some();
@@ -820,7 +840,12 @@ pub async fn handle(
                 &mut headers,
             );
             let in_flight = crate::balance::InFlight::new(&upstream);
-            let Ok(uri) = url.parse::<axum::http::Uri>() else {
+            let uri = match (&tls, &upstream.origin) {
+                (None, Some(origin)) => origin_form(origin, &target, &parts.uri),
+                (Some(_), _) => url.parse().ok(),
+                (None, None) => None,
+            };
+            let Some(uri) = uri else {
                 log.finish(502, Some(&upstream.base), "upstream_error");
                 return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
             };
@@ -828,7 +853,28 @@ pub async fn handle(
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
-            let sent = timeout(first_byte, client.request(request)).await;
+            let sent = match (&tls, &upstream.origin) {
+                (None, Some(origin)) => {
+                    timeout(
+                        first_byte,
+                        crate::upstream_pool::send(&app.upstream, origin, request),
+                    )
+                    .await
+                }
+                (Some(tls), _) => {
+                    timeout(first_byte, async {
+                        match tls.upstream.request(request).await {
+                            Ok(response) => Ok(response.map(Body::new)),
+                            Err(e) if e.is_connect() => {
+                                Err(crate::upstream_pool::Error::Connect(e.into()))
+                            }
+                            Err(e) => Err(crate::upstream_pool::Error::Failed(e.into())),
+                        }
+                    })
+                    .await
+                }
+                (None, None) => unreachable!("no URI without an origin"),
+            };
             if let Some((tracer, span)) = span {
                 let status = match &sent {
                     Ok(Ok(r)) => Some(r.status().as_u16()),
@@ -907,7 +953,7 @@ pub async fn handle(
                             }
                         }
                     }
-                    _ => Body::new(response_body),
+                    _ => response_body,
                 };
                 let mut record = log;
                 record.record.attempts = attempt as u32;
@@ -1096,7 +1142,7 @@ async fn inspect_response(
     request: (&RequestContext, &RequestHead<'_>, &Bytes, &axum::http::Uri),
     status_code: u16,
     headers: &HeaderMap,
-    response: hyper::body::Incoming,
+    response: Body,
     limit: usize,
 ) -> Result<Body, crate::security::Denial> {
     use futures_util::StreamExt;
@@ -1133,7 +1179,7 @@ async fn inspect_response(
     if complete {
         return Ok(Body::from(prefix));
     }
-    let first = futures_util::stream::once(async move { Ok::<_, hyper::Error>(prefix) });
+    let first = futures_util::stream::once(async move { Ok::<_, axum::Error>(prefix) });
     Ok(Body::from_stream(first.chain(stream)))
 }
 
