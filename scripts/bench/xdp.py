@@ -78,7 +78,7 @@ while sleep 1; do
   total=0; for i in 1 2 3 4 5 6 7 8; do total=$((total + cur[i] - prev[i])); done
   idle=$(( (cur[4] - prev[4]) + (cur[5] - prev[5]) )); soft=$(( cur[7] - prev[7] ))
   prev=("${{cur[@]}}")
-  x=$(fleet-gateway xdp status 2>/dev/null | awk '{{printf "%s ", $2}}')
+  x=$(wafi-gateway xdp status 2>/dev/null | awk '{{printf "%s ", $2}}')
   [ -z "$x" ] && x="0 0 0 0 0 0 0 0 "
   v=$(ethtool -S {VF} | awk '$1=="rx_packets:"||$1=="rx_xdp_drop:"||$1=="rx_xdp_tx_xmit:" {{printf "%s ", $2}}')
   k=$(nstat -az TcpExtSyncookiesSent TcpExtListenOverflows TcpExtListenDrops TcpExtTCPReqQFullDrop 2>/dev/null | awk 'NR>1 {{printf "%s ", $2}}')
@@ -116,7 +116,7 @@ def window(t0: float, t1: float) -> dict:
 
 GATEWAY_PROBE = f"""
 snap() {{
-  fleet-gateway xdp status 2>/dev/null | awk '{{printf "\\"%s\\":%s,", $1, $2}}'
+  wafi-gateway xdp status 2>/dev/null | awk '{{printf "\\"%s\\":%s,", $1, $2}}'
   ethtool -S {VF} | awk '$1=="rx_packets:"||$1=="rx_xdp_drop:"||$1=="rx_xdp_tx_xmit:" {{gsub(":","",$1); printf "\\"vf_%s\\":%s,", $1, $2}}'
   nstat -az TcpExtSyncookiesSent TcpExtListenOverflows TcpExtListenDrops 2>/dev/null | awk 'NR>1 {{printf "\\"%s\\":%s,", $1, $2}}'
   echo '"t":'$(date +%s.%N)

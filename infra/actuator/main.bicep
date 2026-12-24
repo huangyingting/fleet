@@ -1,4 +1,4 @@
-// Fleet actuator: one Flex Consumption Function per Microsoft Entra tenant.
+// WaFi actuator: one Flex Consumption Function per Microsoft Entra tenant.
 // Its system-assigned managed identity is the only principal that changes
 // VM power state in the tenant.
 
@@ -10,9 +10,9 @@ param tenantName string
 param location string = resourceGroup().location
 
 @description('Globally unique Function App name.')
-param functionAppName string = 'fleet-act-${tenantName}-${take(uniqueString(resourceGroup().id), 6)}'
+param functionAppName string = 'wafi-act-${tenantName}-${take(uniqueString(resourceGroup().id), 6)}'
 
-@description('Actuator configuration (FLEET_ACTUATOR_CONFIG_JSON).')
+@description('Actuator configuration (WAFI_ACTUATOR_CONFIG_JSON).')
 param actuatorConfig object
 
 @description('Resource groups holding this tenant\'s Spot node VMs: [{subscriptionId, resourceGroup}].')
@@ -51,16 +51,16 @@ param reconcileSchedule string = '0 */2 * * * *'
 param instanceMemoryMB int = 512
 
 param tags object = {
-  project: 'fleet'
+  project: 'wafi'
   component: 'actuator'
 }
 
 var token = toLower(uniqueString(subscription().id, resourceGroup().id, tenantName))
-var storageAccountName = 'stfleet${take(token, 16)}'
+var storageAccountName = 'stwafi${take(token, 16)}'
 var deploymentContainerName = 'function-releases'
 var stateContainerName = 'actuator-state'
 var isPrivate = networkMode == 'private'
-var vnetName = 'vnet-fleet-act-${tenantName}'
+var vnetName = 'vnet-wafi-act-${tenantName}'
 var integrationSubnetName = 'snet-flex'
 var privateEndpointSubnetName = 'snet-private-endpoints'
 
@@ -215,7 +215,7 @@ resource privateDnsZoneGroups 'Microsoft.Network/privateEndpoints/privateDnsZone
 }]
 
 resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
-  name: 'plan-fleet-act-${tenantName}'
+  name: 'plan-wafi-act-${tenantName}'
   location: location
   tags: tags
   kind: 'functionapp'
@@ -298,11 +298,11 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
       AzureWebJobsFeatureFlags: 'EnableWorkerIndexing'
       AzureWebJobsStorage__credential: 'managedidentity'
       AzureWebJobsStorage__blobServiceUri: storage.properties.primaryEndpoints.blob
-      FLEET_ACTUATOR_CONFIG_JSON: string(actuatorConfig)
-      FLEET_STATE_ACCOUNT_URL: storage.properties.primaryEndpoints.blob
-      FLEET_STATE_CONTAINER: stateContainerName
-      FLEET_STATE_BLOB: 'state.json'
-      FLEET_RECONCILE_SCHEDULE: reconcileSchedule
+      WAFI_ACTUATOR_CONFIG_JSON: string(actuatorConfig)
+      WAFI_STATE_ACCOUNT_URL: storage.properties.primaryEndpoints.blob
+      WAFI_STATE_CONTAINER: stateContainerName
+      WAFI_STATE_BLOB: 'state.json'
+      WAFI_RECONCILE_SCHEDULE: reconcileSchedule
     }, !isPrivate || contains(privateEndpointServices, 'queue') ? {
       AzureWebJobsStorage__queueServiceUri: storage.properties.primaryEndpoints.queue
     } : {}, !isPrivate || contains(privateEndpointServices, 'table') ? {
@@ -342,7 +342,7 @@ resource tableContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' =
 }
 
 module vmRoles 'vm-role.bicep' = [for (scope, i) in vmResourceGroups: {
-  name: 'fleet-vm-role-${i}'
+  name: 'wafi-vm-role-${i}'
   scope: resourceGroup(scope.subscriptionId, scope.resourceGroup)
   params: {
     principalId: functionApp.identity.principalId

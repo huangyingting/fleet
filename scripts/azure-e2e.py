@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end validation of a deployed Fleet environment (issue #17).
+"""End-to-end validation of a deployed WaFi environment (issue #17).
 
     scripts/azure-e2e.py deploy/environments/<env>.local.json
 
@@ -13,7 +13,7 @@ Checks, in order:
     drains, a replacement in another region becomes ready, no request fails;
  5. controller outage: with the controller stopped an evicted node is
     restarted by its actuator's timer from the last desired state;
- 6. controller restart adopts the fleet (new epoch).
+ 6. controller restart adopts the nodes (new epoch).
 """
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
 
 def request(method: str, url: str, *, body=None, headers=None, timeout=60, raw: bytes | None = None):
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
-    hdrs = {"Content-Type": "application/json", "User-Agent": "fleet-e2e/1.0", **(headers or {})}
+    hdrs = {"Content-Type": "application/json", "User-Agent": "wafi-e2e/1.0", **(headers or {})}
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -55,7 +55,7 @@ def request(method: str, url: str, *, body=None, headers=None, timeout=60, raw: 
         return 0, str(e), {}
 
 
-class Fleet:
+class WaFi:
     def __init__(self, env_path: str):
         self.env = deploy.Env(env_path)
         self.base = f"https://{self.env.state['gateway_fqdn']}"
@@ -97,7 +97,7 @@ class Fleet:
                   subscription=n.subscription, output="none")
 
 
-def capacity(f: Fleet) -> None:
+def capacity(f: WaFi) -> None:
     print("1. capacity")
     targets = {m["name"]: m["replicas"] for m in f.env.cfg["models"]}
     t = f.wait("replica targets", lambda: all(
@@ -105,9 +105,9 @@ def capacity(f: Fleet) -> None:
     check("models reach replica target", t is not None, f"{t:.0f}s, ready nodes {sorted(f.ready())}" if t else "")
 
 
-def api(f: Fleet) -> None:
+def api(f: WaFi) -> None:
     print("2. public API")
-    out = deploy.ssh(f.env, "sudo -u fleet /usr/local/bin/fleet-gateway keys --file /var/lib/fleet/gateway/keys.json "
+    out = deploy.ssh(f.env, "sudo -u wafi /usr/local/bin/wafi-gateway keys --file /var/lib/wafi/gateway/keys.json "
                             "create --name e2e --rpm 3000 --tpm 10000000 --max-concurrency 64")
     f.key = next(line.split()[1] for line in out.splitlines() if line.startswith("secret:"))
     # The gateway picks up key file changes within half a second.
@@ -133,11 +133,11 @@ def api(f: Fleet) -> None:
     check("streaming completion", code == 200 and body.rstrip().endswith("data: [DONE]") and '"usage":{' not in body,
           f"{body.count('data:')} events")
     code, _, _ = request("POST", f"{f.base}/v1/chat/completions", body={"model": "mock-small", "messages": []},
-                         headers={"Authorization": "Bearer sk-fleet-wrong"})
+                         headers={"Authorization": "Bearer sk-wafi-wrong"})
     check("invalid key rejected", code == 401)
 
 
-def security(f: Fleet) -> None:
+def security(f: WaFi) -> None:
     print("3. edge security")
     code, _, _ = f.chat(content="Review: SELECT * FROM users WHERE id='1' OR 1=1; <script>alert(1)</script>; cat /etc/passwd")
     check("code-heavy prompt allowed by WAF", code == 200, str(code))
@@ -167,7 +167,7 @@ def security(f: Fleet) -> None:
         check(f"actuator {name} refuses non-gateway caller", code == 403, str(code))
     for node in f.env.nodes():
         try:
-            nic = deploy.az("network", "nic", "show", "-g", node.resource_group, "-n", f"fleet-{node.id}-nic",
+            nic = deploy.az("network", "nic", "show", "-g", node.resource_group, "-n", f"wafi-{node.id}-nic",
                             subscription=node.subscription)
         except SystemExit as e:
             print(f"  [SKIP] node {node.id} has no public IP — Azure CLI cannot read this tenant ({str(e).splitlines()[1][:60]}...)")
@@ -177,7 +177,7 @@ def security(f: Fleet) -> None:
 
 
 class Traffic:
-    def __init__(self, f: Fleet, workers: int = 4):
+    def __init__(self, f: WaFi, workers: int = 4):
         self.f, self.stop, self.results = f, threading.Event(), []
         self.threads = [threading.Thread(target=self.loop, daemon=True) for _ in range(workers)]
 
@@ -198,7 +198,7 @@ class Traffic:
             t.join(timeout=90)
 
 
-def eviction(f: Fleet) -> str | None:
+def eviction(f: WaFi) -> str | None:
     print("4. Spot eviction under load")
     before = f.ready()
     victim = sorted(before)[0]
@@ -226,7 +226,7 @@ def eviction(f: Fleet) -> str | None:
     return replacement[0] if replacement else None
 
 
-def controller_outage(f: Fleet, node_id: str | None) -> None:
+def controller_outage(f: WaFi, node_id: str | None) -> None:
     print("5. controller outage")
     if not node_id:
         check("controller outage test", False, "no replacement node to evict")
@@ -241,7 +241,7 @@ def controller_outage(f: Fleet, node_id: str | None) -> None:
     # Azure ignores a simulated eviction issued while a start is still in progress.
     f.wait(f"{node_id} fully started", settled, 600, 10)
     time.sleep(60)
-    deploy.ssh(f.env, "sudo systemctl stop fleet-controller")
+    deploy.ssh(f.env, "sudo systemctl stop wafi-controller")
     actuator = f.env.state["actuators"][n.tenant]
     started = time.time()
     f.simulate_eviction(node_id)
@@ -255,15 +255,15 @@ def controller_outage(f: Fleet, node_id: str | None) -> None:
     back = f.wait(f"{node_id} restarted by actuator timer", lambda: power() == "VM running", 900, 15)
     check("actuator timer restores evicted node without controller", went_down is not None and back is not None,
           f"running again {time.time() - started:.0f}s after eviction ({actuator['app']})" if back else "")
-    deploy.ssh(f.env, "sudo systemctl start fleet-controller")
+    deploy.ssh(f.env, "sudo systemctl start wafi-controller")
     t = f.wait("controller adoption", lambda: f.status().get("epoch", 0) > 0 and all(
         v["ready"] >= v["target"] for v in f.status()["models"].values()), 600, 5)
-    check("restarted controller adopts the fleet", t is not None,
+    check("restarted controller adopts the nodes", t is not None,
           f"epoch {f.status().get('epoch')}, ready {sorted(f.ready())}" if t else "")
 
 
 def main() -> int:
-    f = Fleet(sys.argv[1])
+    f = WaFi(sys.argv[1])
     if len(sys.argv) > 3 and sys.argv[2] == "--outage-only":
         controller_outage(f, sys.argv[3])
         failed = [r for r in RESULTS if not r[1]]

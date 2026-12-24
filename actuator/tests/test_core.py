@@ -1,11 +1,11 @@
 import json
 import unittest
 
-from fleet_actuator.config import ConfigError, parse_config
-from fleet_actuator.core import Actuator, RequestError
-from fleet_actuator.fake import FakeCompute
-from fleet_actuator.models import classify_error, normalize_power
-from fleet_actuator.store import MemoryStateStore, StateConflict
+from wafi_actuator.config import ConfigError, parse_config
+from wafi_actuator.core import Actuator, RequestError
+from wafi_actuator.fake import FakeCompute
+from wafi_actuator.models import classify_error, normalize_power
+from wafi_actuator.store import MemoryStateStore, StateConflict
 
 SUB = "11111111-1111-1111-1111-111111111111"
 
@@ -149,7 +149,7 @@ class ActuatorTest(unittest.TestCase):
     def test_listing_failure_is_reported_not_fatal(self):
         class Broken(FakeCompute):
             def list_power_states(self, subscription_id):
-                from fleet_actuator.arm import ArmError
+                from wafi_actuator.arm import ArmError
                 raise ArmError(503, ["ServiceUnavailable"], "down")
 
         actuator = Actuator(self.config, Broken(clock=self.clock), self.store, clock=self.clock)

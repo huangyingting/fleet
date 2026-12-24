@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The machine under test: fleet-gateway (release tarball at $FLEET_URL), and
+# The machine under test: wafi-gateway (release tarball at $WAFI_URL), and
 # nginx and Caddy as reference proxies. One of them holds :443 at a time
 # (`bench-proxy <name>`), same certificate, same upstream.
 set -euo pipefail
@@ -12,15 +12,15 @@ url=$(curl -fsSL https://api.github.com/repos/caddyserver/caddy/releases/latest 
   | jq -r '.assets[] | select(.name | test("linux_amd64.tar.gz$")) | .browser_download_url')
 curl -fsSL "$url" | tar -xz -C /usr/local/bin caddy
 
-# fleet-gateway.
-mkdir -p /opt/fleet && curl -fsSL "$FLEET_URL" | tar -xz -C /opt/fleet --strip-components=1
-install -m 0755 /opt/fleet/bin/fleet-gateway /usr/local/bin/fleet-gateway
+# wafi-gateway.
+mkdir -p /opt/wafi && curl -fsSL "$WAFI_URL" | tar -xz -C /opt/wafi --strip-components=1
+install -m 0755 /opt/wafi/bin/wafi-gateway /usr/local/bin/wafi-gateway
 
 mkdir -p /etc/bench
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 -subj /CN=bench.test \
   -addext "subjectAltName=DNS:bench.test" -keyout /etc/bench/key.pem -out /etc/bench/cert.pem 2>/dev/null
 head -c 32 /dev/urandom | base64 > /etc/bench/admin.token
-fleet-gateway keys --file /etc/bench/keys.json create --name bench > /dev/null
+wafi-gateway keys --file /etc/bench/keys.json create --name bench > /dev/null
 
 base() {
 cat <<CONF
@@ -38,24 +38,24 @@ max_connections = 1000000
 max_connections_per_ip = 1000000
 CONF
 }
-CRS=$(find /opt/fleet -path '*coreruleset/rules' -type d | head -1)
-WAFDIR=$(dirname "$(find /opt/fleet -name fleet-engine.conf | head -1)")
+CRS=$(find /opt/wafi -path '*coreruleset/rules' -type d | head -1)
+WAFDIR=$(dirname "$(find /opt/wafi -name wafi-engine.conf | head -1)")
 { base; cat <<CONF
 [[sites]]
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]
 waf = "off"
 CONF
-} > /etc/bench/fleet.toml
+} > /etc/bench/wafi.toml
 { base; cat <<CONF
 [waf]
 mode = "block"
-rules = ["$WAFDIR/fleet-engine.conf", "$(dirname "$CRS")/crs-setup.conf.example", "$WAFDIR/fleet-before-crs.conf", "$CRS/*.conf"]
+rules = ["$WAFDIR/wafi-engine.conf", "$(dirname "$CRS")/crs-setup.conf.example", "$WAFDIR/wafi-before-crs.conf", "$CRS/*.conf"]
 [[sites]]
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]
 CONF
-} > /etc/bench/fleet-waf.toml
+} > /etc/bench/wafi-waf.toml
 { base; cat <<CONF
 [[sites]]
 kind = "proxy"
@@ -63,8 +63,8 @@ upstreams = ["http://10.80.1.30:8080"]
 waf = "off"
 cache = {}
 CONF
-} > /etc/bench/fleet-cache.toml
-for f in fleet fleet-waf fleet-cache; do fleet-gateway check --config /etc/bench/$f.toml > /dev/null; done
+} > /etc/bench/wafi-cache.toml
+for f in wafi wafi-waf wafi-cache; do wafi-gateway check --config /etc/bench/$f.toml > /dev/null; done
 
 cat > /etc/bench/nginx.conf <<'CONF'
 user www-data;
@@ -105,15 +105,15 @@ CONF
 
 cat > /usr/local/bin/bench-proxy <<'CTL'
 #!/usr/bin/env bash
-# bench-proxy fleet|fleet-waf|fleet-cache|nginx|caddy|stop
-pkill -f 'fleet-gateway[a-z-]* serve' || true
+# bench-proxy wafi|wafi-waf|wafi-cache|nginx|caddy|stop
+pkill -f 'wafi-gateway[a-z-]* serve' || true
 [ -f /run/nginx-bench.pid ] && kill "$(cat /run/nginx-bench.pid)" 2>/dev/null || true
 pkill -x caddy || true
 sleep 1
 ulimit -n 1000000
 case "$1" in
-  fleet|fleet-waf|fleet-cache)
-    nohup fleet-gateway serve --config /etc/bench/$1.toml > /var/log/bench-$1.log 2>&1 & ;;
+  wafi|wafi-waf|wafi-cache)
+    nohup wafi-gateway serve --config /etc/bench/$1.toml > /var/log/bench-$1.log 2>&1 & ;;
   nginx) nginx -c /etc/bench/nginx.conf ;;
   caddy) nohup caddy run --config /etc/bench/Caddyfile --adapter caddyfile > /var/log/bench-caddy.log 2>&1 & ;;
   stop) exit 0 ;;
@@ -142,4 +142,4 @@ CPU
 chmod +x /usr/local/bin/bench-cpu
 nohup bench-cpu > /var/log/bench-cpu.log 2>&1 &
 nproc; uname -r; ethtool -i eth0 | head -1; ip -br link | head -5
-caddy version | head -1; nginx -v 2>&1; fleet-gateway version | head -1
+caddy version | head -1; nginx -v 2>&1; wafi-gateway version | head -1

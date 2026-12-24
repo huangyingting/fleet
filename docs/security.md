@@ -37,7 +37,7 @@
 | Data leakage in responses (proxied apps) | CRS response rules (SQL/stack-trace errors, directory listings, web shells), opt-in per site |
 | Malicious uploads, malformed API bodies | ClamAV scanning of uploads; JSON Schema validation per route |
 | Abuse over WebSockets | Message size and rate limits, binary policy, WAF on client messages |
-| Sensitive data or credentials sent to or returned by models; prompt injection | LLM protection: PII and credential detectors (block, redact, log), injection heuristics, an in-process prompt-injection classifier on prompts and tool results (blocking in the Fleet policy), Azure AI Content Safety Prompt Shields and harm categories, streamed output filtering |
+| Sensitive data or credentials sent to or returned by models; prompt injection | LLM protection: PII and credential detectors (block, redact, log), injection heuristics, an in-process prompt-injection classifier on prompts and tool results (blocking in the WaFi policy), Azure AI Content Safety Prompt Shields and harm categories, streamed output filtering |
 | Origin reached around a CDN | `require_header` (e.g. X-Azure-FDID) and trusted-proxy client addresses |
 | Oversized or cost-amplifying requests | 1 MiB body limit; bounds on `max_tokens`, `n`, `best_of`, `logprobs`, message count, stop sequences; per-key token rate |
 | Quota abuse by a valid key | Per-key RPM, TPM and concurrency; model allow-lists; revocation takes effect within seconds |
@@ -53,15 +53,15 @@ The gateway embeds [zentinel-modsec](https://github.com/zentinelproxy/zentinel-m
 a pure-Rust ModSecurity engine, with the OWASP Core Rule Set vendored in
 `third_party/coreruleset` (v4.32.0). Rules load in this order:
 
-1. `deploy/gateway/waf/fleet-engine.conf` — engine settings, JSON body parsing.
+1. `deploy/gateway/waf/wafi-engine.conf` — engine settings, JSON body parsing.
 2. `crs-setup.conf.example` — CRS defaults (paranoia level 1, threshold 5).
-3. `deploy/gateway/waf/fleet-before-crs.conf` — Fleet tuning.
+3. `deploy/gateway/waf/wafi-before-crs.conf` — WaFi tuning.
 4. Tuning generated from the security policy (paranoia, thresholds,
    disabled rules, exclusions, methods and content types, globally and per
    site, scoped by Host in phase 1 as CRS documents).
 5. CRS rules.
 
-Fleet tuning:
+WaFi tuning:
 
 * Methods `GET POST`; content type `application/json` only, for the LLM API.
   Reverse-proxy sites get the CRS defaults (forms, uploads, XML) instead.
@@ -75,12 +75,12 @@ Fleet tuning:
 
 `[waf] mode` is `block` (reject with 403), `detect` (record only) or `off`.
 Matches are logged with the rule IDs that detected something, counted in
-`fleet_gateway_waf_matches_total{mode}` and
-`fleet_gateway_waf_rule_matches_total{rule}`, and recorded in the request log
+`wafi_gateway_waf_matches_total{mode}` and
+`wafi_gateway_waf_rule_matches_total{rule}`, and recorded in the request log
 (`waf` field) and the security audit log. Use `detect` when introducing new
 rules or clients.
 
-The rules are updated with `fleet-gateway waf update-crs`: the release's
+The rules are updated with `wafi-gateway waf update-crs`: the release's
 SHA-256 digest is verified, the new rules must load with the live tuning,
 block a known attack and pass an ordinary request before the CRS symlink is
 switched, and the gateway is reloaded (and switched back if it refuses). The
@@ -94,13 +94,13 @@ issue #25; when one is used, configure `[edge] trusted_proxies` and
 
 ## Security policy
 
-`/etc/fleet/security.toml` (reloaded on change, on SIGHUP and through the
+`/etc/wafi/security.toml` (reloaded on change, on SIGHUP and through the
 admin API; a broken file is refused and the previous policy stays) holds
 everything above the CRS: IP sets and feeds, geography, ordered rules with
 allow, block, log, rate-limit, ban and challenge actions, automatic bans,
 bot verification, CRS tuning, deep inspection for proxied sites and LLM
 protection. Every decision is written to the security audit log
-(`/var/log/fleet/security.jsonl`) with credentials redacted, and can be sent
+(`/var/log/wafi/security.jsonl`) with credentials redacted, and can be sent
 to Azure Monitor / Microsoft Sentinel, Splunk or an HTTP collector. With
 `[security.redis]`, several gateways share rate-limit counters and bans;
 when Redis is unavailable each falls back to local state.
@@ -146,7 +146,7 @@ allowed tenants obtains for Azure OpenAI is accepted here: restrict with
 rustls with TLS 1.2/1.3 and AEAD suites only. Certificates come from Let's
 Encrypt (or a configured private ACME CA) through TLS-ALPN-01 on port 443,
 one certificate per site selected by SNI, cached in
-`/var/lib/fleet/gateway/acme` and renewed automatically. An optional :80
+`/var/lib/wafi/gateway/acme` and renewed automatically. An optional :80
 listener only redirects to HTTPS. HSTS and restrictive security headers are set
 on every response.
 
@@ -154,8 +154,8 @@ on every response.
 
 | Secret | Where |
 | --- | --- |
-| API keys | SHA-256 hashes only, `/var/lib/fleet/gateway/keys.json` |
-| Gateway admin token, backend key, actuator function keys | `/etc/fleet/secrets` (root:fleet 0640) |
+| API keys | SHA-256 hashes only, `/var/lib/wafi/gateway/keys.json` |
+| Gateway admin token, backend key, actuator function keys | `/etc/wafi/secrets` (root:wafi 0640) |
 | WireGuard hub key | `/etc/wireguard/wg0.conf` (root 0600) |
 | WireGuard node keys, backend key | Node custom data (secure deployment parameter), on node 0600/0640 |
 | All deployment secrets | `.secrets/<env>/` on the operator machine, never committed |
@@ -172,6 +172,6 @@ endpoint in the actuator's own VNet.
   scheduled by an operator).
 * SSH: keys only, no root login, no forwarding, gateway only from operator
   CIDRs; nodes accept no inbound connections at all.
-* Services run as the unprivileged `fleet` user with systemd sandboxing
+* Services run as the unprivileged `wafi` user with systemd sandboxing
   (read-only system, no new privileges, syscall filter, no capabilities
   except `CAP_NET_BIND_SERVICE` for the gateway).

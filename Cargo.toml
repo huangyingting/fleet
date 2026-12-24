@@ -9,7 +9,7 @@ license = "Proprietary"
 publish = false
 
 [workspace.dependencies]
-fleet-common = { path = "crates/fleet-common" }
+wafi-common = { path = "crates/wafi-common" }
 anyhow = "1"
 arc-swap = "1"
 axum = { version = "0.8", features = ["http1", "http2", "json", "tokio"] }

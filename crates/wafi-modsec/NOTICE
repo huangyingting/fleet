@@ -1,0 +1,10 @@
+wafi-modsec
+Copyright Zentinel Contributors; modifications copyright the WaFi authors.
+
+This crate is derived from zentinel-modsec 0.20.0
+(https://github.com/zentinelproxy/zentinel-modsec, crates.io release 0.20.0),
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Changes made in WaFi are listed in WAFI.md and recorded in the Git history
+of this directory. The first commit importing it changed only names
+(package wafi-modsec, library wafi_modsec, binary wafi-modsec).

@@ -1,8 +1,8 @@
-# fleet-gateway performance report
+# wafi-gateway performance report
 
 Measured 2026-12-24 on Azure japaneast. Release: static musl build of
 commit c87a00b (merged to `main` as 9170159;
-`dist/fleet-gateway-0.1.0-linux-x86_64.tar.gz`, sha256 of the binary
+`dist/wafi-gateway-0.1.0-linux-x86_64.tar.gz`, sha256 of the binary
 `2487e5c6…`).
 
 * Raw data: `proxies.json` (every run, with its `round`) and `xdp.json`
@@ -14,7 +14,7 @@ commit c87a00b (merged to `main` as 9170159;
 
 | Machine | Role | Size |
 | --- | --- | --- |
-| bench-gw | proxy under test: fleet-gateway, nginx 1.24.0, Caddy 2.11.9 | Standard_D4s_v5, 4 vCPU, 16 GB |
+| bench-gw | proxy under test: wafi-gateway, nginx 1.24.0, Caddy 2.11.9 | Standard_D4s_v5, 4 vCPU, 16 GB |
 | bench-client | load: wrk 4.1 (HTTP/1.1), h2load (HTTP/2) | Standard_D8s_v5, 8 vCPU |
 | bench-backend | upstream: nginx, fixed 1 KB and 16 KB bodies | Standard_D4s_v5 |
 
@@ -26,10 +26,10 @@ commit c87a00b (merged to `main` as 9170159;
   * 5 s warm-up, then 30 s measured; the gateway's CPU logged every second
     and averaged over each run.
 * **Three rounds.** Each proxy ran every test three times, in a different
-  order each round (fleet first, nginx first, fleet first), on the same
+  order each round (wafi first, nginx first, wafi first), on the same
   VMs. The tables give the median; the ranges are below.
 * **Proxy configuration.**
-  * fleet-gateway: `[[sites]] kind = "proxy"`, WAF off unless stated.
+  * wafi-gateway: `[[sites]] kind = "proxy"`, WAF off unless stated.
   * nginx: `worker_processes auto`, upstream keepalive 1024, HTTP/2.
   * Caddy: `reverse_proxy` with defaults.
 * **The upstream alone** served 189,119 req/s (plain HTTP, 256
@@ -37,7 +37,7 @@ commit c87a00b (merged to `main` as 9170159;
 
 ## Throughput and latency (median of three rounds)
 
-| Test | fleet-gateway | nginx | Caddy |
+| Test | wafi-gateway | nginx | Caddy |
 | --- | --- | --- | --- |
 | HTTP/1.1 keep-alive, 1 KB, 256 connections | **78,214 req/s**, p50 3.30 ms, p99 5.98 ms | 94,018 req/s, p50 2.76 ms, p99 3.77 ms | 20,071 req/s, p50 12.13 ms, p99 30.93 ms |
 | HTTP/1.1 keep-alive, 16 KB, 256 connections | **48,326 req/s**, p99 8.84 ms | 47,798 req/s, p99 7.28 ms | 15,818 req/s, p99 38.49 ms |
@@ -50,7 +50,7 @@ All runs: 0 errors, gateway CPU 92–100% (the proxy is the bottleneck).
 
 **Ranges over the three rounds (req/s):**
 
-| Test | fleet-gateway | nginx | Caddy |
+| Test | wafi-gateway | nginx | Caddy |
 | --- | --- | --- | --- |
 | HTTP/1.1, 1 KB | 71,825 – 78,521 | 90,123 – 97,489 | 19,688 – 20,101 |
 | HTTP/1.1, 16 KB | 48,215 – 50,156 | 41,164 – 50,565 | 15,579 – 15,912 |
@@ -59,11 +59,11 @@ All runs: 0 errors, gateway CPU 92–100% (the proxy is the bottleneck).
 
 Spot VMs share hosts, so a round can run a few percent slower than
 another; the third round was slower for nginx, the second faster for
-fleet. The medians are what the comparisons below use.
+wafi-gateway. The medians are what the comparisons below use.
 
 ## Compared with the others
 
-| Test | fleet-gateway vs nginx | fleet-gateway vs Caddy |
+| Test | wafi-gateway vs nginx | wafi-gateway vs Caddy |
 | --- | --- | --- |
 | HTTP/1.1, 1 KB | 83% | 3.9× |
 | HTTP/1.1, 16 KB | **101%** (level) | 3.1× |
@@ -156,7 +156,7 @@ change):
   upstreams add their own latency, which narrows the differences between
   proxies.
 * **What each proxy does per request.** nginx and Caddy only proxied.
-  fleet-gateway also checked bans, policy and per-IP budgets, tracked each
+  wafi-gateway also checked bans, policy and per-IP budgets, tracked each
   connection against slow clients, and counted metrics per site; the WAF
   was off.
 * **Floods.** Azure's SDN shapes them before they reach the VM, and

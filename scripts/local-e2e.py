@@ -8,7 +8,7 @@ Scenario:
     a replacement starts in another region, no client request fails.
  3. With the controller stopped, an actuator's timer restores an evicted
     node from the last desired state.
- 4. A restarted controller (new epoch) adopts the running fleet.
+ 4. A restarted controller (new epoch) adopts the running wafi.
 
 Usage: scripts/local-e2e.py [--python /path/to/venv/python]
 Requires `cargo build` and the actuator requirements in that Python.
@@ -64,7 +64,7 @@ def http(method: str, url: str, body=None, headers=None, timeout=10):
 class Stack:
     def __init__(self, python: str):
         self.python = python
-        self.work = tempfile.mkdtemp(prefix="fleet-e2e-")
+        self.work = tempfile.mkdtemp(prefix="wafi-e2e-")
         self.procs: dict[str, subprocess.Popen] = {}
         self.secret = ""
 
@@ -92,7 +92,7 @@ keys_file = "{w}/keys.json"
 backend_api_key_file = "{backend_key}"
 request_log = "{w}/requests.jsonl"
 """)
-        out = subprocess.run([f"{BIN}/fleet-gateway", "keys", "--file", f"{w}/keys.json", "create", "--name", "e2e"],
+        out = subprocess.run([f"{BIN}/wafi-gateway", "keys", "--file", f"{w}/keys.json", "create", "--name", "e2e"],
                              check=True, capture_output=True, text=True).stdout
         self.secret = next(line.split()[1] for line in out.splitlines() if line.startswith("secret:"))
         # Nodes, actuators
@@ -122,9 +122,9 @@ source_ip = "{n['ip']}"
                     "location": n["region"],
                     "evict_file": f"{d}/evict",
                     "start": [
-                        ["sh", "-c", f"exec {BIN}/fleet-mock-llm --listen {n['ip']}:8000 --model {MODEL} --node-id {n['id']} "
+                        ["sh", "-c", f"exec {BIN}/wafi-mock-llm --listen {n['ip']}:8000 --model {MODEL} --node-id {n['id']} "
                                      f"--api-key-file {backend_key} --tokens-per-second 50 --default-max-tokens 20 >> {d}/mock.log 2>&1"],
-                        ["sh", "-c", f"exec {BIN}/fleet-node-agent --config {agent_cfg} >> {d}/agent.log 2>&1"],
+                        ["sh", "-c", f"exec {BIN}/wafi-node-agent --config {agent_cfg} >> {d}/agent.log 2>&1"],
                     ],
                 }
             write(f"{w}/{actuator}-nodes.json", json.dumps(commands))
@@ -169,11 +169,11 @@ name = "{MODEL}"
 replicas = 2
 {nodes}
 """)
-        self.spawn("gateway", [f"{BIN}/fleet-gateway", "serve", "--config", f"{w}/gateway.toml"])
+        self.spawn("gateway", [f"{BIN}/wafi-gateway", "serve", "--config", f"{w}/gateway.toml"])
         self.start_controller()
 
     def start_controller(self) -> None:
-        self.spawn("controller", [f"{BIN}/fleet-controller", "--config", f"{self.work}/controller.toml"])
+        self.spawn("controller", [f"{BIN}/wafi-controller", "--config", f"{self.work}/controller.toml"])
 
     def status(self) -> dict:
         code, body = http("GET", f"{CONTROLLER_ADMIN}/v1/status")
@@ -292,13 +292,13 @@ def main() -> int:
         print(f"[3] controller down: actuator timer restarted evicted b2 after {t + 7:.1f}s")
 
         stack.start_controller()
-        t = stack.wait("controller adopts fleet", lambda: stack.ready_nodes() == {"b1", "b2"}, 60)
+        t = stack.wait("controller adopts wafi", lambda: stack.ready_nodes() == {"b1", "b2"}, 60)
         epoch = stack.status()["epoch"]
         print(f"[4] restarted controller (epoch {epoch}) adopted b1+b2 in {t:.1f}s")
         assert epoch == 2
 
         code, metrics = http("GET", f"{GATEWAY_ADMIN}/metrics", headers={"Authorization": "Bearer admin-secret"})
-        assert 'fleet_gateway_tokens_total{kind="completion",model="mock-small"}' in metrics
+        assert 'wafi_gateway_tokens_total{kind="completion",model="mock-small"}' in metrics
         lines = open(f"{stack.work}/requests.jsonl").read().splitlines()
         print(f"    request log: {len(lines)} records; sample: {lines[-1][:160]}...")
         ok = True
