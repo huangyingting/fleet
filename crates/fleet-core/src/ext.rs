@@ -241,6 +241,13 @@ pub struct AuthDenial {
 
 /// Authenticates requests before the WAF looks at them.
 pub trait Authenticator: Send + Sync + 'static {
+    /// Whether the site's own configuration asks for authentication (sites
+    /// whose kind requires it are asked regardless). Checked first, so
+    /// sites without it pay nothing.
+    fn covers(&self, _site: &Site) -> bool {
+        true
+    }
+
     /// `required`: the site's kind needs a principal. The authenticator
     /// decides for other sites from their configuration.
     fn authenticate<'a>(

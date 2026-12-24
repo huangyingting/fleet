@@ -22,8 +22,66 @@ use crate::config::UpstreamTls;
 /// How often the files are looked at.
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 
+/// The client proxied requests go through: hyper, HTTP/1.1 with pooled
+/// keep-alive connections, plain or TLS (hyper-rustls) by the URL's scheme.
+/// No redirects followed, no overall timeout (the proxy times the first
+/// byte).
+pub type HttpClient = hyper_util::client::legacy::Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    axum::body::Body,
+>;
+
+pub fn http_client(tls: rustls::ClientConfig, connect_timeout: Duration) -> HttpClient {
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+    http.enforce_http(false);
+    http.set_nodelay(true);
+    http.set_connect_timeout(Some(connect_timeout));
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http);
+    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_timer(hyper_util::rt::TokioTimer::new())
+        .build(connector)
+}
+
+/// The proxy client for upstreams without `upstream_tls`, one per thread:
+/// with a runtime per core, an upstream connection (and its task) stays on
+/// the core of the requests that use it.
+pub fn local_client(app: &crate::App) -> HttpClient {
+    thread_local! {
+        static CLIENT: std::cell::OnceCell<HttpClient> = const { std::cell::OnceCell::new() };
+    }
+    CLIENT.with(|client| {
+        client
+            .get_or_init(|| {
+                default_http_client(app.config.timeouts.connect())
+                    .unwrap_or_else(|_| app.upstream.clone())
+            })
+            .clone()
+    })
+}
+
+/// The proxy client for upstreams without `upstream_tls` (the system's
+/// roots).
+pub fn default_http_client(connect_timeout: Duration) -> anyhow::Result<HttpClient> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    Ok(http_client(tls, connect_timeout))
+}
+
 pub struct Clients {
+    /// Health checks.
     pub http: reqwest::Client,
+    /// Proxied requests.
+    pub upstream: HttpClient,
     pub grpc: crate::grpc::GrpcClient,
     /// For TCP proxies (no ALPN).
     pub tcp: Arc<rustls::ClientConfig>,
@@ -169,6 +227,7 @@ fn build(
     };
     Ok(Clients {
         http: http.build()?,
+        upstream: http_client(tls.clone(), connect_timeout),
         grpc: crate::grpc::client_with(tls.clone()),
         tcp: Arc::new(tls),
     })

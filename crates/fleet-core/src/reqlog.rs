@@ -106,7 +106,15 @@ impl RequestLog {
         self.defaults.write().unwrap().extend(fields);
     }
 
+    /// Whether records are written (callers may skip building them).
+    pub fn enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+
     pub fn record(&self, mut record: RequestRecord) {
+        if self.tx.is_none() {
+            return;
+        }
         for (key, value) in self.defaults.read().unwrap().iter() {
             record
                 .ext

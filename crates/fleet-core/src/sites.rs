@@ -455,7 +455,9 @@ pub async fn dispatch(
 ) -> Response {
     let app = gw.app.clone();
     let host = request_host(&req);
-    let Some(site) = app.sites.find(host.as_deref()) else {
+    // The edge guard found the site already.
+    let found = req.extensions().get::<Arc<Site>>().cloned();
+    let Some(site) = found.or_else(|| app.sites.find(host.as_deref())) else {
         if crate::grpc::is_grpc(req.headers()) {
             return crate::grpc::refusal(StatusCode::MISDIRECTED_REQUEST, "unknown host");
         }

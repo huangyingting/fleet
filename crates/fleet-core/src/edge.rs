@@ -551,7 +551,9 @@ pub async fn track_requests(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let Some(activity) = app.connections.get(&peer) else {
-        return next.run(req).await;
+        let mut response = next.run(req).await;
+        crate::security_headers(response.headers_mut());
+        return response;
     };
     activity.active.fetch_add(1, Ordering::AcqRel);
     activity.requests.fetch_add(1, Ordering::AcqRel);
@@ -560,7 +562,8 @@ pub async fn track_requests(
         activity: activity.clone(),
         handed: Arc::new(AtomicU64::new(0)),
     };
-    let response = next.run(req).await;
+    let mut response = next.run(req).await;
+    crate::security_headers(response.headers_mut());
     if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
         activity.upgraded.store(true, Ordering::Release);
     }
@@ -710,11 +713,31 @@ fn harden(builder: &mut Builder<TokioExecutor>, edge: &Edge) {
         .keep_alive_timeout(Duration::from_secs(20));
 }
 
+/// The public listeners' crypto: aws-lc-rs, key exchange limited to
+/// X25519MLKEM768 (post-quantum), X25519 and P-256.
+///
+/// rustls ranks P-384 above X25519 and picks by rank, not by the key shares
+/// a client sent; most clients send an X25519 share but list P-384 too
+/// (OpenSSL, curl, Python, many SDKs), and each got a HelloRetryRequest: a
+/// round trip more and the costliest curve, for every connection. Without
+/// P-384 and P-521, the X25519 share is used at once; P-256 is mandatory
+/// for TLS 1.3 clients (RFC 8446 §9.1), so nobody is left out.
+pub fn server_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+    ];
+    Arc::new(provider)
+}
+
 fn rustls_config(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
     clients: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 ) -> anyhow::Result<Arc<rustls::ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = server_provider();
     // Safe defaults: TLS 1.2 and 1.3 with AEAD suites only.
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?;
@@ -1069,7 +1092,6 @@ pub async fn serve_public(
     let mut builder = Builder::new(TokioExecutor::new());
     harden(&mut builder, &edge);
     let listen = listener.local_addr()?;
-    let listener = tokio::net::TcpListener::from_std(listener)?;
     let flooded = app
         .metrics
         .connections_closed
@@ -1092,7 +1114,7 @@ pub async fn serve_public(
         None => {
             tracing::warn!(%listen, "serving plain HTTP; configure [tls] for production");
             let acceptor = edge_acceptor!(DefaultAcceptor, None);
-            accept_loop(
+            accept_loops(
                 app,
                 router,
                 listener,
@@ -1114,7 +1136,7 @@ pub async fn serve_public(
                 },
                 Some(app.security.ja4.clone())
             );
-            accept_loop(
+            accept_loops(
                 app,
                 router,
                 listener,
@@ -1126,6 +1148,83 @@ pub async fn serve_public(
             .await
         }
     }
+}
+
+/// The accept loop on this runtime, or (`edge.per_core_runtime`) one per
+/// core, each on a single-threaded runtime of its own thread, taking
+/// connections from the same socket: a connection and the tasks it spawns
+/// (its upstream connections) stay on one core, as with nginx's workers.
+async fn accept_loops<A>(
+    app: Arc<App>,
+    router: Router,
+    listener: std::net::TcpListener,
+    acceptor: EdgeAcceptor<A>,
+    builder: Builder<TokioExecutor>,
+    header_timeout: Duration,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()>
+where
+    A: Accept<TcpStream, ()> + Clone + Send + Sync + 'static,
+    A::Future: Send + 'static,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + ConnInfo + 'static,
+{
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if !app.config.edge.per_core_runtime || cores <= 1 {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        return accept_loop(
+            app,
+            router,
+            listener,
+            acceptor,
+            builder,
+            header_timeout,
+            stop,
+        )
+        .await;
+    }
+    tracing::info!(threads = cores, "serving on one runtime per core");
+    let mut finished = Vec::with_capacity(cores);
+    for i in 0..cores {
+        let listener = listener.try_clone()?;
+        let (app, router, acceptor, builder, stop) = (
+            app.clone(),
+            router.clone(),
+            acceptor.clone(),
+            builder.clone(),
+            stop.clone(),
+        );
+        let (done, wait) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name(format!("fleet-edge-{i}"))
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|runtime| {
+                        runtime.block_on(async move {
+                            let listener = tokio::net::TcpListener::from_std(listener)?;
+                            accept_loop(
+                                app,
+                                router,
+                                listener,
+                                acceptor,
+                                builder,
+                                header_timeout,
+                                stop,
+                            )
+                            .await
+                        })
+                    });
+                let _ = done.send(result);
+            })?;
+        finished.push(wait);
+    }
+    for wait in finished {
+        wait.await
+            .map_err(|_| anyhow::anyhow!("an edge thread ended abruptly"))??;
+    }
+    Ok(())
 }
 
 /// How long connections may take to finish once the listener stops.
@@ -1286,6 +1385,72 @@ mod tests {
         ];
         f.extend_from_slice(payload);
         f
+    }
+
+    #[test]
+    fn x25519_shares_are_taken_without_a_retry() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(cert.signing_key.serialize_pem().as_bytes()).unwrap();
+        let certified = rustls::sign::CertifiedKey::from_der(
+            vec![cert.cert.der().clone()],
+            key,
+            &rustls::crypto::aws_lc_rs::default_provider(),
+        )
+        .unwrap();
+        let server_config = rustls_config(Arc::new(FixedCert(Arc::new(certified))), None).unwrap();
+        // As OpenSSL 3.0: an X25519 share, P-384 listed too.
+        let handshake = |groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = groups;
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.cert.der().clone()).unwrap();
+            let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let mut client = rustls::ClientConnection::new(
+                Arc::new(client_config),
+                "a.test".try_into().unwrap(),
+            )
+            .unwrap();
+            let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+            while client.is_handshaking() || server.is_handshaking() {
+                let mut buf = Vec::new();
+                client.write_tls(&mut buf).unwrap();
+                server.read_tls(&mut buf.as_slice()).unwrap();
+                server.process_new_packets().unwrap();
+                let mut buf = Vec::new();
+                server.write_tls(&mut buf).unwrap();
+                client.read_tls(&mut buf.as_slice()).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            (
+                server.negotiated_key_exchange_group().unwrap().name(),
+                server.handshake_kind(),
+            )
+        };
+        assert_eq!(
+            handshake(vec![kx_group::X25519, kx_group::SECP384R1]),
+            (
+                rustls::NamedGroup::X25519,
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
+        // Post-quantum clients get the hybrid; P-384-only clients get P-256.
+        assert_eq!(
+            handshake(vec![kx_group::X25519MLKEM768, kx_group::X25519]).0,
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            handshake(vec![kx_group::SECP384R1, kx_group::SECP256R1]),
+            (
+                rustls::NamedGroup::secp256r1,
+                Some(rustls::HandshakeKind::FullWithHelloRetryRequest)
+            )
+        );
     }
 
     #[test]

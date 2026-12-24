@@ -60,9 +60,12 @@ pub struct App {
     /// Policy, bans, audit and the (reloadable) WAF.
     pub security: Arc<Security>,
     pub sites: sites::Sites,
-    /// Reverse-proxy client: never follows redirects, no overall timeout
-    /// (downloads and event streams may be long).
+    /// Client for side requests of proxy sites (forward_auth, token
+    /// endpoints, health checks): never follows redirects, no overall
+    /// timeout.
     pub proxy_client: reqwest::Client,
+    /// The client proxied requests go through (hyper, pooled keep-alive).
+    pub upstream: upstream_tls::HttpClient,
     /// Open public connections and what they are doing.
     pub connections: edge::Connections,
     pub metrics: Metrics,
@@ -107,6 +110,7 @@ impl App {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             imds: reqwest::Client::builder().no_proxy().build()?,
+            upstream: upstream_tls::default_http_client(config.timeouts.connect())?,
             connections: edge::Connections::default(),
             config,
             metrics,
@@ -153,7 +157,18 @@ impl App {
 pub fn public_router(gw: Arc<Gateway>) -> Router {
     let app = gw.app.clone();
     let dispatch_gw = gw.clone();
-    Router::new()
+    let sites = &app.config.sites;
+    // Each stage costs every request something (a boxed future, a service
+    // clone): only those the configuration uses are put in.
+    let rules = sites.iter().any(|s| {
+        !s.rewrites.is_empty()
+            || !s.redirects.is_empty()
+            || s.cors.is_some()
+            || !s.headers.response.is_empty()
+            || s.routes.iter().any(|r| !r.headers.response.is_empty())
+    });
+    let compress = sites.iter().any(|s| s.compress);
+    let mut router = Router::new()
         .fallback(
             move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
                   req: axum::extract::Request| {
@@ -164,27 +179,23 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             gw.clone(),
             guard::edge_guard,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
+        ));
+    if rules {
+        router = router.layer(axum::middleware::from_fn_with_state(
             gw.clone(),
             rules::site_rules,
+        ));
+    }
+    if app.config.http3 {
+        // HTTP/3 offered on the same port, for a day; not for sites with
+        // client certificates (HTTP/3 does not ask for them).
+        let alt_svc = axum::http::HeaderValue::from_str(&format!(
+            "h3=\":{}\"; ma=86400",
+            app.config.listen.port()
         ))
-        .layer(axum::middleware::map_response(security_headers))
-        .layer(axum::middleware::from_fn({
-            // HTTP/3 offered on the same port, for a day; not for sites
-            // with client certificates (HTTP/3 does not ask for them).
-            let alt_svc = app
-                .config
-                .http3
-                .then(|| {
-                    axum::http::HeaderValue::from_str(&format!(
-                        "h3=\":{}\"; ma=86400",
-                        app.config.listen.port()
-                    ))
-                    .ok()
-                })
-                .flatten();
-            let app = app.clone();
+        .ok();
+        let app = app.clone();
+        router = router.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let alt_svc = alt_svc.clone().filter(|_| {
                     let host = sites::request_host(&req);
@@ -201,9 +212,11 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                     }
                     response
                 }
-            }
-        }))
-        .layer(
+            },
+        ));
+    }
+    if compress {
+        router = router.layer(
             // Responses of sites with `compress`, when the client accepts it;
             // not event streams, images or tiny bodies (the default
             // predicate), nor what the upstream already compressed.
@@ -218,21 +231,25 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                         extensions.get::<sites::Compress>().is_some()
                     },
                 )),
-        )
-        .layer(axum::middleware::from_fn_with_state(
+        );
+    }
+    if app.tracer.is_some() {
+        router = router.layer(axum::middleware::from_fn_with_state(
             app.clone(),
             trace::trace_requests,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            app,
-            edge::track_requests,
-        ))
+        ));
+    }
+    // Outermost: connection activity, and HSTS and nosniff on every
+    // response.
+    router.layer(axum::middleware::from_fn_with_state(
+        app,
+        edge::track_requests,
+    ))
 }
 
 /// Every response: HSTS and no MIME sniffing.
-async fn security_headers(mut response: axum::response::Response) -> axum::response::Response {
+pub(crate) fn security_headers(headers: &mut axum::http::HeaderMap) {
     use axum::http::{HeaderValue, header};
-    let headers = response.headers_mut();
     headers.insert(
         header::STRICT_TRANSPORT_SECURITY,
         HeaderValue::from_static("max-age=31536000; includeSubDomains"),
@@ -241,7 +258,6 @@ async fn security_headers(mut response: axum::response::Response) -> axum::respo
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    response
 }
 
 /// The loopback admin API: the core's routes and the extensions', behind

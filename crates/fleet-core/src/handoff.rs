@@ -64,6 +64,7 @@ pub fn listener(name: &str, addr: SocketAddr) -> std::io::Result<TcpListener> {
         let bound = listener.local_addr()?;
         if bound == addr || (addr.port() == 0 && bound.ip() == addr.ip()) {
             listener.set_nonblocking(true)?;
+            deepen_backlog(&listener);
             tracing::info!(listener = name, %addr, "listening socket taken over from the previous process");
             return Ok(listener);
         }
@@ -72,7 +73,21 @@ pub fn listener(name: &str, addr: SocketAddr) -> std::io::Result<TcpListener> {
     }
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
+    deepen_backlog(&listener);
     Ok(listener)
+}
+
+/// Connections the kernel may hold for `accept` (std binds with 128):
+/// bursts of new connections are queued, not dropped (capped by
+/// net.core.somaxconn; nginx asks for 511, Go servers for somaxconn).
+const BACKLOG: i32 = 4096;
+
+fn deepen_backlog(listener: &TcpListener) {
+    // SAFETY: listen(2) on a descriptor this listener owns; calling it again
+    // on a listening socket only changes the backlog.
+    unsafe {
+        libc::listen(listener.as_raw_fd(), BACKLOG);
+    }
 }
 
 /// The UDP socket `name` (HTTP/3), inherited or bound like [`listener`].

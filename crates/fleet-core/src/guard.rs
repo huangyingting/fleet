@@ -380,7 +380,12 @@ pub async fn edge_guard(
 
     let mut notes = Notes::new();
     let mut decision = if origin_ok {
-        let path = normalize_path(req.uri().path());
+        // Rules match the normalized path; without rules nothing reads it.
+        let path = if policy.rules.is_empty() {
+            String::new()
+        } else {
+            normalize_path(req.uri().path())
+        };
         let lookups = app.security.lookups();
         let facts = Facts {
             ip,
@@ -499,11 +504,16 @@ pub async fn edge_guard(
 
     // Authentication, before the WAF: requests without valid credentials
     // are refused at the cost of a key lookup or a signature check.
-    if let (Decision::Pass { .. }, Some(site), Some(auth)) = (&decision, &site, gw.authenticator())
-    {
-        let normalized = normalize_path(req.uri().path());
+    let auth = gw.authenticator().filter(|auth| {
+        site.as_ref()
+            .is_some_and(|s| auth.covers(s) || handler.is_some_and(|h| h.requires_auth()))
+    });
+    if let (Decision::Pass { .. }, Some(site), Some(auth)) = (&decision, &site, auth) {
         let required = handler.is_some_and(|h| {
-            h.requires_auth() && !h.public_paths().iter().any(|p| *p == normalized)
+            h.requires_auth() && {
+                let normalized = normalize_path(req.uri().path());
+                !h.public_paths().iter().any(|p| *p == normalized)
+            }
         });
         match auth.authenticate(site, required, &ctx, &mut req).await {
             AuthOutcome::Skip => {}

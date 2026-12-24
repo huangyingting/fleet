@@ -70,13 +70,18 @@ pub(crate) fn upstream_headers(
     host: &str,
     keep_upgrade: bool,
 ) -> HeaderMap {
-    let connection_listed: Vec<String> = incoming
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|t| t.trim().to_ascii_lowercase())
-        .collect();
+    // Headers the client named hop-by-hop (`Connection: x, y`); rarely any.
+    let connection_listed: Vec<String> = if incoming.contains_key(header::CONNECTION) {
+        incoming
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut out = HeaderMap::with_capacity(incoming.len() + 4);
     for (name, value) in incoming {
         let n = name.as_str();
@@ -124,6 +129,13 @@ fn response_headers(incoming: &HeaderMap) -> HeaderMap {
         }
     }
     out
+}
+
+/// The upstream's response headers without hop-by-hop ones, in place.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    for name in HOP_BY_HOP {
+        headers.remove(*name);
+    }
 }
 
 fn is_websocket(req: &Request) -> bool {
@@ -194,6 +206,9 @@ fn prepare(
     let trace = parts.extensions.get::<crate::trace::TraceContext>();
     if let Some(trace) = trace {
         trace.propagate(headers, None);
+    }
+    if site.rules.headers.request.is_empty() && route.headers.request.is_empty() {
+        return;
     }
     let trace_id = trace.map(|t| t.trace_id()).unwrap_or_default();
     let vars = crate::rules::Vars {
@@ -270,16 +285,19 @@ struct Logged {
 
 impl Logged {
     fn finish(mut self, status: u16, upstream: Option<&str>, outcome: &str) {
-        self.record.status = status;
-        self.record.node = upstream.map(str::to_string);
-        self.record.outcome = outcome.to_string();
-        self.record.duration_ms = self.started.elapsed().as_millis() as u64;
+        let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         self.app
             .metrics
             .site_requests
-            .with_label_values(&[self.site.as_str(), &status.to_string()])
+            .with_label_values(&[self.site.as_str(), code.as_str()])
             .inc();
-        self.app.reqlog.record(self.record);
+        if self.app.reqlog.enabled() {
+            self.record.status = status;
+            self.record.node = upstream.map(str::to_string);
+            self.record.outcome = outcome.to_string();
+            self.record.duration_ms = self.started.elapsed().as_millis() as u64;
+            self.app.reqlog.record(self.record);
+        }
     }
 }
 
@@ -479,9 +497,9 @@ pub async fn handle(
     let ctx = crate::guard::context(&app, peer, &req);
     let ip = ctx.ip;
     let path = req.uri().path().to_string();
-    let log = Logged {
-        app: app.clone(),
-        record: RequestRecord {
+    // The record is built only when a request log is kept.
+    let record = if app.reqlog.enabled() {
+        RequestRecord {
             ts: fleet_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
@@ -498,7 +516,13 @@ pub async fn handle(
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.chars().take(200).collect()),
             ..Default::default()
-        },
+        }
+    } else {
+        RequestRecord::default()
+    };
+    let log = Logged {
+        app: app.clone(),
+        record,
         site: site.name.clone(),
         started: Instant::now(),
     };
@@ -677,9 +701,9 @@ pub async fn handle(
         return crate::guard::denial_response(&denial, None);
     }
     let mut streaming = match (&buffered, body.take()) {
-        (None, Some(body)) => {
-            Some(http_body_util::Limited::new(body, site.max_body_bytes).into_data_stream())
-        }
+        (None, Some(body)) => Some(Body::new(
+            http_body_util::Limited::new(body, site.max_body_bytes).map_err(axum::Error::new),
+        )),
         _ => None,
     };
 
@@ -703,7 +727,14 @@ pub async fn handle(
     forwarded_prefix(&mut headers, stripped);
     prepare(&app, &site, route, &ctx, &host, &parts, &mut headers);
     let tls = route.tls.as_ref().map(|t| t.current());
-    let client = tls.as_ref().map_or(&app.proxy_client, |t| &t.http);
+    let local;
+    let client = match &tls {
+        Some(tls) => &tls.upstream,
+        None => {
+            local = crate::upstream_tls::local_client(&app);
+            &local
+        }
+    };
     let open = Duration::from_millis(app.config.circuit.open_ms);
     let pick = crate::balance::Pick {
         ip,
@@ -743,14 +774,19 @@ pub async fn handle(
         let url = format!("{}{}", upstream.base, target);
         // Sent once more to the same upstream when it asks for a DPoP
         // nonce (buffered bodies only).
-        let mut nonce_retry = buffered.is_some();
+        let mut nonce_retry = buffered.is_some() && route.auth.is_some();
         let (sent, in_flight) = loop {
             let body = match (&buffered, streaming.take()) {
-                (Some(bytes), _) => reqwest::Body::from(bytes.clone()),
-                (None, Some(stream)) => reqwest::Body::wrap_stream(stream),
+                (Some(bytes), _) => Body::from(bytes.clone()),
+                (None, Some(stream)) => stream,
                 (None, None) => break 'attempts, // a streamed body cannot be replayed
             };
-            let mut headers = headers.clone();
+            // The last attempt takes the headers; earlier ones copy them.
+            let mut headers = if attempt >= tries && !nonce_retry {
+                std::mem::take(&mut headers)
+            } else {
+                headers.clone()
+            };
             if !add_credentials(
                 &app,
                 &site,
@@ -774,11 +810,15 @@ pub async fn handle(
                 &mut headers,
             );
             let in_flight = crate::balance::InFlight::new(&upstream);
-            let request = client
-                .request(parts.method.clone(), &url)
-                .headers(headers)
-                .body(body);
-            let sent = timeout(first_byte, request.send()).await;
+            let Ok(uri) = url.parse::<axum::http::Uri>() else {
+                log.finish(502, Some(&upstream.base), "upstream_error");
+                return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
+            };
+            let mut request = hyper::Request::new(body);
+            *request.method_mut() = parts.method.clone();
+            *request.uri_mut() = uri;
+            *request.headers_mut() = headers;
+            let sent = timeout(first_byte, client.request(request)).await;
             if let Some((tracer, span)) = span {
                 let status = match &sent {
                     Ok(Ok(r)) => Some(r.status().as_u16()),
@@ -811,7 +851,9 @@ pub async fn handle(
                 }
                 upstream.reset();
                 let code = resp.status();
-                let headers = response_headers(resp.headers());
+                let (response_parts, response_body) = resp.into_parts();
+                let mut headers = response_parts.headers;
+                strip_hop_by_hop(&mut headers);
                 let response_type = headers
                     .get(header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok());
@@ -835,7 +877,7 @@ pub async fn handle(
                             (&ctx, &head, &request_body, &parts.uri),
                             code.as_u16(),
                             &headers,
-                            resp,
+                            response_body,
                             insp.response_limit_bytes,
                         )
                         .await;
@@ -855,7 +897,7 @@ pub async fn handle(
                             }
                         }
                     }
-                    _ => Body::from_stream(resp.bytes_stream()),
+                    _ => Body::new(response_body),
                 };
                 let mut record = log;
                 record.record.attempts = attempt as u32;
@@ -1044,12 +1086,12 @@ async fn inspect_response(
     request: (&RequestContext, &RequestHead<'_>, &Bytes, &axum::http::Uri),
     status_code: u16,
     headers: &HeaderMap,
-    response: reqwest::Response,
+    response: hyper::body::Incoming,
     limit: usize,
 ) -> Result<Body, crate::security::Denial> {
     use futures_util::StreamExt;
     let (ctx, head, request_body, uri) = request;
-    let mut stream = response.bytes_stream();
+    let mut stream = response.into_data_stream();
     let mut prefix = bytes::BytesMut::new();
     let mut complete = false;
     while prefix.len() < limit {
@@ -1081,7 +1123,7 @@ async fn inspect_response(
     if complete {
         return Ok(Body::from(prefix));
     }
-    let first = futures_util::stream::once(async move { Ok::<_, reqwest::Error>(prefix) });
+    let first = futures_util::stream::once(async move { Ok::<_, hyper::Error>(prefix) });
     Ok(Body::from_stream(first.chain(stream)))
 }
 

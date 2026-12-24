@@ -251,6 +251,10 @@ async fn reload_keys(State(auth): State<Arc<Auth>>) -> Response {
 struct Authenticate(Arc<Auth>);
 
 impl Authenticator for Authenticate {
+    fn covers(&self, site: &Site) -> bool {
+        self.0.sites.contains_key(&site.name)
+    }
+
     fn authenticate<'a>(
         &'a self,
         site: &'a Site,

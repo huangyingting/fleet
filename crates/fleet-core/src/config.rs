@@ -1053,6 +1053,10 @@ pub struct Edge {
     /// clients otherwise keep them forever by answering PINGs). 5 s while
     /// the listener is at 80% of `max_connections`.
     pub idle_timeout_ms: u64,
+    /// Serve HTTPS/HTTP connections on one single-threaded runtime per core
+    /// (as nginx's workers): a connection, and the upstream connections its
+    /// requests use, stay on one core. Otherwise one work-stealing runtime.
+    pub per_core_runtime: bool,
     /// Close connections whose client has not taken response data for this
     /// long (slow-read attacks hold upstream connections otherwise).
     pub send_timeout_ms: u64,
@@ -1081,6 +1085,7 @@ impl Default for Edge {
             max_header_bytes: 32 * 1024,
             http2_max_concurrent_streams: 128,
             idle_timeout_ms: 60_000,
+            per_core_runtime: true,
             send_timeout_ms: 60_000,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),

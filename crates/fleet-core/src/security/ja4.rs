@@ -6,7 +6,6 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
@@ -265,25 +264,51 @@ pub async fn peek(stream: &tokio::net::TcpStream) -> Option<String> {
 }
 
 /// The first TLS record of a connection (the ClientHello), not consumed.
+///
+/// A hello may come in several segments (post-quantum key shares make
+/// browsers' hellos larger than one). Until it is whole, the socket's
+/// readiness is cleared and the next segment awaited: no sleeping, no
+/// spinning. The non-blocking peek runs inside `try_io`, so a segment that
+/// arrives during the peek is not missed.
 pub async fn peek_hello(stream: &tokio::net::TcpStream) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
     let mut buf = vec![0u8; MAX_HELLO];
-    let mut needed = 5;
-    for _ in 0..200 {
+    let fd = stream.as_raw_fd();
+    for _ in 0..64 {
         stream.readable().await.ok()?;
-        let n = stream.peek(&mut buf).await.ok()?;
-        if n == 0 {
-            return None;
+        let peeked = stream.try_io(tokio::io::Interest::READABLE, || {
+            // SAFETY: recv(2) into our buffer on a descriptor the stream
+            // owns; MSG_PEEK leaves the bytes for the TLS library.
+            let n = unsafe {
+                libc::recv(
+                    fd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let n = n as usize;
+            match (n, record_len(&buf[..n])) {
+                (0, _) => Ok(None),
+                (n, Some(needed)) if n >= needed => Ok(Some(needed)),
+                // Not a TLS record: nothing to fingerprint.
+                (n, None) if n >= 5 => Ok(None),
+                // Part of it: wait for more.
+                _ => Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        });
+        match peeked {
+            Ok(Some(needed)) => {
+                buf.truncate(needed);
+                return Some(buf);
+            }
+            Ok(None) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return None,
         }
-        if n >= 5 {
-            needed = record_len(&buf[..n])?;
-        }
-        if n >= needed {
-            buf.truncate(needed);
-            return Some(buf);
-        }
-        // Only part of the hello has arrived; peeking again would return
-        // the same bytes immediately.
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     None
 }
@@ -291,6 +316,38 @@ pub async fn peek_hello(stream: &tokio::net::TcpStream) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn waits_for_a_hello_in_pieces_without_sleeping() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // A record of 1,800 bytes (as a post-quantum ClientHello), sent in
+        // two parts 30 ms apart.
+        let mut record = vec![0x16, 0x03, 0x01, 0x07, 0x03];
+        record.resize(5 + 0x0703, 0xab);
+        let sent = record.clone();
+        tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            client.write_all(&sent[..700]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            client.write_all(&sent[700..]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let (server, _) = listener.accept().await.unwrap();
+        let started = std::time::Instant::now();
+        let hello = tokio::time::timeout(Duration::from_secs(2), peek_hello(&server))
+            .await
+            .expect("no stall")
+            .unwrap();
+        assert_eq!(hello, record);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // Still there for the TLS library.
+        let mut again = vec![0u8; 10];
+        assert_eq!(server.peek(&mut again).await.unwrap(), 10);
+    }
 
     fn ext(kind: u16, data: &[u8]) -> Vec<u8> {
         let mut out = kind.to_be_bytes().to_vec();
