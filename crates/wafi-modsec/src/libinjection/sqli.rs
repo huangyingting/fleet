@@ -28,6 +28,9 @@
 #![allow(clippy::if_same_then_else)]
 
 use super::sqli_data::{CHAR_PARSE_MAP, SQL_KEYWORDS};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 use super::DetectionResult;
 
 const TOKEN_SIZE: usize = 32;
@@ -110,9 +113,21 @@ pub fn sqli_fingerprint(input: &str) -> Option<String> {
     detect_sqli(input).fingerprint
 }
 
+/// [`sqli_fingerprint`] of bytes (a request's, as they came).
+pub fn sqli_fingerprint_bytes(input: &[u8]) -> Option<String> {
+    detect_sqli_bytes(input).fingerprint
+}
+
 /// Detect SQL injection in input (`libinjection_sqli`).
 pub fn detect_sqli(input: &str) -> DetectionResult {
-    let mut state = State::new(input.as_bytes());
+    detect_sqli_bytes(input.as_bytes())
+}
+
+/// Detect SQL injection in bytes (`libinjection_sqli`): what a rule passes
+/// is the request's bytes as they came (`crate::bytes::request_bytes`),
+/// as libinjection reads them in C, not their stand-ins.
+pub fn detect_sqli_bytes(input: &[u8]) -> DetectionResult {
+    let mut state = State::new(input);
     if state.is_sqli() {
         DetectionResult::detected(state.fingerprint_str())
     } else {
@@ -173,23 +188,68 @@ fn cstrcasecmp(a: &[u8], b: &[u8], n: usize) -> i32 {
     }
 }
 
-/// `bsearch_keyword_type`: the keyword/fingerprint table lookup.
+/// The longest key of [`SQL_KEYWORDS`].
+const MAX_KEYWORD: usize = 32;
+
+/// [`SQL_KEYWORDS`] by key, for [`lookup_word`].
+fn keywords() -> &'static HashMap<&'static [u8], u8, BuildHasherDefault<WordHasher>> {
+    static KEYWORDS: OnceLock<HashMap<&'static [u8], u8, BuildHasherDefault<WordHasher>>> =
+        OnceLock::new();
+    KEYWORDS.get_or_init(|| {
+        debug_assert!(SQL_KEYWORDS.iter().all(|(key, _)| key.len() <= MAX_KEYWORD));
+        SQL_KEYWORDS.iter().copied().collect()
+    })
+}
+
+/// A hasher for the words [`lookup_word`] looks up: eight bytes at a time,
+/// mixed by multiplication. The table is fixed, so a request can only pick
+/// which of its entries a word lands beside, never make a bucket longer.
+#[derive(Default)]
+struct WordHasher(u64);
+
+impl Hasher for WordHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_le_bytes(*chunk));
+        }
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        self.write_u64(u64::from_le_bytes(last));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(26) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+/// `bsearch_keyword_type`: the keyword/fingerprint table lookup. The type
+/// of the entry that is the first `len` bytes of `key` in upper case (a byte
+/// past the end of `key` reads as NUL, which no entry holds), or `CHAR_NULL`.
 fn lookup_word(key: &[u8], len: usize) -> u8 {
-    let mut left = 0;
-    let mut right = SQL_KEYWORDS.len() - 1;
-    while left < right {
-        let pos = (left + right) >> 1;
-        if cstrcasecmp(SQL_KEYWORDS[pos].0, key, len) < 0 {
-            left = pos + 1;
-        } else {
-            right = pos;
+    if len == 0 || len > MAX_KEYWORD {
+        return CHAR_NULL;
+    }
+    let mut word = [0u8; MAX_KEYWORD];
+    for (i, out) in word[..len].iter_mut().enumerate() {
+        match key.get(i) {
+            Some(&b) if b != 0 => *out = b.to_ascii_uppercase(),
+            _ => return CHAR_NULL,
         }
     }
-    if left == right && cstrcasecmp(SQL_KEYWORDS[left].0, key, len) == 0 {
-        SQL_KEYWORDS[left].1
-    } else {
-        CHAR_NULL
-    }
+    keywords().get(&word[..len]).copied().unwrap_or(CHAR_NULL)
 }
 
 fn flag2delim(flags: u32) -> u8 {
@@ -1528,5 +1588,46 @@ mod tests {
         assert!(!is_sqli("user@example.com"));
         assert!(!is_sqli("John O'Brien"));
         assert!(!is_sqli(""));
+    }
+
+    /// The table lookup as libinjection writes it: a binary search with
+    /// `cstrcasecmp`.
+    fn bsearch_keyword_type(key: &[u8], len: usize) -> u8 {
+        let mut left = 0;
+        let mut right = SQL_KEYWORDS.len() - 1;
+        while left < right {
+            let pos = (left + right) >> 1;
+            if cstrcasecmp(SQL_KEYWORDS[pos].0, key, len) < 0 {
+                left = pos + 1;
+            } else {
+                right = pos;
+            }
+        }
+        if left == right && cstrcasecmp(SQL_KEYWORDS[left].0, key, len) == 0 {
+            SQL_KEYWORDS[left].1
+        } else {
+            CHAR_NULL
+        }
+    }
+
+    #[test]
+    fn word_lookup_finds_what_the_binary_search_finds() {
+        let mut words: Vec<Vec<u8>> = SQL_KEYWORDS.iter().map(|(k, _)| k.to_vec()).collect();
+        for (k, _) in SQL_KEYWORDS.iter().step_by(7) {
+            words.push(k.to_ascii_lowercase());
+            words.push([*k, b"X"].concat());
+            words.push(k[..k.len() - 1].to_vec());
+            words.push([*k, b"\0"].concat());
+        }
+        words.extend([&b""[..], b"\0", b"a\0b", b"\xff", b"SELECT\xe9", &[b'A'; 40]].map(<[u8]>::to_vec));
+        for word in &words {
+            for len in 0..=word.len() + 1 {
+                assert_eq!(
+                    lookup_word(word, len),
+                    bsearch_keyword_type(word, len),
+                    "{word:?} {len}"
+                );
+            }
+        }
     }
 }
