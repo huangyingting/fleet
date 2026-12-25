@@ -2,6 +2,7 @@
 //!
 //! This module handles variable resolution and collection management.
 
+mod budget;
 mod collection;
 mod json;
 mod key_regex;

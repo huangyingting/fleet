@@ -239,19 +239,27 @@ fn a_malformed_body_does_not_abort_the_transaction() {
     assert!(run(rules, "application/json", br#"{bad"#));
 }
 
-/// A body can be small on the wire and expand into an enormous number of
-/// arguments. Hitting the cap is reported as a processing error rather than
-/// silently truncating, because a partially inspected body is not a safe one.
+/// A body can be small on the wire and expand into far more argument bytes:
+/// every name repeats the keys of its parents. Going over the budget (8
+/// times the body, at least 64 KiB) is reported as a processing error rather
+/// than silently truncating, because a partially inspected body is not a
+/// safe one. Many short values are not: token-id arrays are ordinary.
 #[test]
-fn exceeding_the_argument_cap_is_reported_as_an_error() {
+fn exceeding_the_argument_budget_is_reported_as_an_error() {
     let crs_200002 = "SecRuleEngine On\n\
          SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"";
 
-    let huge = format!("[{}]", vec!["1"; 5000].join(","));
-    assert!(
-        run(crs_200002, "application/json", huge.as_bytes()),
-        "a body past the argument cap must set REQBODY_ERROR"
+    let amplified = format!(
+        "{{\"{}\":{{{}}}}}",
+        "k".repeat(2000),
+        vec![r#""a":1"#; 100].join(",")
     );
+    assert!(
+        run(crs_200002, "application/json", amplified.as_bytes()),
+        "a body past the argument budget must set REQBODY_ERROR"
+    );
+    let many = format!("[{}]", vec!["1"; 20_000].join(","));
+    assert!(!run(crs_200002, "application/json", many.as_bytes()));
 }
 
 #[test]

@@ -19,16 +19,16 @@ use super::plan::{RulePlan, TargetPlan, Widths};
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
 use super::scoring::ANOMALY_SCORE;
 use crate::actions::{
-    named_status, DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation,
+    DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation, named_status,
 };
 use crate::error::Result;
-use crate::operators::{compile_operator, Operator};
+use crate::operators::{Operator, compile_operator};
 use crate::parser::{
     Action, ControlAction, DataAction, DisruptiveAction, OperatorSpec, VariableSpec,
 };
 use crate::variables::{
-    since_epoch, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
-    TxCollection, VariableResolver, CAPTURE_KEYS,
+    CAPTURE_KEYS, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
+    TxCollection, VariableResolver, since_epoch,
 };
 
 /// Whether a lowercased Content-Type denotes a JSON body.
@@ -547,6 +547,10 @@ impl Transaction {
                 error = ?self.request.body_error,
                 "multipart body could not be processed; REQBODY_ERROR is set"
             );
+        }
+        if self.request.multipart_filename_mismatch {
+            self.tx
+                .set("MSC_MULTIPART_FILENAME_MISMATCH".to_owned(), "1".to_owned());
         }
     }
 

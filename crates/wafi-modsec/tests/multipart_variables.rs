@@ -61,15 +61,18 @@ fn a_well_formed_body_sets_no_flag() {
     assert_eq!(matched(&rules, input), ["200003", "2", "3"]);
 }
 
+/// A repeated part header stops parsing (v3.0.19), and the file names of
+/// both Content-Dispositions stay in `FILES`: a backend may take either.
 #[test]
-fn a_repeated_part_header_keeps_the_first_reading_and_is_flagged() {
+fn a_repeated_part_header_is_an_error_and_both_file_names_are_inspected() {
     let rules = format!(
         "SecRule FILES \"@streq a\" \"id:1,phase:2,pass\"\n\
-         SecRule MULTIPART_DUPLICATE_PART_HEADER \"@eq 1\" \"id:2,phase:2,pass\"\n{STRICT}"
+         SecRule MULTIPART_DUPLICATE_PART_HEADER \"@eq 1\" \"id:2,phase:2,pass\"\n\
+         SecRule FILES:f \"@streq b\" \"id:3,phase:2,pass\"\n{STRICT}"
     );
     let input = b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\
         Content-Disposition: form-data; name=\"f\"; filename=\"b\"\r\n\r\nabc\r\n--B--\r\n";
-    assert_eq!(matched(&rules, input), ["1", "2", "200003"]);
+    assert_eq!(matched(&rules, input), ["1", "2", "3", "200002", "200003"]);
 }
 
 #[test]
@@ -92,12 +95,12 @@ fn an_extended_filename_is_decoded_and_a_quoted_one_is_a_body_error() {
     );
     assert_eq!(matched(&rules, &input), ["2", "200003"]);
     // An extended value is not a quoted string: ModSecurity rejects the
-    // header, and the part has no filename.
+    // header, as invalid quoting, and the part has no filename.
     let input = body(
         r#"form-data; name="f"; filename*="utf-8''evil%3B.txt""#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["200002"]);
+    assert_eq!(matched(&rules, &input), ["3", "200002", "200003"]);
 }
 
 /// ModSecurity v3.0.19 (`request_body_processor/multipart.cc`,
@@ -151,19 +154,20 @@ fn a_malformed_extended_filename_sets_no_charset_or_language() {
         "{EXTENDED}\n{STRICT}\n\
          SecRule MULTIPART_INVALID_QUOTING \"@eq 1\" \"id:8,phase:2,pass\""
     );
-    // A bad percent escape (v3's -18) rejects the header
+    // A bad percent escape (v3's -18) rejects the header, which stops
+    // parsing (a strict error)
     let input = body(
         r#"form-data; name="f"; filename*=UTF-8'en'bad%G1.txt"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["5", "6", "200002"]);
+    assert_eq!(matched(&rules, &input), ["5", "6", "200002", "200003"]);
     // As does an unknown parameter after a valid `filename*` (-11): v3 sets
     // the charset and language only once the whole header has parsed
     let input = body(
         r#"form-data; name="f"; filename*=UTF-8'en'ok.txt; size=3"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["5", "6", "200002"]);
+    assert_eq!(matched(&rules, &input), ["5", "6", "200002", "200003"]);
     // No closing quote after the language (-17) is invalid quoting as well
     let input = body(r#"form-data; name="f"; filename*=UTF-8'en"#, "abc");
     assert_eq!(matched(&rules, &input), ["5", "6", "200002", "200003", "8"]);

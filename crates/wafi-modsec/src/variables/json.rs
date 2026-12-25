@@ -33,16 +33,8 @@ use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
+use super::budget::ArgumentBudget;
 use super::collection::HashMapCollection;
-
-/// Most arguments extracted from a single JSON body.
-///
-/// A hostile body can be small on the wire and still expand into an enormous
-/// number of arguments, `[[[...]]]` or a long array of scalars, each of which
-/// would then be run through every rule's operator. The cap bounds that work;
-/// exceeding it is reported as a body-processor error rather than silently
-/// truncating, since a partially inspected body is not a safe body.
-pub(super) const MAX_JSON_ARGS: usize = 4096;
 
 /// Deepest JSON nesting the processor descends.
 ///
@@ -59,11 +51,17 @@ pub(super) fn flatten_json_body(
     args: &mut HashMapCollection,
     v2_names: bool,
 ) -> Result<(), String> {
+    // The arguments a body may build are bounded by bytes, as in v3.0.19
+    // (super::budget), not by count: an embedding request's token ids are
+    // thousands of short values, and a short body with a long parent key
+    // builds huge names from few values. Going over is a body processor
+    // error rather than a silent cut, since a partially inspected body is
+    // not a safe body.
     let mut flattener = Flattener {
         path: String::from("json"),
         args,
-        count: 0,
-        limit_hit: false,
+        budget: ArgumentBudget::new(body.len()),
+        depth_hit: false,
         v2: v2_names.then(V2Names::default),
     };
     let mut deserializer = serde_json::Deserializer::from_slice(body);
@@ -76,9 +74,13 @@ pub(super) fn flatten_json_body(
 
     match parsed {
         Ok(()) => Ok(()),
-        Err(_) if flattener.limit_hit => Err(format!(
-            "JSON body exceeded processing limits ({MAX_JSON_ARGS} arguments or \
-             {MAX_JSON_DEPTH} levels of nesting); only part of the body was inspected"
+        Err(_) if flattener.budget.exceeded() => Err(format!(
+            "JSON parsing error: {}",
+            flattener.budget.message()
+        )),
+        Err(_) if flattener.depth_hit => Err(format!(
+            "JSON body nested more than {MAX_JSON_DEPTH} levels; only part of the body \
+             was inspected"
         )),
         Err(e) => Err(format!("JSON parsing error: {e}")),
     }
@@ -90,9 +92,9 @@ struct Flattener<'a> {
     /// buffer serves the whole document.
     path: String,
     args: &'a mut HashMapCollection,
-    count: usize,
-    /// Whether parsing stopped at [`MAX_JSON_ARGS`] or [`MAX_JSON_DEPTH`].
-    limit_hit: bool,
+    budget: ArgumentBudget,
+    /// Whether parsing stopped at [`MAX_JSON_DEPTH`].
+    depth_hit: bool,
     /// ModSecurity v2 naming (`SecJsonArgNames V2`), when selected.
     v2: Option<V2Names>,
 }
@@ -149,21 +151,20 @@ impl Flattener<'_> {
     /// Add the scalar at the current path. `null` adds an empty value rather
     /// than nothing, so a rule testing for the presence of a key still sees it.
     fn push<E: de::Error>(&mut self, value: String) -> Result<(), E> {
-        if self.count >= MAX_JSON_ARGS {
-            return Err(self.limit());
-        }
-        self.count += 1;
         let name = match &self.v2 {
             Some(v2) => v2.name(),
             None => self.path.clone(),
         };
+        if !self.budget.charge(name.len(), value.len()) {
+            return Err(E::custom("JSON argument budget exceeded"));
+        }
         self.args.add(name, value);
         Ok(())
     }
 
     fn limit<E: de::Error>(&mut self) -> E {
-        self.limit_hit = true;
-        E::custom("JSON processing limit reached")
+        self.depth_hit = true;
+        E::custom("JSON depth limit reached")
     }
 }
 
@@ -386,11 +387,36 @@ mod tests {
     }
 
     #[test]
-    fn the_argument_cap_keeps_the_first_arguments() {
-        let body = format!("[{}]", vec!["1"; MAX_JSON_ARGS + 10].join(","));
+    fn the_argument_budget_keeps_the_first_arguments() {
+        // A long parent key repeated in every name
+        let body = format!(
+            "{{\"{}\":{{{}}}}}",
+            "k".repeat(1000),
+            vec![r#""a":1"#; 100].join(",")
+        );
         let (args, result) = flatten(&body);
-        assert!(result.unwrap_err().contains("processing limits"));
-        assert_eq!(args.len(), MAX_JSON_ARGS);
+        assert_eq!(
+            result.unwrap_err(),
+            format!(
+                "JSON parsing error: Argument names and values exceed the limit of 65536 \
+                 bytes for a {} byte request body",
+                body.len()
+            )
+        );
+        // `json.` + key + `.a`, and the value: 1008 bytes each
+        assert_eq!(args.len(), 65536 / 1008);
+    }
+
+    #[test]
+    fn many_short_values_are_not_capped_by_count() {
+        // Token ids, as embedding clients send them
+        let ids: Vec<String> = (0..20_000)
+            .map(|i| (i * 7919 % 100_000).to_string())
+            .collect();
+        let body = format!(r#"{{"input":[[{}]]}}"#, ids.join(","));
+        let (args, result) = flatten(&body);
+        assert_eq!(result, Ok(()));
+        assert_eq!(args.len(), 20_000);
     }
 
     #[test]
@@ -408,7 +434,7 @@ mod tests {
             "]".repeat(MAX_JSON_DEPTH)
         );
         let (args, result) = flatten(&over);
-        assert!(result.unwrap_err().contains("processing limits"));
+        assert!(result.unwrap_err().contains("nested more than"));
         assert_eq!(args, pairs(&[("json.0", "x")]));
     }
 }

@@ -369,11 +369,17 @@ fn deeply_nested_xml_is_reported_rather_than_silently_truncated() {
     assert!(run(BODY_ERROR_RULE, "application/xml", deep.as_bytes()));
 }
 
+/// Every value's name repeats its ancestors' element names: past the budget
+/// of argument bytes (8 times the body, at least 64 KiB) the body is
+/// reported. Many elements under short names are not.
 #[test]
-fn a_huge_number_of_elements_is_reported() {
+fn names_repeating_a_long_element_are_reported() {
+    let many: String = (0..1000).map(|i| format!("<v>{i}</v>")).collect();
+    let doc = format!("<{0}>{many}</{0}>", "r".repeat(1000));
+    assert!(run(BODY_ERROR_RULE, "application/xml", doc.as_bytes()));
     let many: String = (0..5000).map(|i| format!("<v>{i}</v>")).collect();
     let doc = format!("<root>{many}</root>");
-    assert!(run(BODY_ERROR_RULE, "application/xml", doc.as_bytes()));
+    assert!(!run(BODY_ERROR_RULE, "application/xml", doc.as_bytes()));
 }
 
 #[test]

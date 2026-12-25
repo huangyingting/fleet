@@ -1,5 +1,6 @@
 //! Request data for variable resolution.
 
+use super::budget::ArgumentBudget;
 use super::collection::{Collection, HashMapCollection};
 use super::json::flatten_json_body;
 use std::borrow::Cow;
@@ -230,9 +231,10 @@ impl RequestData {
             self.multipart_filename_languages.add(name, language);
         }
         self.multipart_filename_mismatch |= mp.filename_mismatch;
+        for name in mp.names {
+            self.multipart_names.add(name.clone(), name);
+        }
         for part in mp.parts {
-            self.multipart_names
-                .add(part.name.clone(), part.name.clone());
             if part.is_file() {
                 let size = part.value.len() as u64;
                 self.files_sizes.add(part.name.clone(), size.to_string());
@@ -249,6 +251,12 @@ impl RequestData {
         if let Some(e) = mp.error {
             self.body_error
                 .get_or_insert_with(|| format!("Multipart parsing error: {e}"));
+        } else if mp.part_headers_limit_exceeded {
+            // As v3.0.19 reports it (`Transaction::processRequestBody`)
+            self.inbound_data_error = true;
+            self.body_error.get_or_insert_with(|| {
+                "Request body excluding files is bigger than the maximum expected.".into()
+            });
         }
         let parsed = !mp.flags.fatal;
         self.multipart = Some(mp.flags);
@@ -345,6 +353,16 @@ impl RequestData {
     /// ```
     ///
     /// The whole document's text is also available as `REQUEST_BODY`.
+    ///
+    /// As in v3.0.19 (`request_body_processor/xml.cc`), a body is refused,
+    /// before anything in it is extracted, when its DOCTYPE has an internal
+    /// subset (whose entity and attribute-list declarations a backend's
+    /// parser applies and this one does not), when it declares an XML
+    /// version other than 1.0 (1.1 reads U+0085 and U+2028 as white space),
+    /// and when it is not in an ASCII-compatible encoding (KOI-7, ISO 646,
+    /// EBCDIC, UTF-7, Shift_JIS, ... turn ASCII bytes into other letters).
+    /// UTF-16 and UCS-4, which v3 decodes, are refused too: this parser
+    /// reads UTF-8 only.
     pub fn parse_xml_body(&mut self, mode: crate::parser::XmlArgsMode) -> Result<(), String> {
         use quick_xml::events::Event;
 
@@ -353,6 +371,22 @@ impl RequestData {
         if self.body.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(());
         }
+
+        // The body is refused before anything is extracted.
+        macro_rules! refuse {
+            ($msg:expr) => {{
+                let msg = format!("XML parsing error: {}", $msg);
+                self.body_error = Some(msg.clone());
+                return Err(msg);
+            }};
+        }
+        if xml_body_encoding(&self.body) != XmlEncoding::Ascii {
+            refuse!(XML_ENCODING_REFUSED);
+        }
+        // An encoding or version refusal found in the XML declaration waits
+        // for the DOCTYPE, whose internal subset is reported first, as v3
+        // reports it.
+        let mut refusal: Option<&str> = None;
 
         let mut reader = quick_xml::Reader::from_reader(self.body.as_slice());
         reader.config_mut().check_end_names = true;
@@ -373,18 +407,25 @@ impl RequestData {
         // payload written as `UNION&#32;SELECT` would otherwise be split into
         // pieces small enough for every rule to miss.
         let mut text: Vec<String> = Vec::new();
-        let (mut xml_count, mut args_count) = (0usize, 0usize);
+        // What the body may build, by bytes of names and values, as in
+        // v3.0.19 (super::budget): each name repeats the element names of
+        // its ancestors. ARGS as in v3; the `xml` collection, which v3 does
+        // not build, has a budget of its own.
+        let mut xml_budget = ArgumentBudget::new(self.body.len());
+        let mut args_budget = ArgumentBudget::new(self.body.len());
         let mut unresolved_entity: Option<String> = None;
         let mut buf = Vec::new();
 
         macro_rules! cap {
-            ($into:ident, $count:ident, $name:expr, $value:expr) => {
-                if push_xml_arg(&$name, $value, &mut self.$into, &mut $count) {
-                    let msg = xml_limit_message();
+            ($into:ident, $budget:ident, $name:expr, $value:expr) => {{
+                let (name, value) = ($name, $value);
+                if !$budget.charge(name.len(), value.len()) {
+                    let msg = format!("XML parsing error: XML: {}", $budget.message());
                     self.body_error = Some(msg.clone());
                     return Err(msg);
                 }
-            };
+                self.$into.add(name, value);
+            }};
         }
 
         // The body is not well-formed XML, which libxml2 would not read.
@@ -397,7 +438,31 @@ impl RequestData {
         }
 
         loop {
-            match reader.read_event_into(&mut buf) {
+            let event = reader.read_event_into(&mut buf);
+            match &event {
+                Ok(Event::Decl(_) | Event::DocType(_) | Event::Comment(_) | Event::PI(_)) => {}
+                Ok(Event::Text(t)) if path.is_empty() && t.iter().all(u8::is_ascii_whitespace) => {}
+                _ => {
+                    if let Some(refusal) = refusal {
+                        refuse!(refusal);
+                    }
+                }
+            }
+            match event {
+                Ok(Event::Decl(decl)) => {
+                    let ascii = |e: &[u8]| xml_encoding_name(e) == XmlEncoding::Ascii;
+                    if decl.encoding().is_some_and(|e| !e.is_ok_and(|e| ascii(&e))) {
+                        refusal = Some(XML_ENCODING_REFUSED);
+                    }
+                    if !decl.version().is_ok_and(|v| v.as_ref() == b"1.0") {
+                        refusal.get_or_insert(XML_VERSION_REFUSED);
+                    }
+                }
+                Ok(Event::DocType(doctype)) => {
+                    if has_internal_subset(&doctype) {
+                        refuse!(XML_INTERNAL_SUBSET);
+                    }
+                }
                 Ok(Event::Start(e)) => {
                     if path.len() >= MAX_XML_DEPTH {
                         let msg = format!(
@@ -434,16 +499,26 @@ impl RequestData {
                         if is_namespace_declaration(&attr_name) {
                             continue;
                         }
-                        let value = attr
-                            .decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                reader.decoder(),
-                            )
-                            .map(|v| v.into_owned())
-                            .unwrap_or_default();
+                        let value = match attr.decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            reader.decoder(),
+                        ) {
+                            Ok(value) => value.into_owned(),
+                            // A custom entity, as in text below: not
+                            // expanded, and reported; the value is
+                            // inspected as written. Dropping the value
+                            // hid it from every rule.
+                            Err(quick_xml::Error::Escape(
+                                quick_xml::escape::EscapeError::UnrecognizedEntity(_, name),
+                            )) => {
+                                unresolved_entity.get_or_insert(name);
+                                crate::bytes::text(&attr.value)
+                            }
+                            Err(error) => parse_error!(error),
+                        };
                         if into_xml {
                             let name = format!("xml.{}.@{}", path.join("."), attr_name);
-                            cap!(xml, xml_count, name, value);
+                            cap!(xml, xml_budget, name, value);
                         }
                     }
                 }
@@ -452,11 +527,11 @@ impl RequestData {
                         let trimmed = collected.trim();
                         if into_xml && !trimmed.is_empty() && !path.is_empty() {
                             let name = format!("xml.{}", path.join("."));
-                            cap!(xml, xml_count, name, trimmed.to_string());
+                            cap!(xml, xml_budget, name, trimmed.to_string());
                         }
                         if into_args && has_child.last() == Some(&false) {
                             let name = format!("xml.{}", local_path.join("."));
-                            cap!(args_post, args_count, name, collected);
+                            cap!(args_post, args_budget, name, collected);
                         }
                     }
                     path.pop();
@@ -515,11 +590,13 @@ impl RequestData {
             return Err(msg);
         }
 
+        // A custom entity is not expanded (expanding one is how XXE and
+        // entity-expansion attacks work), so content it carries was not
+        // inspected. v3.0.19's message (with SecParseXmlIntoArgs On or
+        // OnlyArgs; with Off, v3 drops the text silently).
         if let Some(name) = unresolved_entity {
             let msg = format!(
-                "XML body references the undeclared or custom entity '&{name};', which is \
-                 not expanded (expanding it is how XXE and entity-expansion attacks work). \
-                 Any content it carries was not inspected."
+                "XML parsing error: XML: Unresolved entity reference '{name}' in document for ARGS."
             );
             self.body_error = Some(msg.clone());
             return Err(msg);
@@ -536,21 +613,157 @@ impl RequestData {
     }
 }
 
-/// Most arguments extracted from a single XML body.
-const MAX_XML_ARGS: usize = 4096;
+/// v3.0.19's `kInternalSubsetError`.
+const XML_INTERNAL_SUBSET: &str = "XML: DTD internal subset is not allowed.";
+const XML_ENCODING_REFUSED: &str = "XML: Unsupported character encoding.";
+const XML_VERSION_REFUSED: &str = "XML: Unsupported XML version (only 1.0 is accepted).";
+
+/// The encoding families v3.0.19 tells apart (`EncodingFamily`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmlEncoding {
+    Refused,
+    Ascii,
+    Utf16,
+    Ucs4,
+}
+
+/// The family of an encoding name (v3.0.19's `encodingFamily`): compared
+/// upper case and without punctuation, so `utf-8`, `UTF8` and `Utf_8` are
+/// one name.
+fn xml_encoding_name(name: &[u8]) -> XmlEncoding {
+    const ASCII: &[&str] = &[
+        "UTF8",
+        "USASCII",
+        "ASCII",
+        "ISOLATIN1",
+        "LATIN1",
+        "LATIN2",
+        "LATIN3",
+        "LATIN4",
+        "LATIN5",
+        "LATIN6",
+        "LATIN7",
+        "LATIN8",
+        "LATIN9",
+        "LATIN10",
+        "ISO88591",
+        "ISO88592",
+        "ISO88593",
+        "ISO88594",
+        "ISO88595",
+        "ISO88596",
+        "ISO88597",
+        "ISO88598",
+        "ISO88599",
+        "ISO885910",
+        "ISO885911",
+        "ISO885913",
+        "ISO885914",
+        "ISO885915",
+        "ISO885916",
+        "WINDOWS1250",
+        "WINDOWS1251",
+        "WINDOWS1252",
+        "WINDOWS1253",
+        "WINDOWS1254",
+        "WINDOWS1255",
+        "WINDOWS1256",
+        "WINDOWS1257",
+        "WINDOWS1258",
+        "WINDOWS874",
+        "CP1250",
+        "CP1251",
+        "CP1252",
+        "CP1253",
+        "CP1254",
+        "CP1255",
+        "CP1256",
+        "CP1257",
+        "CP1258",
+        "CP874",
+        "KOI8R",
+        "KOI8U",
+        "TIS620",
+        // multi-byte, but every byte of a multi-byte character is 0x80 or more
+        "EUCJP",
+        "EUCKR",
+        "EUCCN",
+        "GB2312",
+    ];
+    const UTF16: &[&str] = &[
+        "UTF16",
+        "UTF16LE",
+        "UTF16BE",
+        "UCS2",
+        "UCS2LE",
+        "UCS2BE",
+        "ISO10646UCS2",
+    ];
+    const UCS4: &[&str] = &[
+        "UCS4",
+        "UCS4LE",
+        "UCS4BE",
+        "ISO10646UCS4",
+        "UTF32",
+        "UTF32LE",
+        "UTF32BE",
+    ];
+    let name: String = name
+        .iter()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase() as char)
+        .collect();
+    if name.len() > 31 {
+        XmlEncoding::Refused
+    } else if ASCII.contains(&name.as_str()) {
+        XmlEncoding::Ascii
+    } else if UTF16.contains(&name.as_str()) {
+        XmlEncoding::Utf16
+    } else if UCS4.contains(&name.as_str()) {
+        XmlEncoding::Ucs4
+    } else {
+        XmlEncoding::Refused
+    }
+}
+
+/// The family the first bytes of a body show, as libxml2's
+/// `xmlDetectCharEncoding` reads them: `<?` in UTF-16 or UCS-4, or their
+/// byte order mark; `<?xm` in EBCDIC is refused; anything else is read as
+/// ASCII-compatible.
+fn xml_body_encoding(body: &[u8]) -> XmlEncoding {
+    match body {
+        [0, 0, 0, 0x3c, ..] | [0x3c, 0, 0, 0, ..] | [0, 0, 0x3c, 0, ..] | [0, 0x3c, 0, 0, ..] => {
+            XmlEncoding::Ucs4
+        }
+        [0x4c, 0x6f, 0xa7, 0x94, ..] => XmlEncoding::Refused,
+        [0, 0x3c, 0, 0x3f, ..] | [0x3c, 0, 0x3f, 0, ..] | [0xfe, 0xff, ..] | [0xff, 0xfe, ..] => {
+            XmlEncoding::Utf16
+        }
+        _ => XmlEncoding::Ascii,
+    }
+}
+
+/// Whether a DOCTYPE (its text after `<!DOCTYPE`) has an internal subset:
+/// a `[` outside the quoted literals of its external identifier.
+fn has_internal_subset(doctype: &[u8]) -> bool {
+    let mut quote = None;
+    for &c in doctype {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'"' || c == b'\'' => quote = Some(c),
+            None if c == b'[' => return true,
+            None => {}
+        }
+    }
+    false
+}
 
 /// Deepest element nesting the XML processor will descend.
 ///
 /// quick-xml is a pull parser and does not recurse, so this bounds work and
 /// argument-name length rather than stack depth.
 const MAX_XML_DEPTH: usize = 64;
-
-fn xml_limit_message() -> String {
-    format!(
-        "XML body exceeded {MAX_XML_ARGS} extracted values; only part of the \
-         body was inspected"
-    )
-}
 
 /// Resolve an entity reference this engine is willing to expand.
 ///
@@ -563,13 +776,25 @@ fn resolve_entity(name: &str) -> Option<String> {
     if let Some(predefined) = quick_xml::escape::resolve_predefined_entity(name) {
         return Some(predefined.to_string());
     }
-    // Numeric character references: &#65; and &#x41;.
+    // Numeric character references, as XML 1.0 writes them (CharRef):
+    // `&#65;` and `&#x41;`, digits only. `from_str_radix` and `parse` also
+    // take a sign (`&#+65;`), which libxml2 refuses, and `&#X41;` is not XML.
+    // A reference to a character XML does not allow (`&#0;`) is refused too.
     let digits = name.strip_prefix('#')?;
-    let code = match digits.strip_prefix(['x', 'X']) {
-        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-        None => digits.parse::<u32>().ok()?,
+    let (digits, radix) = match digits.strip_prefix('x') {
+        Some(hex) => (hex, 16),
+        None => (digits, 10),
     };
-    char::from_u32(code).map(|c| c.to_string())
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    char::from_u32(code)
+        .filter(|&c| {
+            matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}')
+                || c >= '\u{10000}'
+        })
+        .map(|c| c.to_string())
 }
 
 /// Element and attribute names are ASCII in practice; a malformed name is kept
@@ -652,21 +877,6 @@ fn form_decode(component: &str) -> String {
     crate::bytes::text_from_vec(wafi_common::percent::decode(&raw).into_owned())
 }
 
-/// Record one extracted XML value. Returns `true` once the cap is hit.
-fn push_xml_arg(
-    name: &str,
-    value: String,
-    args: &mut HashMapCollection,
-    count: &mut usize,
-) -> bool {
-    if *count >= MAX_XML_ARGS {
-        return true;
-    }
-    *count += 1;
-    args.add(name.to_string(), value);
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,5 +945,117 @@ mod tests {
             Some("Multipart parsing error: Multipart: Boundary not found in C-T.")
         );
         assert!(req.multipart.as_ref().is_some_and(|f| f.strict_error()));
+    }
+
+    #[test]
+    fn numeric_character_references_are_digits_only() {
+        for (name, resolved) in [
+            ("#65", Some("A")),
+            ("#x41", Some("A")),
+            ("#x1F600", Some("\u{1f600}")),
+            ("#0065", Some("A")),
+            ("#+65", None),
+            ("#x+41", None),
+            ("#-65", None),
+            ("#X41", None),
+            ("#x", None),
+            ("#", None),
+            ("# 65", None),
+            ("#0", None),
+            ("#xD800", None),
+            ("#xFFFE", None),
+            ("#x110000", None),
+            ("#99999999999", None),
+        ] {
+            assert_eq!(resolve_entity(name).as_deref(), resolved, "&{name};");
+        }
+        // Refused, a reference is an unresolved entity, and the body an error
+        let (r, _) = xml(b"<a>&#+65;</a>");
+        assert!(r
+            .unwrap_err()
+            .contains("Unresolved entity reference '#+65'"));
+    }
+
+    fn xml(body: &[u8]) -> (Result<(), String>, RequestData) {
+        let mut req = RequestData::new();
+        req.append_body(body);
+        let r = req.parse_xml_body(crate::parser::XmlArgsMode::On);
+        (r, req)
+    }
+
+    #[test]
+    fn an_xml_internal_subset_is_refused_before_anything_is_extracted() {
+        for body in [
+            r#"<!DOCTYPE r [<!ATTLIST a n CDATA "attack">]><r><a/></r>"#,
+            r#"<!DOCTYPE r [<!ENTITY e "attack">]><r><a>&e;</a></r>"#,
+            "<!DOCTYPE r []><r><a>attack</a></r>",
+            "<!DOCTYPE r \n\t [ ]><r><a>attack</a></r>",
+            r#"<!DOCTYPE r SYSTEM "r.dtd" [<!ENTITY e "x">]><r/>"#,
+            r#"<?xml version="1.1" encoding="KOI-7"?><!DOCTYPE r []><r/>"#,
+        ] {
+            let (r, req) = xml(body.as_bytes());
+            assert_eq!(
+                r.unwrap_err(),
+                "XML parsing error: XML: DTD internal subset is not allowed.",
+                "{body}"
+            );
+            assert!(req.xml.all().is_empty() && req.args_post.all().is_empty());
+        }
+        // An external identifier only (never loaded), with `[` in a literal
+        for body in [
+            r#"<!DOCTYPE r SYSTEM "x[1].dtd"><r><a>attack</a></r>"#,
+            "<!DOCTYPE r><r><a>attack</a></r>",
+        ] {
+            let (r, req) = xml(body.as_bytes());
+            assert_eq!(r, Ok(()), "{body}");
+            assert_eq!(req.args_post.get("xml.r.a"), Some(vec!["attack"]));
+        }
+    }
+
+    #[test]
+    fn xml_versions_other_than_1_0_are_refused() {
+        for body in [
+            "<?xml version=\"1.1\"?><job><id>x</id></job>",
+            "<?xml version='1.5'?><job/>",
+        ] {
+            let (r, req) = xml(body.as_bytes());
+            assert_eq!(
+                r.unwrap_err(),
+                "XML parsing error: XML: Unsupported XML version (only 1.0 is accepted)."
+            );
+            assert!(req.xml.all().is_empty());
+        }
+        for body in ["<?xml version=\"1.0\"?><job>x</job>", "<job>x</job>"] {
+            assert_eq!(xml(body.as_bytes()).0, Ok(()), "{body}");
+        }
+    }
+
+    #[test]
+    fn xml_in_an_ascii_incompatible_encoding_is_refused() {
+        let refused = "XML parsing error: XML: Unsupported character encoding.";
+        for body in [
+            &b"<?xml version=\"1.0\" encoding=\"KOI-7\"?><a>x</a>"[..],
+            b"<?xml version=\"1.0\" encoding=\"ISO646-DE\"?><a>x</a>",
+            b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><a>x</a>",
+            b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a>x</a>",
+            b"\xff\xfe<\0a\0/\0>\0",
+            b"\0<\0?\0x\0m\0l\0",
+            b"\x4c\x6f\xa7\x94\x93\x40",
+        ] {
+            let (r, req) = xml(body);
+            assert_eq!(r.unwrap_err(), refused, "{body:?}");
+            assert!(req.xml.all().is_empty());
+        }
+        for encoding in [
+            "utf8",
+            "UTF-8",
+            "windows-1252",
+            "ISO-8859-2",
+            "EUC-JP",
+            "TIS-620",
+        ] {
+            let body = format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?><a>x</a>");
+            assert_eq!(xml(body.as_bytes()).0, Ok(()), "{encoding}");
+        }
     }
 }

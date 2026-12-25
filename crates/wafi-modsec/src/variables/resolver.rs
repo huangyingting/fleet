@@ -538,10 +538,16 @@ impl<'a> VariableResolver<'a> {
                     f.invalid_part.into()
                 })
             }
+            // v3 never sets it (multipart.cc counts files only when it
+            // writes them to disk), so it is absent, as there
             VariableName::MultipartFileLimitExceeded => {
-                multipart_flag(visit, request, "MULTIPART_FILE_LIMIT_EXCEEDED", |f| {
-                    f.file_limit_exceeded.into()
-                })
+                if request
+                    .multipart
+                    .as_ref()
+                    .is_some_and(|f| f.file_limit_exceeded)
+                {
+                    scalar(visit, "MULTIPART_FILE_LIMIT_EXCEEDED", "1");
+                }
             }
             VariableName::MultipartUnmatchedBoundary => {
                 multipart_flag(visit, request, "MULTIPART_UNMATCHED_BOUNDARY", |f| {

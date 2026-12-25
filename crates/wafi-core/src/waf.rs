@@ -88,10 +88,13 @@ pub struct RequestHead<'a> {
 
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
 /// (responses) whose last three digits are at least 100; lower suffixes are
-/// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping.
+/// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
+/// request-body checks of wafi-engine.conf (200002–200016, the ids of
+/// modsecurity.conf-recommended) are detections too.
 fn attack_rule(id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|n| {
-        ((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100
+        (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
+            || (200_002..=200_016).contains(&n)
     })
 }
 
