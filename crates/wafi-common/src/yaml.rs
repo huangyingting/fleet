@@ -322,6 +322,14 @@ impl<'a> Reader<'a> {
                 self.sequence(indent)
             } else if is_explicit_key(text) || self.split_key(text)?.is_some() {
                 self.mapping(indent)
+            } else if text.starts_with(['[', '{']) {
+                // A flow collection counts its own levels; this line is one
+                // of them, not one more.
+                self.pos += 1;
+                self.depth -= 1;
+                let value = self.value_after(text, min_indent, None);
+                self.depth += 1;
+                value
             } else {
                 self.pos += 1;
                 self.value_after(text, min_indent, None)
@@ -865,11 +873,10 @@ impl<'a> Reader<'a> {
         Ok(text)
     }
 
+    /// A node in flow. Its collections count toward the nesting limit
+    /// (`[`/`{` arms), its scalars do not, as in block style.
     fn flow_node(&mut self, flow: &mut Flow) -> Result<Value> {
-        self.enter()?;
-        let value = self.flow_value(flow);
-        self.depth -= 1;
-        value
+        self.flow_value(flow)
     }
 
     fn flow_value(&mut self, flow: &mut Flow) -> Result<Value> {
@@ -884,6 +891,7 @@ impl<'a> Reader<'a> {
         let value = match flow.peek() {
             Some('[') => {
                 flow.at += 1;
+                self.enter().map_err(|e| flow.relabel(e))?;
                 self.count(1).map_err(|e| flow.relabel(e))?;
                 let mut items = Vec::new();
                 loop {
@@ -907,11 +915,13 @@ impl<'a> Reader<'a> {
                         _ => return flow.error("expected `,` or `]`"),
                     }
                 }
+                self.depth -= 1;
                 self.collection_tag(Value::Array(items), tag.as_deref())
                     .map_err(|e| flow.relabel(e))?
             }
             Some('{') => {
                 flow.at += 1;
+                self.enter().map_err(|e| flow.relabel(e))?;
                 self.count(1).map_err(|e| flow.relabel(e))?;
                 let mut entries = Map::new();
                 loop {
@@ -984,6 +994,7 @@ impl<'a> Reader<'a> {
                         _ => return flow.error("expected `,` or `}`"),
                     }
                 }
+                self.depth -= 1;
                 self.collection_tag(Value::Object(entries), tag.as_deref())
                     .map_err(|e| flow.relabel(e))?
             }

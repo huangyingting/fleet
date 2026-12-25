@@ -73,7 +73,8 @@ rustup toolchain install nightly --profile minimal >/dev/null 2>&1
 [ -x /root/.cargo/bin/cargo-fuzz ] || cargo install cargo-fuzz --locked >/dev/null 2>&1
 mkdir -p /root/Fleet/fuzz && cd /root/Fleet
 find . -mindepth 1 -maxdepth 1 ! -name fuzz -exec rm -rf {} +
-find fuzz -mindepth 1 -maxdepth 1 ! -name corpus ! -name target -exec rm -rf {} +
+# (The build too: archive times can make cargo take stale objects.)
+find fuzz -mindepth 1 -maxdepth 1 ! -name corpus -exec rm -rf {} +
 curl -sf '$URL' | tar -xz -C /root/Fleet
 nohup setsid bash -c 'source /root/.cargo/env; JOBS=${JOBS:-8} AT_ONCE=${AT_ONCE:-1} fuzz/run.sh $SECONDS_EACH $*; echo "exit \$?"' \
   >/root/campaign.log 2>&1 </dev/null &

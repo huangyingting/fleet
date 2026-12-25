@@ -120,3 +120,28 @@ fn a_second_anchor_is_refused() {
     assert!(to_json("a: !!str !!int 1\n").is_err());
     assert!(to_json("[&x &y a]").is_err());
 }
+
+/// Flow collections nest 128 deep, as compact block ones do (they took
+/// two levels fewer), so a document read from block YAML reads back when
+/// written as JSON, which is YAML flow.
+#[test]
+fn flow_nests_as_deep_as_block() {
+    let compact = |n: usize| format!("{}x\n", "- ".repeat(n));
+    let sequences = |n: usize| format!("{}x{}\n", "[".repeat(n), "]".repeat(n));
+    let mappings = |n: usize| format!("{}x: 1{}\n", "{a: ".repeat(n - 1) + "{", "}".repeat(n));
+    for (n, ok) in [(128, true), (129, false)] {
+        for doc in [compact(n), sequences(n), mappings(n)] {
+            assert_eq!(to_json(&doc).is_ok(), ok, "{n} levels: {}", &doc[..12]);
+        }
+        let under_key = (
+            format!("k:\n  {}", compact(n - 1)),
+            format!("k: {}", sequences(n - 1)),
+        );
+        assert_eq!(to_json(&under_key.0).is_ok(), ok);
+        assert_eq!(to_json(&under_key.1).is_ok(), ok);
+    }
+    // The deepest block document, its scalar on a line of its own.
+    let block: String = (0..127).map(|i| format!("{}-\n", "  ".repeat(i))).collect();
+    let value = to_json(&format!("{block}{}x\n", "  ".repeat(127))).unwrap();
+    assert_eq!(to_json(&value.to_string()).unwrap(), value);
+}
