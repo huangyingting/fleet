@@ -1,0 +1,10 @@
+plain: hello world
+single: 'it''s'
+double: "tab\there \u00e9"
+folded: >-
+  a
+  b
+null: ~
+bool: true
+num: 1.5e3
+oct: 0o17

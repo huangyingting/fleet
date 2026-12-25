@@ -1,0 +1,190 @@
+# libFuzzer targets (cargo-fuzz) for every parser and decoder of WaFi that
+# reads untrusted input, and differential targets against the crates
+# they replaced. A workspace of its own, excluded from the main one.
+# README.md says how to run them; run.sh runs them all.
+[package]
+name = "wafi-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wafi-common = { path = "../crates/wafi-common" }
+wafi-core = { path = "../crates/wafi-core", features = ["test-hooks"] }
+wafi-guard = { path = "../crates/wafi-guard" }
+wafi-modsec = { path = "../crates/wafi-modsec" }
+# The differential comparisons, shared with tools/compare's tests.
+wafi-compare = { path = "../tools/compare" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "io-util"] }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["unstable_wasm"] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "codecs"
+path = "fuzz_targets/codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_codecs"
+path = "fuzz_targets/diff_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_httpdate"
+path = "fuzz_targets/diff_httpdate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_idna"
+path = "fuzz_targets/diff_idna.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_json"
+path = "fuzz_targets/diff_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_nfc"
+path = "fuzz_targets/diff_nfc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_tokenizer"
+path = "fuzz_targets/diff_tokenizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_yaml"
+path = "fuzz_targets/diff_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ecma_regex"
+path = "fuzz_targets/ecma_regex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "glob"
+path = "fuzz_targets/glob.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_entities"
+path = "fuzz_targets/html_entities.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "httpdate"
+path = "fuzz_targets/httpdate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "idna"
+path = "fuzz_targets/idna.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_schema"
+path = "fuzz_targets/json_schema.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mmdb"
+path = "fuzz_targets/mmdb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resp"
+path = "fuzz_targets/resp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "safetensors"
+path = "fuzz_targets/safetensors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokenizer"
+path = "fuzz_targets/tokenizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "waf_request"
+path = "fuzz_targets/waf_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "waf_transformations"
+path = "fuzz_targets/waf_transformations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "yaml"
+path = "fuzz_targets/yaml.rs"
+test = false
+doc = false
+bench = false

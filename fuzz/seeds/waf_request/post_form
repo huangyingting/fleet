@@ -1,0 +1,5 @@
+POST /login HTTP/1.1
+Host: app.test
+Content-Type: application/x-www-form-urlencoded
+
+user=admin%27--&pass=x&cmd=;cat+/etc/passwd

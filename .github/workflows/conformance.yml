@@ -1,0 +1,139 @@
+# What ci.yml cannot run on every runner as it is: the tests that need
+# external conformance suites, the guard model, or Redis with
+# authentication and TLS (each skips without them); the differential
+# tests against the crates WaFi replaced (tools/compare); and the
+# benchmarks, kept compiling and checked for regressions by instruction
+# counts, which a shared runner's load does not change.
+name: conformance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Every gated test, with its data: the suites scripts/testdata/fetch.sh
+  # fetches at pinned commits or URLs (SHA-256 checked; JSON-Schema-Test-
+  # Suite, UCD 18 and IdnaTestV2, and the ext_* runners' suites), the guard
+  # model (`guard fetch-model`: a pinned revision, every file's SHA-256
+  # checked), and Redis plain, with AUTH, with an ACL user and over TLS.
+  gated-suites:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Cache the conformance suites
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/wafi-testdata
+          key: testdata-${{ hashFiles('scripts/testdata/fetch.sh') }}
+      - name: Fetch the conformance suites
+        run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/testdata/fetch.sh
+      - name: Cache the guard model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/wafi-model
+          # The revision and digests are in injection_model.rs; files
+          # already there with the right digest are kept, others fetched.
+          key: guard-model-${{ hashFiles('crates/wafi-llm/src/guard/injection_model.rs') }}
+          restore-keys: guard-model-
+      - name: Fetch the guard model
+        run: cargo run --release -p wafi-gateway -- guard fetch-model --dir "$HOME/wafi-model"
+      - name: Redis with AUTH, an ACL user and TLS
+        run: scripts/ci/redis-servers.sh "$RUNNER_TEMP/redis"
+      - name: Gated tests (release; RESP and DNS hooks on)
+        run: |
+          D=$HOME/wafi-testdata
+          export WAFI_TEST_DATA=$D WAFI_TEST_UCD=$D/ucd18 \
+            WAFI_TEST_JSON_SCHEMA=$D/json-schema-test-suite/validation \
+            WAFI_TEST_GUARD_MODEL=$HOME/wafi-model
+          cargo test --release --workspace --features wafi-core/test-hooks
+      - name: The shared state through Redis with a password
+        run: |
+          set -a
+          source "$RUNNER_TEMP/redis/auth.env"
+          set +a
+          cargo test --release -p wafi-gateway --test shared_state
+      - name: The guard model at every instruction-set level
+        run: |
+          for isa in portable x86-64-v3 x86-64-v4; do
+            echo "== WAFI_GUARD_ISA=$isa"
+            WAFI_GUARD_ISA=$isa WAFI_TEST_GUARD_MODEL=$HOME/wafi-model \
+              cargo test --release -p wafi-guard --test reference
+          done
+      - name: The codecs at every SIMD level (the in-crate tests run at the best)
+        run: |
+          for level in portable x86-64-v3; do
+            WAFI_SIMD=$level cargo test --release -p wafi-common -p wafi-modsec --lib
+          done
+
+  # tools/compare: ours against the crates replaced, at the versions
+  # replaced, on random, generated and edited inputs (deliberate
+  # differences listed in tools/compare/README.md).
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/compare
+      # V8, the oracle for ECMA-262 pattern syntax (RegExp modifiers and
+      # duplicate group names need a recent one).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Cache the conformance suites
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/wafi-testdata
+          key: compare-testdata-${{ hashFiles('scripts/testdata/fetch.sh') }}
+      - name: Fetch JSON-Schema-Test-Suite and the CRS tests (YAML)
+        run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/testdata/fetch.sh jsts crs_tests
+      - name: Differential tests
+        working-directory: tools/compare
+        run: |
+          export WAFI_TEST_JSON_SCHEMA=$HOME/wafi-testdata/json-schema-test-suite/validation \
+            WAFI_TEST_YAML_CORPUS=$HOME/wafi-testdata/crs-tests
+          cargo test --profile compare
+
+  # The benchmarks: every one runs (briefly), and key ones' instructions
+  # per iteration, ours and the replaced crate's, stay within 15% of
+  # tools/compare/benches/callgrind-baseline.tsv
+  # (scripts/bench/callgrind-check.sh; portable code on both sides).
+  bench-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            tools/compare
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+      - name: wafi-modsec's benchmarks compile
+        run: cargo bench -p wafi-modsec --no-run
+      - name: Every comparison benchmark runs
+        working-directory: tools/compare
+        run: WAFI_BENCH_QUICK=1 cargo bench
+      - name: Instruction counts against the baseline
+        run: scripts/bench/callgrind-check.sh

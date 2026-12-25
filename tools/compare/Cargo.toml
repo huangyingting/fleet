@@ -1,0 +1,103 @@
+# Differential tests and benchmarks of WaFi's in-house code against the
+# third-party crates it replaced, at the versions it replaced (the
+# workspace's Cargo.lock at 6c09ae0). A workspace of its own, so its
+# Cargo.lock (with those crates) never reaches the main one. See README.md.
+[package]
+name = "wafi-compare"
+version = "0.1.0"
+edition = "2024"
+license = "Proprietary"
+publish = false
+
+[workspace]
+
+[dependencies]
+wafi-common = { path = "../../crates/wafi-common" }
+wafi-core = { path = "../../crates/wafi-core", features = ["test-hooks"] }
+wafi-guard = { path = "../../crates/wafi-guard" }
+wafi-modsec = { path = "../../crates/wafi-modsec" }
+anyhow = "1"
+ipnet = "2"
+serde = "1"
+serde_json = "=1.0.157"
+tokio = { version = "1", features = ["rt", "io-util", "macros", "net", "time"] }
+
+# The crates replaced, pinned to the versions replaced.
+clap = { version = "=4.6.10", features = ["env"] }
+prometheus = { version = "=0.14.0", default-features = false }
+moka = { version = "=0.12.16", features = ["sync"] }
+hex = "=0.4.3"
+base64 = "=0.22.1"
+percent-encoding = "=2.3.2"
+form_urlencoded = "=1.2.3"
+httpdate = "=1.0.4"
+glob = "=0.3.4"
+fastrand = "=2.5.0"
+subtle = "=2.6.1"
+serde_yaml = "=0.9.34"
+idna = "=1.1.0"
+icu_normalizer = "=2.4.0"
+icu_properties = "=2.4.0"
+jsonschema = { version = "=0.67.0", default-features = false, features = ["resolve-file"] }
+redis = { version = "=1.8.5", default-features = false }
+hickory-proto = { version = "=0.26.4", default-features = false, features = ["std"] }
+maxminddb = "=0.34.1"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["unstable_wasm"] }
+safetensors = "=0.8.0"
+md-5 = "=0.10.6"
+sha1 = "=0.10.7"
+html-escape = "=0.2.15"
+# NFC as a second opinion. (ECMA-262 pattern syntax, which no replaced
+# crate checked, is compared with V8 through Node.js.)
+unicode-normalization = "0.1"
+
+[features]
+# The replaced crates' portable code where they have other paths (sha1's
+# SHA-NI), for comparing portable with portable: `WAFI_SIMD=portable cargo
+# bench --features soft`.
+soft = ["sha1/force-soft"]
+
+[profile.release]
+debug = 1
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# The differential tests: optimized (millions of inputs) but quick to
+# build, with overflow and debug assertions on.
+[profile.compare]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = 0
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+[[bench]]
+name = "codec"
+harness = false
+
+[[bench]]
+name = "tools"
+harness = false
+
+[[bench]]
+name = "cache"
+harness = false
+
+[[bench]]
+name = "text"
+harness = false
+
+[[bench]]
+name = "json"
+harness = false
+
+[[bench]]
+name = "io"
+harness = false
+
+[[bench]]
+name = "modsec"
+harness = false

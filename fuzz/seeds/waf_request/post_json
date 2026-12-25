@@ -1,0 +1,5 @@
+POST /api HTTP/1.1
+Host: localhost
+Content-Type: application/json
+
+{"a":["<img src=x onerror=alert(1)>",{"b":"../../etc/passwd"}]}

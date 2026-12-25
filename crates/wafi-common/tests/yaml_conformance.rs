@@ -1,0 +1,95 @@
+//! YAML 1.2 points where `wafi_common::yaml` read documents otherwise
+//! than the specification (and serde_yaml/libyaml) do, found by
+//! tools/compare's differential tests and reported 2026-12-25 (the
+//! report: ~/wafi-work/reports/test-hardening.md) and fixed the same
+//! day. Each test is the regression test for one.
+
+use serde_json::json;
+use wafi_common::yaml::to_json;
+
+fn read(text: &str) -> serde_json::Value {
+    to_json(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+}
+
+/// Only space and tab are white space around a plain scalar (YAML's
+/// s-white): a no-break space or an em space is part of the value.
+#[test]
+fn unicode_spaces_are_content() {
+    assert_eq!(read("a: \u{a0}b\n"), json!({"a": "\u{a0}b"}));
+    assert_eq!(read("a: b\u{a0}\n"), json!({"a": "b\u{a0}"}));
+    assert_eq!(read("a: \u{2003}b\n"), json!({"a": "\u{2003}b"}));
+    assert_eq!(read("\u{a0}\n"), json!("\u{a0}"));
+}
+
+/// A line of a block scalar holding only spaces past the content's
+/// indentation is content.
+#[test]
+fn block_scalar_lines_of_spaces_are_content() {
+    assert_eq!(read("k: |-\n  a\n    \n"), json!({"k": "a\n  "}));
+    assert_eq!(read("k: |\n  a\n   \n"), json!({"k": "a\n \n"}));
+}
+
+/// Keep chomping keeps the final line breaks there are, no more.
+#[test]
+fn keep_chomping_adds_nothing() {
+    assert_eq!(read("k: |+\n  a\n\n"), json!({"k": "a\n\n"}));
+    assert_eq!(read("- |+\n  a\n\n"), json!(["a\n\n"]));
+    assert_eq!(read("|+\n a\n\n"), json!("a\n\n"));
+}
+
+/// In a double-quoted scalar, an escaped line break then an empty
+/// line is a line feed.
+#[test]
+fn escaped_break_then_empty_line() {
+    assert_eq!(read("k: \"a\\\n\n b\"\n"), json!({"k": "a\nb"}));
+    assert_eq!(read("k: \"a\\\n b\"\n"), json!({"k": "ab"}));
+}
+
+/// Plain scalars keep the spaces inside a line, in flow collections
+/// too.
+#[test]
+fn flow_plain_scalars_keep_inner_spaces() {
+    assert_eq!(read("k: [a  b]\n"), json!({"k": ["a  b"]}));
+    assert_eq!(read("k: {x: a  b}\n"), json!({"k": {"x": "a  b"}}));
+    assert_eq!(read("k: [a\tb]\n"), json!({"k": ["a\tb"]}));
+}
+
+/// A lone CR is a line break (b-char).
+#[test]
+fn lone_cr_breaks_lines() {
+    assert_eq!(read("# c\ra: 1\n"), json!({"a": 1}));
+    assert_eq!(read("a: 1\rb: 2\r"), json!({"a": 1, "b": 2}));
+}
+
+/// A plain scalar ends at a comment: a line after it does not
+/// continue it.
+#[test]
+fn comment_ends_a_plain_scalar() {
+    assert!(to_json("a: b # c\n  d\n").is_err());
+    assert!(to_json("x # c\n  y\n").is_err());
+}
+
+/// A tab after the indentation is content in a block scalar, and
+/// separation on a plain scalar's next line.
+#[test]
+fn tabs_after_indentation() {
+    assert_eq!(read("k: |\n  a\n  \tb\n"), json!({"k": "a\n\tb\n"}));
+    assert_eq!(read("k: |\n  a\n   \tb\n"), json!({"k": "a\n \tb\n"}));
+    assert_eq!(read("k: a\n  \tb\n"), json!({"k": "a b"}));
+}
+
+/// Hex escapes are hex digits only (no sign).
+#[test]
+fn hex_escapes_take_no_sign() {
+    for text in ["k: \"\\x+4\"\n", "k: \"\\u+041\"\n", "k: \"\\U+0000041\"\n"] {
+        assert!(to_json(text).is_err(), "{text:?}");
+    }
+}
+
+/// A standard tag on an empty node in a flow collection tags an
+/// empty value.
+#[test]
+fn tagged_empty_nodes_in_flow() {
+    assert!(to_json("k: {!!null : 1}\n").map_or(true, |v| v["k"].get("!!null").is_none()));
+    assert_eq!(read("k: [!!str , a]\n"), json!({"k": ["", "a"]}));
+}

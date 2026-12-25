@@ -1,0 +1,89 @@
+# Every night: each fuzz target for a bounded time (fuzz/run.sh), their
+# corpora kept between nights; the timing test of constant-time
+# comparison, which needs a quiet machine; and the differential tests
+# with twenty times the inputs.
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per fuzz target
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        # The targets in four groups, fuzzed side by side.
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          cache-all-crates: true
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: The corpora of earlier nights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.shard }}-
+      - name: Fuzz
+        working-directory: fuzz
+        run: |
+          targets=$(cargo +nightly fuzz list | awk -v s=${{ matrix.shard }} 'NR % 4 == s')
+          ./run.sh "${{ inputs.seconds || '300' }}" $targets
+      - name: The inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.shard }}
+          path: fuzz/artifacts
+          retention-days: 30
+
+  long-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            tools/compare
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # Alone on the runner: timing.
+      - name: ct_eq takes the same time whatever its inputs (dudect)
+        run: cargo test --release -p wafi-common --test ct_eq_timing -- --ignored --nocapture
+      - name: Cache the conformance suites
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/wafi-testdata
+          key: compare-testdata-${{ hashFiles('scripts/testdata/fetch.sh') }}
+      - run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/testdata/fetch.sh jsts crs_tests
+      - name: Differential tests, twenty times the inputs, a new seed each night
+        working-directory: tools/compare
+        run: |
+          export WAFI_TEST_JSON_SCHEMA=$HOME/wafi-testdata/json-schema-test-suite/validation \
+            WAFI_TEST_YAML_CORPUS=$HOME/wafi-testdata/crs-tests \
+            COMPARE_SCALE=20 COMPARE_SEED=${{ github.run_id }}
+          echo "COMPARE_SEED=$COMPARE_SEED (rerun a failure with it)"
+          cargo test --profile compare
