@@ -89,6 +89,8 @@ struct Scalar {
 
 struct Reader<'a> {
     lines: Vec<Line<'a>>,
+    /// The last line has no line break.
+    unterminated: bool,
     pos: usize,
     anchors: HashMap<String, (Value, usize)>,
     nodes: usize,
@@ -168,11 +170,13 @@ impl<'a> Reader<'a> {
             });
         });
         // A final line break ends the last line; it does not start another.
-        if text.ends_with('\n') {
+        let unterminated = !text.ends_with('\n');
+        if !unterminated {
             lines.pop();
         }
         Ok(Self {
             lines,
+            unterminated,
             pos: 0,
             anchors: HashMap::new(),
             nodes: 0,
@@ -538,6 +542,9 @@ impl<'a> Reader<'a> {
                 let end = word_end(rest);
                 tag = Some(rest[..end].to_string());
                 rest = rest[end..].trim_white_start();
+            } else if rest.starts_with(['&', '!']) {
+                // (Neither starts a plain scalar.)
+                return self.error("a node has at most one anchor and one tag");
             } else {
                 return Ok((anchor, tag, rest));
             }
@@ -825,6 +832,10 @@ impl<'a> Reader<'a> {
             .take_while(|l| is_empty_line(**l))
             .count();
         let content = &lines[..lines.len() - trailing];
+        // Content on the input's last line, without a line break, adds
+        // none. (Spaces there do count as an empty line: yaml-test-suite
+        // JEF9.)
+        let content_break = trailing > 0 || !(self.unterminated && self.pos == self.lines.len());
         let mut text = if literal {
             let mut text = String::new();
             for (i, line) in content.iter().enumerate() {
@@ -840,13 +851,13 @@ impl<'a> Reader<'a> {
         match chomp {
             '-' => {}
             '+' => {
-                if !content.is_empty() {
+                if !content.is_empty() && content_break {
                     text.push('\n');
                 }
                 text.extend(std::iter::repeat_n('\n', trailing));
             }
             _ => {
-                if !content.is_empty() {
+                if !content.is_empty() && content_break {
                     text.push('\n');
                 }
             }
@@ -992,8 +1003,8 @@ impl<'a> Reader<'a> {
                 self.resolve(Scalar { text, plain: false }, tag.as_deref())
                     .map_err(|e| flow.relabel(e))?
             }
-            // An empty node, tagged: its tag says what it is.
-            Some(',' | ']' | '}') | None if tag.is_some() => {
+            // An empty node with properties: its tag says what it is.
+            Some(',' | ']' | '}') | None if tag.is_some() || anchor.is_some() => {
                 self.count(1).map_err(|e| flow.relabel(e))?;
                 let empty = Scalar {
                     text: String::new(),

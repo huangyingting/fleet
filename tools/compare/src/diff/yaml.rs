@@ -32,11 +32,8 @@
 //! in flow (`{?x}`) starts a plain scalar, not an explicit key; and flow
 //! mapping keys may run over lines (`{a\n b: c}`, yaml-test-suite NJ66),
 //! which libyaml refuses. Reported 2026-12-25 and left out until fixed:
-//! ours adds a line break to a block scalar ending the document without
-//! one (`a: |\n  x` is "x" to YAML, "x\n" to ours), so such documents
-//! are compared with a final line break; it reads a second property on a
-//! node as text (`a: &x &y`), and takes, without reading them, tags on
-//! flow keys that libyaml cannot scan (`{!d": 1}`).
+//! ours takes, without reading them, tags on flow keys that libyaml
+//! cannot scan (`{!d": 1}`).
 //!
 //! Fixed since (reported 2026-12-25; crates/wafi-common/tests/
 //! yaml_conformance.rs has a regression test for each): Unicode white
@@ -45,7 +42,9 @@
 //! line break; an escaped line break then an empty line; spaces collapsed
 //! in flow scalars; lone CRs; tabs after the indentation; signed hex
 //! escapes; tagged empty nodes in flow collections; plain scalars
-//! starting with an indicator taken.
+//! starting with an indicator taken; a line break added to a block scalar
+//! ending the document without one; a second property on a node read as
+//! text (`a: &x &y`).
 
 use serde_json::{Value, json};
 use wafi_common::yaml;
@@ -212,15 +211,6 @@ fn multiline_flow_key(text: &str) -> bool {
     false
 }
 
-/// Two properties in a row on a node (`&x &y`, `!t &y`): ours reads the
-/// second as text (a bug, above).
-fn two_properties(text: &str) -> bool {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    words
-        .windows(2)
-        .any(|w| w[0].starts_with(['&', '!']) && w[1].starts_with(['&', '!']))
-}
-
 /// Numbers compared by value: `1.0` and `1` are the same number when
 /// written differently, and big integers become floats in one but not
 /// the other only past 2^64. Integers past 64 bits, which ours keeps as
@@ -260,13 +250,10 @@ pub fn normal(v: &Value) -> Value {
 /// One document: the same value, or both refusing, or a difference
 /// above.
 pub fn compare(doc: &str) -> Result<(), String> {
-    // The reported final line break (above).
-    if !doc.is_empty() && !doc.ends_with('\n') && doc.lines().any(|l| l.contains(['|', '>'])) {
-        return compare(&format!("{doc}\n"));
-    }
     match (ours(doc), theirs(doc)) {
         _ if yaml_1_1(doc) || flow_1_2(doc) => Ok(()),
-        (Ok(_), Err(e)) if two_properties(doc) || e.contains("while scanning a tag") => Ok(()),
+        // Tags on flow keys (above).
+        (Ok(_), Err(e)) if e.contains("while scanning a tag") => Ok(()),
         (Ok(a), Ok(b)) => same("value", normal(&a), normal(&b)),
         (Err(_), Err(_)) => Ok(()),
         (Err(_), Ok(_)) if refused_by_design(doc) => Ok(()),

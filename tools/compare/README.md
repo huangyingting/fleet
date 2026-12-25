@@ -135,10 +135,8 @@ describes its own. All of them:
 - Ours keeps integers past 64 bits and `.inf`/`.nan` as text.
 - Ours accepts control characters YAML does not allow in a stream (NUL among
   them).
-- Reported 2026-12-25, excluded until fixed: ours adds a line break to a block
-  scalar ending the document without one (such documents are compared with a
-  final line break); it reads a second property on a node as text
-  (`a: &x &y`); it takes tags libyaml cannot scan on flow keys (`{!d": 1}`).
+- Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot
+  scan on flow keys (`{!d": 1}`).
 - libyaml refuses some long multi-line scalars, tabs before comments, and
   `!!null` without a value.
 
