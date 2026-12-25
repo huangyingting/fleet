@@ -141,13 +141,14 @@ fn json_test_suite_transform() {
 #[test]
 fn deep_nesting_is_refused() {
     for (open, close) in [("[", "]"), ("{\"a\":", "}"), ("[{\"a\":", "}]")] {
-        for depth in [129, 1_000, 100_000] {
+        for depth in [128, 1_000, 100_000] {
             let text = format!("{}1{}", open.repeat(depth), close.repeat(depth));
             assert!(Value::parse(&text).is_err(), "{open} x {depth} accepted");
             // Unclosed too.
             assert!(Value::parse(&open.repeat(depth)).is_err());
         }
     }
-    let ok = format!("{}1{}", "[".repeat(128), "]".repeat(128));
-    assert!(Value::parse(&ok).is_ok(), "128 levels refused");
+    // 127 levels are read, as serde_json reads them.
+    let ok = format!("{}1{}", "[".repeat(127), "]".repeat(127));
+    assert!(Value::parse(&ok).is_ok(), "127 levels refused");
 }
