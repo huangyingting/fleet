@@ -83,7 +83,9 @@ pub fn yaml_1_1(text: &str) -> bool {
         || words
             .clone()
             .any(|w| w.len() > 1 && w.starts_with('0') && w.bytes().all(|b| b.is_ascii_digit()))
-        || words.clone().any(|w| {
+        // (Anchors split at white space and flow indicators only: `&r:2`
+        // is one in 1.2, `&r` then `:2` in libyaml.)
+        || text.split(|c: char| c.is_whitespace() || "[]{},".contains(c)).any(|w| {
             w.starts_with(['&', '*'])
                 && !w[1..]
                     .bytes()
