@@ -11,6 +11,14 @@
 //! was; others keep their digits and text. Objects are vectors sorted by
 //! key (a repeated key: the last one counts), so a key's place in its
 //! object is an index, and the validator's annotations are bit sets.
+//! Arrays and objects are gathered on a per-thread stack and get one
+//! allocation each, of their size.
+//!
+//! The body is checked to be UTF-8 first, at once (vector kernels where
+//! the CPU has them, else a shift-based DFA, both faster than `std`'s;
+//! see `scan`), and the end of each string's plain run is found 32 or
+//! 16 bytes at a time (else 16 in two words). These are the only `unsafe`
+//! code here: vector loads, and the text the validation vouches for.
 
 use std::fmt;
 
@@ -394,8 +402,8 @@ impl Number {
     }
 
     /// The order of the values.
+    #[inline]
     pub fn cmp_value(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering::*;
         if let (
             Repr::Small {
                 mantissa: a,
@@ -407,12 +415,23 @@ impl Number {
             },
         ) = (&self.0, &other.0)
         {
+            // (The same scale, integers mostly: as they are.)
+            if sa == sb {
+                return a.cmp(b);
+            }
             // Both at the larger scale: under 10^36, in an i128.
             let scale = (*sa).max(*sb);
             let a = i128::from(*a) * i128::from(POW10[usize::from(scale - sa)]);
             let b = i128::from(*b) * i128::from(POW10[usize::from(scale - sb)]);
             return a.cmp(&b);
         }
+        self.cmp_parts(other)
+    }
+
+    /// [`Number::cmp_value`] by digits (a number with many, out of line).
+    #[inline(never)]
+    fn cmp_parts(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
         let (x, y) = (self.parts(), other.parts());
         match (x.digits.is_empty(), y.digits.is_empty()) {
             (true, true) => return Equal,
@@ -826,28 +845,33 @@ impl Value {
     pub fn parse(text: &str) -> Result<Value, ParseError> {
         // The thread's scratch space, kept from one document to the next
         // (up to a size).
-        let (items, members) = SCRATCH.take();
+        let (items, members, unescaped) = SCRATCH.take();
         let mut reader = Reader {
             bytes: text.as_bytes(),
             text,
             at: 0,
+            scan: scan::Path::chosen(),
             items,
             members,
+            unescaped,
         };
         let read = reader.document();
-        let (mut items, mut members) = (reader.items, reader.members);
-        if items.capacity() <= SCRATCH_KEPT && members.capacity() <= SCRATCH_KEPT {
+        let (mut items, mut members, unescaped) = (reader.items, reader.members, reader.unescaped);
+        if items.capacity() <= SCRATCH_KEPT
+            && members.capacity() <= SCRATCH_KEPT
+            && unescaped.capacity() <= SCRATCH_KEPT * 64
+        {
             // (Left over from an error.)
             items.clear();
             members.clear();
-            SCRATCH.set((items, members));
+            SCRATCH.set((items, members, unescaped));
         }
         read
     }
 
     /// Strict JSON, as bytes (UTF-8).
     pub fn parse_bytes(bytes: &[u8]) -> Result<Value, ParseError> {
-        let text = std::str::from_utf8(bytes).map_err(|e| ParseError {
+        let text = scan::Path::chosen().text(bytes).map_err(|e| ParseError {
             at: e.valid_up_to(),
             message: "not UTF-8".into(),
         })?;
@@ -983,10 +1007,13 @@ struct Reader<'a> {
     bytes: &'a [u8],
     text: &'a str,
     at: usize,
+    scan: scan::Path,
     /// The items and members of the arrays and objects being read, so
     /// each gets one allocation of its size (no growing).
     items: Vec<Value>,
     members: Vec<(String, Value)>,
+    /// Strings with escapes, as they are read.
+    unescaped: String,
 }
 
 /// Each byte of `w` that is zero, as its top bit (and, above the first,
@@ -996,16 +1023,31 @@ fn zero_bytes(w: u64) -> u64 {
 }
 
 /// Where the plain run of a string from `at` ends: at a quote, a
-/// backslash or a control character (or the end).
+/// backslash or a control character (or the end); 16 bytes at a time.
+#[inline]
 fn string_run(bytes: &[u8], mut at: usize) -> usize {
-    // Eight bytes at a time.
-    while let Some(chunk) = bytes.get(at..at + 8) {
-        let w = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
-        let special = zero_bytes(w ^ 0x2222_2222_2222_2222)
+    let special = |w: u64| {
+        zero_bytes(w ^ 0x2222_2222_2222_2222)
             | zero_bytes(w ^ 0x5c5c_5c5c_5c5c_5c5c)
-            | (w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080);
-        if special != 0 {
-            return at + (special.trailing_zeros() / 8) as usize;
+            | (w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080)
+    };
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+    // Two words a round: one branch for both.
+    while at + 16 <= bytes.len() {
+        let (a, b) = (special(word(at)), special(word(at + 8)));
+        if a | b != 0 {
+            return if a != 0 {
+                at + (a.trailing_zeros() / 8) as usize
+            } else {
+                at + 8 + (b.trailing_zeros() / 8) as usize
+            };
+        }
+        at += 16;
+    }
+    if at + 8 <= bytes.len() {
+        let a = special(word(at));
+        if a != 0 {
+            return at + (a.trailing_zeros() / 8) as usize;
         }
         at += 8;
     }
@@ -1018,13 +1060,509 @@ fn string_run(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
-thread_local! {
-    static SCRATCH: std::cell::Cell<Scratch> =
-        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+/// Vector kernels where the CPU has them (`wafi_common::simd`), chosen
+/// once; `WAFI_SIMD=portable` keeps to the plain code.
+///
+/// - The end of a string's plain run: 32 bytes at a time with AVX2
+///   (x86-64-v3), 16 with SSE2 (x86-64-v2) or NEON; each kernel takes
+///   whole blocks and [`string_run`] the rest.
+/// - UTF-8 validation of a document (AVX2, NEON): Keiser and Lemire's
+///   method ("Validating UTF-8 in less than one instruction per byte",
+///   2021), three table lookups by nibble of each byte and the one before,
+///   and a check of the third and fourth bytes; a block of ASCII in one
+///   test. An invalid document is read again by `std` for the place of
+///   its error.
+mod scan {
+    use std::sync::OnceLock;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Path {
+        Portable,
+        /// Made only where AVX2 is detected (and allowed).
+        #[cfg(target_arch = "x86_64")]
+        Avx2,
+        /// SSE2 is in every x86-64 CPU: made where x86-64-v2 is allowed.
+        #[cfg(target_arch = "x86_64")]
+        Sse2,
+        /// Made only on Arm, where NEON always is.
+        #[cfg(target_arch = "aarch64")]
+        Neon,
+    }
+
+    impl Path {
+        /// The best this CPU has, decided once.
+        pub(super) fn chosen() -> Path {
+            static PATH: OnceLock<Path> = OnceLock::new();
+            *PATH.get_or_init(|| Path::all()[0])
+        }
+
+        /// Every path this CPU can run, best first.
+        pub(super) fn all() -> Vec<Path> {
+            #[allow(unused_mut)]
+            let mut paths = Vec::new();
+            #[cfg(target_arch = "x86_64")]
+            {
+                use wafi_common::simd::{Level, allows};
+                if allows(Level::X86V3) && is_x86_feature_detected!("avx2") {
+                    paths.push(Path::Avx2);
+                }
+                if allows(Level::X86V2) {
+                    paths.push(Path::Sse2);
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if wafi_common::simd::allows(wafi_common::simd::Level::Neon) {
+                paths.push(Path::Neon);
+            }
+            paths.push(Path::Portable);
+            paths
+        }
+
+        /// `bytes` as text, if they are UTF-8 (`std::str::from_utf8`).
+        pub(super) fn text(self, bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+            let valid = match self {
+                // SAFETY: `Avx2` is made only where AVX2 is detected.
+                #[cfg(target_arch = "x86_64")]
+                Path::Avx2 => unsafe { x86::utf8_avx2(bytes) },
+                // SAFETY: NEON is in every 64-bit Arm CPU.
+                #[cfg(target_arch = "aarch64")]
+                Path::Neon => unsafe { arm::utf8_neon(bytes) },
+                _ => utf8(bytes),
+            };
+            if valid {
+                // SAFETY: the kernel found `bytes` UTF-8 (it is tested
+                // against `std` on every path, `utf8_paths_agree_with_std`).
+                Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
+            } else {
+                // (`std` for the place of the error.)
+                std::str::from_utf8(bytes)
+            }
+        }
+
+        /// [`super::string_run`], by this path.
+        #[inline(always)]
+        pub(super) fn string_run(self, bytes: &[u8], at: usize) -> usize {
+            let at = match self {
+                Path::Portable => at,
+                // SAFETY: `Avx2` is made only where AVX2 is detected.
+                #[cfg(target_arch = "x86_64")]
+                Path::Avx2 => match unsafe { x86::string_run_avx2(bytes, at) } {
+                    Ok(end) => return end,
+                    Err(at) => at,
+                },
+                // SAFETY: SSE2 is in every x86-64 CPU.
+                #[cfg(target_arch = "x86_64")]
+                Path::Sse2 => match unsafe { x86::string_run_sse2(bytes, at) } {
+                    Ok(end) => return end,
+                    Err(at) => at,
+                },
+                // SAFETY: NEON is in every 64-bit Arm CPU.
+                #[cfg(target_arch = "aarch64")]
+                Path::Neon => match unsafe { arm::string_run_neon(bytes, at) } {
+                    Ok(end) => return end,
+                    Err(at) => at,
+                },
+            };
+            super::string_run(bytes, at)
+        }
+    }
+
+    /// Whether `bytes` are UTF-8, by a DFA whose next state is a shift of a
+    /// row by the state (Per Vognsen's "shift-based DFA": a load and a
+    /// shift a byte, the load ahead of the state), ASCII eight bytes at a
+    /// time.
+    fn utf8(bytes: &[u8]) -> bool {
+        // States (as offsets of 6 bits): accept, reject, one continuation
+        // to go, two, after E0 (A0..BF next), after ED (80..9F), three,
+        // after F0 (90..BF), after F4 (80..8F).
+        const ROWS: [u64; 256] = {
+            const S: [u64; 9] = [0, 6, 12, 18, 24, 30, 36, 42, 48];
+            let mut rows = [0u64; 256];
+            let mut b = 0;
+            while b < 256 {
+                let mut next = [S[1]; 9];
+                next[0] = match b {
+                    0x00..=0x7f => S[0],
+                    0xc2..=0xdf => S[2],
+                    0xe0 => S[4],
+                    0xe1..=0xec | 0xee..=0xef => S[3],
+                    0xed => S[5],
+                    0xf0 => S[7],
+                    0xf1..=0xf3 => S[6],
+                    0xf4 => S[8],
+                    _ => S[1],
+                };
+                let cont = b >= 0x80 && b <= 0xbf;
+                if cont {
+                    next[2] = S[0];
+                    next[3] = S[2];
+                    next[6] = S[3];
+                }
+                if b >= 0xa0 && b <= 0xbf {
+                    next[4] = S[2];
+                }
+                if b >= 0x80 && b <= 0x9f {
+                    next[5] = S[2];
+                }
+                if b >= 0x90 && b <= 0xbf {
+                    next[7] = S[3];
+                }
+                if b >= 0x80 && b <= 0x8f {
+                    next[8] = S[3];
+                }
+                let mut row = 0u64;
+                let mut s = 0;
+                while s < 9 {
+                    row |= next[s] << S[s];
+                    s += 1;
+                }
+                rows[b] = row;
+                b += 1;
+            }
+            rows
+        };
+        let mut state = 0u64;
+        let mut at = 0;
+        while at < bytes.len() {
+            // ASCII between characters: four words at a time, then one.
+            if state == 0 {
+                let word =
+                    |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+                while at + 32 <= bytes.len()
+                    && (word(at) | word(at + 8) | word(at + 16) | word(at + 24))
+                        & 0x8080_8080_8080_8080
+                        == 0
+                {
+                    at += 32;
+                }
+                while at + 8 <= bytes.len() && word(at) & 0x8080_8080_8080_8080 == 0 {
+                    at += 8;
+                }
+            }
+            let end = (at + 64).min(bytes.len());
+            for b in &bytes[at..end] {
+                state = (ROWS[usize::from(*b)] >> (state & 63)) & 63;
+            }
+            at = end;
+        }
+        state == 0
+    }
+
+    /// UTF-8 validation's tables (`x86::utf8_avx2`).
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    mod tables {
+        /// The UTF-8 error classes (bits) by nibble: of the byte before,
+        /// high and low, and of the byte, high; a pair of bytes is in error
+        /// where all three share a bit.
+        const TOO_SHORT: u8 = 1 << 0;
+        const TOO_LONG: u8 = 1 << 1;
+        const OVERLONG_3: u8 = 1 << 2;
+        const TOO_LARGE: u8 = 1 << 3;
+        const SURROGATE: u8 = 1 << 4;
+        const OVERLONG_2: u8 = 1 << 5;
+        const TOO_LARGE_1000: u8 = 1 << 6;
+        const OVERLONG_4: u8 = 1 << 6;
+        const TWO_CONTS: u8 = 1 << 7;
+        const CARRY: u8 = TOO_SHORT | TOO_LONG | TWO_CONTS;
+        pub(super) const BYTE_1_HIGH: [u8; 16] = [
+            TOO_LONG,
+            TOO_LONG,
+            TOO_LONG,
+            TOO_LONG,
+            TOO_LONG,
+            TOO_LONG,
+            TOO_LONG,
+            TOO_LONG,
+            TWO_CONTS,
+            TWO_CONTS,
+            TWO_CONTS,
+            TWO_CONTS,
+            TOO_SHORT | OVERLONG_2,
+            TOO_SHORT,
+            TOO_SHORT | OVERLONG_3 | SURROGATE,
+            TOO_SHORT | TOO_LARGE | TOO_LARGE_1000 | OVERLONG_4,
+        ];
+        pub(super) const BYTE_1_LOW: [u8; 16] = [
+            CARRY | OVERLONG_3 | OVERLONG_2 | OVERLONG_4,
+            CARRY | OVERLONG_2,
+            CARRY,
+            CARRY,
+            CARRY | TOO_LARGE,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000 | SURROGATE,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+            CARRY | TOO_LARGE | TOO_LARGE_1000,
+        ];
+        pub(super) const BYTE_2_HIGH: [u8; 16] = [
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_LONG | OVERLONG_2 | TWO_CONTS | OVERLONG_3 | TOO_LARGE_1000 | OVERLONG_4,
+            TOO_LONG | OVERLONG_2 | TWO_CONTS | OVERLONG_3 | TOO_LARGE,
+            TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE,
+            TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE,
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_SHORT,
+            TOO_SHORT,
+        ];
+    }
+
+    /// Each kernel: the end of the run (`Ok`) if it is in the whole
+    /// blocks from `at`, else where they stop (`Err`).
+    #[cfg(target_arch = "x86_64")]
+    mod x86 {
+        use std::arch::x86_64::*;
+
+        #[target_feature(enable = "avx2")]
+        fn table(t: &[u8; 16]) -> __m256i {
+            // SAFETY: 16 bytes read from a 16-byte array.
+            let half = unsafe { _mm_loadu_si128(t.as_ptr().cast()) };
+            _mm256_set_m128i(half, half)
+        }
+
+        /// Whether `bytes` are UTF-8.
+        #[target_feature(enable = "avx2")]
+        pub(super) fn utf8_avx2(bytes: &[u8]) -> bool {
+            use super::tables::{BYTE_1_HIGH, BYTE_1_LOW, BYTE_2_HIGH};
+            let (high1, low1, high2) =
+                (table(&BYTE_1_HIGH), table(&BYTE_1_LOW), table(&BYTE_2_HIGH));
+            let nibble = _mm256_set1_epi8(0x0f);
+            // The most each of the last three bytes of a block may be (a
+            // sequence must not go on past the end).
+            let mut max = [0xffu8; 32];
+            max[29..].copy_from_slice(&[0xef, 0xdf, 0xbf]);
+            // SAFETY: 32 bytes read from a 32-byte array.
+            let max = unsafe { _mm256_loadu_si256(max.as_ptr().cast()) };
+            let mut error = _mm256_setzero_si256();
+            let mut previous = _mm256_setzero_si256();
+            let mut incomplete = _mm256_setzero_si256();
+            let mut i = 0;
+            loop {
+                let input = if i + 32 <= bytes.len() {
+                    // SAFETY: i + 32 <= bytes.len().
+                    unsafe { _mm256_loadu_si256(bytes.as_ptr().add(i).cast()) }
+                } else {
+                    // The last bytes, then zeros (ASCII).
+                    let mut tail = [0u8; 32];
+                    tail[..bytes.len() - i].copy_from_slice(&bytes[i..]);
+                    // SAFETY: 32 bytes read from a 32-byte array.
+                    unsafe { _mm256_loadu_si256(tail.as_ptr().cast()) }
+                };
+                if _mm256_movemask_epi8(input) == 0 {
+                    // ASCII: only what the block before left unfinished.
+                    error = _mm256_or_si256(error, incomplete);
+                    incomplete = _mm256_setzero_si256();
+                } else {
+                    let before = _mm256_permute2x128_si256(previous, input, 0x21);
+                    let prev1 = _mm256_alignr_epi8(input, before, 15);
+                    let prev2 = _mm256_alignr_epi8(input, before, 14);
+                    let prev3 = _mm256_alignr_epi8(input, before, 13);
+                    let special = _mm256_and_si256(
+                        _mm256_and_si256(
+                            _mm256_shuffle_epi8(
+                                high1,
+                                _mm256_and_si256(_mm256_srli_epi16(prev1, 4), nibble),
+                            ),
+                            _mm256_shuffle_epi8(low1, _mm256_and_si256(prev1, nibble)),
+                        ),
+                        _mm256_shuffle_epi8(
+                            high2,
+                            _mm256_and_si256(_mm256_srli_epi16(input, 4), nibble),
+                        ),
+                    );
+                    // A third or fourth byte (after 111_____ two before or
+                    // 1111____ three before) must be a continuation.
+                    let must = _mm256_and_si256(
+                        _mm256_or_si256(
+                            _mm256_subs_epu8(prev2, _mm256_set1_epi8((0xe0u8 - 0x80) as i8)),
+                            _mm256_subs_epu8(prev3, _mm256_set1_epi8((0xf0u8 - 0x80) as i8)),
+                        ),
+                        _mm256_set1_epi8(0x80u8 as i8),
+                    );
+                    error = _mm256_or_si256(error, _mm256_xor_si256(must, special));
+                    incomplete = _mm256_subs_epu8(input, max);
+                }
+                previous = input;
+                i += 32;
+                if i >= bytes.len() {
+                    break;
+                }
+            }
+            // (A last block of the input's own bytes may end mid-sequence.)
+            if bytes.len() % 32 == 0 {
+                error = _mm256_or_si256(error, incomplete);
+            }
+            _mm256_testz_si256(error, error) == 1
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub(super) fn string_run_avx2(bytes: &[u8], mut at: usize) -> Result<usize, usize> {
+            let (quote, backslash, control) = (
+                _mm256_set1_epi8(b'"' as i8),
+                _mm256_set1_epi8(b'\\' as i8),
+                _mm256_set1_epi8(0x1f),
+            );
+            while at + 32 <= bytes.len() {
+                // SAFETY: at + 32 <= bytes.len().
+                let v = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(at).cast()) };
+                // A quote, a backslash, or a byte at most 0x1f (unsigned).
+                let special = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpeq_epi8(v, quote), _mm256_cmpeq_epi8(v, backslash)),
+                    _mm256_cmpeq_epi8(_mm256_max_epu8(v, control), control),
+                );
+                let mask = _mm256_movemask_epi8(special) as u32;
+                if mask != 0 {
+                    return Ok(at + mask.trailing_zeros() as usize);
+                }
+                at += 32;
+            }
+            string_run_sse2(bytes, at)
+        }
+
+        #[target_feature(enable = "sse2")]
+        pub(super) fn string_run_sse2(bytes: &[u8], mut at: usize) -> Result<usize, usize> {
+            let (quote, backslash, control) = (
+                _mm_set1_epi8(b'"' as i8),
+                _mm_set1_epi8(b'\\' as i8),
+                _mm_set1_epi8(0x1f),
+            );
+            while at + 16 <= bytes.len() {
+                // SAFETY: at + 16 <= bytes.len().
+                let v = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+                let special = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(v, quote), _mm_cmpeq_epi8(v, backslash)),
+                    _mm_cmpeq_epi8(_mm_max_epu8(v, control), control),
+                );
+                let mask = _mm_movemask_epi8(special) as u32;
+                if mask != 0 {
+                    return Ok(at + mask.trailing_zeros() as usize);
+                }
+                at += 16;
+            }
+            Err(at)
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod arm {
+        use std::arch::aarch64::*;
+
+        /// Whether `bytes` are UTF-8 (as `x86::utf8_avx2`, 16 bytes a
+        /// block).
+        #[target_feature(enable = "neon")]
+        pub(super) fn utf8_neon(bytes: &[u8]) -> bool {
+            use super::tables::{BYTE_1_HIGH, BYTE_1_LOW, BYTE_2_HIGH};
+            // SAFETY: each read is 16 bytes from a 16-byte array.
+            let (high1, low1, high2) = unsafe {
+                (
+                    vld1q_u8(BYTE_1_HIGH.as_ptr()),
+                    vld1q_u8(BYTE_1_LOW.as_ptr()),
+                    vld1q_u8(BYTE_2_HIGH.as_ptr()),
+                )
+            };
+            let nibble = vdupq_n_u8(0x0f);
+            let mut max = [0xffu8; 16];
+            max[13..].copy_from_slice(&[0xef, 0xdf, 0xbf]);
+            // SAFETY: 16 bytes read from a 16-byte array.
+            let max = unsafe { vld1q_u8(max.as_ptr()) };
+            let mut error = vdupq_n_u8(0);
+            let mut previous = vdupq_n_u8(0);
+            let mut incomplete = vdupq_n_u8(0);
+            let mut i = 0;
+            loop {
+                let input = if i + 16 <= bytes.len() {
+                    // SAFETY: i + 16 <= bytes.len().
+                    unsafe { vld1q_u8(bytes.as_ptr().add(i)) }
+                } else {
+                    let mut tail = [0u8; 16];
+                    tail[..bytes.len() - i].copy_from_slice(&bytes[i..]);
+                    // SAFETY: 16 bytes read from a 16-byte array.
+                    unsafe { vld1q_u8(tail.as_ptr()) }
+                };
+                if vmaxvq_u8(input) < 0x80 {
+                    error = vorrq_u8(error, incomplete);
+                    incomplete = vdupq_n_u8(0);
+                } else {
+                    let prev1 = vextq_u8::<15>(previous, input);
+                    let prev2 = vextq_u8::<14>(previous, input);
+                    let prev3 = vextq_u8::<13>(previous, input);
+                    let special = vandq_u8(
+                        vandq_u8(
+                            vqtbl1q_u8(high1, vshrq_n_u8::<4>(prev1)),
+                            vqtbl1q_u8(low1, vandq_u8(prev1, nibble)),
+                        ),
+                        vqtbl1q_u8(high2, vshrq_n_u8::<4>(input)),
+                    );
+                    let must = vandq_u8(
+                        vorrq_u8(
+                            vqsubq_u8(prev2, vdupq_n_u8(0xe0 - 0x80)),
+                            vqsubq_u8(prev3, vdupq_n_u8(0xf0 - 0x80)),
+                        ),
+                        vdupq_n_u8(0x80),
+                    );
+                    error = vorrq_u8(error, veorq_u8(must, special));
+                    incomplete = vqsubq_u8(input, max);
+                }
+                previous = input;
+                i += 16;
+                if i >= bytes.len() {
+                    break;
+                }
+            }
+            if bytes.len() % 16 == 0 {
+                error = vorrq_u8(error, incomplete);
+            }
+            vmaxvq_u8(error) == 0
+        }
+
+        #[target_feature(enable = "neon")]
+        pub(super) fn string_run_neon(bytes: &[u8], mut at: usize) -> Result<usize, usize> {
+            let (quote, backslash, control) =
+                (vdupq_n_u8(b'"'), vdupq_n_u8(b'\\'), vdupq_n_u8(0x1f));
+            while at + 16 <= bytes.len() {
+                // SAFETY: at + 16 <= bytes.len().
+                let v = unsafe { vld1q_u8(bytes.as_ptr().add(at)) };
+                let special = vorrq_u8(
+                    vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, backslash)),
+                    vcleq_u8(v, control),
+                );
+                // Four bits a byte, as a 64-bit mask.
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(special),
+                )));
+                if mask != 0 {
+                    return Ok(at + (mask.trailing_zeros() / 4) as usize);
+                }
+                at += 16;
+            }
+            Err(at)
+        }
+    }
 }
 
-/// A reader's items and members, kept between documents.
-type Scratch = (Vec<Value>, Vec<(String, Value)>);
+thread_local! {
+    static SCRATCH: std::cell::Cell<Scratch> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new(), String::new())) };
+}
+
+/// A reader's items, members and unescaped string, kept between documents.
+type Scratch = (Vec<Value>, Vec<(String, Value)>, String);
 
 /// The most scratch entries a thread keeps.
 const SCRATCH_KEPT: usize = 1024;
@@ -1221,17 +1759,29 @@ impl Reader<'_> {
         self.at += 1;
         // Most strings have no escapes: one copy.
         let start = self.at;
-        self.at = string_run(self.bytes, self.at);
+        self.at = self.scan.string_run(self.bytes, self.at);
         if self.bytes.get(self.at) == Some(&b'"') {
             self.at += 1;
             return Ok(self.text[start..self.at - 1].to_string());
         }
-        let mut out = self.text[start..self.at].to_string();
+        // Escapes: built in the reader's buffer (it grows once, not every
+        // string), then copied out at its length.
+        let mut out = std::mem::take(&mut self.unescaped);
+        out.clear();
+        out.push_str(&self.text[start..self.at]);
+        let read = self.escapes(&mut out);
+        let string = out.as_str().to_string();
+        self.unescaped = out;
+        read.map(|()| string)
+    }
+
+    /// The rest of a string from an escape (or its end), added to `out`.
+    fn escapes(&mut self, out: &mut String) -> Result<(), ParseError> {
         loop {
             match self.bytes.get(self.at) {
                 Some(b'"') => {
                     self.at += 1;
-                    return Ok(out);
+                    return Ok(());
                 }
                 Some(b'\\') => {
                     self.at += 1;
@@ -1275,7 +1825,7 @@ impl Reader<'_> {
                 None => return Err(self.error("unterminated string")),
             }
             let run = self.at;
-            self.at = string_run(self.bytes, self.at);
+            self.at = self.scan.string_run(self.bytes, self.at);
             out.push_str(&self.text[run..self.at]);
         }
     }
@@ -1409,6 +1959,92 @@ mod tests {
         assert_eq!(Value::parse("[[01]]").unwrap_err().at, 2);
         assert_eq!(Value::parse(r#"{"a":[1,{"b":2,}]}"#).unwrap_err().at, 15);
         assert_eq!(Value::parse("[1,[2]]").unwrap().to_string(), "[1,[2]]");
+    }
+
+    #[test]
+    fn every_scan_path_finds_what_the_plain_code_does() {
+        // Random bytes, mostly plain, now and then a quote, a backslash or a
+        // control character, at every offset around the 16- and 32-byte
+        // blocks.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for _ in 0..3000 {
+            let len = (next() % 100) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| match next() % 40 {
+                    0 => b'"',
+                    1 => b'\\',
+                    2 => (next() % 32) as u8,
+                    3 => 0x80 | (next() % 128) as u8,
+                    _ => b' ' + (next() % 95) as u8,
+                })
+                .collect();
+            for at in 0..=len {
+                let want = string_run(&bytes, at);
+                for path in scan::Path::all() {
+                    assert_eq!(path.string_run(&bytes, at), want, "{path:?} {bytes:?} {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn utf8_paths_agree_with_std() {
+        let check = |bytes: &[u8]| {
+            let want = std::str::from_utf8(bytes).map_err(|e| e.valid_up_to());
+            for path in scan::Path::all() {
+                let got = path.text(bytes).map_err(|e| e.valid_up_to());
+                assert_eq!(got, want, "{path:?} {bytes:x?}");
+            }
+        };
+        // Every one- and two-byte sequence, and every lead with every
+        // second byte and a few thirds and fourths, at offsets across the
+        // 16- and 32-byte blocks, in ASCII and before more text.
+        let thirds = [0x00, 0x7f, 0x80, 0x9f, 0xa0, 0xbf, 0xc0, 0xff];
+        for offset in [0, 1, 13, 14, 15, 16, 29, 30, 31, 32, 33, 62, 63] {
+            for a in 0..=255u8 {
+                for b in 0..=255u8 {
+                    let mut bytes = vec![b'x'; offset];
+                    bytes.extend([a, b]);
+                    check(&bytes);
+                    if a >= 0xc0 && (0x80..0xc0).contains(&b) {
+                        for c in thirds {
+                            for d in thirds {
+                                let mut more = bytes.clone();
+                                more.extend([c, d]);
+                                check(&more);
+                                more.extend(b"tail text");
+                                check(&more);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Text of every width, cut and changed at random.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let text = "aé€😀 ascii 注意随时提交改动 \u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}\u{d7ff}\u{e000}";
+        for _ in 0..20000 {
+            let mut bytes: Vec<u8> = text.repeat(1 + (next() % 6) as usize).into_bytes();
+            let len = (next() as usize) % (bytes.len() + 1);
+            bytes.truncate(len);
+            if next() % 2 == 0 && !bytes.is_empty() {
+                let i = (next() as usize) % bytes.len();
+                bytes[i] = next() as u8;
+            }
+            check(&bytes);
+        }
     }
 
     #[test]

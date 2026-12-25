@@ -14,23 +14,29 @@
 //! - `pattern` and `patternProperties` use the `regex` crate: matching
 //!   takes linear time whatever the pattern (no ReDoS from a schema), and
 //!   patterns it cannot run (lookaround, backreferences) refuse the
-//!   schema when it loads rather than passing everything.
+//!   schema when it loads rather than passing everything. The usual ones,
+//!   `^`, sets each so many times, `$` (`^[A-Z]{2}[0-9]{4}$`), are matched
+//!   a byte at a time without one ([`Sequence`]), and built without one.
 //! - Numbers are compared exactly, at any size and precision, when
 //!   documents are read here ([`Validator::errors_json`],
 //!   [`Validator::from_text`]): bodies and schema files are.
 //!
 //! Validation is on the request path, so the graph is made for going
-//! through:
+//! through, as the `jsonschema` crate's is, and more:
 //!
+//! - [`Validator::is_valid`] takes a lean path: nothing reported, no
+//!   path kept, each node's checks without its type (known to hold, see
+//!   below); an object schema's `properties`, `additionalProperties` and
+//!   `required` are one walk of the members, each name found by its
+//!   length and first and last eight bytes in a small table ([`Names`]),
+//!   as an `enum` of strings is. [`Validator::errors`] takes it first, and
+//!   goes through again, reporting in the schema's order, only for an
+//!   invalid instance.
 //! - Each node knows the kinds of value (null, string, integer, ...) it
 //!   passes whatever they are (it checks only their type, or nothing of
-//!   them) and the kinds it may pass at all: a value of the first costs no
-//!   call, one of none of the second fails without a look.
-//! - [`Validator::errors`] first finds whether the instance is valid
-//!   without keeping track of where (the usual answer); only an invalid
-//!   one goes through again, reporting, in the schema's order. Unreported,
-//!   order is free: an object schema's `properties`, `additionalProperties`
-//!   and `required` are one walk of the members, the type first.
+//!   them, or decides an `anyOf`/`oneOf` by them) and the kinds it may pass
+//!   at all: a value of the first costs no call, one of none of the second
+//!   fails without a look. A node of one check is that check.
 //! - Annotations are bit sets of members' and items' places, kept only
 //!   below a schema with `unevaluated*`, through the subschemas of the
 //!   same value. Without dynamic references, no dynamic scope is kept and
@@ -350,6 +356,19 @@ const INTEGER: u8 = 64;
 const INTEGER_LITERAL: u8 = 128;
 const ANY: u8 = u8::MAX;
 
+/// [`kind`], but 0 for a number.
+#[inline(always)]
+fn tag(v: &Value) -> u8 {
+    match v {
+        Value::Null => NULL,
+        Value::Bool(_) => BOOLEAN,
+        Value::Object(_) => OBJECT,
+        Value::Array(_) => ARRAY,
+        Value::String(_) => STRING,
+        Value::Number(_) => 0,
+    }
+}
+
 #[inline]
 fn kind(v: &Value) -> u8 {
     // (Constants alone: a table, not a jump.)
@@ -398,6 +417,10 @@ fn possible(nodes: &[Node]) -> Vec<u8> {
                         Check::Strings(_) => STRING,
                         Check::Ref(to) => possible[*to],
                         Check::AllOf(ids) => ids.iter().fold(ANY, |m, id| m & possible[*id]),
+                        // (One of them must pass.)
+                        Check::AnyOf(ids) | Check::OneOf(ids) => {
+                            ids.iter().fold(0, |m, id| m | possible[*id])
+                        }
                         _ => ANY,
                     }
                 }),
@@ -416,7 +439,10 @@ fn possible(nodes: &[Node]) -> Vec<u8> {
 /// nothing of them, or only their type), and so evaluates nothing of: a
 /// value of a kind in the mask (any bit of its kind) passes. Through
 /// references, as far as a few rounds get (fewer kinds is only slower).
-fn trivial(nodes: &[Node]) -> Vec<u8> {
+fn trivial(nodes: &[Node], possible: &[u8]) -> Vec<u8> {
+    // Kinds a value has one bit of (not numbers): where `anyOf` and `oneOf`
+    // are decided by what their subschemas are known to do.
+    const SINGLE: u8 = NULL | BOOLEAN | OBJECT | ARRAY | STRING;
     let mut trivial = vec![0u8; nodes.len()];
     for _ in 0..4 {
         let mut changed = false;
@@ -457,11 +483,26 @@ fn trivial(nodes: &[Node]) -> Vec<u8> {
                         Check::Of(..) => 0,
                         Check::Ref(to) => trivial[*to],
                         Check::AllOf(ids) => ids.iter().fold(ANY, |m, id| m & trivial[*id]),
+                        // Some (`anyOf`) or one (`oneOf`) subschema passes
+                        // whatever, and every other fails whatever (so no
+                        // annotations are lost).
+                        Check::AnyOf(ids) | Check::OneOf(ids) => {
+                            let (mut once, mut twice, mut decided) = (0u8, 0u8, ANY);
+                            for id in ids {
+                                twice |= once & trivial[*id];
+                                once |= trivial[*id];
+                                decided &= trivial[*id] | !possible[*id];
+                            }
+                            let passing = if matches!(check, Check::OneOf(_)) {
+                                once & !twice
+                            } else {
+                                once
+                            };
+                            passing & decided & SINGLE
+                        }
                         Check::Enum(_)
                         | Check::Strings(_)
                         | Check::Const(_)
-                        | Check::AnyOf(_)
-                        | Check::OneOf(_)
                         | Check::Not(_)
                         | Check::If { .. }
                         | Check::DynamicRef { .. } => 0,
@@ -485,7 +526,12 @@ fn trivial(nodes: &[Node]) -> Vec<u8> {
 /// it names only properties) are one [`Check::Object`].
 fn lean(checks: &[Check], kinds: &[Kinds]) -> Box<[Check]> {
     let mut lean: Vec<Check> = fused(checks, kinds).unwrap_or_else(|| checks.to_vec());
-    lean.retain(|c| !matches!(c, Check::Types { .. }));
+    // (Items that pass whatever they are need no look either.)
+    lean.retain(|c| match c {
+        Check::Types { .. } => false,
+        Check::Items { schema, .. } => known(kinds, *schema).trivial != ANY,
+        _ => true,
+    });
     for check in &mut lean {
         let of = match check {
             Check::AllOf(nodes) => Some((Of::All, nodes)),
@@ -587,6 +633,103 @@ struct Graph {
     lean: Vec<Box<[Check]>>,
 }
 
+/// The nodes on a cycle of subschemas of one value: `$ref`s, `allOf`, `if`
+/// and the like (not `items`, `properties`, ...: those go into the value),
+/// a `$dynamicRef` to every anchor of its name, a `$recursiveRef` to every
+/// recursive root. Evaluating one may come back to it on the same value
+/// without end (`{"$ref": "#"}`); it is guarded there ([`Graph::once`]).
+fn cyclic(nodes: &[Node], resources: &[Resource]) -> Vec<NodeId> {
+    let edges: Vec<Vec<NodeId>> = nodes
+        .iter()
+        .map(|node| {
+            let Node::Checks { checks, .. } = node else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for check in checks {
+                match check {
+                    Check::Ref(to) | Check::Not(to) => out.push(*to),
+                    Check::AllOf(ids) | Check::AnyOf(ids) | Check::OneOf(ids) => out.extend(ids),
+                    Check::If {
+                        test,
+                        then,
+                        otherwise,
+                    } => out.extend([Some(*test), *then, *otherwise].into_iter().flatten()),
+                    Check::DependentSchemas(deps) => out.extend(deps.iter().map(|(_, id)| *id)),
+                    Check::DynamicRef {
+                        target,
+                        name,
+                        recursive,
+                    } => {
+                        out.push(*target);
+                        for r in resources {
+                            if *recursive && r.recursive {
+                                out.extend(r.root);
+                            }
+                            if let Some(name) = name {
+                                out.extend(
+                                    r.dynamic
+                                        .iter()
+                                        .filter(|(n, _)| n == name)
+                                        .map(|(_, id)| *id),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        })
+        .collect();
+    // Tarjan's strongly connected components, without recursion.
+    let n = nodes.len();
+    let (mut index, mut low, mut on) = (vec![usize::MAX; n], vec![0; n], vec![false; n]);
+    let (mut stack, mut next, mut out) = (Vec::new(), 0, Vec::new());
+    for start in 0..n {
+        if index[start] != usize::MAX {
+            continue;
+        }
+        let mut work = vec![(start, 0usize)];
+        while let Some(&(v, edge)) = work.last() {
+            if edge == 0 && index[v] == usize::MAX {
+                index[v] = next;
+                low[v] = next;
+                next += 1;
+                stack.push(v);
+                on[v] = true;
+            }
+            if let Some(&w) = edges[v].get(edge) {
+                work.last_mut().expect("on the stack").1 += 1;
+                if index[w] == usize::MAX {
+                    work.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut component = Vec::new();
+                while let Some(w) = stack.pop() {
+                    on[w] = false;
+                    component.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if component.len() > 1 || edges[v].contains(&v) {
+                    out.extend(component);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What is known of node `id` (nothing, when `kinds` does not say yet).
 fn known(kinds: &[Kinds], id: NodeId) -> Kinds {
     kinds.get(id).copied().unwrap_or(Kinds {
@@ -594,6 +737,8 @@ fn known(kinds: &[Kinds], id: NodeId) -> Kinds {
         possible: ANY,
         leaf: false,
         one: false,
+        none: false,
+        cyclic: false,
     })
 }
 
@@ -608,6 +753,11 @@ struct Kinds {
     leaf: bool,
     /// It is one other check where nothing is reported or tracked.
     one: bool,
+    /// It is no check there (a kind it may pass, it passes).
+    none: bool,
+    /// It is on a cycle of subschemas of the same value (`$ref`s that
+    /// consume nothing of it): evaluated under [`Graph::once`].
+    cyclic: bool,
 }
 
 /// A compiled schema.
@@ -773,15 +923,18 @@ impl<'l> Compiler<'l> {
                 }
             }
         }
-        let mut kinds: Vec<Kinds> = trivial(&nodes)
+        let possible = possible(&nodes);
+        let mut kinds: Vec<Kinds> = trivial(&nodes, &possible)
             .into_iter()
-            .zip(possible(&nodes))
+            .zip(possible)
             .zip(&nodes)
             .map(|((trivial, possible), node)| Kinds {
                 trivial,
                 possible,
                 leaf: matches!(node, Node::Checks { checks, .. } if checks.iter().all(Check::is_leaf)),
                 one: false,
+                none: false,
+                cyclic: false,
             })
             .collect();
         let lean_of = |kinds: &[Kinds]| -> Vec<Box<[Check]>> {
@@ -793,18 +946,25 @@ impl<'l> Compiler<'l> {
                 })
                 .collect()
         };
-        // Which nodes are one check, then the checks again with that known
-        // (they hold their subschemas' kinds).
-        for ((k, lean), node) in kinds.iter_mut().zip(lean_of(&[])).zip(&nodes) {
-            k.one = !k.leaf
-                && lean.len() == 1
-                && matches!(
-                    node,
-                    Node::Checks {
-                        unevaluated: false,
-                        ..
-                    }
-                );
+        // Which nodes are one check or none, then the checks again with
+        // that known (they hold their subschemas' kinds).
+        let shapes: Vec<usize> = lean_of(&kinds).iter().map(|l| l.len()).collect();
+        for ((k, len), node) in kinds.iter_mut().zip(shapes).zip(&nodes) {
+            let plain = matches!(
+                node,
+                Node::Checks {
+                    unevaluated: false,
+                    ..
+                }
+            );
+            k.one = !k.leaf && len == 1 && plain;
+            k.none = len == 0 && plain;
+        }
+        for id in cyclic(&nodes, &self.out_resources) {
+            // (Only `node`s guard: no shortcut past them.)
+            kinds[id].cyclic = true;
+            kinds[id].one = false;
+            kinds[id].none = false;
         }
         let lean = lean_of(&kinds);
         Arc::new(Graph {
@@ -2321,6 +2481,13 @@ fn equal(a: &Value, b: &Value) -> bool {
 /// aim collisions; only items in one bucket are compared.
 fn all_distinct(items: &[Value]) -> bool {
     use std::hash::{BuildHasher, Hasher};
+    // Few items (the usual): compared pairwise, cheaper than hashing.
+    if items.len() <= 16 {
+        return !items
+            .iter()
+            .enumerate()
+            .any(|(i, a)| items[i + 1..].iter().any(|b| equal(a, b)));
+    }
     static KEYS: std::sync::OnceLock<std::collections::hash_map::RandomState> =
         std::sync::OnceLock::new();
     let keys = KEYS.get_or_init(Default::default);
@@ -2418,7 +2585,8 @@ impl Head {
 }
 
 /// Names (a schema's, fixed), and where each is among them, found by
-/// [`Head`] in an open table at most half full.
+/// [`Head`] in an open table at most half full (one probe, mostly: unlike
+/// comparing a few names in turn, no branch that values vary).
 #[derive(Clone, Debug)]
 struct Names {
     names: Vec<String>,
@@ -2532,8 +2700,34 @@ impl Graph {
         if kinds.possible & kind == 0 {
             return false;
         }
+        if kinds.none {
+            return true;
+        }
         if kinds.leaf {
-            return self.valid_leaves(id, instance);
+            // (The usual one-check nodes, inline: an enum of strings, a
+            // bound.)
+            match &*self.lean[id] {
+                [Check::Strings(names)] => {
+                    return matches!(instance, Value::String(s) if names.find(s).is_some());
+                }
+                [Check::Minimum(Value::Number(l), exclusive)] => {
+                    return !matches!(instance, Value::Number(n)
+                        if n.cmp_value(l).then(if *exclusive {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }).is_lt());
+                }
+                [Check::Maximum(Value::Number(l), exclusive)] => {
+                    return !matches!(instance, Value::Number(n)
+                        if n.cmp_value(l).then(if *exclusive {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        }).is_gt());
+                }
+                _ => return self.valid_leaves(id, instance),
+            }
         }
         if kinds.one {
             return self.valid_check(&self.lean[id][0], instance);
@@ -2552,6 +2746,13 @@ impl Graph {
     }
 
     fn valid_node(&self, id: NodeId, instance: &Value) -> bool {
+        if self.kinds[id].cyclic {
+            return self.once(id, instance, || self.valid_node_once(id, instance));
+        }
+        self.valid_node_once(id, instance)
+    }
+
+    fn valid_node_once(&self, id: NodeId, instance: &Value) -> bool {
         let checks = match &self.nodes[id] {
             Node::Bool(b) => return *b,
             Node::Checks {
@@ -2602,11 +2803,33 @@ impl Graph {
                 let Value::Array(items) = instance else {
                     return true;
                 };
-                self.kinds[*schema].trivial == ANY
-                    || items
+                let kinds = self.kinds[*schema];
+                let items = items.get(*from..).unwrap_or_default();
+                if kinds.trivial == ANY {
+                    true
+                } else if kinds.trivial == kinds.possible
+                    && kinds.trivial & (NUMBER | INTEGER | INTEGER_LITERAL) == 0
+                {
+                    // A type alone (not a number's): the items' tags.
+                    // (Eight at a time without a branch each.)
+                    let all = |is: fn(&Value) -> bool| {
+                        items
+                            .chunks(8)
+                            .all(|eight| eight.iter().fold(true, |ok, item| ok & is(item)))
+                    };
+                    match kinds.trivial {
+                        STRING => all(|item| matches!(item, Value::String(_))),
+                        OBJECT => all(|item| matches!(item, Value::Object(_))),
+                        mask => items.iter().all(|item| mask & tag(item) != 0),
+                    }
+                } else if let (true, [Check::Strings(names)]) = (kinds.leaf, &*self.lean[*schema]) {
+                    // An enum of strings: each looked up, nothing else.
+                    items
                         .iter()
-                        .skip(*from)
-                        .all(|item| self.valid(*schema, item))
+                        .all(|item| matches!(item, Value::String(s) if names.find(s).is_some()))
+                } else {
+                    items.iter().all(|item| self.valid(*schema, item))
+                }
             }
             // (The value's kind once for all the subschemas.)
             Check::AllOf(nodes) => {
@@ -2660,6 +2883,13 @@ impl Graph {
     /// `unevaluated*`, and the subschemas of its value): into `e`, which
     /// the caller drops if the node fails.
     fn valid_tracked(&self, id: NodeId, instance: &Value, e: &mut Eval) -> bool {
+        if self.kinds[id].cyclic {
+            return self.once(id, instance, || self.valid_tracked_once(id, instance, e));
+        }
+        self.valid_tracked_once(id, instance, e)
+    }
+
+    fn valid_tracked_once(&self, id: NodeId, instance: &Value, e: &mut Eval) -> bool {
         let kinds = self.kinds[id];
         let kind = kind(instance);
         // (Kinds passed whatever are passed without annotations.)
@@ -2673,9 +2903,10 @@ impl Graph {
             Node::Bool(b) => return *b,
             Node::Checks { checks, .. } => checks,
         };
-        checks
-            .iter()
-            .all(|check| self.valid_check_tracked(check, instance, e))
+        // (The type is known to hold: `possible` says so.)
+        checks.iter().all(|check| {
+            matches!(check, Check::Types { .. }) || self.valid_check_tracked(check, instance, e)
+        })
     }
 
     /// A subschema of the value, tracked apart: merged if it passes.
@@ -2729,11 +2960,13 @@ impl Graph {
                 matched >= *min && max.is_none_or(|m| matched <= m)
             }),
             Check::Properties(nodes, names) => instance.as_object().is_none_or(|map| {
-                for (at, n) in named(map, names) {
-                    if !self.valid(nodes[n].1, map.value(at)) {
-                        return false;
+                for (at, (name, value)) in map.iter().enumerate() {
+                    if let Some(n) = names.find(name) {
+                        if !self.valid(nodes[n].1, value) {
+                            return false;
+                        }
+                        e.props.insert(at);
                     }
-                    e.props.insert(at);
                 }
                 true
             }),
@@ -2936,6 +3169,56 @@ impl Graph {
     }
 
     fn node<'v>(
+        &self,
+        id: NodeId,
+        instance: &'v Value,
+        ctx: &mut Ctx<'v>,
+        report: bool,
+        eval: Option<&mut Eval>,
+    ) -> bool {
+        if self.kinds[id].cyclic {
+            return self.once(id, instance, || {
+                self.node_once(id, instance, ctx, report, eval)
+            });
+        }
+        self.node_once(id, instance, ctx, report, eval)
+    }
+
+    /// Evaluates `f`, node `id` on `instance`, unless it is being evaluated
+    /// on it already (further out on this thread): a cycle that consumed
+    /// nothing of the value, which then passes (as with the `jsonschema`
+    /// crate). Only nodes on such cycles ([`cyclic`]) come here.
+    #[cold]
+    fn once(&self, id: NodeId, instance: &Value, f: impl FnOnce() -> bool) -> bool {
+        thread_local! {
+            static VISITING: std::cell::RefCell<Vec<(NodeId, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        /// Leaves the node, even on unwinding.
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                VISITING.with(|v| v.borrow_mut().pop());
+            }
+        }
+        // (The value by its address: alive while it is on the stack.)
+        let key = (id, std::ptr::from_ref(instance) as usize);
+        let again = VISITING.with(|v| {
+            let mut v = v.borrow_mut();
+            let again = v.contains(&key);
+            if !again {
+                v.push(key);
+            }
+            again
+        });
+        if again {
+            return true;
+        }
+        let _leave = Leave;
+        f()
+    }
+
+    fn node_once<'v>(
         &self,
         id: NodeId,
         instance: &'v Value,
@@ -4276,6 +4559,35 @@ mod tests {
         assert!(Validator::from_value(&json!({"$ref": "other.json"})).is_err());
         assert!(Validator::from_value(&json!({"pattern": "(?=x)"})).is_err());
         assert!(Validator::from_value(&json!({"anyOf": []})).is_err());
+    }
+
+    #[test]
+    fn names_are_found_whatever_their_heads() {
+        // Long names alike in length and first and last eight bytes.
+        let long = |middle: &str| format!("prefix--{middle}--suffix");
+        for count in [3, 20] {
+            let mut list: Vec<String> = (0..count).map(|i| format!("k{i}")).collect();
+            list.extend([
+                long("aa"),
+                long("ab"),
+                "".into(),
+                "abc".into(),
+                "abcdefgh".into(),
+            ]);
+            let names = Names::new(list.clone());
+            for (i, name) in list.iter().enumerate() {
+                assert_eq!(names.find(name), Some(i), "{name}");
+            }
+            for absent in [
+                long("ac"),
+                "ab".into(),
+                "abcdefg".into(),
+                "k".into(),
+                "x".repeat(40),
+            ] {
+                assert_eq!(names.find(&absent), None, "{absent}");
+            }
+        }
     }
 
     #[test]
