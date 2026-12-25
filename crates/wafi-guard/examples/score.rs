@@ -20,9 +20,12 @@ fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
     let precision = wafi_guard::cpu::precision(precision);
-    let dots = wafi_guard::cpu::dot_choice(precision)
+    let mut dots = wafi_guard::cpu::dot_choice(precision)
         .map(|d| format!("; {} products: {d}", precision.name()))
         .unwrap_or_default();
+    if let Some(f16) = wafi_guard::cpu::f16_chosen() {
+        dots.push_str(&format!("; f16 weights {f16}"));
+    }
     eprintln!(
         "loaded in {:?}; kernels: {}{dots}",
         t.elapsed(),

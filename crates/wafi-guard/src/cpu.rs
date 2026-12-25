@@ -23,7 +23,8 @@
 //! short text and a long one: widening the weights a block at a time
 //! rather than as they are read, and, where the CPU has bf16 instructions
 //! (AMX, Arm's BF16), bf16x3 (see [`crate::packed`]; within 2⁻¹⁶ of the f32
-//! products). `WAFI_GUARD_BF16X3` (on, off) decides instead.
+//! products). `WAFI_GUARD_WIDEN` and `WAFI_GUARD_BF16X3` (on, off) decide
+//! instead.
 //!
 //! Weights held in bf16 or int8 ([`Precision`], opt-in: they change
 //! verdicts near the threshold) are multiplied by the instructions for
@@ -314,9 +315,7 @@ pub fn dot_choice(precision: Precision) -> Option<&'static DotChoice> {
         Precision::Int8 => 1,
         Precision::F32 | Precision::F16 => return None,
     };
-    CHOICES[slot]
-        .get_or_init(|| choose_dot(precision))
-        .as_ref()
+    CHOICES[slot].get_or_init(|| choose_dot(precision)).as_ref()
 }
 
 fn choose_dot(precision: Precision) -> Option<DotChoice> {
@@ -420,10 +419,19 @@ pub struct Choice {
     /// For "measured": each level's time for the sample work of a short
     /// text and of a long one, in ms.
     pub timings: Vec<(Isa, f64, f64)>,
-    /// Whether products with f16 weights widen them a block at a time
-    /// (rather than as they are read), for a short text's rows and a long
-    /// one's: measured, as the cost of the conversions varies between CPUs.
+}
+
+/// How products with f16 weights run, chosen the first time they are
+/// needed (when a model with f16 weights loads).
+#[derive(Clone, Debug)]
+pub struct F16Choice {
+    /// Whether they widen the weights a block at a time (rather than as
+    /// they are read), for a short text's rows and a long one's: measured,
+    /// as the cost of the conversions varies between CPUs.
     pub widen: (bool, bool),
+    /// The weight products' times widening and not, for a short text and a
+    /// long one, in ms (infinite where not measured).
+    pub widen_timings: [(f64, f64); 2],
     /// Whether f16 weight products run as bf16x3 (three bf16 products;
     /// [`bf16x3_available`]), for a short text's rows and a long one's.
     pub bf16x3: (bool, bool),
@@ -433,7 +441,7 @@ pub struct Choice {
     pub bf16x3_by: Bf16x3By,
 }
 
-/// How [`Choice::bf16x3`] was chosen.
+/// How [`F16Choice::bf16x3`] was chosen.
 #[derive(Clone, Debug)]
 pub enum Bf16x3By {
     Unavailable,
@@ -452,29 +460,35 @@ impl std::fmt::Display for Choice {
         for (isa, short, long) in &self.timings {
             write!(f, "; {} {short:.2}/{long:.2} ms", isa.name())?;
         }
-        match self.widen {
-            (false, false) => {}
-            (true, true) => write!(f, "; f16 widened by blocks")?,
-            (true, false) => write!(f, "; f16 widened by blocks for short texts")?,
-            (false, true) => write!(f, "; f16 widened by blocks for long texts")?,
-        }
         write!(
             f,
             "; attention tiles {})",
             crate::attention::tile_name(self.isa)
-        )?;
-        let texts = match self.bf16x3 {
-            (false, false) => return Ok(()),
+        )
+    }
+}
+
+impl std::fmt::Display for F16Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let texts = |(short, long)| match (short, long) {
+            (false, false) => "no",
             (true, true) => "all",
             (true, false) => "short",
             (false, true) => "long",
         };
-        write!(f, "; f16 weights in bf16x3 for {texts} texts")?;
+        write!(f, "widened by blocks for {} texts", texts(self.widen))?;
+        let [(s1, s0), (l1, l0)] = self.widen_timings;
+        if s1.is_finite() {
+            write!(f, " ({s1:.2}/{l1:.2} ms, not {s0:.2}/{l0:.2})")?;
+        }
+        if self.bf16x3 == (false, false) && !matches!(self.bf16x3_by, Bf16x3By::Measured(_)) {
+            return Ok(());
+        }
+        write!(f, "; bf16x3 for {} texts", texts(self.bf16x3))?;
         match &self.bf16x3_by {
-            Bf16x3By::Measured([(s3, sl), (l3, ll)]) => write!(
-                f,
-                " (bf16x3 {s3:.2}/{l3:.2} ms, f32 kernels {sl:.2}/{ll:.2} ms)"
-            ),
+            Bf16x3By::Measured([(s3, sl), (l3, ll)]) => {
+                write!(f, " ({s3:.2}/{l3:.2} ms, f32 kernels {sl:.2}/{ll:.2})")
+            }
             _ => write!(f, " (WAFI_GUARD_BF16X3)"),
         }
     }
@@ -491,7 +505,7 @@ pub fn bf16x3_available() -> bool {
 /// Whether products of `rows` rows with f16 weights widen them a block at
 /// a time.
 pub fn widen_for(rows: usize) -> bool {
-    let choice = choice();
+    let choice = f16_choice();
     if rows <= SHORT_ROWS {
         choice.widen.0
     } else {
@@ -502,7 +516,7 @@ pub fn widen_for(rows: usize) -> bool {
 /// Whether products of `rows` rows with f16 weights run as three bf16
 /// products.
 pub fn bf16x3_for(rows: usize) -> bool {
-    let choice = choice();
+    let choice = f16_choice();
     if rows <= SHORT_ROWS {
         choice.bf16x3.0
     } else {
@@ -530,20 +544,55 @@ pub fn choice() -> &'static Choice {
     CHOICE.get_or_init(choose)
 }
 
+static F16_CHOICE: OnceLock<F16Choice> = OnceLock::new();
+
+/// How products with f16 weights run (chosen now if not yet).
+pub fn f16_choice() -> &'static F16Choice {
+    F16_CHOICE.get_or_init(choose_f16)
+}
+
+/// How products with f16 weights run, if that has been chosen.
+pub fn f16_chosen() -> Option<&'static F16Choice> {
+    F16_CHOICE.get()
+}
+
 fn choose() -> Choice {
     let (isa, short, by, timings) = choose_level();
+    Choice {
+        isa,
+        short,
+        by,
+        timings,
+    }
+}
+
+fn choose_f16() -> F16Choice {
+    let &Choice { isa, short, by, .. } = choice();
     // Widening f16 weights by blocks, for a short text and a long one on
     // their levels, where it is faster.
-    let mut t = [[f64::INFINITY; 2]; 2];
-    for _ in 0..3 {
-        for (t, (m, level)) in t.iter_mut().zip([(16, short), (96, isa)]) {
-            if level != Isa::Portable {
-                t[0] = t[0].min(sample_weights(Weights::Widen(level, true), m));
-                t[1] = t[1].min(sample_weights(Weights::Widen(level, false), m));
+    // (WAFI_GUARD_WIDEN, on or off, decides instead.)
+    let mut widen_timings = [(f64::INFINITY, f64::INFINITY); 2];
+    let widen = match std::env::var("WAFI_GUARD_WIDEN").as_deref() {
+        Ok("on") => (true, true),
+        Ok("off") => (false, false),
+        _ => {
+            for _ in 0..2 {
+                for (t, (m, level)) in widen_timings.iter_mut().zip([(16, short), (96, isa)]) {
+                    if level != Isa::Portable {
+                        t.0 = t.0.min(sample_weights(Weights::Widen(level, true), m));
+                        t.1 = t.1.min(sample_weights(Weights::Widen(level, false), m));
+                    }
+                }
             }
+            // For a short text, only by a clear margin: there the sample
+            // (weights evicted from cache) favours widening more than the
+            // model's products do on some CPUs (measured: 11% faster in the
+            // sample, 10% slower in the model on Emerald Rapids; 25% faster
+            // in both on Neoverse N1 and N2).
+            let [(s1, s0), (l1, l0)] = widen_timings;
+            (s1 < 0.85 * s0, l1 < l0)
         }
-    }
-    let widen = (t[0][0] < t[0][1], t[1][0] < t[1][1]);
+    };
     // bf16x3 where it is faster than the level's own f16 products, for a
     // short text and a long one; or as WAFI_GUARD_BF16X3 says (on, off).
     // Not with a level named in WAFI_GUARD_ISA: that tests the level.
@@ -555,10 +604,9 @@ fn choose() -> Choice {
         _ if by == "WAFI_GUARD_ISA" => ((false, false), Bf16x3By::Named),
         _ => {
             let mut t = [(f64::INFINITY, f64::INFINITY); 2];
-            for _ in 0..3 {
-                for (t, (m, level, widen)) in t
-                    .iter_mut()
-                    .zip([(16, short, widen.0), (96, isa, widen.1)])
+            for _ in 0..2 {
+                for (t, (m, level, widen)) in
+                    t.iter_mut().zip([(16, short, widen.0), (96, isa, widen.1)])
                 {
                     t.0 = t.0.min(sample_weights(Weights::Bf16x3, m));
                     t.1 = t.1.min(sample_weights(Weights::Widen(level, widen), m));
@@ -567,12 +615,9 @@ fn choose() -> Choice {
             ((t[0].0 < t[0].1, t[1].0 < t[1].1), Bf16x3By::Measured(t))
         }
     };
-    Choice {
-        isa,
-        short,
-        by,
-        timings,
+    F16Choice {
         widen,
+        widen_timings,
         bf16x3,
         bf16x3_by,
     }
@@ -653,7 +698,7 @@ fn sample(isa: Isa, m: usize) -> f64 {
     sample_weights(Weights::Level(isa), m) + sample_attention(isa, m)
 }
 
-/// An encoder layer's weight products for `m` tokens, in ms (best of 3
+/// An encoder layer's weight products for `m` tokens, in ms (best of 2
 /// runs; callers take rounds of these, interleaved with what they compare).
 fn sample_weights(weights: Weights, m: usize) -> f64 {
     const H: usize = 768;
@@ -666,7 +711,9 @@ fn sample_weights(weights: Weights, m: usize) -> f64 {
         Weights::Level(isa) => [Precision::F32, Precision::F16]
             .map(|p| Packed::for_isa(&w, H, H, p, isa).widening(false))
             .into(),
-        Weights::Widen(isa, on) => vec![Packed::for_isa(&w, H, H, Precision::F16, isa).widening(on)],
+        Weights::Widen(isa, on) => {
+            vec![Packed::for_isa(&w, H, H, Precision::F16, isa).widening(on)]
+        }
         Weights::Dot(precision, dot) => vec![Packed::for_dot(&w, H, H, precision, dot)],
         Weights::Bf16x3 => vec![Packed::for_bf16x3(&w, H, H)],
     };
@@ -675,7 +722,7 @@ fn sample_weights(weights: Weights, m: usize) -> f64 {
         .collect();
     let mut out = vec![0.0f32; m * H];
     let mut best = f64::INFINITY;
-    for _ in 0..3 {
+    for _ in 0..2 {
         let mut t = Instant::now();
         let mut elapsed = std::time::Duration::ZERO;
         // A layer has 12·H² weights (attention 4·H², feed-forward 8·H²).
@@ -742,9 +789,11 @@ mod tests {
         assert!(levels.contains(&choice.short));
         assert_eq!(isa_for(SHORT_ROWS + 1), choice.isa);
         assert_eq!(isa_for(1), choice.short);
-        assert!(bf16x3_available() || choice.bf16x3 == (false, false));
-        assert_eq!(bf16x3_for(1), choice.bf16x3.0);
-        assert!(!choice.to_string().is_empty());
+        let f16 = f16_choice();
+        assert!(bf16x3_available() || f16.bf16x3 == (false, false));
+        assert_eq!(bf16x3_for(1), f16.bf16x3.0);
+        assert_eq!(widen_for(SHORT_ROWS + 1), f16.widen.1);
+        assert!(!choice.to_string().is_empty() && !f16.to_string().is_empty());
     }
 
     #[test]

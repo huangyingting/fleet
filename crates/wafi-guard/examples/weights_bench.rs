@@ -10,10 +10,18 @@ use wafi_guard::packed::Packed;
 
 const SHAPES: [(usize, usize); 4] = [(768, 2304), (768, 768), (768, 3072), (3072, 768)];
 
+/// Packs `n × k` weights one way.
+type Make = Box<dyn Fn(&[f32], usize, usize) -> Packed>;
+/// A product's weights, its activations, n and k.
+type Product = (Packed, Vec<f32>, usize, usize);
+
 fn main() {
     let threads: usize = std::env::args().nth(1).map_or(1, |t| t.parse().unwrap());
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-    let mut variants: Vec<(String, Box<dyn Fn(&[f32], usize, usize) -> Packed>)> = Vec::new();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap();
+    let mut variants: Vec<(String, Make)> = Vec::new();
     for &isa in cpu::supported().iter().filter(|l| **l != Isa::Portable) {
         for precision in [Precision::F32, Precision::F16] {
             variants.push((
@@ -35,14 +43,18 @@ fn main() {
     }
     for m in [16usize, 96, 512] {
         // Each variant's weights for the four products.
-        let layers: Vec<Vec<(Packed, Vec<f32>, usize, usize)>> = variants
+        let layers: Vec<Vec<Product>> = variants
             .iter()
             .map(|(_, make)| {
                 SHAPES
                     .iter()
                     .map(|&(k, n)| {
-                        let w: Vec<f32> = (0..n * k).map(|i| ((i % 97) as f32 - 48.0) * 1e-3).collect();
-                        let x: Vec<f32> = (0..m * k).map(|i| ((i % 89) as f32 - 44.0) * 1e-2).collect();
+                        let w: Vec<f32> = (0..n * k)
+                            .map(|i| ((i % 97) as f32 - 48.0) * 1e-3)
+                            .collect();
+                        let x: Vec<f32> = (0..m * k)
+                            .map(|i| ((i % 89) as f32 - 44.0) * 1e-2)
+                            .collect();
                         (make(&w, n, k), x, n, k)
                     })
                     .collect()

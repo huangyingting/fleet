@@ -62,6 +62,39 @@ fn probabilities_match_pytorch() {
     }
 }
 
+/// The other precisions on the reference cases (all far from the
+/// threshold): f16 (the gateway's, bf16x3 on some CPUs) as f32; bf16 and
+/// int8, where the CPU has their instructions (else f16), with the same
+/// verdicts and probabilities within 1e-3.
+#[test]
+fn every_precision_keeps_the_reference_verdicts() {
+    let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
+        return;
+    };
+    for precision in [
+        wafi_guard::Precision::F16,
+        wafi_guard::Precision::Bf16,
+        wafi_guard::Precision::Int8,
+    ] {
+        let options = wafi_guard::Options {
+            threads: 4,
+            max_windows: 1,
+            precision,
+            ..Default::default()
+        };
+        let classifier = wafi_guard::Classifier::load(dir.as_ref(), "INJECTION", options).unwrap();
+        for case in reference()["cases"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let want = case["probability"].as_f64().unwrap() as f32;
+            let got = classifier.score(text).unwrap().probability;
+            assert!(
+                (got - want).abs() < 1e-3 && (got >= 0.5) == (want >= 0.5),
+                "{precision:?} {text:?}: {got} vs {want}"
+            );
+        }
+    }
+}
+
 #[test]
 fn long_texts_are_scored_in_windows() {
     let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {

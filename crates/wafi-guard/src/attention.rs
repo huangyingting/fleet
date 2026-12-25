@@ -2,9 +2,11 @@
 //! `f32` buffers, with register-tile kernels: a tile of `rows × width`
 //! results stays in registers while k runs, each step loading a row of `B`
 //! as whole vectors and broadcasting one value of each of the tile's rows
-//! of `A`. `B` is first copied into panels `width` wide (from the rows of
-//! its transpose, for `q·kᵀ`), so those loads are sequential and need no
-//! masks. `A` is read in place: a tile's rows are streams the prefetchers
+//! of `A` (or, for NEON's `tile_lane` shapes, loading four of each row and
+//! multiplying by lane). `B` is first copied into panels `width` wide
+//! (from the rows of its transpose, for `q·kᵀ`), so those loads are
+//! sequential and need no masks; NEON kernels read a short `B`'s rows in
+//! place instead. `A` is read in place: a tile's rows are streams the prefetchers
 //! follow, in L1 for every panel after the first (a last partial tile is
 //! moved up to end at A's last row, and stores only the rows the tile
 //! before did not). The last panel is only as wide as its columns need, in

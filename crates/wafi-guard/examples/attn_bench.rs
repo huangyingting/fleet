@@ -2,6 +2,7 @@
 use std::time::Instant;
 use wafi_guard::cpu::Isa;
 
+#[allow(clippy::too_many_arguments)]
 fn gemm_t(
     dst: &mut [f32],
     lhs: &[f32],
@@ -36,6 +37,7 @@ fn gemm_t(
         )
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn gemm_n(
     dst: &mut [f32],
     drs: usize,

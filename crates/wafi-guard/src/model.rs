@@ -346,6 +346,22 @@ impl Model {
                 pos_key,
             });
         }
+        // How the products of the precisions in use run is measured now
+        // (once each), not at the first text.
+        for linear in layers
+            .iter()
+            .flat_map(|l| [&l.qkv, &l.attn_out, &l.intermediate, &l.output])
+        {
+            match linear.weight.precision() {
+                Precision::F16 => {
+                    crate::cpu::f16_choice();
+                }
+                precision @ (Precision::Bf16 | Precision::Int8) => {
+                    crate::cpu::dot_choice(precision);
+                }
+                Precision::F32 => {}
+            }
+        }
         let labels = config.labels.len();
         let pooler = linear("pooler.dense", h, h, Precision::F32)?;
         let classifier = linear("classifier", h, labels, Precision::F32)?;

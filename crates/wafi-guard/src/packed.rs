@@ -509,9 +509,29 @@ impl Packed {
                         // them.
                         unsafe {
                             #[cfg(target_arch = "x86_64")]
-                            amx::panel_bf16x3(dst, n, a_hi, a_lo, m, panel(p).as_ptr(), k, k_pad, b);
+                            amx::panel_bf16x3(
+                                dst,
+                                n,
+                                a_hi,
+                                a_lo,
+                                m,
+                                panel(p).as_ptr(),
+                                k,
+                                k_pad,
+                                b,
+                            );
                             #[cfg(target_arch = "aarch64")]
-                            neon::panel_bf16x3(dst, n, a_hi, a_lo, m, panel(p).as_ptr(), k, k_pad, b);
+                            neon::panel_bf16x3(
+                                dst,
+                                n,
+                                a_hi,
+                                a_lo,
+                                m,
+                                panel(p).as_ptr(),
+                                k,
+                                k_pad,
+                                b,
+                            );
                         }
                     })
                 });
@@ -540,7 +560,10 @@ thread_local! {
 }
 
 /// Run `f` with this thread's buffer of KC·NR f32, 64-byte aligned.
-#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn with_wide<R>(f: impl FnOnce(*mut f32) -> R) -> R {
     WIDE.with_borrow_mut(|wide| {
         if wide.is_empty() {
@@ -830,7 +853,10 @@ impl Low<u8> {
 
 /// For int8 products, each row's scale and minimum and each column's scale
 /// and `scale · Σ w`.
-#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 type Scales<'a> = Option<(&'a [f32], &'a [f32], &'a [f32], &'a [f32])>;
 
 /// One panel: `dst[r][0..cols] += Σ_kk x[r][kk] · b[kk][0..cols]` for
@@ -1222,7 +1248,9 @@ mod x86 {
                 let b1 = _mm512_loadu_si512(b.add(step * NR * 4 + 64).cast());
                 for (r, acc) in acc.iter_mut().enumerate() {
                     let x = _mm512_set1_epi32(
-                        a.add((step * MR_DOT + r) * 4).cast::<i32>().read_unaligned(),
+                        a.add((step * MR_DOT + r) * 4)
+                            .cast::<i32>()
+                            .read_unaligned(),
                     );
                     acc[0] = _mm512_dpbusd_epi32(acc[0], x, b0);
                     acc[1] = _mm512_dpbusd_epi32(acc[1], x, b1);
@@ -1285,11 +1313,15 @@ mod x86 {
             }
             for step in 0..steps {
                 // NR columns' pairs: 128 bytes a step.
-                let b0: __m512bh = std::mem::transmute(_mm512_loadu_si512(b.add(step * NR * 4).cast()));
+                let b0: __m512bh =
+                    std::mem::transmute(_mm512_loadu_si512(b.add(step * NR * 4).cast()));
                 let b1: __m512bh =
                     std::mem::transmute(_mm512_loadu_si512(b.add(step * NR * 4 + 64).cast()));
                 for (r, acc) in acc.iter_mut().enumerate() {
-                    let pair = a.add((step * MR_DOT + r) * 2).cast::<i32>().read_unaligned();
+                    let pair = a
+                        .add((step * MR_DOT + r) * 2)
+                        .cast::<i32>()
+                        .read_unaligned();
                     let x: __m512bh = std::mem::transmute(_mm512_set1_epi32(pair));
                     acc[0] = _mm512_dpbf16_ps(acc[0], x, b0);
                     acc[1] = _mm512_dpbf16_ps(acc[1], x, b1);
@@ -1571,7 +1603,10 @@ mod amx {
             let join = |a: __m256bh, b: __m256bh| {
                 let a = std::mem::transmute::<__m256bh, __m256i>(a);
                 let b = std::mem::transmute::<__m256bh, __m256i>(b);
-                _mm512_permutexvar_epi16(pairs, _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b))
+                _mm512_permutexvar_epi16(
+                    pairs,
+                    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b),
+                )
             };
             for s in 0..k_pad / 2 {
                 for h in 0..2 {
@@ -1795,12 +1830,18 @@ mod neon {
         unsafe {
             let (b_hi, b_lo) = (b, b.add(k_pad * NR));
             split_f16(panel, k, k_pad, b_hi, b_lo);
-            let (b_hi, b_lo) = (b_hi.cast_const().cast::<u8>(), b_lo.cast_const().cast::<u8>());
+            let (b_hi, b_lo) = (
+                b_hi.cast_const().cast::<u8>(),
+                b_lo.cast_const().cast::<u8>(),
+            );
             for half in [0, 16] {
                 let mut r = 0;
                 while r < m {
                     let d = dst.add(r * dst_rs + half);
-                    let (ah, al) = (a_hi.add(r * k_pad).cast::<u8>(), a_lo.add(r * k_pad).cast::<u8>());
+                    let (ah, al) = (
+                        a_hi.add(r * k_pad).cast::<u8>(),
+                        a_lo.add(r * k_pad).cast::<u8>(),
+                    );
                     let rows = (m - r).min(MR_MMLA);
                     for (a, b) in [(ah, b_hi), (ah, b_lo), (al, b_hi)] {
                         tile_mmla::<false>(d, dst_rs, a, b.add(half * 8), steps, rows, None);
@@ -1845,7 +1886,7 @@ mod neon {
                         g(vzip2q_f64(f(t1), f(t3))),
                     ];
                     let at = (q * NR + c) * 4;
-                    for (j, pair) in cols.chunks_exact(2).enumerate() {
+                    for (j, pair) in cols.as_chunks::<2>().0.iter().enumerate() {
                         let h = bf16_pair(pair[0], pair[1]);
                         let back = [
                             vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h))),
@@ -1976,7 +2017,10 @@ mod neon {
             // two blocks side by side make 4 columns of each row.
             for p in 0..PAIRS {
                 for j in (0..8).step_by(2) {
-                    let (x, y) = (vreinterpretq_u64_u32(acc[p][j]), vreinterpretq_u64_u32(acc[p][j + 1]));
+                    let (x, y) = (
+                        vreinterpretq_u64_u32(acc[p][j]),
+                        vreinterpretq_u64_u32(acc[p][j + 1]),
+                    );
                     for (i, v) in [vzip1q_u64(x, y), vzip2q_u64(x, y)].into_iter().enumerate() {
                         let r = 2 * p + i;
                         if r >= rows {
@@ -2043,6 +2087,8 @@ mod tests {
                     for panel in 0..n.div_ceil(NR) {
                         let cols = (n - panel * NR).min(NR);
                         let b = &packed.bytes()[panel * pb..(panel + 1) * pb];
+                        // SAFETY: out holds m rows of n columns; the panel
+                        // k inputs; the level is one the CPU has.
                         unsafe {
                             panel_product(
                                 &rows,
@@ -2091,7 +2137,11 @@ mod tests {
     /// integers).
     #[test]
     fn reduced_precision_products_match() {
-        let round = |v: &[f32]| v.iter().map(|v| bf16_value(bf16_bits(*v))).collect::<Vec<_>>();
+        let round = |v: &[f32]| {
+            v.iter()
+                .map(|v| bf16_value(bf16_bits(*v)))
+                .collect::<Vec<_>>()
+        };
         for precision in [Precision::Bf16, Precision::Int8] {
             for (m, n, k) in [
                 (1, 32, 5),
@@ -2111,7 +2161,10 @@ mod tests {
                         let mut out = vec![1.0; m * n];
                         packed.matmul_add(&mut out, &x, k + 3, m, threads);
                         let (want, bound) = if precision == Precision::Bf16 {
-                            (naive(&round(&w), &round(&x), k + 3, m, n, k), 1e-5 * k as f32)
+                            (
+                                naive(&round(&w), &round(&x), k + 3, m, n, k),
+                                1e-5 * k as f32,
+                            )
                         } else {
                             (naive(&w, &x, k + 3, m, n, k), 2e-2 * (k as f32).sqrt())
                         };
@@ -2129,7 +2182,13 @@ mod tests {
                     let (first, want) = &results[0];
                     for (got, want) in out.iter().zip(want) {
                         if precision == Precision::Int8 {
-                            assert_eq!(got.to_bits(), want.to_bits(), "{} vs {}", dot.name(), first.name());
+                            assert_eq!(
+                                got.to_bits(),
+                                want.to_bits(),
+                                "{} vs {}",
+                                dot.name(),
+                                first.name()
+                            );
                         } else {
                             assert!((got - want).abs() <= 1e-5 * k as f32);
                         }
@@ -2157,7 +2216,13 @@ mod tests {
         if !crate::cpu::bf16x3_available() {
             return;
         }
-        for (m, n, k) in [(1, 32, 5), (13, 64, 100), (17, 96, 64), (40, 64, 768), (33, 32, 3072)] {
+        for (m, n, k) in [
+            (1, 32, 5),
+            (13, 64, 100),
+            (17, 96, 64),
+            (40, 64, 768),
+            (33, 32, 3072),
+        ] {
             let w: Vec<f32> = (0..n * k).map(|i| (i as f32 * 0.37).sin()).collect();
             let x: Vec<f32> = (0..m * (k + 3)).map(|i| (i as f32 * 0.11).cos()).collect();
             let f16 = Packed::for_isa(&w, n, k, Precision::F16, isa());
