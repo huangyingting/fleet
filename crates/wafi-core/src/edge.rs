@@ -20,7 +20,6 @@ use axum::response::IntoResponse;
 use axum_server::accept::{Accept, DefaultAcceptor};
 use dashmap::DashMap;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use hyper_util::server::conn::auto::Builder;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -78,6 +77,9 @@ pub trait ConnInfo {
     fn tls_info(&self) -> Option<Arc<TlsInfo>> {
         None
     }
+    fn alpn(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl ConnInfo for TcpStream {}
@@ -91,6 +93,9 @@ pub struct TlsConn {
 impl ConnInfo for TlsConn {
     fn tls_info(&self) -> Option<Arc<TlsInfo>> {
         Some(self.info.clone())
+    }
+    fn alpn(&self) -> Option<&[u8]> {
+        self.inner.get_ref().1.alpn_protocol()
     }
 }
 
@@ -217,6 +222,16 @@ pub struct GuardedStream<S> {
     activity: Registration,
     h2: H2Meter,
     flooded: wafi_common::metrics::IntCounter,
+}
+
+impl<S: ConnInfo> GuardedStream<S> {
+    fn alpn(&self) -> Option<&[u8]> {
+        self.inner.alpn()
+    }
+
+    fn disable_h2_meter(&mut self) {
+        self.h2.state = MeterState::Off;
+    }
 }
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -831,19 +846,118 @@ where
     }
 }
 
-fn harden(builder: &mut Builder<TokioExecutor>, edge: &Edge) {
+fn h2_builder(edge: &Edge) -> hyper::server::conn::http2::Builder<TokioExecutor> {
+    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     builder
-        .http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_millis(edge.header_read_timeout_ms))
-        .max_buf_size(edge.max_header_bytes.max(8192));
-    builder
-        .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(edge.http2_max_concurrent_streams)
         .max_header_list_size(edge.max_header_bytes as u32)
         .keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(20));
+    builder
+}
+
+fn h1_server_config(edge: &Edge) -> wafi_http::h1::server::ServerConfig {
+    wafi_http::h1::server::ServerConfig {
+        header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
+        limits: wafi_http::h1::parse::Limits {
+            max_header_bytes: edge.max_header_bytes.max(8192),
+            max_headers: 100,
+        },
+        drain_grace: DRAIN_GRACE,
+    }
+}
+
+/// Hooks connecting `wafi_http::h1::server` directly to [`Activity`] without
+/// any per-request `Tracked` wrapper box.
+struct EdgeH1Hooks {
+    activity: Arc<Activity>,
+}
+
+impl wafi_http::h1::server::ServerHooks for EdgeH1Hooks {
+    #[inline]
+    fn on_request_start(&self) {
+        self.activity.active.fetch_add(1, Ordering::AcqRel);
+        self.activity.requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn on_request_end(&self) {
+        self.activity.handed.store(0, Ordering::Relaxed);
+        if self.activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.activity.idle_since.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn on_write_start(&self) {
+        self.activity.handed.store(now_ms(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn on_write_end(&self) {
+        self.activity.handed.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn on_upgrade(&self) {
+        self.activity.upgraded.store(true, Ordering::Release);
+        self.activity.handed.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Replays bytes already read during cleartext protocol sniffing before
+/// delegating reads to `inner` (used only for cleartext h2c prior-knowledge).
+struct PrefixedIo<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let take = (self.prefix.len() - self.pos).min(buf.remaining());
+            buf.put_slice(&self.prefix[self.pos..self.pos + take]);
+            self.pos += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 /// The public listeners' crypto: aws-lc-rs, key exchange limited to
@@ -1227,8 +1341,8 @@ pub async fn serve_public(
         let security = app.security.clone();
         Arc::new(move |ja4, ip| security.refuse_ja4(ja4, ip))
     };
-    let mut builder = Builder::new(TokioExecutor::new());
-    harden(&mut builder, &edge);
+    let h2 = h2_builder(&edge);
+    let h1 = h1_server_config(&edge);
     let listen = listener.local_addr()?;
     let flooded = app
         .metrics
@@ -1258,7 +1372,8 @@ pub async fn serve_public(
                 service.clone(),
                 listener,
                 acceptor,
-                builder,
+                h1,
+                h2,
                 header_timeout,
                 stop,
             )
@@ -1280,7 +1395,8 @@ pub async fn serve_public(
                 service.clone(),
                 listener,
                 acceptor,
-                builder,
+                h1,
+                h2,
                 header_timeout,
                 stop,
             )
@@ -1293,12 +1409,14 @@ pub async fn serve_public(
 /// core, each on a single-threaded runtime of its own thread, taking
 /// connections from the same socket: a connection and the tasks it spawns
 /// (its upstream connections) stay on one core, as with nginx's workers.
+#[allow(clippy::too_many_arguments)]
 async fn accept_loops<A>(
     app: Arc<App>,
     service: crate::PublicService,
     listener: std::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
-    builder: Builder<TokioExecutor>,
+    h1: wafi_http::h1::server::ServerConfig,
+    h2: hyper::server::conn::http2::Builder<TokioExecutor>,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
@@ -1322,7 +1440,8 @@ where
             tls_details,
             listener,
             acceptor,
-            builder,
+            h1,
+            h2,
             header_timeout,
             stop,
         )
@@ -1332,10 +1451,10 @@ where
     let mut finished = Vec::with_capacity(cores);
     for i in 0..cores {
         let listener = listener.try_clone()?;
-        let (service, acceptor, builder, stop) = (
+        let (service, acceptor, h2, stop) = (
             service.clone(),
             acceptor.clone(),
-            builder.clone(),
+            h2.clone(),
             stop.clone(),
         );
         let (done, wait) = tokio::sync::oneshot::channel();
@@ -1354,7 +1473,8 @@ where
                                 tls_details,
                                 listener,
                                 acceptor,
-                                builder,
+                                h1,
+                                h2,
                                 header_timeout,
                                 stop,
                             )
@@ -1393,12 +1513,184 @@ pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn serve_h1<S>(
+    stream: GuardedStream<S>,
+    read_buf: wafi_http::buf::ConnBuf,
+    peer: SocketAddr,
+    tls: Option<Arc<TlsInfo>>,
+    public: crate::PublicService,
+    cfg: wafi_http::h1::server::ServerConfig,
+    drain: tokio::sync::watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let hooks = EdgeH1Hooks {
+        activity: stream.activity.activity.clone(),
+    };
+    let _ = wafi_http::h1::server::serve(stream, read_buf, cfg, drain, hooks, move |req| {
+        let public = public.clone();
+        let tls = tls.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let body = match body {
+                wafi_http::h1::server::ServerBody::Empty => axum::body::Body::empty(),
+                wafi_http::h1::server::ServerBody::Full(Some(b)) => axum::body::Body::from(b),
+                wafi_http::h1::server::ServerBody::Full(None) => axum::body::Body::empty(),
+                stream => axum::body::Body::new(stream),
+            };
+            let mut req = axum::http::Request::from_parts(parts, body);
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            if let Some(tls) = tls {
+                req.extensions_mut().insert(tls);
+            }
+            match &public {
+                crate::PublicService::Direct(gw) => {
+                    crate::serve_request(gw.clone(), peer, req).await
+                }
+                crate::PublicService::Router(router) => {
+                    tower::ServiceExt::oneshot(router.clone(), req)
+                        .await
+                        .expect("axum Router is infallible")
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_h2<S>(
+    io: S,
+    activity: Arc<Activity>,
+    peer: SocketAddr,
+    tls: Option<Arc<TlsInfo>>,
+    public: crate::PublicService,
+    h2: Arc<hyper::server::conn::http2::Builder<TokioExecutor>>,
+    header_timeout: Duration,
+    drain: tokio::sync::watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let served = activity.clone();
+    let service = tower::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        if let Some(tls) = &tls {
+            req.extensions_mut().insert(tls.clone());
+        }
+        if let Some(fingerprint) = served.h2_fingerprint.get() {
+            req.extensions_mut()
+                .insert(H2Fingerprint(fingerprint.clone()));
+        }
+        Tracked::start(&served);
+        let response = match &public {
+            crate::PublicService::Router(router) => {
+                futures_util::future::Either::Left(tower::ServiceExt::oneshot(router.clone(), req))
+            }
+            crate::PublicService::Direct(gw) => futures_util::future::Either::Right(Box::pin(
+                futures_util::FutureExt::map(
+                    crate::serve_request(gw.clone(), peer, req.map(axum::body::Body::new)),
+                    Ok::<_, std::convert::Infallible>,
+                ),
+            )),
+        };
+        let activity = served.clone();
+        async move {
+            let response = response.await?;
+            let (parts, body) = response.into_parts();
+            let body = Tracked::new(activity, body, false);
+            Ok::<_, std::convert::Infallible>(axum::http::Response::from_parts(parts, body))
+        }
+    });
+    let service = hyper_util::service::TowerToHyperService::new(service);
+    let conn = h2.serve_connection(hyper_util::rt::TokioIo::new(io), service);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => return,
+        _ = until_set(drain) => {}
+    }
+    tokio::select! {
+        _ = conn.as_mut() => return,
+        _ = tokio::time::sleep(DRAIN_GRACE) => {}
+    }
+    let first_request = async {
+        while activity.requests.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = conn.as_mut() => return,
+        _ = tokio::time::timeout(header_timeout, first_request) => {}
+    }
+    conn.as_mut().graceful_shutdown();
+    let _ = conn.await;
+}
+
+/// Sniff cleartext or non-ALPN connections for HTTP/2 prior knowledge
+/// (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`). HTTP/1.1 requests mismatch on byte 0
+/// or 1 and pass the already-buffered bytes straight to `wafi_http::h1::server`
+/// with zero extra reads or copies.
+async fn sniff_h2_or_h1<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    header_timeout: Duration,
+    drain: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<(bool, wafi_http::buf::ConnBuf)> {
+    let mut buf = wafi_http::buf::ConnBuf::new();
+    let mut deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let filled = buf.filled();
+        let cmp = filled.len().min(H2_PREFACE.len());
+        if filled[..cmp] != H2_PREFACE[..cmp] {
+            return Some((false, buf));
+        }
+        if filled.len() >= H2_PREFACE.len() {
+            return Some((true, buf));
+        }
+        if !filled.is_empty() && deadline.is_none() {
+            deadline = Some(tokio::time::Instant::now() + header_timeout);
+        }
+
+        let read_res = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, buf.read_more(stream, 4096)).await {
+                Ok(r) => r,
+                Err(_) => return None,
+            },
+            None => {
+                if *drain.borrow_and_update() {
+                    deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE + header_timeout);
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    r = buf.read_more(stream, 4096) => r,
+                    changed = drain.changed() => {
+                        if changed.is_ok() && *drain.borrow() {
+                            deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE + header_timeout);
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+
+        match read_res {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn accept_loop<A>(
     public: crate::PublicService,
     tls_details: bool,
     listener: tokio::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
-    builder: Builder<TokioExecutor>,
+    h1: wafi_http::h1::server::ServerConfig,
+    h2: hyper::server::conn::http2::Builder<TokioExecutor>,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
@@ -1407,7 +1699,7 @@ where
     A::Future: Send + 'static,
     A::Stream: AsyncRead + AsyncWrite + Unpin + Send + ConnInfo + 'static,
 {
-    let builder = Arc::new(builder);
+    let h2 = Arc::new(h2);
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
     let stopped = until_set(stop);
@@ -1426,10 +1718,10 @@ where
                         continue;
                     }
                 };
-                let (acceptor, public, builder) = (acceptor.clone(), public.clone(), builder.clone());
-                let drain = drain_rx.clone();
+                let (acceptor, public, h2) = (acceptor.clone(), public.clone(), h2.clone());
+                let mut drain = drain_rx.clone();
                 connections.spawn(async move {
-                    let stream = match acceptor.accept(tcp, ()).await {
+                    let mut stream = match acceptor.accept(tcp, ()).await {
                         Ok((stream, _)) => stream,
                         Err(e) => {
                             tracing::debug!(%peer, error = %e, "connection refused or handshake failed");
@@ -1438,75 +1730,62 @@ where
                     };
                     let activity = stream.activity.activity.clone();
                     let tls = stream.tls.clone().filter(|_| tls_details);
-                    let draining = Arc::new(AtomicBool::new(false));
-                    let closing = draining.clone();
-                    let served = activity.clone();
-                    let service = tower::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-                        req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
-                        if let Some(tls) = &tls {
-                            req.extensions_mut().insert(tls.clone());
+                    match stream.alpn() {
+                        Some(b"http/1.1") => {
+                            stream.disable_h2_meter();
+                            serve_h1(
+                                stream,
+                                wafi_http::buf::ConnBuf::new(),
+                                peer,
+                                tls,
+                                public,
+                                h1,
+                                drain,
+                            )
+                            .await;
                         }
-                        let http1 = req.version() < axum::http::Version::HTTP_2;
-                        if !http1 && let Some(fingerprint) = served.h2_fingerprint.get() {
-                            req.extensions_mut().insert(H2Fingerprint(fingerprint.clone()));
+                        Some(b"h2") => {
+                            serve_h2(
+                                stream,
+                                activity,
+                                peer,
+                                tls,
+                                public,
+                                h2,
+                                header_timeout,
+                                drain,
+                            )
+                            .await;
                         }
-                        Tracked::start(&served);
-                        let response = match &public {
-                            crate::PublicService::Router(router) => {
-                                futures_util::future::Either::Left(tower::ServiceExt::oneshot(router.clone(), req))
+                        _ => {
+                            let Some((is_h2, buf)) =
+                                sniff_h2_or_h1(&mut stream, header_timeout, &mut drain).await
+                            else {
+                                return;
+                            };
+                            if is_h2 {
+                                let prefixed = PrefixedIo {
+                                    prefix: buf.filled().to_vec(),
+                                    pos: 0,
+                                    inner: stream,
+                                };
+                                serve_h2(
+                                    prefixed,
+                                    activity,
+                                    peer,
+                                    tls,
+                                    public,
+                                    h2,
+                                    header_timeout,
+                                    drain,
+                                )
+                                .await;
+                            } else {
+                                stream.disable_h2_meter();
+                                serve_h1(stream, buf, peer, tls, public, h1, drain).await;
                             }
-                            // One box for the whole pipeline.
-                            crate::PublicService::Direct(gw) => futures_util::future::Either::Right(Box::pin(
-                                futures_util::FutureExt::map(
-                                    crate::serve_request(gw.clone(), peer, req.map(axum::body::Body::new)),
-                                    Ok::<_, std::convert::Infallible>,
-                                ),
-                            )),
-                        };
-                        let (closing, activity) = (closing.clone(), served.clone());
-                        async move {
-                            let mut response = response.await?;
-                            if http1 && closing.load(Ordering::Acquire) {
-                                response.headers_mut().insert(
-                                    axum::http::header::CONNECTION,
-                                    axum::http::HeaderValue::from_static("close"),
-                                );
-                            }
-                            if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
-                                activity.upgraded.store(true, Ordering::Release);
-                            }
-                            let (parts, body) = response.into_parts();
-                            let body = Tracked::new(activity, body, http1);
-                            Ok::<_, std::convert::Infallible>(axum::http::Response::from_parts(parts, body))
                         }
-                    });
-                    let service = hyper_util::service::TowerToHyperService::new(service);
-                    let conn = builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service);
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        _ = conn.as_mut() => return,
-                        _ = until_set(drain) => {}
                     }
-                    // Draining: HTTP/1 responses ask clients to reconnect
-                    // (to the successor) for a while.
-                    draining.store(true, Ordering::Release);
-                    tokio::select! {
-                        _ = conn.as_mut() => return,
-                        _ = tokio::time::sleep(DRAIN_GRACE) => {}
-                    }
-                    // A connection accepted just before has its request in
-                    // flight: serve it before closing.
-                    let first_request = async {
-                        while activity.requests.load(Ordering::Acquire) == 0 {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    };
-                    tokio::select! {
-                        _ = conn.as_mut() => return,
-                        _ = tokio::time::timeout(header_timeout, first_request) => {}
-                    }
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
                 });
             }
         }

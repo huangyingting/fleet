@@ -159,11 +159,10 @@ fn response_headers(incoming: &HeaderMap) -> HeaderMap {
     out
 }
 
-/// The upstream's response headers without hop-by-hop ones, in place.
+/// The upstream's response headers without hop-by-hop ones (including headers
+/// nominated by `Connection`), in place.
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
-    for name in HOP_BY_HOP {
-        headers.remove(*name);
-    }
+    crate::upstream_pool::strip_hop_by_hop(headers);
 }
 
 fn is_websocket(req: &Request) -> bool {
@@ -318,12 +317,17 @@ fn origin_form(
 }
 
 /// A body that holds something (a request in flight) until it ends.
-struct Held<T> {
-    inner: Body,
+struct Held<B, T> {
+    inner: B,
     _held: T,
 }
 
-impl<T: Unpin> hyper::body::Body for Held<T> {
+impl<B, T> hyper::body::Body for Held<B, T>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    T: Unpin,
+{
     type Data = Bytes;
     type Error = axum::Error;
 
@@ -331,7 +335,9 @@ impl<T: Unpin> hyper::body::Body for Held<T> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
-        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+        std::pin::Pin::new(&mut self.inner)
+            .poll_frame(cx)
+            .map_err(axum::Error::new)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -506,7 +512,7 @@ pub async fn forward_auth(
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
             trace_id: ctx.trace_id.clone(),
-            endpoint: format!("{host}{}", path.chars().take(200).collect::<String>()),
+            endpoint: format!("{host}{}", crate::guard::truncate_str(&path, 200)),
             client_ip: ctx.ip.to_string(),
             ..Default::default()
         },
@@ -572,7 +578,7 @@ pub async fn handle(
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
             trace_id: ctx.trace_id.clone(),
-            endpoint: format!("{host}{}", path.chars().take(200).collect::<String>()),
+            endpoint: format!("{host}{}", crate::guard::truncate_str(path, 200)),
             client_ip: ip.to_string(),
             key_id: req
                 .extensions()
@@ -582,7 +588,7 @@ pub async fn handle(
                 .headers()
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
-                .map(|s| s.chars().take(200).collect()),
+                .map(|s| crate::guard::truncate(s, 200)),
             ..Default::default()
         }
     } else {
@@ -911,11 +917,7 @@ pub async fn handle(
         let upstream = upstreams[attempt % upstreams.len()].clone();
         attempt += 1;
         // The full URL only where it is used.
-        let url = if route.auth.is_some()
-            || trace.is_some()
-            || tls.is_some()
-            || upstream.origin.is_none()
-        {
+        let url = if route.auth.is_some() || trace.is_some() || upstream.origin.is_none() {
             format!("{}{}", upstream.base, target)
         } else {
             String::new()
@@ -963,12 +965,11 @@ pub async fn handle(
                 &mut headers,
             );
             let in_flight = crate::balance::InFlight::new(&upstream);
-            let uri = match (&tls, &upstream.origin) {
-                (None, Some(origin)) => origin_form(origin, &target, &parts.uri),
-                (Some(_), _) => url.parse().ok(),
-                (None, None) => None,
+            let Some(origin) = upstream.origin.as_ref() else {
+                log.finish(502, Some(&upstream.base), "upstream_error");
+                return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
             };
-            let Some(uri) = uri else {
+            let Some(uri) = origin_form(origin, &target, &parts.uri) else {
                 log.finish(502, Some(&upstream.base), "upstream_error");
                 return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
             };
@@ -978,32 +979,19 @@ pub async fn handle(
                 parts.method.as_str(),
                 uri.path_and_query().map_or("/", |p| p.as_str()),
             );
-            let mut request = hyper::Request::new(body);
+            let mut request = axum::http::Request::new(body);
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
-            let sent = match (&tls, &upstream.origin) {
-                (None, Some(origin)) => {
-                    timeout(
-                        first_byte,
-                        crate::upstream_pool::send(&app.upstream, origin, request),
-                    )
-                    .await
-                }
-                (Some(tls), _) => {
-                    timeout(first_byte, async {
-                        match tls.upstream.request(request).await {
-                            Ok(response) => Ok(response.map(Body::new)),
-                            Err(e) if e.is_connect() => {
-                                Err(crate::upstream_pool::Error::Connect(e.into()))
-                            }
-                            Err(e) => Err(crate::upstream_pool::Error::Failed(e.into())),
-                        }
-                    })
-                    .await
-                }
-                (None, None) => unreachable!("no URI without an origin"),
+            let connector = match &tls {
+                Some(tls) => &tls.upstream,
+                None => &app.upstream,
             };
+            let sent = timeout(
+                first_byte,
+                crate::upstream_pool::send_raw(connector, origin, request),
+            )
+            .await;
             if let Some((tracer, span)) = span {
                 let status = match &sent {
                     Ok(Ok(r)) => Some(r.status().as_u16()),
@@ -1042,7 +1030,7 @@ pub async fn handle(
                 let response_type = headers
                     .get(header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok());
-                let body = match (&waf, &inspection) {
+                let out_body = match (&waf, &inspection) {
                     (Some(waf), Some(insp))
                         if inspect_responses && insp.inspects(response_type) =>
                     {
@@ -1062,12 +1050,15 @@ pub async fn handle(
                             (&ctx, &head, &request_body, &parts.uri),
                             code.as_u16(),
                             &headers,
-                            response_body,
+                            crate::upstream_pool::into_axum_body(response_body),
                             insp.response_limit_bytes,
                         ))
                         .await;
                         match inspected {
-                            Ok(body) => body,
+                            Ok(body) => Body::new(Held {
+                                inner: body,
+                                _held: in_flight,
+                            }),
                             Err(denial) => {
                                 log.finish(
                                     denial.status,
@@ -1082,16 +1073,30 @@ pub async fn handle(
                             }
                         }
                     }
-                    _ => response_body,
+                    _ => match response_body {
+                        // Complete fast path: upstream already finished and
+                        // returned its connection to the pool; skip both
+                        // `StreamingBody` and `Held` boxing!
+                        crate::upstream_pool::ResponseBody::Complete(Some(bytes))
+                            if !bytes.is_empty() =>
+                        {
+                            drop(in_flight);
+                            Body::from(bytes)
+                        }
+                        crate::upstream_pool::ResponseBody::Complete(_) => {
+                            drop(in_flight);
+                            Body::empty()
+                        }
+                        crate::upstream_pool::ResponseBody::Streaming(stream) => Body::new(Held {
+                            inner: *stream,
+                            _held: in_flight,
+                        }),
+                    },
                 };
                 let mut record = log;
                 record.record.attempts = attempt as u32;
                 record.finish(code.as_u16(), Some(&upstream.base), "completed");
-                // In flight (least_conn) until the body is through.
-                let mut out = Response::new(Body::new(Held {
-                    inner: body,
-                    _held: in_flight,
-                }));
+                let mut out = Response::new(out_body);
                 *out.status_mut() = code;
                 *out.headers_mut() = headers;
                 if let Some(cookie) =
@@ -1332,41 +1337,36 @@ async fn websocket(
         log.finish(502, None, "upstream_error");
         return status(StatusCode::BAD_GATEWAY, "no upstream");
     };
-    let Some(authority) = upstream
-        .base
-        .strip_prefix("http://")
-        .map(|a| a.split('/').next().unwrap_or(a).to_string())
-    else {
+    let Some(origin) = upstream.origin.as_ref() else {
         log.finish(502, Some(&upstream.base), "websocket_unsupported_upstream");
-        return status(
-            StatusCode::BAD_GATEWAY,
-            "WebSocket upstreams must be http://",
-        );
+        return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
     };
-    let connect = timeout(
-        app.config.timeouts.connect(),
-        tokio::net::TcpStream::connect(&authority),
-    )
-    .await;
-    let stream = match connect {
-        Ok(Ok(stream)) => stream,
-        _ => {
-            upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
-            log.finish(502, Some(&upstream.base), "upstream_error");
-            return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
-        }
+    let tls = route.tls.as_ref().map(|t| t.current());
+    let connector = match &tls {
+        Some(tls) => &tls.upstream,
+        None => &app.upstream,
     };
-    let _ = stream.set_nodelay(true);
-    let client_upgrade = hyper::upgrade::on(&mut req);
+    enum ClientUpgrade {
+        Wafi(wafi_http::h1::server::OnUpgrade),
+        Hyper(hyper::upgrade::OnUpgrade),
+    }
+    let client_upgrade = match req
+        .extensions_mut()
+        .remove::<wafi_http::h1::server::OnUpgrade>()
+    {
+        Some(u) => ClientUpgrade::Wafi(u),
+        None => ClientUpgrade::Hyper(hyper::upgrade::on(&mut req)),
+    };
     let path_and_query = req
         .uri()
         .path_and_query()
         .map_or("/", |p| p.as_str())
         .to_string();
     let (target, stripped) = route.upstream_target(&path_and_query);
-    let mut builder = hyper::Request::builder()
-        .method(axum::http::Method::GET)
-        .uri(target.as_ref());
+    let Some(uri) = origin_form(origin, &target, req.uri()) else {
+        log.finish(502, Some(&upstream.base), "upstream_error");
+        return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
+    };
     let mut headers = upstream_headers(&app, req.headers(), ip, &host, true);
     if inspect.is_some() {
         // Messages are read as they cross: no compression (permessage-
@@ -1385,27 +1385,28 @@ async fn websocket(
             "upstream credentials unavailable",
         );
     }
-    sign_origin(site, &mut headers, "GET", &target);
-    *builder.headers_mut().unwrap() = headers;
-    let upstream_req = builder.body(http_body_util::Empty::<Bytes>::new()).unwrap();
+    let target_str = uri.path_and_query().map_or("/", |p| p.as_str());
+    sign_origin(site, &mut headers, "GET", target_str);
 
-    let Ok((mut sender, connection)) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await
-    else {
-        log.finish(502, Some(&upstream.base), "upstream_error");
-        return status(StatusCode::BAD_GATEWAY, "upstream handshake failed");
-    };
-    tokio::spawn(async move {
-        let _ = connection.with_upgrades().await;
-    });
-    let mut upstream_resp = match timeout(
+    let upgrade_result = match timeout(
         app.config.timeouts.first_byte(),
-        sender.send_request(upstream_req),
+        crate::upstream_pool::upgrade(connector, origin, target_str, &headers),
     )
     .await
     {
-        Ok(Ok(resp)) => resp,
-        _ => {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
+            if e.is_connect() {
+                upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+            }
+            log.finish(502, Some(&upstream.base), "upstream_error");
+            return status(
+                StatusCode::BAD_GATEWAY,
+                "upstream did not answer the upgrade",
+            );
+        }
+        Err(_) => {
+            upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
             log.finish(502, Some(&upstream.base), "upstream_error");
             return status(
                 StatusCode::BAD_GATEWAY,
@@ -1413,52 +1414,89 @@ async fn websocket(
             );
         }
     };
-    let code = upstream_resp.status();
-    if code != StatusCode::SWITCHING_PROTOCOLS {
-        // The upstream refused the upgrade; relay its answer.
-        let headers = response_headers(upstream_resp.headers());
-        let body = upstream_resp
-            .into_body()
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
-        log.finish(code.as_u16(), Some(&upstream.base), "completed");
-        let mut out = Response::new(Body::from(body));
-        *out.status_mut() = code;
-        *out.headers_mut() = headers;
-        return out;
-    }
-    let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+    let (upstream_headers, mut upstream_io) = match upgrade_result {
+        crate::upstream_pool::UpgradeOutcome::Upgraded { headers, stream } => (headers, stream),
+        crate::upstream_pool::UpgradeOutcome::Rejected(rejected) => {
+            // The upstream refused the upgrade; relay its answer.
+            let code = rejected.status();
+            let headers = response_headers(rejected.headers());
+            let body = crate::upstream_pool::into_axum_body(rejected.into_body())
+                .collect()
+                .await
+                .map(|b| b.to_bytes())
+                .unwrap_or_default();
+            log.finish(code.as_u16(), Some(&upstream.base), "completed");
+            let mut out = Response::new(Body::from(body));
+            *out.status_mut() = code;
+            *out.headers_mut() = headers;
+            return out;
+        }
+    };
     let mut out = Response::new(Body::empty());
     *out.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    for (name, value) in upstream_resp.headers() {
+    for (name, value) in &upstream_headers {
         out.headers_mut().append(name.clone(), value.clone());
     }
     let base = upstream.base.clone();
     let ctx = ctx.clone();
     let (uri, headers) = (req.uri().clone(), req.headers().clone());
     tokio::spawn(async move {
-        match tokio::try_join!(client_upgrade, upstream_upgrade) {
-            Ok((client, upstream)) => {
-                let mut client = hyper_util::rt::TokioIo::new(client);
-                let mut upstream = hyper_util::rt::TokioIo::new(upstream);
-                let outcome = match inspect {
-                    Some(inspect) => {
-                        relay_messages(&app, &ctx, (&uri, &headers), inspect, client, upstream)
+        match client_upgrade {
+            ClientUpgrade::Wafi(u) => match u.upgraded().await {
+                Ok(mut client) => {
+                    let outcome = match inspect {
+                        Some(inspect) => {
+                            relay_messages(
+                                &app,
+                                &ctx,
+                                (&uri, &headers),
+                                inspect,
+                                client,
+                                upstream_io,
+                            )
                             .await
-                    }
-                    None => {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                        "completed"
-                    }
-                };
-                log.finish(101, Some(&base), outcome);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "WebSocket upgrade failed");
-                log.finish(502, Some(&base), "upgrade_failed");
-            }
+                        }
+                        None => {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut client, &mut upstream_io).await;
+                            "completed"
+                        }
+                    };
+                    log.finish(101, Some(&base), outcome);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "WebSocket upgrade failed");
+                    log.finish(502, Some(&base), "upgrade_failed");
+                }
+            },
+            ClientUpgrade::Hyper(u) => match u.await {
+                Ok(client) => {
+                    let mut client = hyper_util::rt::TokioIo::new(client);
+                    let outcome = match inspect {
+                        Some(inspect) => {
+                            relay_messages(
+                                &app,
+                                &ctx,
+                                (&uri, &headers),
+                                inspect,
+                                client,
+                                upstream_io,
+                            )
+                            .await
+                        }
+                        None => {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut client, &mut upstream_io).await;
+                            "completed"
+                        }
+                    };
+                    log.finish(101, Some(&base), outcome);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "WebSocket upgrade failed");
+                    log.finish(502, Some(&base), "upgrade_failed");
+                }
+            },
         }
     });
     out
@@ -1508,14 +1546,18 @@ fn message_violation(
 
 /// Relay WebSocket messages, inspecting what the client sends. Returns the
 /// request log outcome.
-async fn relay_messages(
+async fn relay_messages<C, U>(
     app: &App,
     ctx: &RequestContext,
     request: (&axum::http::Uri, &HeaderMap),
     inspect: MessageInspection,
-    client: hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
-    upstream: hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
-) -> &'static str {
+    client: C,
+    upstream: U,
+) -> &'static str
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;

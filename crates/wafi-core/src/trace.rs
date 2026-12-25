@@ -425,7 +425,7 @@ pub async fn trace_requests(
     {
         attributes.push((
             "user_agent.original",
-            Value::from(agent.chars().take(256).collect::<String>()),
+            Value::from(crate::guard::truncate_str(agent, 256)),
         ));
     }
     let response = next.run(req).await;

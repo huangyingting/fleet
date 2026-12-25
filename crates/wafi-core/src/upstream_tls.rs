@@ -22,18 +22,15 @@ use crate::config::UpstreamTls;
 /// How often the files are looked at.
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 
-/// The client proxied requests go through: hyper, HTTP/1.1 with pooled
-/// keep-alive connections, plain or TLS (hyper-rustls) by the URL's scheme.
+/// The client proxied requests go through: `wafi-http` inline HTTP/1.1 with
+/// per-thread pooled keep-alive connections, plain or TLS by the URL's scheme.
 /// No redirects followed, no overall timeout (the proxy times the first
-/// byte).
-pub type HttpClient =
-    hyper_util::client::legacy::Client<crate::upstream_pool::Connector, axum::body::Body>;
+/// byte). Each `ClientConfig` gets a unique pool key so reloaded certificates
+/// never reuse connections opened with old credentials.
+pub type HttpClient = crate::upstream_pool::Connector;
 
 pub fn http_client(tls: rustls::ClientConfig, connect_timeout: Duration) -> HttpClient {
-    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_timer(hyper_util::rt::TokioTimer::new())
-        .build(connector(tls, connect_timeout))
+    connector(tls, connect_timeout)
 }
 
 /// Dials upstreams: plain or TLS by the URL's scheme, HTTP/1.1.
@@ -41,15 +38,7 @@ pub fn connector(
     tls: rustls::ClientConfig,
     connect_timeout: Duration,
 ) -> crate::upstream_pool::Connector {
-    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
-    http.enforce_http(false);
-    http.set_nodelay(true);
-    http.set_connect_timeout(Some(connect_timeout));
-    hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_or_http()
-        .enable_http1()
-        .wrap_connector(http)
+    crate::upstream_pool::Connector::new(tls, connect_timeout)
 }
 
 /// The connector for upstreams without `upstream_tls` (the system's roots;

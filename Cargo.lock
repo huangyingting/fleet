@@ -3373,6 +3373,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "wafi-common",
+ "wafi-http",
  "wafi-modsec",
  "x509-parser",
  "zstd",
@@ -3446,6 +3447,23 @@ dependencies = [
  "rayon",
  "regex",
  "serde_json",
+ "wafi-common",
+]
+
+[[package]]
+name = "wafi-http"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "rcgen",
+ "rustls",
+ "rustls-platform-verifier",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
  "wafi-common",
 ]
 

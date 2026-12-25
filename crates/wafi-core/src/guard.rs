@@ -965,7 +965,7 @@ fn refused(
             .headers()
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.chars().take(200).collect()),
+            .map(|s| truncate(s, 200)),
         waf,
         ja4: ctx.ja4.as_deref().map(str::to_string),
         trace_id: ctx.trace_id.clone(),
@@ -1004,5 +1004,24 @@ pub fn declares_body(headers: &HeaderMap, body: &axum::body::Body) -> bool {
 pub struct WafBodyPending;
 
 pub fn truncate(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => s[..idx].to_owned(),
+        None => s.to_owned(),
+    }
+}
+
+/// Borrowed prefix of `s` containing at most `max` Unicode scalar values.
+/// Zero allocations and O(1) fast path when `s.len() <= max`.
+#[inline]
+pub fn truncate_str(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
 }
