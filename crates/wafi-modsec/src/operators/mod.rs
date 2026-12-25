@@ -60,10 +60,12 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::DetectXss => Ok(Arc::new(DetectXssOperator)),
         OperatorName::ValidateUrlEncoding => Ok(Arc::new(ValidateUrlEncodingOperator)),
         OperatorName::ValidateUtf8Encoding => Ok(Arc::new(ValidateUtf8EncodingOperator)),
-        OperatorName::IpMatch => Ok(Arc::new(IpMatchOperator::new(argument)?)),
-        OperatorName::IpMatchFromFile | OperatorName::IpMatchF => {
-            Ok(Arc::new(IpMatchOperator::from_file(argument)?))
-        }
+        OperatorName::IpMatch => Ok(Arc::new(
+            IpMatchOperator::new(argument)?.negated(spec.negated),
+        )),
+        OperatorName::IpMatchFromFile | OperatorName::IpMatchF => Ok(Arc::new(
+            IpMatchOperator::from_file(argument)?.negated(spec.negated),
+        )),
         OperatorName::NoMatch => Ok(Arc::new(NoMatchOperator)),
         OperatorName::UnconditionalMatch => Ok(Arc::new(UnconditionalMatchOperator)),
         OperatorName::ValidateByteRange => {

@@ -46,6 +46,9 @@ pub struct IpMatchOperator {
     v4: Vec<(u32, u32)>,
     /// The other IPv6 networks.
     v6: Vec<(u128, u128)>,
+    /// Whether the rule negates the operator (`!@ipMatch`), which decides
+    /// what a value with a NUL byte gives (see [`Operator::execute`]).
+    negated: bool,
 }
 
 impl IpMatchOperator {
@@ -94,7 +97,18 @@ impl IpMatchOperator {
                 Network::V6 { bits, mask } => v6.push((bits, mask)),
             }
         }
-        Self { v4, v6 }
+        Self {
+            v4,
+            v6,
+            negated: false,
+        }
+    }
+
+    /// The operator of a negated rule (`!@ipMatch`): a value with a NUL
+    /// byte is then no match, so that the rule fires (v3.0.19).
+    pub fn negated(mut self, negated: bool) -> Self {
+        self.negated = negated;
+        self
     }
 
     /// `address`, `address/length`, or for IPv4 `address/netmask`.
@@ -157,21 +171,36 @@ impl IpMatchOperator {
                     .fold(false, |hit, &(bits, mask)| hit | (ip & mask == bits))
             })
         }
-        match ip.to_canonical() {
-            IpAddr::V4(ip) => any(&self.v4, u32::from(ip)),
-            IpAddr::V6(ip) => any(&self.v6, u128::from(ip)),
+        match (ip, ip.to_canonical()) {
+            (_, IpAddr::V4(v4)) if any(&self.v4, u32::from(v4)) => true,
+            (IpAddr::V4(_), _) => false,
+            // An IPv6 address, IPv4-mapped or not, is in the IPv6 networks
+            // that cover it (`::/0`, `::/80` hold the mapped ones too).
+            (IpAddr::V6(v6), _) => any(&self.v6, u128::from(*v6)),
         }
     }
 }
 
 impl Operator for IpMatchOperator {
+    /// A value with a NUL byte is not an address, but a backend that reads
+    /// it as a C string sees the address before the NUL; so, as v3.0.19
+    /// does, a rule looks up that part, unless it is negated (an allow
+    /// list), where the value is no match and the rule fires: "10.0.0.1\0x"
+    /// gets past neither a deny list nor an allow list.
     fn execute(&self, value: &str) -> OperatorResult {
-        if let Some(ip) = parse_ip(value) {
-            if self.contains(&ip) {
-                return OperatorResult::matched(value.to_string());
+        // An address has no NUL, so the NUL is looked for only when the
+        // value is none; a negated rule then has its no match already.
+        let ip = parse_ip(value).or_else(|| {
+            if self.negated || !value.as_bytes().contains(&0) {
+                return None;
             }
+            let nul = value.bytes().position(|b| b == 0)?;
+            parse_ip(&value[..nul])
+        });
+        match ip {
+            Some(ip) if self.contains(&ip) => OperatorResult::matched(value.to_string()),
+            _ => OperatorResult::no_match(),
         }
-        OperatorResult::no_match()
     }
 
     fn name(&self) -> &'static str {
@@ -181,6 +210,7 @@ impl Operator for IpMatchOperator {
 
 /// The address `text` is, as `text.parse::<IpAddr>()` reads it: IPv4 if
 /// it starts with a dotted quad (then nothing may follow), else IPv6.
+#[inline(always)]
 fn parse_ip(text: &str) -> Option<IpAddr> {
     let b = text.as_bytes();
     if let Some((v4, end)) = ipv4_at(b, 0) {
@@ -366,6 +396,36 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_networks_hold_the_ipv4_mapped_addresses_they_cover() {
+        let op = IpMatchOperator::new("0:0::/80").unwrap();
+        assert!(
+            op.execute("0000:0000:0000:0000:0000:ffff:ffff:ffff")
+                .matched
+        );
+        assert!(op.execute("::ffff:10.1.2.3").matched);
+        assert!(!op.execute("10.1.2.3").matched);
+        assert!(
+            !IpMatchOperator::new("::ffff:0:0/97")
+                .unwrap()
+                .execute("::ffff:200.0.0.1")
+                .matched
+        );
+    }
+
+    #[test]
+    fn a_nul_byte_ends_the_address_unless_the_rule_is_negated() {
+        let op = IpMatchOperator::new("10.0.0.0/8, 2001:db8::/32").unwrap();
+        assert!(op.execute("10.0.0.1\0x").matched);
+        assert!(op.execute("2001:db8::1\0").matched);
+        assert!(!op.execute("192.0.2.1\0x").matched);
+        assert!(!op.execute("\0").matched);
+        assert!(!op.execute("\x0010.0.0.1").matched);
+        let negated = IpMatchOperator::new("10.0.0.0/8").unwrap().negated(true);
+        assert!(!negated.execute("10.0.0.1\0x").matched);
+        assert!(negated.execute("10.0.0.1").matched);
+    }
+
+    #[test]
     fn long_lists_match_in_chunks() {
         let list: Vec<String> = (0..37).map(|i| format!("10.{i}.0.0/16")).collect();
         let op = IpMatchOperator::new(&list.join(",")).unwrap();
@@ -388,8 +448,9 @@ mod tests {
             ("192.0.2.8", [true, true, false, false]),
             ("::ffff:192.0.2.8/120", [true, true, false, false]),
             ("::ffff:192.0.2.8/96", [true, true, false, false]),
-            ("::ffff:192.0.2.8/95", [false, false, true, false]),
-            ("::/0", [false, false, true, true]),
+            // ::fffe:0:0/95 covers all of ::ffff:0:0/96.
+            ("::ffff:192.0.2.8/95", [false, true, true, false]),
+            ("::/0", [false, true, true, true]),
         ] {
             let op = IpMatchOperator::new(prefix).unwrap();
             assert_eq!(addrs.map(|ip| op.execute(ip).matched), expected, "{prefix}");

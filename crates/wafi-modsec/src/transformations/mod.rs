@@ -3,7 +3,6 @@
 mod decode;
 pub(crate) mod digest;
 mod encode;
-mod html_entities;
 mod normalize;
 mod pipeline;
 mod unicode_map;
