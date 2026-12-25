@@ -932,7 +932,9 @@ pub struct ProtocolPolicy {
     pub max_auth_failures: u32,
     /// PostgreSQL: reply `'N'` to client `SSLRequest` packets so the client
     /// proceeds with a cleartext `StartupMessage` inside the gateway tunnel,
-    /// enabling full database routing and SQL policy inspection.
+    /// enabling full database routing and SQL policy inspection. Automatically
+    /// enforced whenever any policy (`allowed_users`, `allowed_databases`,
+    /// `read_only`, `blocked_commands`) or `tcp.routes` entry is configured.
     #[serde(default)]
     pub postgres_reject_ssl: bool,
     /// SSH: require `SSH-2.0-` client banner prefix (rejects SSH-1.x / malformed).

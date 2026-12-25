@@ -510,7 +510,12 @@ pub async fn serve(
     let ip_limiter = (proxy.connections_per_minute_per_ip > 0)
         .then(|| IpRateLimiter::new(proxy.connections_per_minute_per_ip));
     let protocol_policy = (proxy.protocol != TcpProtocol::Raw).then(|| {
-        CompiledProtocolPolicy::compile(&proxy.name, proxy.protocol, &proxy.protocol_policy)
+        CompiledProtocolPolicy::compile_with_routes(
+            &proxy.name,
+            proxy.protocol,
+            &proxy.protocol_policy,
+            !proxy.routes.is_empty(),
+        )
     });
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let bound_addr = listener.local_addr()?;

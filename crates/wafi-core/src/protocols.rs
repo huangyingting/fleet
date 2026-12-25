@@ -47,6 +47,10 @@ pub struct CompiledProtocolPolicy {
     pub slow_command_ms: u64,
     pub max_auth_failures: u32,
     pub postgres_reject_ssl: bool,
+    /// True when the owning `[[tcp]]` listener defines named `routes` pools
+    /// (e.g., PostgreSQL database routing), requiring inspection of startup
+    /// handshakes rather than fail-open native SSL passthrough.
+    pub has_routes: bool,
     pub ssh_require_v2: bool,
     pub ssh_allowed_clients: Vec<String>,
     pub ssh_blocked_clients: Vec<String>,
@@ -56,6 +60,15 @@ pub struct CompiledProtocolPolicy {
 
 impl CompiledProtocolPolicy {
     pub fn compile(listener: &str, protocol: TcpProtocol, raw: &ProtocolPolicy) -> Arc<Self> {
+        Self::compile_with_routes(listener, protocol, raw, false)
+    }
+
+    pub fn compile_with_routes(
+        listener: &str,
+        protocol: TcpProtocol,
+        raw: &ProtocolPolicy,
+        has_routes: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             protocol,
             listener: listener.to_string(),
@@ -71,6 +84,7 @@ impl CompiledProtocolPolicy {
             slow_command_ms: raw.slow_command_ms,
             max_auth_failures: raw.max_auth_failures,
             postgres_reject_ssl: raw.postgres_reject_ssl,
+            has_routes,
             ssh_require_v2: raw.ssh_require_v2,
             ssh_allowed_clients: raw
                 .ssh_allowed_clients
@@ -103,6 +117,22 @@ impl CompiledProtocolPolicy {
     }
 
     #[inline]
+    fn has_mysql_policy(&self) -> bool {
+        !self.allowed_users.is_empty()
+            || !self.allowed_databases.is_empty()
+            || self.has_sql_policy()
+    }
+
+    #[inline]
+    fn must_reject_postgres_ssl(&self) -> bool {
+        self.postgres_reject_ssl
+            || !self.allowed_users.is_empty()
+            || !self.allowed_databases.is_empty()
+            || self.has_sql_policy()
+            || self.has_routes
+    }
+
+    #[inline]
     fn has_redis_policy(&self) -> bool {
         self.read_only || !self.blocked_commands.is_empty() || self.max_auth_failures > 0
     }
@@ -112,7 +142,22 @@ impl CompiledProtocolPolicy {
         if self.blocked_commands.iter().any(|b| b == verb_upper) {
             return true;
         }
-        self.read_only && is_sql_mutating(verb_upper)
+        // In read-only mode, fail closed via an explicit allowlist of safe
+        // read-only / transaction verbs so newly added, administrative, or
+        // dynamic verbs (PREPARE, EXECUTE, SET, SHUTDOWN, KILL, FLUSH, etc.)
+        // cannot bypass read-only enforcement.
+        if self.read_only && !is_sql_read_only(verb_upper) {
+            return true;
+        }
+        // Dynamic SQL execution (`PREPARE`/`EXECUTE`/`DO`) can execute
+        // arbitrary SQL built at runtime (e.g., `PREPARE s FROM @q`), which
+        // inherently bypasses static `blocked_commands` filtering.
+        if !self.blocked_commands.is_empty()
+            && matches!(verb_upper, "PREPARE" | "EXECUTE" | "DO")
+        {
+            return true;
+        }
+        false
     }
 
     #[inline]
@@ -120,7 +165,7 @@ impl CompiledProtocolPolicy {
         if self.blocked_commands.iter().any(|b| b == cmd_upper) {
             return true;
         }
-        self.read_only && is_redis_mutating(cmd_upper)
+        self.read_only && !is_redis_read_only(cmd_upper)
     }
 }
 
@@ -273,6 +318,51 @@ fn is_sql_mutating(verb: &str) -> bool {
             | "DO"
             | "LOAD"
             | "RENAME"
+            | "PREPARE"
+            | "EXECUTE"
+            | "SET"
+            | "SHUTDOWN"
+            | "RESTART"
+            | "KILL"
+            | "FLUSH"
+            | "PURGE"
+            | "RESET"
+            | "INSTALL"
+            | "UNINSTALL"
+            | "HANDLER"
+            | "OPTIMIZE"
+            | "REPAIR"
+            | "BINLOG"
+            | "XA"
+    )
+}
+
+/// Explicit read-only SQL allowlist used when `read_only = true` so newly
+/// introduced, administrative, or dynamic-execution SQL verbs fail closed.
+fn is_sql_read_only(verb: &str) -> bool {
+    matches!(
+        verb,
+        "SELECT"
+            | "WITH"
+            | "TABLE"
+            | "VALUES"
+            | "SHOW"
+            | "EXPLAIN"
+            | "DESCRIBE"
+            | "DESC"
+            | "HELP"
+            | "CHECKSUM"
+            | "USE"
+            | "BEGIN"
+            | "START"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "SAVEPOINT"
+            | "RELEASE"
+            | "FETCH"
+            | "MOVE"
+            | "DECLARE"
+            | "CLOSE"
     )
 }
 
@@ -304,25 +394,101 @@ pub fn sql_statement_verbs(sql: &str) -> Vec<String> {
 /// and `PREPARE ... AS <mutating>`.
 ///
 /// Handles:
-/// - `--` line comments (and `#` in MySQL),
+/// - `--` line comments (requiring trailing whitespace/control in MySQL, plus `#`),
 /// - `/* ... */` block comments (nested in PostgreSQL; inspects executable
-///   MySQL `/*!50000 ... */` conditional comments instead of skipping them),
+///   MySQL `/*!50000 ... */` and MariaDB `/*M! ... */` conditional comments),
 /// - standard PostgreSQL `'...'` strings (where `\'` closes the string unless
-///   written as `E'...'` escape strings), MySQL backslash-escaped `'...'`,
-///   double-quoted `"..."`, MySQL backtick `` `...` ``, and PostgreSQL
-///   `$tag$...$tag$` dollar-quoted literals.
+///   written as `E'...'` escape strings), MySQL `'...'` strings (inspected
+///   under both default backslash-escape and `NO_BACKSLASH_ESCAPES` modes when
+///   `\` is present), double-quoted `"..."`, MySQL backtick `` `...` ``, and
+///   PostgreSQL `$tag$...$tag$` dollar-quoted literals (respecting `$` inside
+///   unquoted identifiers like `a$$`).
 pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
+    let (mut verbs, _) = sql_lex_verbs(sql, dialect, true);
+    if dialect == SqlDialect::Mysql && sql.as_bytes().contains(&b'\\') {
+        let (alt_verbs, _) = sql_lex_verbs(sql, dialect, false);
+        for v in alt_verbs {
+            if !verbs.contains(&v) {
+                verbs.push(v);
+            }
+        }
+    }
+    verbs
+}
+
+/// Inspect SQL verbs for policy enforcement, failing closed on unterminated
+/// string/dollar-quote/comment literals when `strict_unterminated` is set, and
+/// unioning both backslash-escape modes for MySQL when `\` appears.
+fn inspect_sql_verbs(
+    sql: &str,
+    dialect: SqlDialect,
+    strict_unterminated: bool,
+) -> Result<Vec<String>, &'static str> {
+    let (mut verbs, unterminated) = sql_lex_verbs(sql, dialect, true);
+    if strict_unterminated && unterminated {
+        return Err("UNTERMINATED_SQL_LITERAL");
+    }
+    if dialect == SqlDialect::Mysql && sql.as_bytes().contains(&b'\\') {
+        let (alt_verbs, _) = sql_lex_verbs(sql, dialect, false);
+        for v in alt_verbs {
+            if !verbs.contains(&v) {
+                verbs.push(v);
+            }
+        }
+    }
+    Ok(verbs)
+}
+
+#[inline]
+fn is_mysql_dash_comment(bytes: &[u8], i: usize) -> bool {
+    i + 1 < bytes.len()
+        && bytes[i] == b'-'
+        && bytes[i + 1] == b'-'
+        && bytes
+            .get(i + 2)
+            .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+#[inline]
+fn mysql_conditional_comment_skip(bytes: &[u8], i: usize) -> Option<usize> {
+    // MySQL `/*!50000 ... */` and MariaDB `/*M!100301 ... */` executable comments.
+    if i + 2 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        let mut j = if bytes[i + 2] == b'!' {
+            i + 3
+        } else if i + 3 < bytes.len()
+            && matches!(bytes[i + 2], b'M' | b'm')
+            && bytes[i + 3] == b'!'
+        {
+            i + 4
+        } else {
+            return None;
+        };
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        return Some(j);
+    }
+    None
+}
+
+fn sql_lex_verbs(
+    sql: &str,
+    dialect: SqlDialect,
+    mysql_backslash_escapes: bool,
+) -> (Vec<String>, bool) {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut verbs = Vec::new();
     let mut want_verb = true;
+    let mut unterminated = false;
     // When a statement begins with WITH / EXPLAIN / PREPARE, also inspect
     // clause-starting keywords (after `(`, `)`, `AS`, `EXPLAIN`, `ANALYZE`,
     // `VERBOSE`) so writable CTEs / EXPLAIN ANALYZE / PREPARE cannot smuggle
     // mutating DML/DDL past read-only or blocked-command policies.
     let mut inspect_nested = false;
     let mut nested_clause_ready = false;
+    let mut check_start_target = false;
     let mut in_mysql_cond_comment = false;
 
     while i < len {
@@ -335,7 +501,9 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
             i += 2;
             continue;
         }
-        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+        if (dialect == SqlDialect::Postgres && i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-')
+            || (dialect == SqlDialect::Mysql && is_mysql_dash_comment(bytes, i))
+        {
             i += 2;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -350,13 +518,10 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
             continue;
         }
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            // MySQL executable conditional comments `/*!50000 DROP ... */` run
-            // as real SQL on MySQL servers — inspect their contents!
-            if dialect == SqlDialect::Mysql && i + 2 < len && bytes[i + 2] == b'!' {
-                i += 3;
-                while i < len && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
+            if dialect == SqlDialect::Mysql
+                && let Some(next_i) = mysql_conditional_comment_skip(bytes, i)
+            {
+                i = next_i;
                 in_mysql_cond_comment = true;
                 continue;
             }
@@ -374,6 +539,7 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
                 }
             }
             if depth > 0 {
+                unterminated = true;
                 break;
             }
             continue;
@@ -382,23 +548,30 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
             want_verb = true;
             inspect_nested = false;
             nested_clause_ready = false;
+            check_start_target = false;
             i += 1;
             continue;
         }
         // Single-quoted string literal.
         if bytes[i] == b'\'' {
             let backslash_escapes = match dialect {
-                SqlDialect::Mysql => true,
+                SqlDialect::Mysql => mysql_backslash_escapes,
                 SqlDialect::Postgres => {
                     // Only PostgreSQL `E'...'` / `e'...'` interprets backslash escapes.
                     i > 0
                         && matches!(bytes[i - 1], b'E' | b'e')
-                        && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'))
+                        && (i == 1
+                            || !(bytes[i - 2].is_ascii_alphanumeric()
+                                || bytes[i - 2] == b'_'
+                                || bytes[i - 2] == b'$'
+                                || bytes[i - 2] >= 0x80))
                 }
             };
             want_verb = false;
             nested_clause_ready = false;
+            check_start_target = false;
             i += 1;
+            let mut closed = false;
             while i < len {
                 if backslash_escapes && bytes[i] == b'\\' && i + 1 < len {
                     i += 2;
@@ -410,9 +583,13 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
                         i += 1;
                         continue;
                     }
+                    closed = true;
                     break;
                 }
                 i += 1;
+            }
+            if !closed {
+                unterminated = true;
             }
             continue;
         }
@@ -420,9 +597,15 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
         if bytes[i] == b'"' {
             want_verb = false;
             nested_clause_ready = false;
+            check_start_target = false;
             i += 1;
+            let mut closed = false;
             while i < len {
-                if dialect == SqlDialect::Mysql && bytes[i] == b'\\' && i + 1 < len {
+                if dialect == SqlDialect::Mysql
+                    && mysql_backslash_escapes
+                    && bytes[i] == b'\\'
+                    && i + 1 < len
+                {
                     i += 2;
                     continue;
                 }
@@ -432,9 +615,13 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
                         i += 1;
                         continue;
                     }
+                    closed = true;
                     break;
                 }
                 i += 1;
+            }
+            if !closed {
+                unterminated = true;
             }
             continue;
         }
@@ -442,7 +629,9 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
         if dialect == SqlDialect::Mysql && bytes[i] == b'`' {
             want_verb = false;
             nested_clause_ready = false;
+            check_start_target = false;
             i += 1;
+            let mut closed = false;
             while i < len {
                 if bytes[i] == b'`' {
                     i += 1;
@@ -450,9 +639,13 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
                         i += 1;
                         continue;
                     }
+                    closed = true;
                     break;
                 }
                 i += 1;
+            }
+            if !closed {
+                unterminated = true;
             }
             continue;
         }
@@ -463,14 +656,21 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
         {
             want_verb = false;
             nested_clause_ready = false;
+            check_start_target = false;
             let tag = &bytes[i..=tag_end];
             i = tag_end + 1;
+            let mut closed = false;
             while i + tag.len() <= len {
                 if &bytes[i..i + tag.len()] == tag {
                     i += tag.len();
+                    closed = true;
                     break;
                 }
                 i += 1;
+            }
+            if !closed {
+                unterminated = true;
+                break;
             }
             continue;
         }
@@ -479,6 +679,7 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
             if inspect_nested {
                 nested_clause_ready = true;
             }
+            check_start_target = false;
             if want_verb && bytes[i] == b'(' {
                 i += 1;
                 continue;
@@ -487,9 +688,18 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
             continue;
         }
 
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] >= 0x80 {
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            // Both PostgreSQL (`ident_cont`) and MySQL permit `$` and UTF-8
+            // non-ASCII bytes inside unquoted identifiers (`a$$`, `col$1`), so
+            // consuming them as one identifier prevents `a$$` from triggering
+            // PostgreSQL dollar-quote scanning.
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'$'
+                    || bytes[i] >= 0x80)
+            {
                 i += 1;
             }
             let word = sql[start..i].to_ascii_uppercase();
@@ -498,8 +708,14 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
                     inspect_nested = true;
                     nested_clause_ready = word == "EXPLAIN";
                 }
+                check_start_target = word == "START";
                 verbs.push(word);
                 want_verb = false;
+            } else if check_start_target {
+                check_start_target = false;
+                if word != "TRANSACTION" {
+                    verbs.push(word);
+                }
             } else if inspect_nested {
                 if nested_clause_ready && is_sql_mutating(&word) {
                     verbs.push(word);
@@ -518,15 +734,29 @@ pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
             want_verb = false;
         }
         nested_clause_ready = false;
+        check_start_target = false;
         i += 1;
     }
-    verbs
+    (verbs, unterminated)
 }
 
 /// Extract target database names referenced by any `USE <db>` statement inside
 /// a MySQL `COM_QUERY` payload so `allowed_databases` cannot be bypassed via
-/// SQL `USE`.
+/// SQL `USE`. Checks both default backslash-escape and `NO_BACKSLASH_ESCAPES`
+/// modes when `\` appears.
 fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
+    let mut dbs = extract_mysql_use_databases_inner(sql, true);
+    if sql.as_bytes().contains(&b'\\') {
+        for db in extract_mysql_use_databases_inner(sql, false) {
+            if !dbs.contains(&db) {
+                dbs.push(db);
+            }
+        }
+    }
+    dbs
+}
+
+fn extract_mysql_use_databases_inner(sql: &str, backslash_escapes: bool) -> Vec<String> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -545,18 +775,15 @@ fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
             i += 2;
             continue;
         }
-        if (i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-') || bytes[i] == b'#' {
+        if is_mysql_dash_comment(bytes, i) || bytes[i] == b'#' {
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            if i + 2 < len && bytes[i + 2] == b'!' {
-                i += 3;
-                while i < len && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
+            if let Some(next_i) = mysql_conditional_comment_skip(bytes, i) {
+                i = next_i;
                 in_cond = true;
                 continue;
             }
@@ -608,7 +835,7 @@ fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
             at_stmt_start = false;
             i += 1;
             while i < len {
-                if q != b'`' && bytes[i] == b'\\' && i + 1 < len {
+                if q != b'`' && backslash_escapes && bytes[i] == b'\\' && i + 1 < len {
                     i += 2;
                     continue;
                 }
@@ -626,7 +853,9 @@ fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
         }
         if at_stmt_start && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
                 i += 1;
             }
             if sql[start..i].eq_ignore_ascii_case("USE") {
@@ -643,12 +872,24 @@ fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
 
 fn find_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
     let mut j = start + 1;
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'$' {
+        return Some(j);
+    }
+    // PostgreSQL `dolq_start`: first tag character must be ASCII letter, `_`,
+    // or non-ASCII byte >= 0x80 (never a digit, so `$1` parameters are excluded).
+    if !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' || bytes[j] >= 0x80) {
+        return None;
+    }
+    j += 1;
     while j < bytes.len() {
         let b = bytes[j];
         if b == b'$' {
             return Some(j);
         }
-        if !(b.is_ascii_alphanumeric() || b == b'_') {
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80) {
             return None;
         }
         j += 1;
@@ -767,8 +1008,10 @@ where
         // SSLRequest: client asks whether server supports TLS upgrade.
         if msg_len == 8 && code == PG_SSL_REQUEST_CODE && !seen_ssl {
             seen_ssl = true;
-            if policy.postgres_reject_ssl {
-                // Reply 'N' (no SSL) so the client sends its cleartext StartupMessage next.
+            if policy.must_reject_postgres_ssl() {
+                // Reply 'N' (no SSL) so the client sends its cleartext StartupMessage next
+                // (required whenever any policy or database routing is active; use gateway
+                // `tls = "terminate"` for encrypted client sessions).
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     return Ok(PreConnectOutcome::Blocked("protocol_blocked"));
                 };
@@ -780,7 +1023,7 @@ where
                 }
                 continue;
             }
-            // Pass SSLRequest through to upstream (traffic after upgrade will be encrypted).
+            // Pass SSLRequest through to upstream (only when no policy or routes exist).
             return Ok(PreConnectOutcome::Continue {
                 route_key: None,
                 prefetched: Bytes::copy_from_slice(&hdr),
@@ -955,7 +1198,8 @@ impl PostgresInspector {
     }
 
     fn inspect_sql(&mut self, sql: &str, track_ready: bool) -> Result<(), String> {
-        let verbs = sql_statement_verbs_for(sql, SqlDialect::Postgres);
+        let verbs = inspect_sql_verbs(sql, SqlDialect::Postgres, self.policy.has_sql_policy())
+            .map_err(|reason| reason.to_string())?;
         for verb in &verbs {
             if self.policy.sql_verb_blocked(verb) {
                 return Err(verb.clone());
@@ -1233,9 +1477,77 @@ impl ProtocolInspector for PostgresInspector {
 // ============================================================================
 
 const MYSQL_CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
+const MYSQL_CLIENT_COMPRESS: u32 = 0x0000_0020;
 const MYSQL_CLIENT_SSL: u32 = 0x0000_0800;
 const MYSQL_CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
 const MYSQL_CLIENT_PLUGIN_AUTH_LENENC: u32 = 0x0020_0000;
+const MYSQL_CLIENT_ZSTD_COMPRESSION_ALGORITHM: u32 = 0x0400_0000;
+const MYSQL_CLIENT_QUERY_ATTRIBUTES: u32 = 0x0800_0000;
+
+/// Client capability flags that would alter wire framing or encrypt traffic
+/// beneath the gateway inspector; stripped from server greetings and rejected
+/// in `HandshakeResponse41` whenever any MySQL policy is active.
+const MYSQL_FORBIDDEN_WITH_POLICY: u32 = MYSQL_CLIENT_SSL
+    | MYSQL_CLIENT_COMPRESS
+    | MYSQL_CLIENT_ZSTD_COMPRESSION_ALGORITHM
+    | MYSQL_CLIENT_QUERY_ATTRIBUTES;
+
+/// Clear `CLIENT_SSL`, `CLIENT_COMPRESS`, `CLIENT_ZSTD_COMPRESSION_ALGORITHM`,
+/// and `CLIENT_QUERY_ATTRIBUTES` from a MySQL v10 server Initial Handshake
+/// packet (`seq_id == 0`, `protocol_version == 0x0a`) in place so standard
+/// clients negotiate inspectable cleartext framing (clients needing TLS use
+/// gateway `tls = "terminate"`).
+fn strip_mysql_server_greeting_caps(frame: &mut [u8]) {
+    if frame.len() < 6 || frame[3] != 0 || frame[4] != 0x0a {
+        return;
+    }
+    let Some(nul_rel) = frame[5..].iter().position(|&b| b == 0) else {
+        return;
+    };
+    let pos = 5 + nul_rel + 1;
+    // 4B connection_id + 8B auth_part_1 + 1B filler = 13 bytes -> capability_flags_1 at pos+13..pos+15
+    if frame.len() >= pos + 15 {
+        let lo = u16::from_le_bytes([frame[pos + 13], frame[pos + 14]]);
+        let masked_lo = lo & !((MYSQL_FORBIDDEN_WITH_POLICY & 0xffff) as u16);
+        let bytes = masked_lo.to_le_bytes();
+        frame[pos + 13] = bytes[0];
+        frame[pos + 14] = bytes[1];
+    }
+    // +1B charset + 2B status_flags -> capability_flags_2 at pos+18..pos+20
+    if frame.len() >= pos + 20 {
+        let hi = u16::from_le_bytes([frame[pos + 18], frame[pos + 19]]);
+        let masked_hi = hi & !(((MYSQL_FORBIDDEN_WITH_POLICY >> 16) & 0xffff) as u16);
+        let bytes = masked_hi.to_le_bytes();
+        frame[pos + 18] = bytes[0];
+        frame[pos + 19] = bytes[1];
+    }
+}
+
+/// Parse `COM_CHANGE_USER` (`0x11`) payload (`&payload[1..]`) to extract the
+/// requested `(user, database)` so re-authentication cannot bypass ACLs.
+fn parse_mysql_change_user(rest: &[u8], client_caps: u32) -> Option<(String, String)> {
+    let nul = rest.iter().position(|&b| b == 0)?;
+    let user = String::from_utf8_lossy(&rest[..nul]).into_owned();
+    let mut pos = nul + 1;
+    if client_caps & MYSQL_CLIENT_SECURE_CONNECTION != 0 {
+        let auth_len = *rest.get(pos)? as usize;
+        pos = pos.checked_add(1)?.checked_add(auth_len)?;
+    } else {
+        let auth_nul = rest.get(pos..)?.iter().position(|&b| b == 0)?;
+        pos = pos.checked_add(auth_nul + 1)?;
+    }
+    let database = if pos < rest.len() {
+        let db_slice = &rest[pos..];
+        let db_end = db_slice
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(db_slice.len());
+        String::from_utf8_lossy(&db_slice[..db_end]).into_owned()
+    } else {
+        String::new()
+    };
+    Some((user, database))
+}
 
 /// Build a valid MySQL v4.1+ `ERR_Packet`.
 pub fn mysql_err_packet(seq_id: u8, code: u16, sqlstate: &[u8; 5], message: &str) -> Bytes {
@@ -1323,6 +1635,8 @@ struct MysqlInspector {
     policy: Arc<CompiledProtocolPolicy>,
     metrics: ProtocolMetrics,
     phase: MysqlPhase,
+    seen_server_greeting: bool,
+    client_caps: u32,
     user: String,
     database: String,
     client_buf: BytesMut,
@@ -1343,6 +1657,8 @@ impl MysqlInspector {
             policy,
             metrics,
             phase: MysqlPhase::Handshake,
+            seen_server_greeting: false,
+            client_caps: 0,
             user: String::new(),
             database: String::new(),
             client_buf: BytesMut::new(),
@@ -1356,7 +1672,8 @@ impl MysqlInspector {
 
 impl ProtocolInspector for MysqlInspector {
     fn is_passthrough(&self) -> bool {
-        self.phase == MysqlPhase::TlsBypass
+        !self.policy.has_mysql_policy()
+            && self.phase == MysqlPhase::TlsBypass
             && self.client_buf.is_empty()
             && self.upstream_buf.is_empty()
     }
@@ -1386,12 +1703,36 @@ impl ProtocolInspector for MysqlInspector {
             let seq_id = self.client_buf[3];
             let total = 4 + payload_len;
             if total > MAX_INSPECT_FRAME {
-                // Never fail open on oversized SQL/DB command frames when policy is active.
-                if self.phase == MysqlPhase::Authenticated
-                    && (self.policy.has_sql_policy() || !self.policy.allowed_databases.is_empty())
-                {
+                // Never fail open on oversized handshakes or SQL/DB/admin
+                // command frames when any MySQL policy is active.
+                if self.phase == MysqlPhase::Handshake && self.policy.has_mysql_policy() {
+                    self.metrics
+                        .blocked
+                        .with_label_values(&[
+                            self.policy.listener.as_str(),
+                            "mysql",
+                            "oversized_handshake",
+                        ])
+                        .inc();
+                    reply.put_slice(&mysql_err_packet(
+                        seq_id.wrapping_add(1),
+                        1045,
+                        b"28000",
+                        "MySQL handshake exceeds gateway inspection size limit",
+                    ));
+                    return InspectAction {
+                        forward: forward.freeze(),
+                        reply_to_client: reply.freeze(),
+                        close: true,
+                        close_outcome: Some("protocol_blocked"),
+                    };
+                }
+                if self.phase == MysqlPhase::Authenticated && self.policy.has_mysql_policy() {
                     if let Some(&cmd) = self.client_buf.get(4) {
-                        if matches!(cmd, 0x02 | 0x03 | 0x16) {
+                        if matches!(
+                            cmd,
+                            0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x08 | 0x0c | 0x0d | 0x11 | 0x16
+                        ) {
                             self.metrics
                                 .blocked
                                 .with_label_values(&[
@@ -1435,12 +1776,76 @@ impl ProtocolInspector for MysqlInspector {
                         let flags =
                             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                         if flags & MYSQL_CLIENT_SSL != 0 {
-                            // Client initiated native MySQL SSLRequest upgrade; forward untouched.
+                            if self.policy.has_mysql_policy() {
+                                self.metrics
+                                    .blocked
+                                    .with_label_values(&[
+                                        self.policy.listener.as_str(),
+                                        "mysql",
+                                        "ssl_upgrade",
+                                    ])
+                                    .inc();
+                                tracing::warn!(
+                                    listener = %self.policy.listener,
+                                    protocol = "mysql",
+                                    peer = %self.peer,
+                                    "blocked native MySQL SSLRequest upgrade under active policy"
+                                );
+                                reply.put_slice(&mysql_err_packet(
+                                    seq_id.wrapping_add(1),
+                                    1045,
+                                    b"28000",
+                                    "Native MySQL SSL upgrade is disabled by gateway policy; use gateway TLS termination",
+                                ));
+                                return InspectAction {
+                                    forward: forward.freeze(),
+                                    reply_to_client: reply.freeze(),
+                                    close: true,
+                                    close_outcome: Some("protocol_blocked"),
+                                };
+                            }
+                            // No policy active: forward native MySQL SSLRequest untouched.
                             self.phase = MysqlPhase::TlsBypass;
                             forward.put_slice(&frame);
                             forward.put_slice(&self.client_buf.split());
                             break;
                         }
+                    }
+                    if payload.len() >= 32 {
+                        let flags =
+                            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        if self.policy.has_mysql_policy()
+                            && (flags & MYSQL_FORBIDDEN_WITH_POLICY != 0)
+                        {
+                            self.metrics
+                                .blocked
+                                .with_label_values(&[
+                                    self.policy.listener.as_str(),
+                                    "mysql",
+                                    "unsupported_capability",
+                                ])
+                                .inc();
+                            tracing::warn!(
+                                listener = %self.policy.listener,
+                                protocol = "mysql",
+                                peer = %self.peer,
+                                flags,
+                                "blocked MySQL client negotiating forbidden capability under policy"
+                            );
+                            reply.put_slice(&mysql_err_packet(
+                                seq_id.wrapping_add(1),
+                                1045,
+                                b"28000",
+                                "Unsupported MySQL capability (SSL/compression/query-attributes) under gateway policy",
+                            ));
+                            return InspectAction {
+                                forward: forward.freeze(),
+                                reply_to_client: reply.freeze(),
+                                close: true,
+                                close_outcome: Some("protocol_blocked"),
+                            };
+                        }
+                        self.client_caps = flags;
                     }
                     match parse_mysql_handshake_response(payload) {
                         Some((user, db)) => {
@@ -1516,9 +1921,7 @@ impl ProtocolInspector for MysqlInspector {
                             );
                         }
                         None => {
-                            if !self.policy.allowed_users.is_empty()
-                                || !self.policy.allowed_databases.is_empty()
-                            {
+                            if self.policy.has_mysql_policy() {
                                 self.metrics
                                     .blocked
                                     .with_label_values(&[
@@ -1587,6 +1990,130 @@ impl ProtocolInspector for MysqlInspector {
                             self.pending_cmd_started = Some(Instant::now());
                             forward.put_slice(&frame);
                         }
+                        // COM_CHANGE_USER (re-authentication / database switch)
+                        0x11 => match parse_mysql_change_user(&payload[1..], self.client_caps) {
+                            Some((user, db)) => {
+                                if !self.policy.user_allowed(&user) {
+                                    self.metrics
+                                        .blocked
+                                        .with_label_values(&[
+                                            self.policy.listener.as_str(),
+                                            "mysql",
+                                            "user",
+                                        ])
+                                        .inc();
+                                    reply.put_slice(&mysql_err_packet(
+                                        seq_id.wrapping_add(1),
+                                        1045,
+                                        b"28000",
+                                        "Access denied for user by gateway policy",
+                                    ));
+                                    return InspectAction {
+                                        forward: forward.freeze(),
+                                        reply_to_client: reply.freeze(),
+                                        close: true,
+                                        close_outcome: Some("protocol_blocked"),
+                                    };
+                                }
+                                if !db.is_empty() && !self.policy.database_allowed(&db) {
+                                    self.metrics
+                                        .blocked
+                                        .with_label_values(&[
+                                            self.policy.listener.as_str(),
+                                            "mysql",
+                                            "database",
+                                        ])
+                                        .inc();
+                                    reply.put_slice(&mysql_err_packet(
+                                        seq_id.wrapping_add(1),
+                                        1044,
+                                        b"42000",
+                                        "Access denied for database by gateway policy",
+                                    ));
+                                    return InspectAction {
+                                        forward: forward.freeze(),
+                                        reply_to_client: reply.freeze(),
+                                        close: true,
+                                        close_outcome: Some("protocol_blocked"),
+                                    };
+                                }
+                                self.user = user;
+                                if !db.is_empty() {
+                                    self.database = db;
+                                }
+                                self.phase = MysqlPhase::AuthInProgress;
+                                forward.put_slice(&frame);
+                            }
+                            None => {
+                                if self.policy.has_mysql_policy() {
+                                    self.metrics
+                                        .blocked
+                                        .with_label_values(&[
+                                            self.policy.listener.as_str(),
+                                            "mysql",
+                                            "bad_change_user",
+                                        ])
+                                        .inc();
+                                    reply.put_slice(&mysql_err_packet(
+                                        seq_id.wrapping_add(1),
+                                        1045,
+                                        b"28000",
+                                        "Malformed COM_CHANGE_USER rejected by gateway policy",
+                                    ));
+                                    return InspectAction {
+                                        forward: forward.freeze(),
+                                        reply_to_client: reply.freeze(),
+                                        close: true,
+                                        close_outcome: Some("protocol_blocked"),
+                                    };
+                                }
+                                forward.put_slice(&frame);
+                            }
+                        },
+                        // DDL & administrative binary opcodes:
+                        // COM_CREATE_DB (0x05), COM_DROP_DB (0x06), COM_REFRESH (0x07),
+                        // COM_SHUTDOWN (0x08), COM_PROCESS_KILL (0x0c), COM_DEBUG (0x0d)
+                        0x05 | 0x06 | 0x07 | 0x08 | 0x0c | 0x0d => {
+                            let verb = match cmd {
+                                0x05 => "CREATE",
+                                0x06 => "DROP",
+                                0x07 => "FLUSH",
+                                0x08 => "SHUTDOWN",
+                                0x0c => "KILL",
+                                _ => "DEBUG",
+                            };
+                            if self.policy.sql_verb_blocked(verb) {
+                                self.metrics
+                                    .blocked
+                                    .with_label_values(&[
+                                        self.policy.listener.as_str(),
+                                        "mysql",
+                                        "command",
+                                    ])
+                                    .inc();
+                                tracing::warn!(
+                                    listener = %self.policy.listener,
+                                    protocol = "mysql",
+                                    peer = %self.peer,
+                                    user = %self.user,
+                                    database = %self.database,
+                                    opcode = cmd,
+                                    verb,
+                                    "blocked MySQL administrative opcode by gateway policy"
+                                );
+                                let msg =
+                                    format!("MySQL command '{verb}' blocked by gateway policy");
+                                reply.put_slice(&mysql_err_packet(
+                                    seq_id.wrapping_add(1),
+                                    1142,
+                                    b"42000",
+                                    &msg,
+                                ));
+                                continue;
+                            }
+                            self.pending_cmd_started = Some(Instant::now());
+                            forward.put_slice(&frame);
+                        }
                         // COM_QUERY (0x03) or COM_STMT_PREPARE (0x16)
                         0x03 | 0x16 => {
                             let sql = String::from_utf8_lossy(&payload[1..]);
@@ -1619,7 +2146,33 @@ impl ProtocolInspector for MysqlInspector {
                                 ));
                                 continue;
                             }
-                            let verbs = sql_statement_verbs_for(&sql, SqlDialect::Mysql);
+                            let verbs = match inspect_sql_verbs(
+                                &sql,
+                                SqlDialect::Mysql,
+                                self.policy.has_sql_policy(),
+                            ) {
+                                Ok(v) => v,
+                                Err(reason) => {
+                                    self.metrics
+                                        .blocked
+                                        .with_label_values(&[
+                                            self.policy.listener.as_str(),
+                                            "mysql",
+                                            "command",
+                                        ])
+                                        .inc();
+                                    let msg = format!(
+                                        "SQL query '{reason}' blocked by gateway policy"
+                                    );
+                                    reply.put_slice(&mysql_err_packet(
+                                        seq_id.wrapping_add(1),
+                                        1142,
+                                        b"42000",
+                                        &msg,
+                                    ));
+                                    continue;
+                                }
+                            };
                             if let Some(blocked) =
                                 verbs.iter().find(|v| self.policy.sql_verb_blocked(v))
                             {
@@ -1681,13 +2234,23 @@ impl ProtocolInspector for MysqlInspector {
     }
 
     fn on_upstream(&mut self, mut data: &[u8]) -> InspectAction {
-        let forward = Bytes::copy_from_slice(data);
         if self.phase == MysqlPhase::TlsBypass {
             return InspectAction {
-                forward,
+                forward: Bytes::copy_from_slice(data),
                 ..Default::default()
             };
         }
+
+        // Before the server's Initial Handshake Packet (v10) is forwarded to
+        // the client, strip capability flags (SSL, compression, query
+        // attributes) that would undermine active gateway policies.
+        let mut greeting_forward = BytesMut::new();
+        let buffering_greeting = !self.seen_server_greeting && self.policy.has_mysql_policy();
+        let passthrough_forward = if buffering_greeting {
+            None
+        } else {
+            Some(Bytes::copy_from_slice(data))
+        };
 
         if self.upstream_skip > 0 {
             let take = self.upstream_skip.min(data.len());
@@ -1703,14 +2266,32 @@ impl ProtocolInspector for MysqlInspector {
             let total = 4 + payload_len;
             if total > MAX_INSPECT_FRAME {
                 let avail = self.upstream_buf.len();
-                self.upstream_buf.clear();
+                if !self.seen_server_greeting {
+                    self.seen_server_greeting = true;
+                    if buffering_greeting {
+                        greeting_forward.put_slice(&self.upstream_buf.split());
+                    } else {
+                        self.upstream_buf.clear();
+                    }
+                } else {
+                    self.upstream_buf.clear();
+                }
                 self.upstream_skip = total.saturating_sub(avail);
                 break;
             }
             if self.upstream_buf.len() < total {
                 break;
             }
-            let frame = self.upstream_buf.split_to(total);
+            let mut frame = self.upstream_buf.split_to(total);
+            if !self.seen_server_greeting {
+                self.seen_server_greeting = true;
+                if self.policy.has_mysql_policy() {
+                    strip_mysql_server_greeting_caps(&mut frame);
+                }
+            }
+            if buffering_greeting {
+                greeting_forward.put_slice(&frame);
+            }
             let first = frame.get(4).copied().unwrap_or(0);
             if self.phase == MysqlPhase::AuthInProgress && first == 0x00 {
                 self.phase = MysqlPhase::Authenticated;
@@ -1741,6 +2322,18 @@ impl ProtocolInspector for MysqlInspector {
             }
         }
 
+        // If the greeting finished inside this chunk and trailing incomplete
+        // bytes arrived after it, forward them so nothing stalls in `upstream_buf`.
+        let forward = match passthrough_forward {
+            Some(b) => b,
+            None => {
+                if self.seen_server_greeting && !self.upstream_buf.is_empty() {
+                    greeting_forward.put_slice(&self.upstream_buf);
+                }
+                greeting_forward.freeze()
+            }
+        };
+
         InspectAction {
             forward,
             ..Default::default()
@@ -1752,109 +2345,135 @@ impl ProtocolInspector for MysqlInspector {
 // Redis RESP2 / RESP3 Wire Protocol (Pipeline-Safe)
 // ============================================================================
 
-fn is_redis_mutating(cmd: &str) -> bool {
+/// Explicit read-only Redis command allowlist used when `read_only = true` so
+/// newly added, module, administrative, or write-capable commands (such as
+/// `BITFIELD`, `GEORADIUS` with `STORE`, `ZREMRANGEBY*`, `ZRANGESTORE`,
+/// `LINSERT`, `CLUSTER`, `CLIENT`, `PUBLISH`, `MONITOR`, `SYNC`, `RESTORE-ASKING`)
+/// fail closed automatically.
+fn is_redis_read_only(cmd: &str) -> bool {
     matches!(
         cmd,
-        "SET"
-            | "SETEX"
-            | "PSETEX"
-            | "SETNX"
-            | "SETBIT"
-            | "BITOP"
-            | "MSET"
-            | "MSETNX"
-            | "APPEND"
-            | "GETSET"
-            | "GETDEL"
-            | "GETEX"
-            | "SETRANGE"
-            | "INCR"
-            | "INCRBY"
-            | "INCRBYFLOAT"
-            | "DECR"
-            | "DECRBY"
-            | "DEL"
-            | "UNLINK"
-            | "EXPIRE"
-            | "PEXPIRE"
-            | "EXPIREAT"
-            | "PEXPIREAT"
-            | "PERSIST"
-            | "RENAME"
-            | "RENAMENX"
-            | "COPY"
-            | "RESTORE"
-            | "SORT"
-            | "HSET"
-            | "HSETNX"
-            | "HMSET"
-            | "HDEL"
-            | "HINCRBY"
-            | "HINCRBYFLOAT"
-            | "LPUSH"
-            | "LPUSHX"
-            | "RPUSH"
-            | "RPUSHX"
-            | "LPOP"
-            | "RPOP"
-            | "BLPOP"
-            | "BRPOP"
-            | "RPOPLPUSH"
-            | "BRPOPLPUSH"
-            | "LSET"
-            | "LREM"
-            | "LTRIM"
-            | "LMOVE"
-            | "BLMOVE"
-            | "LMPOP"
-            | "BLMPOP"
-            | "SADD"
-            | "SREM"
-            | "SPOP"
-            | "SMOVE"
-            | "SINTERSTORE"
-            | "SUNIONSTORE"
-            | "SDIFFSTORE"
-            | "ZADD"
-            | "ZREM"
-            | "ZINCRBY"
-            | "ZPOPMIN"
-            | "ZPOPMAX"
-            | "BZPOPMIN"
-            | "BZPOPMAX"
-            | "ZMPOP"
-            | "BZMPOP"
-            | "ZINTERSTORE"
-            | "ZUNIONSTORE"
-            | "ZDIFFSTORE"
-            | "PFADD"
-            | "PFMERGE"
-            | "XADD"
-            | "XDEL"
-            | "XTRIM"
-            | "XGROUP"
-            | "XACK"
-            | "XCLAIM"
-            | "XAUTOCLAIM"
-            | "FLUSHDB"
-            | "FLUSHALL"
-            | "EVAL"
-            | "EVALSHA"
-            | "FCALL"
-            | "SCRIPT"
-            | "FUNCTION"
-            | "CONFIG"
-            | "SHUTDOWN"
-            | "SAVE"
-            | "BGSAVE"
-            | "BGREWRITEAOF"
-            | "SLAVEOF"
-            | "REPLICAOF"
-            | "DEBUG"
-            | "MIGRATE"
-            | "SWAPDB"
-            | "ACL"
-            | "MODULE"
+        // Connection / auth / session / server introspection
+        "PING"
+            | "ECHO"
+            | "QUIT"
+            | "SELECT"
+            | "AUTH"
+            | "HELLO"
+            | "RESET"
+            | "READONLY"
+            | "ROLE"
+            | "TIME"
+            | "INFO"
+            | "DBSIZE"
+            | "LASTSAVE"
+            | "LOLWUT"
+            | "COMMAND"
+            // Pub/Sub receive & introspection (PUBLISH / SPUBLISH excluded)
+            | "SUBSCRIBE"
+            | "UNSUBSCRIBE"
+            | "PSUBSCRIBE"
+            | "PUNSUBSCRIBE"
+            | "SSUBSCRIBE"
+            | "SUNSUBSCRIBE"
+            | "PUBSUB"
+            // Transactions (each queued command is individually enforced)
+            | "MULTI"
+            | "EXEC"
+            | "DISCARD"
+            | "WATCH"
+            | "UNWATCH"
+            // Strings
+            | "GET"
+            | "MGET"
+            | "STRLEN"
+            | "GETRANGE"
+            | "SUBSTR"
+            | "GETBIT"
+            | "BITCOUNT"
+            | "BITPOS"
+            | "BITFIELD_RO"
+            | "LCS"
+            // Generic key inspection
+            | "EXISTS"
+            | "TYPE"
+            | "TTL"
+            | "PTTL"
+            | "EXPIRETIME"
+            | "PEXPIRETIME"
+            | "OBJECT"
+            | "SCAN"
+            | "RANDOMKEY"
+            | "DUMP"
+            | "KEYS"
+            // Hashes
+            | "HGET"
+            | "HMGET"
+            | "HGETALL"
+            | "HEXISTS"
+            | "HKEYS"
+            | "HVALS"
+            | "HLEN"
+            | "HSTRLEN"
+            | "HSCAN"
+            | "HRANDFIELD"
+            // Lists
+            | "LRANGE"
+            | "LINDEX"
+            | "LLEN"
+            | "LPOS"
+            // Sets
+            | "SMEMBERS"
+            | "SISMEMBER"
+            | "SMISMEMBER"
+            | "SCARD"
+            | "SRANDMEMBER"
+            | "SINTER"
+            | "SINTERCARD"
+            | "SUNION"
+            | "SDIFF"
+            | "SSCAN"
+            // Sorted sets
+            | "ZRANGE"
+            | "ZREVRANGE"
+            | "ZRANGEBYSCORE"
+            | "ZREVRANGEBYSCORE"
+            | "ZRANGEBYLEX"
+            | "ZREVRANGEBYLEX"
+            | "ZCARD"
+            | "ZCOUNT"
+            | "ZLEXCOUNT"
+            | "ZSCORE"
+            | "ZMSCORE"
+            | "ZRANK"
+            | "ZREVRANK"
+            | "ZSCAN"
+            | "ZRANDMEMBER"
+            | "ZINTER"
+            | "ZINTERCARD"
+            | "ZUNION"
+            | "ZDIFF"
+            // HyperLogLog
+            | "PFCOUNT"
+            // Streams
+            | "XLEN"
+            | "XRANGE"
+            | "XREVRANGE"
+            | "XREAD"
+            | "XINFO"
+            | "XPENDING"
+            // Geo (strictly read-only variants; GEORADIUS/GEORADIUSBYMEMBER excluded)
+            | "GEOPOS"
+            | "GEODIST"
+            | "GEOHASH"
+            | "GEOSEARCH"
+            | "GEORADIUS_RO"
+            | "GEORADIUSBYMEMBER_RO"
+            // Read-only scripting & sorting
+            | "EVAL_RO"
+            | "EVALSHA_RO"
+            | "FCALL_RO"
+            | "SORT_RO"
     )
 }
 
@@ -1879,11 +2498,121 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
+#[inline]
+fn is_redis_inline_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse the first token of a Redis inline command using Redis's exact
+/// byte-level `sdssplitargs()` quoting and escape rules (`\xHH`, `\n\r\t\b\a`,
+/// `\<char>`, `"..."`, `'...'`). Operates directly on raw bytes so non-UTF-8
+/// binary arguments later on the line never collapse the command token.
+///
+/// Returns `Ok(None)` only for whitespace-only lines (ignored by Redis),
+/// `Ok(Some(UPPERCASE_CMD))` for a valid first token, or `Err(())` for
+/// malformed inline quoting (unterminated quote or non-space after closing quote).
+fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<String>, ()> {
+    let mut i = 0;
+    while i < trimmed.len() && is_redis_inline_space(trimmed[i]) {
+        i += 1;
+    }
+    if i >= trimmed.len() {
+        return Ok(None);
+    }
+
+    let mut token = Vec::new();
+    let mut inq = false;
+    let mut insq = false;
+
+    while i < trimmed.len() {
+        let b = trimmed[i];
+        if inq {
+            if b == b'\\' {
+                if i + 3 < trimmed.len()
+                    && trimmed[i + 1] == b'x'
+                    && let (Some(hi), Some(lo)) =
+                        (hex_nibble(trimmed[i + 2]), hex_nibble(trimmed[i + 3]))
+                {
+                    token.push((hi << 4) | lo);
+                    i += 4;
+                    continue;
+                }
+                if i + 1 >= trimmed.len() {
+                    return Err(());
+                }
+                let esc = match trimmed[i + 1] {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'b' => 0x08,
+                    b'a' => 0x07,
+                    other => other,
+                };
+                token.push(esc);
+                i += 2;
+            } else if b == b'"' {
+                // Redis `sdssplitargs` rejects non-whitespace immediately after closing `"`.
+                if i + 1 < trimmed.len() && !is_redis_inline_space(trimmed[i + 1]) {
+                    return Err(());
+                }
+                inq = false;
+                break;
+            } else {
+                token.push(b);
+                i += 1;
+            }
+        } else if insq {
+            if b == b'\\' && i + 1 < trimmed.len() && trimmed[i + 1] == b'\'' {
+                token.push(b'\'');
+                i += 2;
+            } else if b == b'\'' {
+                if i + 1 < trimmed.len() && !is_redis_inline_space(trimmed[i + 1]) {
+                    return Err(());
+                }
+                insq = false;
+                break;
+            } else {
+                token.push(b);
+                i += 1;
+            }
+        } else if is_redis_inline_space(b) {
+            break;
+        } else if b == b'"' {
+            inq = true;
+            i += 1;
+        } else if b == b'\'' {
+            insq = true;
+            i += 1;
+        } else {
+            token.push(b);
+            i += 1;
+        }
+    }
+
+    if inq || insq {
+        return Err(());
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&token).to_ascii_uppercase(),
+    ))
+}
+
 /// Try to parse one complete RESP2 client command (multibulk `*N\r\n...` or
 /// inline `CMD arg\r\n`) from `buf`.
-/// Returns `Ok(Some((total_bytes, uppercase_cmd)))`, `Ok(None)` if incomplete,
-/// or `Err(())` if malformed / oversized.
-fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, String)>, ()> {
+/// Returns `Ok(Some((total_bytes, Some(uppercase_cmd))))` for a command,
+/// `Ok(Some((total_bytes, None)))` for a blank inline line or empty multibulk,
+/// `Ok(None)` if incomplete, or `Err(())` if malformed / oversized.
+fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, Option<String>)>, ()> {
     if buf.is_empty() {
         return Ok(None);
     }
@@ -1898,22 +2627,7 @@ fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, String)>, ()> {
         };
         let line = &buf[..nl];
         let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-        let raw_token = std::str::from_utf8(trimmed)
-            .unwrap_or("")
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        // Redis strips matching quotes around inline command tokens (e.g. `"FLUSHALL"`).
-        let unquoted = raw_token
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| {
-                raw_token
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-            })
-            .unwrap_or(raw_token);
-        let cmd = unquoted.to_ascii_uppercase();
+        let cmd = parse_redis_inline_cmd(trimmed)?;
         return Ok(Some((nl + 1, cmd)));
     }
 
@@ -1923,7 +2637,7 @@ fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, String)>, ()> {
     let count_str = std::str::from_utf8(&buf[1..first_crlf]).map_err(|_| ())?;
     let count: i64 = count_str.parse().map_err(|_| ())?;
     if count <= 0 {
-        return Ok(Some((first_crlf + 2, String::new())));
+        return Ok(Some((first_crlf + 2, None)));
     }
     let count = count as usize;
     if count > 100_000 {
@@ -1959,19 +2673,31 @@ fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, String)>, ()> {
         if pos + bulk_len + 2 > buf.len() {
             return Ok(None);
         }
+        if &buf[pos + bulk_len..pos + bulk_len + 2] != b"\r\n" {
+            return Err(());
+        }
         if idx == 0 {
             cmd = String::from_utf8_lossy(&buf[pos..pos + bulk_len]).to_ascii_uppercase();
         }
         pos += bulk_len + 2;
     }
-    Ok(Some((pos, cmd)))
+    Ok(Some((pos, Some(cmd))))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RedisReplyParse {
+    Complete { len: usize, is_err: bool },
+    /// Top-level bulk string/error/verbatim reply larger than `MAX_INSPECT_FRAME`:
+    /// stream through via `upstream_skip` without losing framing or disabling policies.
+    LargeBulk { total: usize, is_err: bool },
+    Incomplete,
 }
 
 /// Try to locate the exact byte length of one complete RESP2/RESP3 server reply
 /// in `buf`, plus whether it is a RESP error (`-` or `!`).
-fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<Option<(usize, bool)>, ()> {
+fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
     if buf.is_empty() {
-        return Ok(None);
+        return Ok(RedisReplyParse::Incomplete);
     }
     if depth > 16 {
         return Err(());
@@ -1984,35 +2710,59 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<Option<(usize, bool)>, 
                 return if buf.len() > MAX_INSPECT_FRAME {
                     Err(())
                 } else {
-                    Ok(None)
+                    Ok(RedisReplyParse::Incomplete)
                 };
             };
-            Ok(Some((crlf + 2, prefix == b'-')))
+            Ok(RedisReplyParse::Complete {
+                len: crlf + 2,
+                is_err: prefix == b'-',
+            })
         }
         // Bulk strings ($), blob errors (!), verbatim strings (=)
         b'$' | b'!' | b'=' => {
             let Some(crlf) = find_crlf(buf) else {
-                return if buf.len() > 64 { Err(()) } else { Ok(None) };
+                return if buf.len() > 64 {
+                    Err(())
+                } else {
+                    Ok(RedisReplyParse::Incomplete)
+                };
             };
             let len_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
             let n: i64 = len_str.parse().map_err(|_| ())?;
             let header_end = crlf + 2;
             if n < 0 {
-                return Ok(Some((header_end, prefix == b'!')));
+                return Ok(RedisReplyParse::Complete {
+                    len: header_end,
+                    is_err: prefix == b'!',
+                });
             }
             let total = header_end.saturating_add(n as usize).saturating_add(2);
             if total > MAX_INSPECT_FRAME {
-                return Err(());
+                return if depth == 0 {
+                    Ok(RedisReplyParse::LargeBulk {
+                        total,
+                        is_err: prefix == b'!',
+                    })
+                } else {
+                    Err(())
+                };
             }
             if buf.len() < total {
-                return Ok(None);
+                return Ok(RedisReplyParse::Incomplete);
             }
-            Ok(Some((total, prefix == b'!')))
+            Ok(RedisReplyParse::Complete {
+                len: total,
+                is_err: prefix == b'!',
+            })
         }
         // RESP3 attribute prefix (`|N\r\n` + 2*N key/val elements + wrapped reply).
         b'|' => {
             let Some(crlf) = find_crlf(buf) else {
-                return if buf.len() > 64 { Err(()) } else { Ok(None) };
+                return if buf.len() > 64 {
+                    Err(())
+                } else {
+                    Ok(RedisReplyParse::Incomplete)
+                };
             };
             let count_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
             let count: i64 = count_str.parse().map_err(|_| ())?;
@@ -2024,26 +2774,38 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<Option<(usize, bool)>, 
                 }
                 for _ in 0..items {
                     match parse_redis_reply(&buf[pos..], depth + 1)? {
-                        Some((n, _)) => pos += n,
-                        None => return Ok(None),
+                        RedisReplyParse::Complete { len, .. } => pos += len,
+                        RedisReplyParse::Incomplete => return Ok(RedisReplyParse::Incomplete),
+                        RedisReplyParse::LargeBulk { .. } => return Err(()),
                     }
                 }
             }
             match parse_redis_reply(&buf[pos..], depth + 1)? {
-                Some((n, is_err)) => Ok(Some((pos + n, is_err))),
-                None => Ok(None),
+                RedisReplyParse::Complete { len, is_err } => Ok(RedisReplyParse::Complete {
+                    len: pos + len,
+                    is_err,
+                }),
+                RedisReplyParse::Incomplete => Ok(RedisReplyParse::Incomplete),
+                RedisReplyParse::LargeBulk { .. } => Err(()),
             }
         }
         // Aggregate replies: arrays (*), sets (~), pushes (>), maps (% = 2*N)
         b'*' | b'~' | b'>' | b'%' => {
             let Some(crlf) = find_crlf(buf) else {
-                return if buf.len() > 64 { Err(()) } else { Ok(None) };
+                return if buf.len() > 64 {
+                    Err(())
+                } else {
+                    Ok(RedisReplyParse::Incomplete)
+                };
             };
             let count_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
             let count: i64 = count_str.parse().map_err(|_| ())?;
             let mut pos = crlf + 2;
             if count <= 0 {
-                return Ok(Some((pos, false)));
+                return Ok(RedisReplyParse::Complete {
+                    len: pos,
+                    is_err: false,
+                });
             }
             let items = if prefix == b'%' {
                 (count as usize).saturating_mul(2)
@@ -2055,11 +2817,15 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<Option<(usize, bool)>, 
             }
             for _ in 0..items {
                 match parse_redis_reply(&buf[pos..], depth + 1)? {
-                    Some((n, _)) => pos += n,
-                    None => return Ok(None),
+                    RedisReplyParse::Complete { len, .. } => pos += len,
+                    RedisReplyParse::Incomplete => return Ok(RedisReplyParse::Incomplete),
+                    RedisReplyParse::LargeBulk { .. } => return Err(()),
                 }
             }
-            Ok(Some((pos, false)))
+            Ok(RedisReplyParse::Complete {
+                len: pos,
+                is_err: false,
+            })
         }
         _ => Err(()),
     }
@@ -2076,9 +2842,16 @@ struct RedisInspector {
     metrics: ProtocolMetrics,
     client_buf: BytesMut,
     upstream_buf: BytesMut,
+    upstream_skip: usize,
+    flush_synthetics_after_skip: bool,
     reply_queue: VecDeque<RedisReplySlot>,
     auth_failures: u32,
+    /// Only used when NO Redis security policy is configured.
     passthrough: bool,
+    /// True after entering Pub/Sub or MONITOR when a policy IS active:
+    /// upstream push frames pass directly while `on_client` continues to
+    /// inspect and enforce every client command for the life of the session.
+    upstream_unframed: bool,
 }
 
 impl RedisInspector {
@@ -2093,23 +2866,74 @@ impl RedisInspector {
             metrics,
             client_buf: BytesMut::new(),
             upstream_buf: BytesMut::new(),
+            upstream_skip: 0,
+            flush_synthetics_after_skip: false,
             reply_queue: VecDeque::new(),
             auth_failures: 0,
             passthrough: false,
+            upstream_unframed: false,
         }
+    }
+
+    fn record_upstream_reply(&mut self, is_err: bool) -> bool {
+        if is_err {
+            self.metrics
+                .errors
+                .with_label_values(&[self.policy.listener.as_str(), "redis"])
+                .inc();
+        }
+        if let Some(RedisReplySlot::Upstream { started, is_auth }) = self.reply_queue.pop_front() {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if self.policy.slow_command_ms > 0 && elapsed_ms >= self.policy.slow_command_ms {
+                self.metrics
+                    .slow_commands
+                    .with_label_values(&[self.policy.listener.as_str(), "redis"])
+                    .inc();
+                tracing::warn!(
+                    listener = %self.policy.listener,
+                    protocol = "redis",
+                    peer = %self.peer,
+                    elapsed_ms,
+                    "slow Redis command detected"
+                );
+            }
+            if is_auth && is_err && self.policy.max_auth_failures > 0 {
+                self.auth_failures = self.auth_failures.saturating_add(1);
+                if self.auth_failures >= self.policy.max_auth_failures {
+                    self.metrics
+                        .blocked
+                        .with_label_values(&[
+                            self.policy.listener.as_str(),
+                            "redis",
+                            "auth_failures",
+                        ])
+                        .inc();
+                    tracing::warn!(
+                        listener = %self.policy.listener,
+                        protocol = "redis",
+                        peer = %self.peer,
+                        failures = self.auth_failures,
+                        "closing Redis session after excessive AUTH failures"
+                    );
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
 impl ProtocolInspector for RedisInspector {
     fn is_passthrough(&self) -> bool {
-        self.passthrough
+        !self.policy.has_redis_policy()
+            && self.passthrough
             && self.reply_queue.is_empty()
             && self.client_buf.is_empty()
             && self.upstream_buf.is_empty()
     }
 
     fn on_client(&mut self, data: &[u8]) -> InspectAction {
-        if self.passthrough {
+        if self.passthrough && !self.policy.has_redis_policy() {
             return InspectAction {
                 forward: Bytes::copy_from_slice(data),
                 ..Default::default()
@@ -2121,9 +2945,13 @@ impl ProtocolInspector for RedisInspector {
 
         loop {
             match parse_redis_command(&self.client_buf) {
-                Ok(Some((frame_len, cmd))) => {
+                Ok(Some((frame_len, maybe_cmd))) => {
                     let frame = self.client_buf.split_to(frame_len);
-                    if !cmd.is_empty() && self.policy.redis_cmd_blocked(&cmd) {
+                    let Some(cmd) = maybe_cmd else {
+                        forward.put_slice(&frame);
+                        continue;
+                    };
+                    if self.policy.redis_cmd_blocked(&cmd) {
                         self.metrics
                             .blocked
                             .with_label_values(&[
@@ -2142,9 +2970,10 @@ impl ProtocolInspector for RedisInspector {
                         let err = Bytes::from(format!(
                             "-ERR command '{cmd}' blocked by gateway policy\r\n"
                         ));
-                        // Preserve exact pipeline reply ordering: emit immediately only
-                        // when no upstream replies are still pending ahead of it.
-                        if self.reply_queue.is_empty() {
+                        // Preserve exact pipeline reply ordering: emit immediately
+                        // when in unframed pubsub mode or when no upstream replies
+                        // are still pending ahead of it.
+                        if self.upstream_unframed || self.reply_queue.is_empty() {
                             reply.put_slice(&err);
                         } else if self.reply_queue.len() < MAX_PENDING_TIMESTAMPS {
                             self.reply_queue.push_back(RedisReplySlot::Synthetic(err));
@@ -2160,23 +2989,58 @@ impl ProtocolInspector for RedisInspector {
                             };
                         }
                     } else {
-                        if !cmd.is_empty() {
-                            let bucket = redis_cmd_bucket(&cmd);
+                        // Never allow AUTH/HELLO brute-forcing after switching
+                        // upstream into unframed pubsub/streaming mode.
+                        if self.upstream_unframed
+                            && self.policy.max_auth_failures > 0
+                            && matches!(cmd.as_str(), "AUTH" | "HELLO")
+                        {
                             self.metrics
-                                .commands
+                                .blocked
                                 .with_label_values(&[
                                     self.policy.listener.as_str(),
                                     "redis",
-                                    bucket,
+                                    "auth_after_pubsub",
                                 ])
                                 .inc();
-                            // Pub/Sub or MONITOR switches the stream into server-pushed frames.
-                            if matches!(
-                                cmd.as_str(),
-                                "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "MONITOR" | "SYNC"
-                            ) {
+                            reply.put_slice(
+                                b"-ERR AUTH/HELLO not allowed after entering streaming mode\r\n",
+                            );
+                            return InspectAction {
+                                forward: forward.freeze(),
+                                reply_to_client: reply.freeze(),
+                                close: true,
+                                close_outcome: Some("protocol_blocked"),
+                            };
+                        }
+                        let bucket = redis_cmd_bucket(&cmd);
+                        self.metrics
+                            .commands
+                            .with_label_values(&[
+                                self.policy.listener.as_str(),
+                                "redis",
+                                bucket,
+                            ])
+                            .inc();
+                        // Pub/Sub or MONITOR switches upstream into server-pushed frames.
+                        // When any Redis policy is active, NEVER disable client-side
+                        // command enforcement; only decouple upstream reply framing.
+                        if matches!(
+                            cmd.as_str(),
+                            "SUBSCRIBE"
+                                | "PSUBSCRIBE"
+                                | "SSUBSCRIBE"
+                                | "MONITOR"
+                                | "SYNC"
+                                | "PSYNC"
+                        ) {
+                            if self.policy.has_redis_policy() {
+                                self.upstream_unframed = true;
+                            } else {
                                 self.passthrough = true;
-                            } else if self.reply_queue.len() < MAX_PENDING_TIMESTAMPS {
+                            }
+                        } else if !self.upstream_unframed {
+                            if self.reply_queue.len() < MAX_PENDING_TIMESTAMPS {
                                 self.reply_queue.push_back(RedisReplySlot::Upstream {
                                     started: Instant::now(),
                                     is_auth: cmd == "AUTH" || cmd == "HELLO",
@@ -2233,78 +3097,61 @@ impl ProtocolInspector for RedisInspector {
         }
     }
 
-    fn on_upstream(&mut self, data: &[u8]) -> InspectAction {
-        if self.passthrough {
+    fn on_upstream(&mut self, mut data: &[u8]) -> InspectAction {
+        if self.passthrough || self.upstream_unframed {
+            let mut forward = BytesMut::with_capacity(data.len() + self.upstream_buf.len());
+            if !self.upstream_buf.is_empty() {
+                forward.put_slice(&self.upstream_buf.split());
+            }
+            while let Some(slot) = self.reply_queue.pop_front() {
+                if let RedisReplySlot::Synthetic(err) = slot {
+                    forward.put_slice(&err);
+                }
+            }
+            forward.put_slice(data);
             return InspectAction {
-                forward: Bytes::copy_from_slice(data),
+                forward: forward.freeze(),
                 ..Default::default()
             };
         }
-        self.upstream_buf.put_slice(data);
         let mut forward = BytesMut::with_capacity(data.len());
         let mut close = false;
         let mut close_outcome = None;
 
+        if self.upstream_skip > 0 {
+            let take = self.upstream_skip.min(data.len());
+            forward.put_slice(&data[..take]);
+            self.upstream_skip -= take;
+            data = &data[take..];
+            if self.upstream_skip == 0 && self.flush_synthetics_after_skip {
+                self.flush_synthetics_after_skip = false;
+                while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
+                    if let Some(RedisReplySlot::Synthetic(err)) = self.reply_queue.pop_front() {
+                        forward.put_slice(&err);
+                    }
+                }
+            }
+        }
+        self.upstream_buf.put_slice(data);
+
         // Drain any synthetic replies that happen to sit at the head before upstream data.
-        while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
-            if let Some(RedisReplySlot::Synthetic(err)) = self.reply_queue.pop_front() {
-                forward.put_slice(&err);
+        if self.upstream_skip == 0 {
+            while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
+                if let Some(RedisReplySlot::Synthetic(err)) = self.reply_queue.pop_front() {
+                    forward.put_slice(&err);
+                }
             }
         }
 
-        loop {
+        while self.upstream_skip == 0 {
             match parse_redis_reply(&self.upstream_buf, 0) {
-                Ok(Some((frame_len, is_err))) => {
-                    let frame = self.upstream_buf.split_to(frame_len);
+                Ok(RedisReplyParse::Complete { len, is_err }) => {
+                    let frame = self.upstream_buf.split_to(len);
                     forward.put_slice(&frame);
-                    if is_err {
-                        self.metrics
-                            .errors
-                            .with_label_values(&[self.policy.listener.as_str(), "redis"])
-                            .inc();
-                    }
-                    if let Some(RedisReplySlot::Upstream { started, is_auth }) =
-                        self.reply_queue.pop_front()
-                    {
-                        let elapsed_ms = started.elapsed().as_millis() as u64;
-                        if self.policy.slow_command_ms > 0
-                            && elapsed_ms >= self.policy.slow_command_ms
-                        {
-                            self.metrics
-                                .slow_commands
-                                .with_label_values(&[self.policy.listener.as_str(), "redis"])
-                                .inc();
-                            tracing::warn!(
-                                listener = %self.policy.listener,
-                                protocol = "redis",
-                                peer = %self.peer,
-                                elapsed_ms,
-                                "slow Redis command detected"
-                            );
-                        }
-                        if is_auth && is_err && self.policy.max_auth_failures > 0 {
-                            self.auth_failures = self.auth_failures.saturating_add(1);
-                            if self.auth_failures >= self.policy.max_auth_failures {
-                                self.metrics
-                                    .blocked
-                                    .with_label_values(&[
-                                        self.policy.listener.as_str(),
-                                        "redis",
-                                        "auth_failures",
-                                    ])
-                                    .inc();
-                                tracing::warn!(
-                                    listener = %self.policy.listener,
-                                    protocol = "redis",
-                                    peer = %self.peer,
-                                    failures = self.auth_failures,
-                                    "closing Redis session after excessive AUTH failures"
-                                );
-                                close = true;
-                                close_outcome = Some("protocol_blocked");
-                                break;
-                            }
-                        }
+                    if self.record_upstream_reply(is_err) {
+                        close = true;
+                        close_outcome = Some("protocol_blocked");
+                        break;
                     }
                     // Flush any synthetic blocked-command replies queued directly after this reply.
                     while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
@@ -2313,9 +3160,46 @@ impl ProtocolInspector for RedisInspector {
                         }
                     }
                 }
-                Ok(None) => break,
+                Ok(RedisReplyParse::LargeBulk { total, is_err }) => {
+                    let avail = self.upstream_buf.len();
+                    forward.put_slice(&self.upstream_buf.split());
+                    self.upstream_skip = total.saturating_sub(avail);
+                    if self.record_upstream_reply(is_err) {
+                        close = true;
+                        close_outcome = Some("protocol_blocked");
+                        break;
+                    }
+                    if self.upstream_skip == 0 {
+                        while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
+                            if let Some(RedisReplySlot::Synthetic(err)) =
+                                self.reply_queue.pop_front()
+                            {
+                                forward.put_slice(&err);
+                            }
+                        }
+                    } else {
+                        self.flush_synthetics_after_skip = true;
+                    }
+                    break;
+                }
+                Ok(RedisReplyParse::Incomplete) => break,
                 Err(()) => {
-                    // Oversized reply or server-pushed non-tracked framing: flush & switch to passthrough.
+                    // When any Redis policy is active, NEVER drop out of client
+                    // inspection on malformed or unframed upstream replies (e.g.
+                    // RESP3 streamed aggregates or excessive nesting); fail closed!
+                    if self.policy.has_redis_policy() {
+                        self.metrics
+                            .blocked
+                            .with_label_values(&[
+                                self.policy.listener.as_str(),
+                                "redis",
+                                "bad_upstream_frame",
+                            ])
+                            .inc();
+                        close = true;
+                        close_outcome = Some("protocol_blocked");
+                        break;
+                    }
                     self.passthrough = true;
                     forward.put_slice(&self.upstream_buf.split());
                     while let Some(slot) = self.reply_queue.pop_front() {
@@ -2657,7 +3541,533 @@ mod tests {
 
         // RESP3 attribute reply parses cleanly.
         let resp3 = b"|1\r\n+ttl\r\n:3600\r\n+OK\r\n";
-        assert_eq!(parse_redis_reply(resp3, 0), Ok(Some((resp3.len(), false))));
+        assert_eq!(
+            parse_redis_reply(resp3, 0),
+            Ok(RedisReplyParse::Complete {
+                len: resp3.len(),
+                is_err: false
+            })
+        );
+    }
+
+    #[test]
+    fn alert1_ssl_upgrade_rejected_for_mysql_and_postgres_under_policy_or_routes() {
+        // Postgres: must_reject_postgres_ssl automatically engages when any policy or route exists,
+        // even if postgres_reject_ssl was left at its default (false).
+        let bare = ProtocolPolicy::default();
+        let no_policy_no_routes =
+            CompiledProtocolPolicy::compile_with_routes("pg-bare", TcpProtocol::Postgres, &bare, false);
+        assert!(!no_policy_no_routes.must_reject_postgres_ssl());
+
+        let with_routes =
+            CompiledProtocolPolicy::compile_with_routes("pg-routed", TcpProtocol::Postgres, &bare, true);
+        assert!(with_routes.must_reject_postgres_ssl());
+
+        let with_ro = CompiledProtocolPolicy::compile(
+            "pg-ro",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                postgres_reject_ssl: false,
+                ..Default::default()
+            },
+        );
+        assert!(with_ro.must_reject_postgres_ssl());
+
+        // MySQL: server greeting caps have SSL/COMPRESS/ZSTD/QUERY_ATTRIBUTES stripped,
+        // and a client SSLRequest packet is rejected rather than entering TlsBypass.
+        let mysql_policy = CompiledProtocolPolicy::compile(
+            "mysql-ssl",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let metrics = Metrics::new();
+        let peer: SocketAddr = "127.0.0.1:33061".parse().unwrap();
+        let mut insp = MysqlInspector::new(
+            peer,
+            mysql_policy,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+
+        // Build a synthetic MySQL v10 Initial Handshake packet advertising all forbidden caps.
+        let caps: u32 = MYSQL_CLIENT_SSL
+            | MYSQL_CLIENT_COMPRESS
+            | MYSQL_CLIENT_ZSTD_COMPRESSION_ALGORITHM
+            | MYSQL_CLIENT_QUERY_ATTRIBUTES
+            | MYSQL_CLIENT_SECURE_CONNECTION;
+        let mut payload = Vec::new();
+        payload.push(0x0a); // protocol v10
+        payload.extend_from_slice(b"8.0.36\0");
+        payload.extend_from_slice(&1u32.to_le_bytes()); // conn id
+        payload.extend_from_slice(&[1u8; 8]); // auth-plugin-data-part-1
+        payload.push(0); // filler
+        payload.extend_from_slice(&(caps as u16).to_le_bytes()); // cap_low
+        payload.push(45); // charset
+        payload.extend_from_slice(&2u16.to_le_bytes()); // status
+        payload.extend_from_slice(&((caps >> 16) as u16).to_le_bytes()); // cap_high
+        payload.push(21); // auth_plugin_data_len
+        payload.extend_from_slice(&[0u8; 10]); // reserved
+        let mut greeting = vec![payload.len() as u8, 0, 0, 0];
+        greeting.extend_from_slice(&payload);
+
+        let up = insp.on_upstream(&greeting);
+        assert_eq!(up.forward.len(), greeting.len());
+        let nul_pos = 4 + 1 + b"8.0.36".len();
+        let cap_low_off = nul_pos + 1 + 4 + 8 + 1;
+        let cap_high_off = cap_low_off + 2 + 1 + 2;
+        let out_low = u16::from_le_bytes([up.forward[cap_low_off], up.forward[cap_low_off + 1]]);
+        let out_high = u16::from_le_bytes([up.forward[cap_high_off], up.forward[cap_high_off + 1]]);
+        let out_caps = (out_low as u32) | ((out_high as u32) << 16);
+        assert_eq!(out_caps & MYSQL_FORBIDDEN_WITH_POLICY, 0);
+        assert_ne!(out_caps & MYSQL_CLIENT_SECURE_CONNECTION, 0);
+
+        // Client still attempts 32-byte SSLRequest -> must be rejected and closed.
+        let mut ssl_req = vec![32, 0, 0, 1];
+        ssl_req.extend_from_slice(&MYSQL_CLIENT_SSL.to_le_bytes());
+        ssl_req.extend_from_slice(&[0u8; 28]);
+        let act = insp.on_client(&ssl_req);
+        assert!(act.close);
+        assert!(act.forward.is_empty());
+        assert_eq!(act.reply_to_client[4], 0xff);
+        assert!(!insp.is_passthrough());
+    }
+
+    #[test]
+    fn alert2_mysql_rejects_forbidden_caps_oversized_handshake_change_user_and_admin_opcodes() {
+        let make_hs = |flags: u32, user: &[u8], db: Option<&[u8]>| {
+            let mut hs = Vec::new();
+            hs.extend_from_slice(&flags.to_le_bytes());
+            hs.extend_from_slice(&16_777_216u32.to_le_bytes());
+            hs.push(45);
+            hs.extend_from_slice(&[0u8; 23]);
+            hs.extend_from_slice(user);
+            hs.push(0);
+            hs.push(0); // auth len = 0
+            if let Some(d) = db {
+                hs.extend_from_slice(d);
+                hs.push(0);
+            }
+            let len = hs.len();
+            let mut pkt = vec![(len & 0xff) as u8, ((len >> 8) & 0xff) as u8, ((len >> 16) & 0xff) as u8, 1];
+            pkt.extend_from_slice(&hs);
+            pkt
+        };
+
+        let policy = CompiledProtocolPolicy::compile(
+            "mysql-harden",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                allowed_users: vec!["ro_user".into()],
+                allowed_databases: vec!["appdb".into()],
+                ..Default::default()
+            },
+        );
+        let metrics = Metrics::new();
+        let peer: SocketAddr = "127.0.0.1:33062".parse().unwrap();
+
+        // 1. Forbidden client capabilities (QUERY_ATTRIBUTES, COMPRESS, ZSTD) fail closed.
+        for bad_flag in [
+            MYSQL_CLIENT_QUERY_ATTRIBUTES,
+            MYSQL_CLIENT_COMPRESS,
+            MYSQL_CLIENT_ZSTD_COMPRESSION_ALGORITHM,
+        ] {
+            let mut insp = MysqlInspector::new(
+                peer,
+                policy.clone(),
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            let pkt = make_hs(
+                MYSQL_CLIENT_SECURE_CONNECTION | MYSQL_CLIENT_CONNECT_WITH_DB | bad_flag,
+                b"ro_user",
+                Some(b"appdb"),
+            );
+            let act = insp.on_client(&pkt);
+            assert!(act.close, "flag {bad_flag:#x} must close");
+            assert!(act.forward.is_empty());
+            assert_eq!(act.reply_to_client[4], 0xff);
+        }
+
+        // 2. Oversized HandshakeResponse41 during AwaitingHandshake must fail closed (not skip!).
+        let mut insp_big = MysqlInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let big_len: usize = MAX_INSPECT_FRAME + 100;
+        let hdr = [
+            (big_len & 0xff) as u8,
+            ((big_len >> 8) & 0xff) as u8,
+            ((big_len >> 16) & 0xff) as u8,
+            1,
+        ];
+        let act_big = insp_big.on_client(&hdr);
+        assert!(act_big.close);
+        assert!(act_big.forward.is_empty());
+        assert_eq!(act_big.reply_to_client[4], 0xff);
+
+        // 3. Authenticated session: admin binary opcodes (0x05..0x0d) blocked, and COM_CHANGE_USER enforced.
+        let mut insp = MysqlInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let ok_hs = make_hs(
+            MYSQL_CLIENT_SECURE_CONNECTION | MYSQL_CLIENT_CONNECT_WITH_DB,
+            b"ro_user",
+            Some(b"appdb"),
+        );
+        assert!(!insp.on_client(&ok_hs).close);
+        // Server greeting + OK_Packet transitions to Authenticated.
+        let _ = insp.on_upstream(&[7, 0, 0, 0, 0x0a, b'8', 0, 0, 0, 0, 0]);
+        let _ = insp.on_upstream(&[7, 0, 0, 2, 0x00, 0, 0, 2, 0, 0, 0]);
+
+        for opcode in [0x05u8, 0x06, 0x07, 0x08, 0x0c, 0x0d] {
+            let pkt = [5u8, 0, 0, 0, opcode, b'd', b'b', 0, 0];
+            let act = insp.on_client(&pkt);
+            assert!(act.forward.is_empty(), "opcode {opcode:#x} must be blocked");
+            assert_eq!(act.reply_to_client[4], 0xff);
+        }
+
+        // COM_CHANGE_USER (0x11) to disallowed user -> blocked and closed!
+        let mut cu = vec![0x11u8];
+        cu.extend_from_slice(b"admin\0");
+        cu.push(0); // auth len
+        cu.extend_from_slice(b"appdb\0");
+        let mut cu_pkt = vec![cu.len() as u8, 0, 0, 0];
+        cu_pkt.extend_from_slice(&cu);
+        let cu_act = insp.on_client(&cu_pkt);
+        assert!(cu_act.close);
+        assert!(cu_act.forward.is_empty());
+        assert_eq!(cu_act.reply_to_client[4], 0xff);
+
+        // COM_CHANGE_USER (0x11) to disallowed database -> blocked and closed!
+        let mut insp_cu2 = MysqlInspector::new(
+            peer,
+            policy,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        assert!(!insp_cu2.on_client(&ok_hs).close);
+        let _ = insp_cu2.on_upstream(&[7, 0, 0, 0, 0x0a, b'8', 0, 0, 0, 0, 0]);
+        let _ = insp_cu2.on_upstream(&[7, 0, 0, 2, 0x00, 0, 0, 2, 0, 0, 0]);
+        let mut cu2 = vec![0x11u8];
+        cu2.extend_from_slice(b"ro_user\0");
+        cu2.push(0);
+        cu2.extend_from_slice(b"secret_db\0");
+        let mut cu2_pkt = vec![cu2.len() as u8, 0, 0, 0];
+        cu2_pkt.extend_from_slice(&cu2);
+        let cu2_act = insp_cu2.on_client(&cu2_pkt);
+        assert!(cu2_act.close);
+        assert!(cu2_act.forward.is_empty());
+        assert_eq!(cu2_act.reply_to_client[4], 0xff);
+    }
+
+    #[test]
+    fn alert3_redis_subscribe_and_upstream_errors_never_disable_client_enforcement() {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            blocked_commands: vec!["FLUSHALL".into()],
+            max_auth_failures: 2,
+            ..Default::default()
+        };
+        let policy = CompiledProtocolPolicy::compile("redis-pubsub", TcpProtocol::Redis, &raw);
+        let metrics = Metrics::new();
+        let peer: SocketAddr = "127.0.0.1:63791".parse().unwrap();
+        let mut insp = RedisInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+
+        // 1. SUBSCRIBE enters upstream_unframed, NEVER passthrough!
+        let sub = insp.on_client(b"SUBSCRIBE ch\r\n");
+        assert!(!sub.close);
+        assert!(!insp.is_passthrough());
+        assert_eq!(sub.forward.as_ref(), b"SUBSCRIBE ch\r\n");
+
+        // Subsequent UNSUBSCRIBE + FLUSHALL MUST STILL BE BLOCKED!
+        let unsub_flush = insp.on_client(b"UNSUBSCRIBE\r\nFLUSHALL\r\n");
+        assert_eq!(unsub_flush.forward.as_ref(), b"UNSUBSCRIBE\r\n");
+        assert!(String::from_utf8_lossy(&unsub_flush.reply_to_client).contains("FLUSHALL"));
+
+        // AUTH after entering streaming mode cannot bypass max_auth_failures.
+        let auth_after = insp.on_client(b"AUTH guess1\r\n");
+        assert!(auth_after.close);
+        assert!(auth_after.forward.is_empty());
+
+        // 2. Malformed/unframed upstream reply under active policy must FAIL CLOSED (not passthrough!).
+        let mut insp2 = RedisInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let _ = insp2.on_client(b"PING\r\n");
+        let bad_up = insp2.on_upstream(b"$?\r\n");
+        assert!(bad_up.close);
+        assert!(!insp2.is_passthrough());
+
+        // 3. Large top-level bulk reply (> MAX_INSPECT_FRAME) streams cleanly while preserving framing.
+        let mut insp3 = RedisInspector::new(
+            peer,
+            policy,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let pipe = b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n*1\r\n$8\r\nFLUSHALL\r\n";
+        let c = insp3.on_client(pipe);
+        assert_eq!(c.forward.as_ref(), b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n");
+        assert!(c.reply_to_client.is_empty());
+
+        let big_len = MAX_INSPECT_FRAME + 16;
+        let header = format!("${big_len}\r\n");
+        let u1 = insp3.on_upstream(header.as_bytes());
+        assert!(!u1.close);
+        assert_eq!(u1.forward.as_ref(), header.as_bytes());
+        // Deliver remaining body + \r\n -> synthetic -ERR for FLUSHALL flushes right after!
+        let mut body = vec![b'a'; big_len];
+        body.extend_from_slice(b"\r\n");
+        let u2 = insp3.on_upstream(&body);
+        assert!(!u2.close);
+        assert!(u2.forward.starts_with(&body));
+        assert!(
+            String::from_utf8_lossy(&u2.forward[body.len()..]).contains("FLUSHALL"),
+            "synthetic blocked reply must flush after streamed large bulk"
+        );
+        assert!(!insp3.is_passthrough());
+    }
+
+    #[test]
+    fn alert4_redis_inline_sdssplitargs_and_read_only_allowlist() {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            blocked_commands: vec!["FLUSHALL".into()],
+            max_auth_failures: 1,
+            ..Default::default()
+        };
+        let policy = CompiledProtocolPolicy::compile("redis-inline", TcpProtocol::Redis, &raw);
+        let metrics = Metrics::new();
+        let peer: SocketAddr = "127.0.0.1:63792".parse().unwrap();
+        let mut insp = RedisInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+
+        // Non-UTF-8 binary payload in argument must NOT bypass inline command extraction!
+        let non_utf8 = insp.on_client(b"SET pwned \xff\xfe\r\n");
+        assert!(non_utf8.forward.is_empty());
+        assert!(String::from_utf8_lossy(&non_utf8.reply_to_client).contains("SET"));
+
+        // Hex escape and backslash escape inside double-quoted inline command token.
+        let hex_esc = insp.on_client(b"\"\\x46LUSHALL\"\r\n");
+        assert!(hex_esc.forward.is_empty());
+        assert!(String::from_utf8_lossy(&hex_esc.reply_to_client).contains("FLUSHALL"));
+
+        let bs_esc = insp.on_client(b"\"\\F\\L\\U\\S\\H\\A\\L\\L\"\r\n");
+        assert!(bs_esc.forward.is_empty());
+        assert!(String::from_utf8_lossy(&bs_esc.reply_to_client).contains("FLUSHALL"));
+
+        // Escaped AUTH is tracked for max_auth_failures!
+        let auth_esc = insp.on_client(b"\"\\x41UTH\" wrong\r\n");
+        assert!(!auth_esc.forward.is_empty());
+        let auth_err = insp.on_upstream(b"-WRONGPASS invalid\r\n");
+        assert!(auth_err.close);
+
+        // Unterminated quote and malformed multibulk CRLF fail closed under policy.
+        let mut insp_q = RedisInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        assert!(insp_q.on_client(b"\"FLUSHALL\r\n").close);
+
+        let mut insp_mb = RedisInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        assert!(insp_mb.on_client(b"*1\r\n$3\r\nGETXX").close);
+
+        // Read-only allowlist blocks omitted mutating/admin commands and permits safe reads.
+        for blocked in [
+            "ZREMRANGEBYRANK",
+            "ZREMRANGEBYSCORE",
+            "LINSERT",
+            "BITFIELD",
+            "GEOADD",
+            "GEORADIUS",
+            "CLIENT",
+            "PUBLISH",
+            "SPUBLISH",
+            "CLUSTER",
+            "MONITOR",
+            "SYNC",
+            "RESTORE-ASKING",
+            "ZRANGESTORE",
+            "EVAL",
+        ] {
+            assert!(
+                policy.redis_cmd_blocked(blocked),
+                "{blocked} must be blocked under read_only"
+            );
+        }
+        for allowed in [
+            "GET",
+            "MGET",
+            "HGETALL",
+            "ZRANGE",
+            "BITFIELD_RO",
+            "GEORADIUS_RO",
+            "EVAL_RO",
+            "PING",
+            "SCAN",
+            "SUBSCRIBE",
+        ] {
+            assert!(
+                !policy.redis_cmd_blocked(allowed),
+                "{allowed} should be allowed under read_only"
+            );
+        }
+    }
+
+    #[test]
+    fn alert5_postgres_dollar_in_identifier_and_unterminated_dollar_quote() {
+        // `$` inside an unquoted identifier must NOT open a dollar-quoted literal.
+        let cte = sql_statement_verbs_for(
+            "WITH a$$ AS (DELETE FROM users RETURNING *) SELECT * FROM a$$",
+            SqlDialect::Postgres,
+        );
+        assert!(cte.contains(&"DELETE".to_string()), "got {cte:?}");
+
+        let semi = sql_statement_verbs_for(
+            "SELECT 1 AS a$$; DROP TABLE users;",
+            SqlDialect::Postgres,
+        );
+        assert!(semi.contains(&"DROP".to_string()), "got {semi:?}");
+
+        // Parameter placeholder `$1` must NOT start a dollar-quote tag.
+        let param = sql_statement_verbs_for(
+            "SELECT $1; DROP TABLE users;",
+            SqlDialect::Postgres,
+        );
+        assert!(param.contains(&"DROP".to_string()), "got {param:?}");
+
+        // Valid dollar-quoted string still masks keywords inside the literal.
+        let valid_dq = sql_statement_verbs_for(
+            "SELECT $tag$ ; DROP TABLE users $tag$",
+            SqlDialect::Postgres,
+        );
+        assert_eq!(valid_dq, vec!["SELECT"]);
+
+        // Unterminated dollar-quote fails closed when SQL policy is active.
+        assert!(inspect_sql_verbs("SELECT $$ ; DROP TABLE users", SqlDialect::Postgres, true).is_err());
+
+        let policy = CompiledProtocolPolicy::compile(
+            "pg-dq",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let metrics = Metrics::new();
+        let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let mut insp = PostgresInspector::new(
+            peer,
+            "u".into(),
+            "db".into(),
+            policy,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let sql = b"SELECT 1 AS a$$; DROP TABLE users;\0";
+        let mut q = vec![b'Q'];
+        q.extend_from_slice(&((4 + sql.len()) as u32).to_be_bytes());
+        q.extend_from_slice(sql);
+        let act = insp.on_client(&q);
+        assert!(act.forward.is_empty());
+        assert_eq!(act.reply_to_client[0], b'E');
+    }
+
+    #[test]
+    fn alert6_mysql_sql_parser_closes_prepare_dash_backslash_mariadb_and_admin_bypasses() {
+        // 1. MySQL `--` requires whitespace/control/EOF after `--`; `--0` is unary negation!
+        let dash = sql_statement_verbs_for("SELECT 1--0; DROP TABLE users", SqlDialect::Mysql);
+        assert!(dash.contains(&"DROP".to_string()), "got {dash:?}");
+        assert_eq!(
+            extract_mysql_use_databases("SELECT 1--0; USE secret_db"),
+            vec!["secret_db"]
+        );
+
+        // 2. Dual-pass backslash scanning catches NO_BACKSLASH_ESCAPES breakout while keeping safe strings clean.
+        let bs = sql_statement_verbs_for(
+            "SELECT '\\'; DROP TABLE users; -- '",
+            SqlDialect::Mysql,
+        );
+        assert!(bs.contains(&"DROP".to_string()), "got {bs:?}");
+        let safe_bs = sql_statement_verbs_for("SELECT 'hello\\\\world'", SqlDialect::Mysql);
+        assert_eq!(safe_bs, vec!["SELECT"]);
+
+        // 3. MariaDB /*M!...*/ executable comments are inspected just like MySQL /*! ... */.
+        let mariadb = sql_statement_verbs_for("/*M!100301 DROP TABLE users */", SqlDialect::Mysql);
+        assert!(mariadb.contains(&"DROP".to_string()), "got {mariadb:?}");
+
+        // 4. Dynamic PREPARE/EXECUTE blocked under both read_only AND explicit blocked_commands.
+        let ro_policy = CompiledProtocolPolicy::compile(
+            "mysql-ro",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let drop_only_policy = CompiledProtocolPolicy::compile(
+            "mysql-drop",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                blocked_commands: vec!["DROP".into()],
+                ..Default::default()
+            },
+        );
+        for verb in ["PREPARE", "EXECUTE", "DO"] {
+            assert!(ro_policy.sql_verb_blocked(verb), "{verb} blocked in read_only");
+            assert!(
+                drop_only_policy.sql_verb_blocked(verb),
+                "{verb} blocked when blocked_commands is non-empty"
+            );
+        }
+
+        // 5. Administrative / session-mutating MySQL verbs blocked in read_only, safe read verbs allowed.
+        for blocked in [
+            "SET",
+            "SHUTDOWN",
+            "KILL",
+            "FLUSH",
+            "PURGE",
+            "RESET",
+            "INSTALL",
+            "UNINSTALL",
+            "HANDLER",
+            "BINLOG",
+            "REPLICA",
+            "SLAVE",
+        ] {
+            assert!(ro_policy.sql_verb_blocked(blocked), "{blocked} must be blocked in read_only");
+        }
+        assert!(
+            sql_statement_verbs_for("START REPLICA", SqlDialect::Mysql)
+                .iter()
+                .any(|v| ro_policy.sql_verb_blocked(v))
+        );
+        assert!(
+            !sql_statement_verbs_for("START TRANSACTION", SqlDialect::Mysql)
+                .iter()
+                .any(|v| ro_policy.sql_verb_blocked(v))
+        );
+        for allowed in ["SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK"] {
+            assert!(!ro_policy.sql_verb_blocked(allowed), "{allowed} must be allowed in read_only");
+        }
     }
 
     #[test]
