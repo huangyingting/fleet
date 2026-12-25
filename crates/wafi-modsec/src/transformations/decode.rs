@@ -1,29 +1,45 @@
 //! Decoding transformations.
 
-use super::Transformation;
 use super::unicode_map::UnicodeMap;
+use super::Transformation;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-/// Whether `bytes` has no `byte`: std's word-at-a-time look through a
-/// short value (as fast there), a vector search (memchr's, for the CPU it
-/// runs on) through a longer one.
+/// Whether `bytes` has no `byte`: eight bytes at a time with integer
+/// arithmetic through a short value, a vector search (memchr's, for the
+/// CPU it runs on) through a longer one.
+#[inline(always)]
 fn lacks(bytes: &[u8], byte: u8) -> bool {
-    if bytes.len() < 64 {
-        !bytes.contains(&byte)
-    } else {
-        memchr::memchr(byte, bytes).is_none()
+    if bytes.len() >= 64 {
+        return memchr::memchr(byte, bytes).is_none();
     }
+    let (words, rest) = bytes.as_chunks::<8>();
+    let pattern = u64::from_ne_bytes([byte; 8]);
+    words
+        .iter()
+        .all(|w| !has_zero_byte(u64::from_ne_bytes(*w) ^ pattern))
+        && !rest.contains(&byte)
 }
 
-/// Whether `bytes` has neither `one` nor `other`: one pass, a vector
-/// search but through the shortest values.
+/// Whether `bytes` has neither `one` nor `other`, as [`lacks`].
+#[inline(always)]
 fn lacks2(bytes: &[u8], one: u8, other: u8) -> bool {
-    if bytes.len() < 16 {
-        !bytes.iter().any(|&b| b == one || b == other)
-    } else {
-        memchr::memchr2(one, other, bytes).is_none()
+    if bytes.len() >= 64 {
+        return memchr::memchr2(one, other, bytes).is_none();
     }
+    let (words, rest) = bytes.as_chunks::<8>();
+    let (p, q) = (u64::from_ne_bytes([one; 8]), u64::from_ne_bytes([other; 8]));
+    words.iter().all(|w| {
+        let w = u64::from_ne_bytes(*w);
+        !has_zero_byte(w ^ p) && !has_zero_byte(w ^ q)
+    }) && !rest.iter().any(|&b| b == one || b == other)
+}
+
+/// Whether a byte of `v` is zero (exact for whether there is one).
+#[inline(always)]
+fn has_zero_byte(v: u64) -> bool {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    v.wrapping_sub(ONES) & !v & (ONES << 7) != 0
 }
 
 /// The value of an ASCII hex digit.
@@ -182,41 +198,56 @@ impl Transformation for Base64Decode {
 /// Forgiving base64 decode: `t:base64DecodeExt`.
 pub struct Base64DecodeExt;
 
-/// The value of a digit of the standard base64 alphabet, and with
-/// `url_safe` of the URL-safe one too (`-` 62, `_` 63).
-fn base64_digit(byte: u8, url_safe: bool) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        b'-' if url_safe => Some(62),
-        b'_' if url_safe => Some(63),
-        _ => None,
+/// The values of base64 digits, 64 for a byte that is none: the standard
+/// alphabet, and with the URL-safe digits (`-` 62, `_` 63) too.
+static BASE64_DIGITS: [[u8; 256]; 2] = {
+    let mut tables = [[64u8; 256]; 2];
+    let mut t = 0;
+    while t < 2 {
+        let mut i = 0;
+        while i < 26 {
+            tables[t][b'A' as usize + i] = i as u8;
+            tables[t][b'a' as usize + i] = 26 + i as u8;
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 10 {
+            tables[t][b'0' as usize + i] = 52 + i as u8;
+            i += 1;
+        }
+        tables[t][b'+' as usize] = 62;
+        tables[t][b'/' as usize] = 63;
+        t += 1;
     }
-}
+    tables[1][b'-' as usize] = 62;
+    tables[1][b'_' as usize] = 63;
+    tables
+};
 
 /// As v3's `decodeForgivenTable` (`utils/base64.cc`): the input is one
 /// stream of digits; every other byte, padding included, is skipped
 /// wherever it is. Digits left at the end make one byte of two, two of
 /// three, none of one.
 fn base64_decode_forgiving(input: &[u8], url_safe: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 2);
-    let mut bits = 0u32;
-    let mut digits = 0usize;
+    let digits = &BASE64_DIGITS[usize::from(url_safe)];
+    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    let (mut bits, mut n) = (0u32, 0);
     for &byte in input {
-        let Some(digit) = base64_digit(byte, url_safe) else {
+        let digit = digits[usize::from(byte)];
+        if digit == 64 {
             continue;
-        };
-        bits = (bits << 6) | u32::from(digit);
-        digits += 1;
-        match digits % 4 {
-            2 => out.push((bits >> 4) as u8),
-            3 => out.push((bits >> 2) as u8),
-            0 => out.push(bits as u8),
-            _ => {}
         }
+        bits = (bits << 6) | u32::from(digit);
+        n += 1;
+        if n == 4 {
+            out.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
+            (bits, n) = (0, 0);
+        }
+    }
+    match n {
+        2 => out.push((bits >> 4) as u8),
+        3 => out.extend_from_slice(&[(bits >> 10) as u8, (bits >> 2) as u8]),
+        _ => {}
     }
     out
 }
@@ -881,6 +912,73 @@ mod tests {
         }
         assert!(matches!(Base64Decode.transform(""), Cow::Borrowed(_)));
         assert!(matches!(Base64DecodeExt.transform(""), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn byte_checks_find_a_byte_anywhere() {
+        for len in 0..70 {
+            let clean: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            assert!(lacks(&clean, b'\\') && lacks2(&clean, b'%', b'+'));
+            // 0x80 next to the byte: no borrow from it fakes or hides a hit.
+            for at in 0..len {
+                for (byte, other) in [(b'\\', 0x80), (b'%', b'%'), (b'+', 0x5c)] {
+                    let mut text = clean.clone();
+                    text[at] = byte;
+                    if at + 1 < len {
+                        text[at + 1] = other;
+                    }
+                    assert!(!lacks(&text, byte), "{len} {at}");
+                    assert_eq!(lacks2(&text, b'%', b'+'), byte == b'\\', "{len} {at}");
+                }
+            }
+        }
+    }
+
+    /// The table decoder against the plain one (a digit at a time) on
+    /// pseudo-random bytes of every kind, both alphabets.
+    #[test]
+    fn base64_decoder_agrees_with_a_digit_at_a_time() {
+        fn plain(input: &[u8], url_safe: bool) -> Vec<u8> {
+            let digit = |b: u8| match b {
+                b'A'..=b'Z' => Some(b - b'A'),
+                b'a'..=b'z' => Some(b - b'a' + 26),
+                b'0'..=b'9' => Some(b - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                b'-' if url_safe => Some(62),
+                b'_' if url_safe => Some(63),
+                _ => None,
+            };
+            let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
+            for d in input.iter().filter_map(|&b| digit(b)) {
+                bits = (bits << 6) | u32::from(d);
+                n += 1;
+                match n % 4 {
+                    2 => out.push((bits >> 4) as u8),
+                    3 => out.push((bits >> 2) as u8),
+                    0 => out.push(bits as u8),
+                    _ => {}
+                }
+            }
+            out
+        }
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = (x % 40) as usize;
+            let input: Vec<u8> = (0..len)
+                .map(|i| b"QUJD=-_+/ \0\xff7zZ"[((x >> (i % 50)) as usize + i) % 15])
+                .collect();
+            for url_safe in [false, true] {
+                assert_eq!(
+                    base64_decode_forgiving(&input, url_safe),
+                    plain(&input, url_safe),
+                    "{input:?}"
+                );
+            }
+        }
     }
 
     /// As v3: every pair, hexadecimal or not, through `x2c`; an odd last
