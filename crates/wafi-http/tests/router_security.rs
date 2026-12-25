@@ -618,3 +618,78 @@ async fn router_merge_preserves_independent_layers_and_fallback() {
         .await;
     assert_eq!(r3.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn router_specificity_catchall_disjoint_merge_head_cl_and_empty_json() {
+    #[derive(Deserialize)]
+    struct Payload {
+        #[allow(dead_code)]
+        n: u32,
+    }
+
+    // Register catch-all BEFORE more-specific dynamic route; specificity must win!
+    let app = Router::new()
+        .route(
+            "/files/{*rest}",
+            get(|Path(rest): Path<String>| async move { format!("catch:{rest}") }),
+        )
+        .route(
+            "/files/{name}/meta",
+            get(|Path(name): Path<String>| async move { format!("meta:{name}") }),
+        )
+        // Disjoint method merge on the exact same path
+        .route("/items", get(|| async { "list-body" }))
+        .route("/items", post(|| async { "created" }))
+        .route(
+            "/opt-json",
+            put(|body: Option<Json<Payload>>| async move {
+                if body.is_some() { "some" } else { "none" }
+            }),
+        );
+
+    // More-specific `/files/{name}/meta` beats `/files/{*rest}`
+    let r = app
+        .call(make_req(Method::GET, "/files/app/meta", Body::empty()))
+        .await;
+    assert_eq!(read_body_string(r).await, "meta:app");
+
+    // Multi-segment catch-all works and rejects traversal `..`
+    let r = app
+        .call(make_req(Method::GET, "/files/a/b/c.js", Body::empty()))
+        .await;
+    assert_eq!(read_body_string(r).await, "catch:a/b/c.js");
+
+    let r = app
+        .call(make_req(Method::GET, "/files/a/../secret", Body::empty()))
+        .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Disjoint method merge + HEAD preserves Content-Length while stripping body
+    let r_get = app
+        .call(make_req(Method::GET, "/items", Body::empty()))
+        .await;
+    assert_eq!(read_body_string(r_get).await, "list-body");
+
+    let r_post = app
+        .call(make_req(Method::POST, "/items", Body::empty()))
+        .await;
+    assert_eq!(read_body_string(r_post).await, "created");
+
+    let r_head = app
+        .call(make_req(Method::HEAD, "/items", Body::empty()))
+        .await;
+    assert_eq!(r_head.status(), StatusCode::OK);
+    assert_eq!(r_head.headers().get(header::CONTENT_LENGTH).unwrap(), "9");
+    assert!(read_body_string(r_head).await.is_empty());
+
+    // Option<Json<T>> with Content-Type: application/json and empty body -> 400 (NOT silent None!)
+    let mut empty_json = make_req(Method::PUT, "/opt-json", Body::empty());
+    empty_json.headers_mut().insert(
+        header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    assert_eq!(
+        app.call(empty_json).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+}

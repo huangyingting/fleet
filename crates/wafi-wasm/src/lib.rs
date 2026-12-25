@@ -25,9 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use axum::body::{Body, Bytes};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
-use axum::response::Response;
+use bytes::Bytes;
+use wafi_http::Body;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use wafi_http::router::Response;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -751,7 +752,7 @@ impl WasmStream {
 impl FilterStream for WasmStream {
     fn request<'a>(
         &'a mut self,
-        parts: &'a mut axum::http::request::Parts,
+        parts: &'a mut http::request::Parts,
         body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
         Box::pin(async move {
@@ -767,7 +768,7 @@ impl FilterStream for WasmStream {
 
     fn response<'a>(
         &'a mut self,
-        parts: &'a mut axum::http::response::Parts,
+        parts: &'a mut http::response::Parts,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
         Box::pin(async move {
             if self.failed {
@@ -805,13 +806,17 @@ impl FilterStream for WasmStream {
 impl WasmStream {
     async fn request_phases(
         &mut self,
-        parts: &mut axum::http::request::Parts,
+        parts: &mut http::request::Parts,
         body: Option<&mut Bytes>,
     ) -> anyhow::Result<Option<Response>> {
         let pairs = request_pairs(parts, self.scheme);
         let count = pairs.len() as i32;
         let has_body = body.as_ref().is_some_and(|b| !b.is_empty())
-            || (body.is_none() && declares_body(&parts.headers));
+            || (body.is_none()
+                && parts
+                    .extensions
+                    .get::<wafi_core::ext::RequestHasBody>()
+                    .map_or_else(|| declares_body(&parts.headers), |r| r.0));
         let protocol = format!("{:?}", parts.version);
         self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
@@ -861,7 +866,7 @@ impl WasmStream {
 
     async fn response_headers(
         &mut self,
-        parts: &mut axum::http::response::Parts,
+        parts: &mut http::response::Parts,
     ) -> anyhow::Result<Option<Response>> {
         let mut pairs: Pairs = vec![(":status".into(), parts.status.as_str().as_bytes().to_vec())];
         pairs.extend(header_pairs(&parts.headers));
@@ -870,7 +875,7 @@ impl WasmStream {
         let end_of_stream = !self.d.plugin.config.response_body
             && parts
                 .headers
-                .get(axum::http::header::CONTENT_LENGTH)
+                .get(http::header::CONTENT_LENGTH)
                 .is_some_and(|v| v.as_bytes() == b"0");
         self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
@@ -1274,9 +1279,9 @@ fn deliver(vm: &mut Vm, ctx: u32, event: Event) -> anyhow::Result<()> {
 }
 
 fn declares_body(headers: &HeaderMap) -> bool {
-    headers.contains_key(axum::http::header::TRANSFER_ENCODING)
+    headers.contains_key(http::header::TRANSFER_ENCODING)
         || headers
-            .get(axum::http::header::CONTENT_LENGTH)
+            .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .is_some_and(|n| n > 0)
@@ -1290,7 +1295,7 @@ fn header_pairs(headers: &HeaderMap) -> Pairs {
 }
 
 /// Headers as plugins expect them: pseudo-headers first.
-fn request_pairs(parts: &axum::http::request::Parts, scheme: &str) -> Pairs {
+fn request_pairs(parts: &http::request::Parts, scheme: &str) -> Pairs {
     let path = parts
         .uri
         .path_and_query()
@@ -1304,7 +1309,7 @@ fn request_pairs(parts: &axum::http::request::Parts, scheme: &str) -> Pairs {
         .or_else(|| {
             parts
                 .headers
-                .get(axum::http::header::HOST)
+                .get(http::header::HOST)
                 .map(|h| h.as_bytes().to_vec())
         })
         .unwrap_or_default();
@@ -1337,7 +1342,7 @@ fn pseudo<'a>(pairs: &'a Pairs, name: &str) -> Option<&'a [u8]> {
         .map(|(_, v)| v.as_slice())
 }
 
-fn apply_request(parts: &mut axum::http::request::Parts, pairs: &Pairs) -> anyhow::Result<()> {
+fn apply_request(parts: &mut http::request::Parts, pairs: &Pairs) -> anyhow::Result<()> {
     if let Some(method) = pseudo(pairs, ":method") {
         parts.method = Method::from_bytes(method).context("the plugin set an invalid :method")?;
     }
@@ -1353,10 +1358,10 @@ fn apply_request(parts: &mut axum::http::request::Parts, pairs: &Pairs) -> anyho
     let mut headers = build_headers(pairs)?;
     if let Some(authority) = pseudo(pairs, ":authority")
         && !authority.is_empty()
-        && !headers.contains_key(axum::http::header::HOST)
+        && !headers.contains_key(http::header::HOST)
     {
         headers.insert(
-            axum::http::header::HOST,
+            http::header::HOST,
             HeaderValue::from_bytes(authority).context(":authority")?,
         );
     }
@@ -1371,7 +1376,7 @@ fn bail_if_not_origin_form(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn apply_response(parts: &mut axum::http::response::Parts, pairs: &Pairs) -> anyhow::Result<()> {
+fn apply_response(parts: &mut http::response::Parts, pairs: &Pairs) -> anyhow::Result<()> {
     if let Some(code) = pseudo(pairs, ":status") {
         let code: u16 = std::str::from_utf8(code)
             .ok()

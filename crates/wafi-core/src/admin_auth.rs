@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use aws_lc_rs::hmac;
-use axum::http::Method;
+use http::Method;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
@@ -67,7 +67,7 @@ pub trait AdminAuthenticator: Send + Sync {
     /// for it (and it maps to a role).
     fn bearer<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<Operator>>;
     /// Sign-in routes for the console (served without authentication).
-    fn login_routes(&self) -> Option<axum::Router> {
+    fn login_routes(&self) -> Option<wafi_http::router::Router> {
         None
     }
 }
@@ -239,9 +239,9 @@ impl Sessions {
 }
 
 /// A cookie's value from the request headers.
-pub fn cookie<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+pub fn cookie<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
     headers
-        .get_all(axum::http::header::COOKIE)
+        .get_all(http::header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
@@ -328,9 +328,9 @@ mod tests {
 
     #[test]
     fn cookies_from_headers() {
-        let mut h = axum::http::HeaderMap::new();
+        let mut h = http::HeaderMap::new();
         h.append(
-            axum::http::header::COOKIE,
+            http::header::COOKIE,
             "a=1; wafi_admin=xyz".parse().unwrap(),
         );
         assert_eq!(cookie(&h, COOKIE), Some("xyz"));

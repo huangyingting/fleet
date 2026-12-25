@@ -49,10 +49,10 @@ pub mod xdp;
 
 use std::sync::Arc;
 
-use axum::Router;
-use axum::extract::ConnectInfo;
-use axum::http::StatusCode;
-use axum::routing::{get, post, put};
+use wafi_http::router::Router;
+use wafi_http::router::ConnectInfo;
+use http::StatusCode;
+use wafi_http::router::{get, post, put};
 
 use crate::config::Config;
 use crate::ext::Gateway;
@@ -215,8 +215,8 @@ fn stages(config: &config::Config) -> (bool, bool) {
 pub async fn serve_request(
     gw: Arc<Gateway>,
     peer: std::net::SocketAddr,
-    req: axum::extract::Request,
-) -> axum::response::Response {
+    req: wafi_http::router::Request,
+) -> wafi_http::router::Response {
     let next = gw.clone();
     let mut response =
         guard::guarded(gw, peer, req, move |req| sites::dispatch(next, peer, req)).await;
@@ -233,12 +233,12 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
     let (rules, compress) = stages(&app.config);
     let handler_gw = gw.clone();
     let mut router = Router::new().fallback(
-        move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, req: axum::extract::Request| {
+        move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, req: wafi_http::router::Request| {
             serve_request(handler_gw.clone(), peer, req)
         },
     );
     if rules {
-        router = router.layer(axum::middleware::from_fn_with_state(
+        router = router.layer(wafi_http::router::middleware::from_fn_with_state(
             gw.clone(),
             rules::site_rules,
         ));
@@ -246,14 +246,14 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
     if app.config.http3 {
         // HTTP/3 offered on the same port, for a day; not for sites with
         // client certificates (HTTP/3 does not ask for them).
-        let alt_svc = axum::http::HeaderValue::from_str(&format!(
+        let alt_svc = http::HeaderValue::from_str(&format!(
             "h3=\":{}\"; ma=86400",
             app.config.listen.port()
         ))
         .ok();
         let app = app.clone();
-        router = router.layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
+        router = router.layer(wafi_http::router::middleware::from_fn(
+            move |req: wafi_http::router::Request, next: wafi_http::router::middleware::Next| {
                 let alt_svc = alt_svc.clone().filter(|_| {
                     let host = sites::request_host(&req);
                     app.sites
@@ -265,7 +265,7 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                     if let Some(value) = alt_svc {
                         response
                             .headers_mut()
-                            .insert(axum::http::header::ALT_SVC, value);
+                            .insert(http::header::ALT_SVC, value);
                     }
                     response
                 }
@@ -273,25 +273,41 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
         ));
     }
     if compress {
-        router = router.layer(
-            // Responses of sites with `compress`, when the client accepts it;
-            // not event streams, images or tiny bodies (the default
-            // predicate), nor what the upstream already compressed.
-            tower_http::compression::CompressionLayer::new()
-                .no_deflate()
-                .compress_when(tower_http::compression::Predicate::and(
-                    tower_http::compression::predicate::DefaultPredicate::new(),
-                    |_: StatusCode,
-                     _: axum::http::Version,
-                     _: &axum::http::HeaderMap,
-                     extensions: &axum::http::Extensions| {
-                        extensions.get::<sites::Compress>().is_some()
-                    },
-                )),
-        );
+        // Responses of sites with `compress`, when the client accepts it;
+        // not event streams, images or tiny bodies (the default
+        // predicate), nor what the upstream already compressed.
+        let layer = tower_http::compression::CompressionLayer::new()
+            .no_deflate()
+            .compress_when(tower_http::compression::Predicate::and(
+                tower_http::compression::predicate::DefaultPredicate::new(),
+                |_: StatusCode,
+                 _: http::Version,
+                 _: &http::HeaderMap,
+                 extensions: &http::Extensions| {
+                    extensions.get::<sites::Compress>().is_some()
+                },
+            ));
+        router = router.layer(wafi_http::router::middleware::from_fn(
+            move |req: wafi_http::router::Request, next: wafi_http::router::Next| {
+                let layer = layer.clone();
+                async move {
+                    use tower::{Layer, ServiceExt};
+                    let inner = tower::service_fn(move |r: wafi_http::router::Request| {
+                        let next = next.clone();
+                        async move { Ok::<_, std::convert::Infallible>(next.run(r).await) }
+                    });
+                    let resp = layer
+                        .layer(inner)
+                        .oneshot(req)
+                        .await
+                        .expect("infallible compression service");
+                    resp.map(wafi_http::Body::new)
+                }
+            },
+        ));
     }
     if app.tracer.is_some() {
-        router = router.layer(axum::middleware::from_fn_with_state(
+        router = router.layer(wafi_http::router::middleware::from_fn_with_state(
             app.clone(),
             trace::trace_requests,
         ));
@@ -300,8 +316,8 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
 }
 
 /// Every response: HSTS and no MIME sniffing.
-pub(crate) fn security_headers(headers: &mut axum::http::HeaderMap) {
-    use axum::http::{HeaderValue, header};
+pub(crate) fn security_headers(headers: &mut http::HeaderMap) {
+    use http::{HeaderValue, header};
     headers.insert(
         header::STRICT_TRANSPORT_SECURITY,
         HeaderValue::from_static("max-age=31536000; includeSubDomains"),
@@ -391,7 +407,7 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
         )
         .route(
             "/admin/v1/security/patches/{id}",
-            axum::routing::delete(admin::delete_patch),
+            wafi_http::router::delete(admin::delete_patch),
         )
         .route(
             "/admin/v1/security/patches/{id}/promote",
@@ -408,7 +424,7 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             "/admin/v1/security/enforcement/stream",
             get(admin::enforcement_stream),
         )
-        .route("/admin/v1/cache", axum::routing::delete(admin::purge_cache))
+        .route("/admin/v1/cache", wafi_http::router::delete(admin::purge_cache))
         .route("/admin/v1/security/geo_networks", get(admin::geo_networks))
         .route("/metrics", get(admin::metrics))
         .with_state(gw.clone());
@@ -418,7 +434,7 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
         }
     }
     let mut router = router.route("/admin/v1/whoami", get(admin::whoami)).layer(
-        axum::middleware::from_fn_with_state(gw.clone(), admin::require_admin),
+        wafi_http::router::middleware::from_fn_with_state(gw.clone(), admin::require_admin),
     );
     // The console's files and the sign-in routes are open (the files hold
     // no data; the sign-in starts and finishes there).

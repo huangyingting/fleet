@@ -342,7 +342,7 @@ where
     B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let mut read_buf = ConnBuf::new();
+    let mut read_buf = ConnBuf::new_large();
     if !prefix.is_empty() {
         read_buf.extend_from_slice(prefix);
     }
@@ -518,8 +518,8 @@ struct RecentlyClosed {
 impl RecentlyClosed {
     fn new() -> Self {
         Self {
-            order: VecDeque::with_capacity(64),
-            reasons: HashMap::with_capacity(64),
+            order: VecDeque::new(),
+            reasons: HashMap::new(),
         }
     }
 
@@ -789,7 +789,7 @@ where
         let mut conn = Self {
             io,
             read_buf,
-            write_buf: PooledBuf::new(),
+            write_buf: PooledBuf::new_large(),
             write_pos: 0,
             needs_flush: false,
             socket_write_waiting: Vec::new(),
@@ -2465,10 +2465,6 @@ where
                 wrote_any = true;
             }
 
-            if stream_wrote && !self.streams_in_write_buf.contains(&sid) {
-                self.streams_in_write_buf.push(sid);
-            }
-
             if eof_window_starved {
                 self.close_stream(sid, ClosedReason::ClientReset, true);
                 continue;
@@ -2483,6 +2479,10 @@ where
                 && st.has_pending_write()
                 && (st.pending_data.is_empty()
                     || (self.conn_send_window > 0 && st.send_window > 0));
+
+            if stream_wrote && !both_ended && !reset_dropped_upload && !self.streams_in_write_buf.contains(&sid) {
+                self.streams_in_write_buf.push(sid);
+            }
 
             if both_ended {
                 self.close_stream(sid, ClosedReason::RemoteEnded, false);
@@ -2560,7 +2560,15 @@ where
             st.set_waiting(stream_id, false, &self.hooks);
             self.hooks.on_stream_end();
         }
-        self.recently_closed.insert(stream_id, reason);
+        // Only server-reset reasons are ever queried on late client frames;
+        // skipping cleanly ended / client-reset streams avoids HashMap churn
+        // on every normal HTTP/2 request.
+        if matches!(
+            reason,
+            ClosedReason::ServerReset | ClosedReason::ServerResetReceiving
+        ) {
+            self.recently_closed.insert(stream_id, reason);
+        }
     }
 
     fn abort_all_active_streams(&mut self) {
@@ -3183,7 +3191,7 @@ fn encode_response_trailers(
             continue;
         }
         let known = KnownHeader::from_bytes(nb);
-        if is_hop_by_hop_response_header(known) {
+        if is_hop_by_hop_response_header(known) || crate::headers::is_forbidden_trailer(nb) {
             continue;
         }
         if !is_valid_header_value(vb) {

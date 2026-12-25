@@ -29,7 +29,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::buf::{ConnBuf, PooledBuf};
+use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
 use crate::h1::parse::{
     BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseStatus, parse_response_head,
 };
@@ -292,7 +292,7 @@ impl UpstreamConn {
         };
         Ok(Self {
             io,
-            read_buf: ConnBuf::new(),
+            read_buf: ConnBuf::new_large(),
             write_buf: PooledBuf::new(),
         })
     }
@@ -631,19 +631,36 @@ where
         };
 
     // If the body has a small exact size <= 64 KiB and is not yet marked empty,
-    // check if it yields in one immediate poll (e.g. `Body::from(Bytes)`).
+    // collect it once (keeping single-frame `Bytes` zero-copy without a `Vec`).
     if replay_body.is_none()
         && let Some(exact) = body.size_hint().exact()
         && exact <= INLINE_BODY_CAP as u64
     {
-        let mut collected = Vec::with_capacity(exact as usize);
+        let mut single: Option<Bytes> = None;
+        let mut multi: Option<Vec<u8>> = None;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| Error::Failed(e.into()))?;
             if let Ok(data) = frame.into_data() {
-                collected.extend_from_slice(&data);
+                if data.is_empty() {
+                    continue;
+                }
+                if let Some(buf) = multi.as_mut() {
+                    buf.extend_from_slice(&data);
+                } else if let Some(first) = single.take() {
+                    let mut buf = Vec::with_capacity((exact as usize).max(first.len() + data.len()));
+                    buf.extend_from_slice(&first);
+                    buf.extend_from_slice(&data);
+                    multi = Some(buf);
+                } else {
+                    single = Some(data);
+                }
             }
         }
-        replay_body = Some(Bytes::from(collected));
+        replay_body = Some(match (multi, single) {
+            (Some(buf), _) => Bytes::from(buf),
+            (None, Some(b)) => b,
+            (None, None) => Bytes::new(),
+        });
     }
 
     let pool_key = PoolKey::new(client.id, origin);
@@ -744,10 +761,19 @@ where
     write_request_head(&mut conn.write_buf, origin, parts, streaming_len)
         .map_err(SendConnError::Fatal)?;
 
-    // Fast path: append small buffered body right into `write_buf` so head +
-    // body leave in ONE `write_all` syscall!
+    // Fast path: coalesce tiny buffered bodies (<= 2 KiB) into `write_buf`, or
+    // send larger bodies zero-copy via `poll_write_vectored` in a single write.
     if let Some(body) = buffered_body {
-        if !body.is_empty() && body.len() <= 32 * 1024 {
+        if body.is_empty() {
+            conn.io
+                .write_all(&conn.write_buf)
+                .await
+                .map_err(SendConnError::Retryable)?;
+        } else if body.len() > 2048 && conn.io.is_write_vectored() {
+            write_all_slices(&mut conn.io, &conn.write_buf, &[body])
+                .await
+                .map_err(SendConnError::Retryable)?;
+        } else if body.len() <= 32 * 1024 {
             conn.write_buf.extend_from_slice(body);
             conn.io
                 .write_all(&conn.write_buf)
@@ -758,12 +784,10 @@ where
                 .write_all(&conn.write_buf)
                 .await
                 .map_err(SendConnError::Retryable)?;
-            if !body.is_empty() {
-                conn.io
-                    .write_all(body)
-                    .await
-                    .map_err(SendConnError::Retryable)?;
-            }
+            conn.io
+                .write_all(body)
+                .await
+                .map_err(SendConnError::Retryable)?;
         }
     } else if let Some(stream) = streaming_body.as_mut() {
         conn.io
@@ -1177,6 +1201,17 @@ pub async fn upgrade(
                     conn.read_buf.consume(head.head_len);
 
                     if status == StatusCode::SWITCHING_PROTOCOLS {
+                        if header_map.contains_key(http::header::CONTENT_LENGTH)
+                            || header_map.contains_key(http::header::TRANSFER_ENCODING)
+                        {
+                            return Err(Error::Failed(
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "upstream 101 response carried forbidden framing header",
+                                )
+                                .into(),
+                            ));
+                        }
                         let leftover = conn.read_buf.take_remaining();
                         let UpstreamConn { io, .. } = conn;
                         return Ok(UpgradeOutcome::Upgraded {

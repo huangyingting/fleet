@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Context;
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use serde::Deserialize;
 use wafi_modsec::ModSecurity;
 
@@ -174,7 +174,7 @@ impl Waf {
             tx.add_request_header_bytes(name.as_str().as_bytes(), value.as_bytes())
                 .map_err(|e| e.to_string())?;
         }
-        if !head.headers.contains_key(axum::http::header::HOST)
+        if !head.headers.contains_key(http::header::HOST)
             && let Some(authority) = head.authority
         {
             tx.add_request_header("Host", authority)

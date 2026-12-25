@@ -12,13 +12,13 @@ use wafi_core::security::shared::RedisConfig;
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -116,7 +116,7 @@ async fn instances_share_rate_limits_and_bans() {
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
     };
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
     let b = instance(&dir, "b", &redis, upstream).await;
     let http = reqwest::Client::new();
@@ -262,7 +262,7 @@ connections_per_second = 5
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
     };
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
     let b = instance(&dir, "b", &redis, upstream).await;
     // Let both subscribe before anything happens.
@@ -449,7 +449,7 @@ async fn redis_outage_falls_back_to_local_state() {
         key_prefix: "wafi:".into(),
         timeout_ms: 200,
     };
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
     let http = reqwest::Client::new();
     let mut statuses = Vec::new();
@@ -505,7 +505,7 @@ async fn policies_reach_canaries_first_then_everyone() {
     for name in ["stable", "canary"] {
         std::fs::write(dir.join(format!("{name}.toml")), "").unwrap();
     }
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let stable = instance_on(
         &dir,
         "s",

@@ -23,10 +23,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::body::{Body, Bytes};
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use axum::response::Response;
+use bytes::Bytes;
+use wafi_http::Body;
+use wafi_http::router::Request;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use wafi_http::router::Response;
 use dashmap::DashMap;
 
 const MAX_VARIANTS: usize = 8;
@@ -681,12 +682,12 @@ impl Drop for FillBody {
 
 impl http_body::Body for FillBody {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = wafi_http::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, wafi_http::Error>>> {
         use std::task::Poll;
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         match &polled {

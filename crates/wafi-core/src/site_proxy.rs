@@ -6,10 +6,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, Bytes};
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use wafi_http::Body;
+use wafi_http::router::Request;
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use wafi_http::router::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use tokio::time::timeout;
 
@@ -125,9 +126,14 @@ pub(crate) fn upstream_headers(
         out.append(name.clone(), value.clone());
     }
     // HTTP/2 clients send :authority instead of Host; upstreams still get
-    // the site's name, as HTTP/1.1 clients would send it.
+    // the site's name, as HTTP/1.1 clients would send it. Never forward an
+    // incoming Host header whose hostname disagrees with the validated host.
     let host_value = HeaderValue::from_str(host).ok();
-    if !out.contains_key(header::HOST)
+    let host_matches = out
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| strip_host_port(raw).eq_ignore_ascii_case(host));
+    if !host_matches
         && let Some(v) = &host_value
     {
         out.insert(header::HOST, v.clone());
@@ -165,18 +171,66 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     crate::upstream_pool::strip_hop_by_hop(headers);
 }
 
-fn is_websocket(req: &Request) -> bool {
-    let has_token = |name: HeaderName, token: &str| {
-        req.headers()
-            .get_all(name)
+fn strip_host_port(raw: &str) -> &str {
+    if raw.starts_with('[') {
+        return match raw.find(']') {
+            Some(end) => &raw[..=end],
+            None => raw,
+        };
+    }
+    raw.rsplit_once(':').map_or(raw, |(h, _)| h)
+}
+
+fn has_connection_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+/// True only when `Upgrade` contains at least one token and *every* token is
+/// `websocket` (rejects multi-protocol smuggling like `Upgrade: websocket, h2c`).
+fn is_strict_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let mut saw_ws = false;
+    for val in headers.get_all(header::UPGRADE) {
+        let Ok(s) = val.to_str() else {
+            return false;
+        };
+        for token in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if !token.eq_ignore_ascii_case("websocket") {
+                return false;
+            }
+            saw_ws = true;
+        }
+    }
+    saw_ws
+}
+
+/// RFC 6455 §4.1: `Sec-WebSocket-Key` must be a single base64-encoded 16-byte
+/// nonce (24 ASCII bytes ending in `==`).
+fn extract_websocket_key(headers: &HeaderMap) -> Option<&str> {
+    let mut iter = headers.get_all(header::SEC_WEBSOCKET_KEY).iter();
+    let val = iter.next()?.to_str().ok()?.trim();
+    if iter.next().is_some() {
+        return None;
+    }
+    let bytes = val.as_bytes();
+    let valid = bytes.len() == 24
+        && bytes[22] == b'='
+        && bytes[23] == b'='
+        && bytes[..22]
             .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|t| t.trim().eq_ignore_ascii_case(token))
-    };
-    req.method() == axum::http::Method::GET
-        && has_token(header::CONNECTION, "upgrade")
-        && has_token(header::UPGRADE, "websocket")
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    valid.then_some(val)
+}
+
+fn is_websocket(req: &Request) -> bool {
+    req.method() == http::Method::GET
+        && has_connection_upgrade(req.headers())
+        && is_strict_websocket_upgrade(req.headers())
+        && extract_websocket_key(req.headers()).is_some()
 }
 
 /// The route's `upstream_auth` in the headers of a request (`method` to
@@ -215,7 +269,7 @@ fn prepare(
     route: &ProxyRoute,
     ctx: &RequestContext,
     host: &str,
-    parts: &axum::http::request::Parts,
+    parts: &http::request::Parts,
     headers: &mut HeaderMap,
 ) {
     if site.forward_client_cert
@@ -305,8 +359,8 @@ fn sign_origin(site: &Site, headers: &mut HeaderMap, method: &str, target: &str)
 fn origin_form(
     origin: &crate::upstream_pool::Origin,
     target: &str,
-    client: &axum::http::Uri,
-) -> Option<axum::http::Uri> {
+    client: &http::Uri,
+) -> Option<http::Uri> {
     if !origin.path.is_empty() {
         return format!("{}{}", origin.path, target).parse().ok();
     }
@@ -329,15 +383,15 @@ where
     T: Unpin,
 {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = wafi_http::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, wafi_http::Error>>> {
         std::pin::Pin::new(&mut self.inner)
             .poll_frame(cx)
-            .map_err(axum::Error::new)
+            .map_err(wafi_http::Error::new)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -838,7 +892,7 @@ pub async fn handle(
             log.finish(400, None, "rejected:schema");
             return (
                 StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({
+                wafi_http::router::Json(serde_json::json!({
                     "error": "request body does not match the schema",
                     "details": errors,
                 })),
@@ -927,7 +981,7 @@ pub async fn handle(
             log.finish(violation.status, None, "rejected:api");
             return (
                 StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
-                axum::Json(serde_json::json!({
+                wafi_http::router::Json(serde_json::json!({
                     "error": "request body not in the API description",
                     "detail": violation.reason,
                 })),
@@ -937,7 +991,7 @@ pub async fn handle(
     }
     let mut streaming = match (&buffered, body.take()) {
         (None, Some(body)) => Some(Body::new(
-            http_body_util::Limited::new(body, site.max_body_bytes).map_err(axum::Error::new),
+            http_body_util::Limited::new(body, site.max_body_bytes).map_err(wafi_http::Error::new),
         )),
         _ => None,
     };
@@ -972,12 +1026,12 @@ pub async fn handle(
     let resend_allowed = retries.non_idempotent
         || matches!(
             parts.method,
-            axum::http::Method::GET
-                | axum::http::Method::HEAD
-                | axum::http::Method::OPTIONS
-                | axum::http::Method::PUT
-                | axum::http::Method::DELETE
-                | axum::http::Method::TRACE
+            http::Method::GET
+                | http::Method::HEAD
+                | http::Method::OPTIONS
+                | http::Method::PUT
+                | http::Method::DELETE
+                | http::Method::TRACE
         );
     let retry_on = |on: crate::config::RetryOn| retries.on.contains(&on);
     let may_retry = buffered.is_some()
@@ -1084,7 +1138,7 @@ pub async fn handle(
                 parts.method.as_str(),
                 uri.path_and_query().map_or("/", |p| p.as_str()),
             );
-            let mut request = axum::http::Request::new(body);
+            let mut request = http::Request::new(body);
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
@@ -1255,13 +1309,13 @@ async fn serve_files(
     use tower::ServiceExt;
     if !matches!(
         *req.method(),
-        axum::http::Method::GET | axum::http::Method::HEAD
+        http::Method::GET | http::Method::HEAD
     ) {
         log.finish(405, None, "rejected:method");
         let mut response = status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         response.headers_mut().insert(
             header::ALLOW,
-            axum::http::HeaderValue::from_static("GET, HEAD"),
+            http::HeaderValue::from_static("GET, HEAD"),
         );
         return response;
     }
@@ -1308,7 +1362,7 @@ async fn body_phase(
     ctx: &crate::security::RequestContext,
     waf: &crate::waf::Waf,
     mode: WafMode,
-    parts: &axum::http::request::Parts,
+    parts: &http::request::Parts,
     peer: SocketAddr,
     bytes: &[u8],
 ) -> Option<(String, crate::security::Denial)> {
@@ -1377,7 +1431,7 @@ async fn inspect_response(
     app: &App,
     waf: &crate::waf::Waf,
     mode: WafMode,
-    request: (&RequestContext, &RequestHead<'_>, &Bytes, &axum::http::Uri),
+    request: (&RequestContext, &RequestHead<'_>, &Bytes, &http::Uri),
     status_code: u16,
     headers: &HeaderMap,
     response: Body,
@@ -1417,7 +1471,7 @@ async fn inspect_response(
     if complete {
         return Ok(Body::from(prefix));
     }
-    let first = futures_util::stream::once(async move { Ok::<_, axum::Error>(prefix) });
+    let first = futures_util::stream::once(async move { Ok::<_, wafi_http::Error>(prefix) });
     Ok(Body::from_stream(first.chain(stream)))
 }
 
@@ -1455,17 +1509,22 @@ async fn websocket(
         Some(tls) => &tls.upstream,
         None => &app.upstream,
     };
-    enum ClientUpgrade {
-        Wafi(wafi_http::h1::server::OnUpgrade),
-        Hyper(hyper::upgrade::OnUpgrade),
-    }
-    let client_upgrade = match req
+    let Some(client_upgrade) = req
         .extensions_mut()
         .remove::<wafi_http::h1::server::OnUpgrade>()
-    {
-        Some(u) => ClientUpgrade::Wafi(u),
-        None => ClientUpgrade::Hyper(hyper::upgrade::on(&mut req)),
+    else {
+        log.finish(426, Some(&upstream.base), "websocket_upgrade_unavailable");
+        return status(
+            StatusCode::UPGRADE_REQUIRED,
+            "upgrade not supported on this transport",
+        );
     };
+    let Some(ws_key) = extract_websocket_key(req.headers()).map(str::to_owned) else {
+        log.finish(400, Some(&upstream.base), "invalid_websocket_key");
+        return status(StatusCode::BAD_REQUEST, "invalid WebSocket upgrade key");
+    };
+    let expected_accept =
+        tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -1476,7 +1535,12 @@ async fn websocket(
         log.finish(502, Some(&upstream.base), "upstream_error");
         return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
     };
-    let mut headers = upstream_headers(&app, req.headers(), ip, &host, true);
+    // Strip all client hop-by-hop and Connection-nominated headers, then emit
+    // normalized WebSocket upgrade headers so neither multi-protocol upgrades
+    // nor Connection-header smuggling can reach the upstream.
+    let mut headers = upstream_headers(&app, req.headers(), ip, &host, false);
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     let inspect_responses = waf.is_some()
         && mode != WafMode::Off
         && site_inspection
@@ -1599,71 +1663,67 @@ async fn websocket(
             return out;
         }
     };
+    let mut valid_accept = false;
+    {
+        let mut iter = upstream_headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter();
+        if let Some(first) = iter.next()
+            && iter.next().is_none()
+            && first.as_bytes() == expected_accept.as_bytes()
+        {
+            valid_accept = true;
+        }
+    }
+    if !has_connection_upgrade(&upstream_headers)
+        || !is_strict_websocket_upgrade(&upstream_headers)
+        || !valid_accept
+        || upstream_headers.contains_key(header::CONTENT_LENGTH)
+        || upstream_headers.contains_key(header::TRANSFER_ENCODING)
+    {
+        drop(upstream_io);
+        log.finish(502, Some(&upstream.base), "invalid_upgrade_response");
+        return status(
+            StatusCode::BAD_GATEWAY,
+            "upstream returned invalid WebSocket upgrade response",
+        );
+    }
+    let mut resp_headers = upstream_headers;
+    strip_hop_by_hop(&mut resp_headers);
+    resp_headers.remove(header::CONTENT_LENGTH);
+    resp_headers.remove(header::TRANSFER_ENCODING);
+    if inspect.is_some() {
+        resp_headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
+    }
+    resp_headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    resp_headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    if let Ok(accept_val) = HeaderValue::from_str(&expected_accept) {
+        resp_headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept_val);
+    }
     let mut out = Response::new(Body::empty());
     *out.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    for (name, value) in &upstream_headers {
-        out.headers_mut().append(name.clone(), value.clone());
-    }
+    *out.headers_mut() = resp_headers;
     let base = upstream.base.clone();
     let ctx = ctx.clone();
     let (uri, headers) = (req.uri().clone(), req.headers().clone());
     tokio::spawn(async move {
-        match client_upgrade {
-            ClientUpgrade::Wafi(u) => match u.upgraded().await {
-                Ok(mut client) => {
-                    let outcome = match inspect {
-                        Some(inspect) => {
-                            relay_messages(
-                                &app,
-                                &ctx,
-                                (&uri, &headers),
-                                inspect,
-                                client,
-                                upstream_io,
-                            )
+        match client_upgrade.upgraded().await {
+            Ok(mut client) => {
+                let outcome = match inspect {
+                    Some(inspect) => {
+                        relay_messages(&app, &ctx, (&uri, &headers), inspect, client, upstream_io)
                             .await
-                        }
-                        None => {
-                            let _ =
-                                tokio::io::copy_bidirectional(&mut client, &mut upstream_io).await;
-                            "completed"
-                        }
-                    };
-                    log.finish(101, Some(&base), outcome);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "WebSocket upgrade failed");
-                    log.finish(502, Some(&base), "upgrade_failed");
-                }
-            },
-            ClientUpgrade::Hyper(u) => match u.await {
-                Ok(client) => {
-                    let mut client = hyper_util::rt::TokioIo::new(client);
-                    let outcome = match inspect {
-                        Some(inspect) => {
-                            relay_messages(
-                                &app,
-                                &ctx,
-                                (&uri, &headers),
-                                inspect,
-                                client,
-                                upstream_io,
-                            )
-                            .await
-                        }
-                        None => {
-                            let _ =
-                                tokio::io::copy_bidirectional(&mut client, &mut upstream_io).await;
-                            "completed"
-                        }
-                    };
-                    log.finish(101, Some(&base), outcome);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "WebSocket upgrade failed");
-                    log.finish(502, Some(&base), "upgrade_failed");
-                }
-            },
+                    }
+                    None => {
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut client, &mut upstream_io).await;
+                        "completed"
+                    }
+                };
+                log.finish(101, Some(&base), outcome);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "WebSocket upgrade failed");
+                log.finish(502, Some(&base), "upgrade_failed");
+            }
         }
     });
     out
@@ -1716,7 +1776,7 @@ fn message_violation(
 async fn relay_messages<C, U>(
     app: &App,
     ctx: &RequestContext,
-    request: (&axum::http::Uri, &HeaderMap),
+    request: (&http::Uri, &HeaderMap),
     inspect: MessageInspection,
     client: C,
     upstream: U,
@@ -1838,7 +1898,7 @@ where
 async fn audit_message(
     app: &App,
     ctx: &RequestContext,
-    uri: &axum::http::Uri,
+    uri: &http::Uri,
     headers: &HeaderMap,
     reason: &str,
     strike: bool,

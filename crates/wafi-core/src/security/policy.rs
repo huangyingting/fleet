@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
-use axum::http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -398,7 +398,7 @@ pub struct Facts<'a> {
 impl Facts<'_> {
     pub fn user_agent(&self) -> Option<&str> {
         self.headers
-            .get(axum::http::header::USER_AGENT)
+            .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
     }
 }
@@ -598,7 +598,7 @@ impl Matcher {
                 || self.method.iter().any(|m| m.eq_ignore_ascii_case(f.method)))
             && self.user_agent.as_ref().is_none_or(|r| {
                 f.headers
-                    .get(axum::http::header::USER_AGENT)
+                    .get(http::header::USER_AGENT)
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|ua| r.is_match(ua))
             })

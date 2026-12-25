@@ -10,9 +10,10 @@ publish.workspace = true
 # tokens (JWTs, introspection), the Entra ID preset, failure lockout.
 [dependencies]
 wafi-core = { path = "../wafi-core" }
+wafi-http.workspace = true
+http.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true
-axum.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 wafi-common.workspace = true

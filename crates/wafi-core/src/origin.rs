@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 
 use aws_lc_rs::hmac;
-use axum::http::{HeaderName, HeaderValue};
+use http::{HeaderName, HeaderValue};
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

@@ -6,20 +6,20 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use serde_json::{Value, json};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build_parts};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -29,14 +29,14 @@ async fn serve(router: axum::Router) -> SocketAddr {
 
 /// Echoes the request it got.
 async fn upstream() -> SocketAddr {
-    let echo = |uri: axum::http::Uri, headers: HeaderMap| async move {
+    let echo = |uri: http::Uri, headers: HeaderMap| async move {
         let h: serde_json::Map<String, Value> = headers
             .iter()
             .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
             .collect();
-        axum::Json(json!({"uri": uri.to_string(), "headers": h}))
+        wafi_http::router::Json(json!({"uri": uri.to_string(), "headers": h}))
     };
-    serve(axum::Router::new().fallback(echo)).await
+    serve(wafi_http::router::Router::new().fallback(echo)).await
 }
 
 fn repo(path: &str) -> PathBuf {

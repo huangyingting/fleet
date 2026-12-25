@@ -1448,6 +1448,74 @@ async fn server_shrinks_initial_window_size_to_negative_and_replenishes() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn h2_client_rejects_forbidden_response_trailers_and_strips_unverified_streaming_cl() {
+    let (client_io, server_io) = tokio::io::duplex(65_536);
+
+    let server = tokio::spawn(async move {
+        let mut peer = MockH2Peer::new(server_io);
+        peer.handshake(&[]).await.unwrap();
+
+        // Stream 1: streaming POST carrying bogus Content-Length: 0 must have
+        // content-length stripped before reaching upstream.
+        let Frame::Headers {
+            stream_id: 1,
+            header_block,
+            ..
+        } = peer.read_non_control_frame().await.unwrap().unwrap()
+        else {
+            panic!("expected stream 1 HEADERS");
+        };
+        let hdrs = peer.decode_headers(&header_block);
+        assert!(
+            header_value(&hdrs, b"content-length").is_none(),
+            "streaming H2 request must not forward unverified Content-Length"
+        );
+        // Drain request DATA(END_STREAM)
+        while let Ok(Some(frame)) = peer.read_non_control_frame().await {
+            if matches!(frame, Frame::Data { stream_id: 1, end_stream: true, .. }) {
+                break;
+            }
+        }
+        // Server injects forbidden `set-cookie` trailer -> client must reject!
+        peer.send_headers(1, &[(b":status", b"200")], false)
+            .await
+            .unwrap();
+        peer.send_data(1, b"hello", false).await.unwrap();
+        peer.send_headers(1, &[(b"set-cookie", b"sid=evil")], true)
+            .await
+            .unwrap();
+        let rst = peer.expect_rst_stream(1).await;
+        assert_eq!(rst, Some(ErrorCode::ProtocolError));
+    });
+
+    let conn = connect_io(client_io, H2ClientConfig::default());
+    let (tx, rx) = mpsc::channel::<Result<BodyFrame<Bytes>, BodyError>>(4);
+    tx.send(Ok(BodyFrame::data(Bytes::from_static(b"actual-payload"))))
+        .await
+        .unwrap();
+    drop(tx);
+
+    let resp = conn
+        .request(
+            Request::post("/stream")
+                .header("content-length", "0")
+                .body(Body::from_frame_channel(rx))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let err = collect_body_and_trailers(resp.into_body())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("protocol"),
+        "expected protocol error on forbidden response trailer, got: {err}"
+    );
+    server.await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // 8. GOAWAY Handling & Transparent New Connection Creation
 // ---------------------------------------------------------------------------

@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::io::Read;
 
-use axum::http::{HeaderMap, StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 
 /// Codings applied on top of each other at most (`gzip, br`, ...).
 const MAX_LAYERS: usize = 4;
@@ -116,7 +116,7 @@ fn read_all(reader: impl Read, limit: usize) -> Result<Vec<u8>, CodingError> {
 mod tests {
     use std::io::Write;
 
-    use axum::http::HeaderValue;
+    use http::HeaderValue;
 
     use super::*;
 

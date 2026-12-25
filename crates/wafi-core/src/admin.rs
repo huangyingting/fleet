@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::{Path, Request, State};
-use axum::http::{StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use wafi_http::router::Json;
+use wafi_http::router::{Path, Request, State};
+use http::{StatusCode, header};
+use wafi_http::router::middleware::Next;
+use wafi_http::router::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::App;
@@ -74,7 +74,7 @@ pub async fn require_admin(
         )
             .into_response();
     }
-    let writes = method != axum::http::Method::GET && method != axum::http::Method::HEAD;
+    let writes = method != http::Method::GET && method != http::Method::HEAD;
     if writes && by_cookie && !req.headers().contains_key(CSRF_HEADER) {
         return (
             StatusCode::FORBIDDEN,
@@ -104,7 +104,7 @@ pub async fn require_admin(
 
 /// Who the caller is (the console shows it).
 pub async fn whoami(
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
 ) -> Response {
     Json(json!(operator)).into_response()
 }
@@ -131,7 +131,7 @@ pub struct GeoQuery {
 /// databases (for the XDP guard's deny list).
 pub async fn geo_networks(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(query): axum::extract::Query<GeoQuery>,
+    wafi_http::router::Query(query): wafi_http::router::Query<GeoQuery>,
 ) -> Response {
     let countries: Vec<String> = query
         .countries
@@ -176,7 +176,7 @@ pub struct Purge {
 /// Drop response cache entries.
 pub async fn purge_cache(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(purge): axum::extract::Query<Purge>,
+    wafi_http::router::Query(purge): wafi_http::router::Query<Purge>,
 ) -> Response {
     let mut purged = Vec::new();
     for site in gw.app.sites.all() {
@@ -206,7 +206,7 @@ pub async fn list_bans(State(gw): State<Arc<Gateway>>) -> Response {
 /// filter).
 pub async fn ip_set(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    wafi_http::router::Path(name): wafi_http::router::Path<String>,
 ) -> Response {
     let app = &gw.app;
     let policy = app.security.policy.load();
@@ -289,7 +289,7 @@ pub async fn put_ban(
 pub async fn delete_ban(
     State(gw): State<Arc<Gateway>>,
     Path(ip): Path<String>,
-    axum::extract::Query(prefix): axum::extract::Query<Prefix>,
+    wafi_http::router::Query(prefix): wafi_http::router::Query<Prefix>,
 ) -> Response {
     let app = &gw.app;
     let ip = match parse_ip(&ip) {
@@ -349,7 +349,7 @@ fn half_life_ms(gw: &Gateway) -> u64 {
 /// The highest reputation scores.
 pub async fn reputation_top(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<Top>,
+    wafi_http::router::Query(q): wafi_http::router::Query<Top>,
 ) -> Response {
     let half = half_life_ms(&gw);
     Json(json!({
@@ -679,11 +679,11 @@ pub async fn enforcement(State(gw): State<Arc<Gateway>>) -> Response {
 /// reader fell behind). The XDP guard follows this.
 pub async fn enforcement_stream(
     State(gw): State<Arc<Gateway>>,
-) -> axum::response::sse::Sse<
-    impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+) -> wafi_http::sse::Sse<
+    impl futures_util::Stream<Item = Result<wafi_http::sse::Event, std::convert::Infallible>>,
 > {
     use crate::security::state::Change;
-    use axum::response::sse::{Event, KeepAlive, Sse};
+    use wafi_http::sse::{Event, KeepAlive, Sse};
     use tokio::sync::broadcast::error::RecvError;
     let security = gw.app.security.clone();
     let changes = security.state.subscribe();
@@ -733,7 +733,7 @@ fn default_true() -> bool {
 /// (one CIDR a line, what `[ip_sets]` feeds read) or JSON.
 pub async fn intel(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<IntelQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<IntelQuery>,
 ) -> Response {
     let list = gw.app.security.intel(q.min_score, q.bans);
     if q.format.as_deref() == Some("json") {
@@ -770,7 +770,7 @@ fn site_api(gw: &Gateway, name: &str) -> Result<Arc<crate::api::SiteApi>, Respon
 /// The endpoints a site's clients called (`[sites.api] discover`).
 pub async fn api_inventory(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<SiteQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
 ) -> Response {
     match site_api(&gw, &q.site) {
         Ok(api) => Json(api.inventory.list()).into_response(),
@@ -781,7 +781,7 @@ pub async fn api_inventory(
 /// The same as an OpenAPI 3 draft.
 pub async fn api_openapi(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<SiteQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
 ) -> Response {
     match site_api(&gw, &q.site) {
         Ok(api) => Json(api.inventory.openapi(&q.site)).into_response(),
@@ -848,8 +848,8 @@ pub struct PublishQuery {
 /// ones); this instance applies it when its channel takes it.
 pub async fn publish_policy(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
-    axum::extract::Query(q): axum::extract::Query<PublishQuery>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Query(q): wafi_http::router::Query<PublishQuery>,
     body: String,
 ) -> Response {
     publish(&gw, &operator, &body, q.stage, &q.comment).await
@@ -921,7 +921,7 @@ pub async fn policy_version(State(gw): State<Arc<Gateway>>, Path(version): Path<
 /// Publish an earlier version's text again, to every instance.
 pub async fn rollback_policy(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
     Path(version): Path<u64>,
 ) -> Response {
     let d = match distribution(&gw) {
@@ -983,7 +983,7 @@ pub async fn policy_status(State(gw): State<Arc<Gateway>>) -> Response {
 /// `dry_run` off, published as a new version.
 pub async fn promote_rule(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
     Path(rule): Path<String>,
 ) -> Response {
     let d = match distribution(&gw) {
@@ -1028,7 +1028,7 @@ pub struct SuggestQuery {
 /// Exclusions that would silence WAF hits, if they are false positives.
 pub async fn waf_suggestions(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<SuggestQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SuggestQuery>,
 ) -> Response {
     Json(json!({"suggestions": gw.app.security.rule_stats.suggestions(q.site.as_deref())}))
         .into_response()
@@ -1060,7 +1060,7 @@ fn default_patch_status() -> u16 {
 /// Put a virtual patch in force on every instance (validated first).
 pub async fn put_patch(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
     Json(request): Json<PatchRequest>,
 ) -> Response {
     let security = gw.app.security.clone();
@@ -1196,7 +1196,7 @@ fn default_events() -> usize {
 /// The latest security events (this instance), newest first.
 pub async fn events(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<EventsQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<EventsQuery>,
 ) -> Response {
     let list = gw.app.security.audit.recent(q.limit.min(1000), |e| {
         q.ip.as_deref().is_none_or(|ip| e.client_ip == ip)

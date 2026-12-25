@@ -82,12 +82,12 @@ impl ClientCert {
 
     /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440): DER as byte
     /// sequences (`:base64:`).
-    pub fn rfc9440(&self) -> (axum::http::HeaderValue, Option<axum::http::HeaderValue>) {
+    pub fn rfc9440(&self) -> (http::HeaderValue, Option<http::HeaderValue>) {
         let item = |c: &CertificateDer| format!(":{}:", wafi_common::base64::encode(c));
-        let leaf = axum::http::HeaderValue::from_str(&item(&self.chain[0])).expect("base64");
+        let leaf = http::HeaderValue::from_str(&item(&self.chain[0])).expect("base64");
         let chain = (self.chain.len() > 1).then(|| {
             let list: Vec<String> = self.chain[1..].iter().map(item).collect();
-            axum::http::HeaderValue::from_str(&list.join(", ")).expect("base64")
+            http::HeaderValue::from_str(&list.join(", ")).expect("base64")
         });
         (leaf, chain)
     }
@@ -735,7 +735,7 @@ async fn serve_redirect_inner(
     app: Option<Arc<App>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    use axum::http::{Response, StatusCode, header};
+    use http::{Response, StatusCode, header};
     use bytes::Bytes;
     use http_body_util::Full;
 
@@ -1270,10 +1270,9 @@ where
     let mut finished = Vec::with_capacity(cores);
     for i in 0..cores {
         let listener = listener.try_clone()?;
-        let (service, acceptor, h2, flooded, stop) = (
+        let (service, acceptor, flooded, stop) = (
             service.clone(),
             acceptor.clone(),
-            h2.clone(),
             flooded.clone(),
             stop.clone(),
         );
@@ -1355,14 +1354,14 @@ async fn serve_h1<S>(
         async move {
             let (parts, body) = req.into_parts();
             let body = match body {
-                wafi_http::h1::server::ServerBody::Empty => axum::body::Body::empty(),
-                wafi_http::h1::server::ServerBody::Full(Some(b)) => axum::body::Body::from(b),
-                wafi_http::h1::server::ServerBody::Full(None) => axum::body::Body::empty(),
-                stream => axum::body::Body::new(stream),
+                wafi_http::h1::server::ServerBody::Empty => wafi_http::Body::empty(),
+                wafi_http::h1::server::ServerBody::Full(Some(b)) => wafi_http::Body::from(b),
+                wafi_http::h1::server::ServerBody::Full(None) => wafi_http::Body::empty(),
+                stream => wafi_http::Body::new(stream),
             };
-            let mut req = axum::http::Request::from_parts(parts, body);
+            let mut req = http::Request::from_parts(parts, body);
             req.extensions_mut()
-                .insert(axum::extract::ConnectInfo(peer));
+                .insert(wafi_http::router::ConnectInfo(peer));
             if let Some(tls) = tls {
                 req.extensions_mut().insert(tls);
             }
@@ -1370,11 +1369,7 @@ async fn serve_h1<S>(
                 crate::PublicService::Direct(gw) => {
                     crate::serve_request(gw.clone(), peer, req).await
                 }
-                crate::PublicService::Router(router) => {
-                    tower::ServiceExt::oneshot(router.clone(), req)
-                        .await
-                        .expect("axum Router is infallible")
-                }
+                crate::PublicService::Router(router) => router.call(req).await,
             }
         }
     })
@@ -1404,13 +1399,13 @@ async fn serve_h2<S>(
         async move {
             let (parts, body) = req.into_parts();
             let body = if http_body::Body::is_end_stream(&body) {
-                axum::body::Body::empty()
+                wafi_http::Body::empty()
             } else {
-                axum::body::Body::new(body)
+                wafi_http::Body::new(body)
             };
-            let mut req = axum::http::Request::from_parts(parts, body);
+            let mut req = http::Request::from_parts(parts, body);
             req.extensions_mut()
-                .insert(axum::extract::ConnectInfo(peer));
+                .insert(wafi_http::router::ConnectInfo(peer));
             if let Some(tls) = tls {
                 req.extensions_mut().insert(tls);
             }
@@ -1422,11 +1417,7 @@ async fn serve_h2<S>(
                 crate::PublicService::Direct(gw) => {
                     crate::serve_request(gw.clone(), peer, req).await
                 }
-                crate::PublicService::Router(router) => {
-                    tower::ServiceExt::oneshot(router.clone(), req)
-                        .await
-                        .expect("axum Router is infallible")
-                }
+                crate::PublicService::Router(router) => router.call(req).await,
             }
         }
     })
@@ -1523,8 +1514,8 @@ where
                         continue;
                     }
                 };
-                let (acceptor, public, h2, flooded) =
-                    (acceptor.clone(), public.clone(), h2.clone(), flooded.clone());
+                let (acceptor, public, flooded) =
+                    (acceptor.clone(), public.clone(), flooded.clone());
                 let mut drain = drain_rx.clone();
                 connections.spawn(async move {
                     let mut stream = match acceptor.accept(tcp, ()).await {

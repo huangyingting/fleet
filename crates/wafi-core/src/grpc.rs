@@ -14,10 +14,11 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
+use bytes::Bytes;
+use wafi_http::Body;
+use wafi_http::router::Request;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use wafi_http::router::Response;
 use http_body::Frame;
 use http_body_util::BodyExt;
 use wafi_http::h2::client::{H2Client, H2ClientConfig};
@@ -150,10 +151,10 @@ pub async fn forward(
         header_len: 0,
         oversized: oversized.clone(),
     });
-    let mut upstream = axum::http::Request::builder()
+    let mut upstream = http::Request::builder()
         .method(parts.method)
         .uri(url)
-        .version(axum::http::Version::HTTP_2)
+        .version(http::Version::HTTP_2)
         .body(body)
         .map_err(|e| (code::INTERNAL, e.to_string()))?;
     *upstream.headers_mut() = headers;
@@ -177,9 +178,9 @@ pub async fn forward(
             }
         })?;
     let (parts, body) = response.into_parts();
-    let mut out = Response::from_parts(parts, Body::new(body.map_err(axum::Error::new)));
+    let mut out = Response::from_parts(parts, Body::new(body.map_err(wafi_http::Error::new)));
     // The client's protocol, not the upstream's.
-    *out.version_mut() = axum::http::Version::default();
+    *out.version_mut() = http::Version::default();
     Ok(out)
 }
 
@@ -198,7 +199,7 @@ struct MessageLimit {
 }
 
 impl MessageLimit {
-    fn check(&mut self, mut data: &[u8]) -> Result<(), axum::Error> {
+    fn check(&mut self, mut data: &[u8]) -> Result<(), wafi_http::Error> {
         while !data.is_empty() {
             if self.pending > 0 {
                 let n = self.pending.min(data.len());
@@ -220,7 +221,7 @@ impl MessageLimit {
                 self.header_len = 0;
                 if len > self.max {
                     self.oversized.store(true, Ordering::Relaxed);
-                    return Err(axum::Error::new(std::io::Error::other(format!(
+                    return Err(wafi_http::Error::new(std::io::Error::other(format!(
                         "gRPC message of {len} bytes (limit {})",
                         self.max
                     ))));
@@ -234,7 +235,7 @@ impl MessageLimit {
 
 impl http_body::Body for MessageLimit {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = wafi_http::Error;
 
     fn poll_frame(
         self: Pin<&mut Self>,

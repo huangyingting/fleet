@@ -337,7 +337,7 @@ impl ParsedHeaders {
 /// (message framing, routing, request modifiers, authentication, and response control
 /// fields that must never be injected via chunked or HTTP/2 trailers).
 #[inline]
-pub(crate) fn is_forbidden_trailer(name: &[u8]) -> bool {
+pub fn is_forbidden_trailer(name: &[u8]) -> bool {
     if !matches!(
         KnownHeader::from_bytes(name),
         KnownHeader::Other

@@ -14,13 +14,13 @@ use wafi_core::config::{Config, Edge, SecurityConfig, Site, SiteKind, Tls};
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -30,21 +30,21 @@ async fn serve(router: axum::Router) -> SocketAddr {
 
 /// An upstream: a login that always fails, missing pages, and `ok`.
 async fn upstream() -> SocketAddr {
-    use axum::http::StatusCode;
+    use http::StatusCode;
     serve(
-        axum::Router::new()
+        wafi_http::router::Router::new()
             .route(
                 "/login",
-                axum::routing::post(|| async { StatusCode::UNAUTHORIZED }),
+                wafi_http::router::post(|| async { StatusCode::UNAUTHORIZED }),
             )
             .route(
                 "/missing/{page}",
-                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+                wafi_http::router::get(|| async { StatusCode::NOT_FOUND }),
             )
             .route(
                 "/echo-origin",
-                axum::routing::get(
-                    |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                wafi_http::router::get(
+                    |uri: http::Uri, headers: http::HeaderMap| async move {
                         let h = |n: &str| {
                             headers
                                 .get(n)
@@ -52,7 +52,7 @@ async fn upstream() -> SocketAddr {
                                 .unwrap_or("")
                                 .to_string()
                         };
-                        axum::Json(json!({
+                        wafi_http::router::Json(json!({
                             "origin": h("x-wafi-origin"),
                             "host": h("host"),
                             "path": uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),

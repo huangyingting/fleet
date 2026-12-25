@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::Router;
+use wafi_http::router::Router;
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
 
@@ -202,9 +202,73 @@ const CONNECTION_HEADERS: [&str; 5] = [
     "upgrade",
 ];
 
+/// Validate incoming HTTP/3 request headers per RFC 9114 §4.2 and §4.3.1:
+/// rejects forbidden connection headers, non-`trailers` `TE`, `:authority` vs
+/// `Host` mismatches, and malformed or conflicting `Content-Length` headers.
+/// Returns the validated `Content-Length` if present.
+fn validate_h3_request_headers(req: &http::Request<()>) -> Result<Option<u64>, &'static str> {
+    let headers = req.headers();
+    for name in CONNECTION_HEADERS {
+        if headers.contains_key(name) {
+            return Err("forbidden HTTP/3 connection header");
+        }
+    }
+    for te in headers.get_all(http::header::TE) {
+        if !te
+            .to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("trailers"))
+        {
+            return Err("invalid HTTP/3 TE header");
+        }
+    }
+    if let Some(auth) = req.uri().authority() {
+        for host in headers.get_all(http::header::HOST) {
+            if !host.as_bytes().eq_ignore_ascii_case(auth.as_str().as_bytes()) {
+                return Err("conflicting authority and Host header");
+            }
+        }
+    }
+    let mut content_length: Option<u64> = None;
+    for cl in headers.get_all(http::header::CONTENT_LENGTH) {
+        let bytes = cl.as_bytes();
+        if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+            return Err("invalid Content-Length");
+        }
+        let parsed = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or("invalid Content-Length")?;
+        if let Some(prev) = content_length
+            && prev != parsed
+        {
+            return Err("conflicting Content-Length headers");
+        }
+        content_length = Some(parsed);
+    }
+    Ok(content_length)
+}
+
+async fn send_h3_bad_request<S>(
+    send: &mut h3::server::RequestStream<S, Bytes>,
+    msg: &'static str,
+) -> anyhow::Result<()>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    let resp = http::Response::builder()
+        .status(http::StatusCode::BAD_REQUEST)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(http::header::CONTENT_LENGTH, msg.len().to_string())
+        .body(())?;
+    send.send_response(resp).await?;
+    send.send_data(Bytes::from_static(msg.as_bytes())).await?;
+    send.finish().await?;
+    Ok(())
+}
+
 async fn request<S>(
     router: Router,
-    req: axum::http::Request<()>,
+    req: http::Request<()>,
     stream: h3::server::RequestStream<S, Bytes>,
     remote: SocketAddr,
 ) -> anyhow::Result<()>
@@ -213,29 +277,70 @@ where
     S::RecvStream: Send + 'static,
     S::SendStream: Send + 'static,
 {
-    use tower::ServiceExt;
     let (mut send, mut recv) = stream.split();
+    let declared_cl = match validate_h3_request_headers(&req) {
+        Ok(cl) => cl,
+        Err(msg) => return send_h3_bad_request(&mut send, msg).await,
+    };
     // A request whose stream ends right after its headers has no body: it
     // must look empty (as over TCP), so the edge guard runs every WAF phase
     // on it rather than leaving the body phase to the handler.
     let body = match recv.recv_data().await? {
-        None => axum::body::Body::empty(),
+        None => {
+            if let Some(expected) = declared_cl
+                && expected > 0
+            {
+                return send_h3_bad_request(&mut send, "request body shorter than Content-Length")
+                    .await;
+            }
+            wafi_http::Body::empty()
+        }
         Some(mut first) => {
             let first = first.copy_to_bytes(first.remaining());
+            let mut received = first.len() as u64;
+            if let Some(expected) = declared_cl
+                && received > expected
+            {
+                return send_h3_bad_request(&mut send, "request body exceeds Content-Length").await;
+            }
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
             tokio::spawn(async move {
-                if tx.send(Ok(first)).await.is_err() {
+                if !first.is_empty() && tx.send(Ok(first)).await.is_err() {
                     return;
                 }
                 loop {
                     match recv.recv_data().await {
                         Ok(Some(mut chunk)) => {
                             let bytes = chunk.copy_to_bytes(chunk.remaining());
-                            if tx.send(Ok(bytes)).await.is_err() {
+                            received = received.saturating_add(bytes.len() as u64);
+                            if let Some(expected) = declared_cl
+                                && received > expected
+                            {
+                                let _ = tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "request body exceeds Content-Length",
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            if !bytes.is_empty() && tx.send(Ok(bytes)).await.is_err() {
                                 return;
                             }
                         }
-                        Ok(None) => return,
+                        Ok(None) => {
+                            if let Some(expected) = declared_cl
+                                && received != expected
+                            {
+                                let _ = tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        "request body shorter than Content-Length",
+                                    )))
+                                    .await;
+                            }
+                            return;
+                        }
                         Err(e) => {
                             let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                             return;
@@ -243,30 +348,43 @@ where
                     }
                 }
             });
-            axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+            wafi_http::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
         }
     };
+    let is_head = req.method() == http::Method::HEAD;
     let (parts, ()) = req.into_parts();
-    let mut req = axum::http::Request::from_parts(parts, body);
+    let mut req = http::Request::from_parts(parts, body);
     req.extensions_mut()
-        .insert(axum::extract::ConnectInfo(remote));
-    let response = match router.oneshot(req).await {
-        Ok(response) => response,
-        Err(never) => match never {},
-    };
+        .insert(wafi_http::router::ConnectInfo(remote));
+    let response = router.oneshot(req).await;
     let (mut parts, mut body) = response.into_parts();
     for name in CONNECTION_HEADERS {
         parts.headers.remove(name);
     }
-    send.send_response(axum::http::Response::from_parts(parts, ()))
+    send.send_response(http::Response::from_parts(parts, ()))
         .await?;
-    while let Some(frame) = body.frame().await {
-        let frame = frame?;
-        match frame.into_data() {
-            Ok(data) => send.send_data(data).await?,
-            Err(frame) => {
-                if let Ok(trailers) = frame.into_trailers() {
-                    send.send_trailers(trailers).await?;
+    if !is_head {
+        while let Some(frame) = body.frame().await {
+            let frame = frame?;
+            match frame.into_data() {
+                Ok(data) => send.send_data(data).await?,
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        let mut filtered = http::HeaderMap::with_capacity(trailers.len());
+                        for (name, val) in trailers {
+                            let Some(name) = name else { continue };
+                            let nb = name.as_str().as_bytes();
+                            if CONNECTION_HEADERS.contains(&name.as_str())
+                                || wafi_http::headers::is_forbidden_trailer(nb)
+                            {
+                                continue;
+                            }
+                            filtered.append(name, val);
+                        }
+                        if !filtered.is_empty() {
+                            send.send_trailers(filtered).await?;
+                        }
+                    }
                 }
             }
         }

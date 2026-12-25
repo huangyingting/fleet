@@ -831,25 +831,25 @@ mod tests {
         let discovery = json!({"issuer": advertised_issuer.unwrap_or(&base), "jwks_uri": format!("{base}/keys")});
         let introspections = Arc::new(AtomicUsize::new(0));
         let calls = introspections.clone();
-        let app = axum::Router::new()
+        let app = wafi_http::router::Router::new()
             .route(
                 "/.well-known/openid-configuration",
-                axum::routing::get(move || async move { axum::Json(discovery) }),
+                wafi_http::router::get(move || async move { wafi_http::router::Json(discovery) }),
             )
             .route(
                 "/keys",
-                axum::routing::get(move || async move { axum::Json(jwks) }),
+                wafi_http::router::get(move || async move { wafi_http::router::Json(jwks) }),
             )
             .route(
                 "/introspect",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                wafi_http::router::post(move |headers: http::HeaderMap, body: String| {
                     let calls = calls.clone();
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         // client_secret_basic: "client:secret".
                         assert_eq!(headers["authorization"], "Basic Y2xpZW50OnNlY3JldA==");
                         let now = wafi_common::util::unix_now() as i64;
-                        axum::Json(if body.contains("token=good&") {
+                        wafi_http::router::Json(if body.contains("token=good&") {
                             json!({"active": true, "sub": "u-1", "username": "ann", "aud": AUD,
                                    "scope": "openid wafi.invoke", "exp": now + 600})
                         } else {
@@ -858,7 +858,7 @@ mod tests {
                     }
                 }),
             );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
         Idp {
             base,
             introspections,

@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::routing::{any, post};
-use axum::{Json, Router};
+use http::{HeaderMap, StatusCode, Uri};
+use wafi_http::router::{any, post};
+use wafi_http::router::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
@@ -24,9 +24,9 @@ async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -74,9 +74,9 @@ async fn gateway(sites: &str) -> Gw {
     let addr = listener.local_addr().unwrap();
     let router = public_router(gw);
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -347,7 +347,7 @@ async fn sends_managed_identity_tokens() {
     let issued = Arc::new(AtomicUsize::new(0));
     let imds = serve(Router::new().route(
         "/token",
-        axum::routing::get(move |headers: HeaderMap, uri: Uri| {
+        wafi_http::router::get(move |headers: HeaderMap, uri: Uri| {
             let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
                 assert_eq!(headers["metadata"], "true");
@@ -461,12 +461,44 @@ async fn mtls_upstream(pki: &Pki, router: Router) -> SocketAddr {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
-                let service = hyper_util::service::TowerToHyperService::new(router);
-                let _ = hyper_util::server::conn::auto::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                )
-                .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
-                .await;
+                let (_drain_tx, drain) = tokio::sync::watch::channel(false);
+                if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    let _ = wafi_http::h2::server::serve(
+                        tls,
+                        &[],
+                        wafi_http::h2::server::H2ServerConfig::default(),
+                        drain,
+                        wafi_http::h2::server::NoopH2Hooks,
+                        move |req| {
+                            let router = router.clone();
+                            async move {
+                                let (parts, body) = req.into_parts();
+                                let req =
+                                    http::Request::from_parts(parts, wafi_http::Body::new(body));
+                                router.call(req).await
+                            }
+                        },
+                    )
+                    .await;
+                } else {
+                    let _ = wafi_http::h1::server::serve(
+                        tls,
+                        wafi_http::buf::ConnBuf::new(),
+                        wafi_http::h1::server::ServerConfig::default(),
+                        drain,
+                        wafi_http::h1::server::NoopHooks,
+                        move |req| {
+                            let router = router.clone();
+                            async move {
+                                let (parts, body) = req.into_parts();
+                                let req =
+                                    http::Request::from_parts(parts, wafi_http::Body::from(body));
+                                router.call(req).await
+                            }
+                        },
+                    )
+                    .await;
+                }
             });
         }
     });
@@ -710,7 +742,7 @@ async fn binds_tokens_with_dpop() {
     let up = {
         let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
         serve(Router::new().fallback(
-            move |method: axum::http::Method, uri: Uri, headers: HeaderMap| {
+            move |method: http::Method, uri: Uri, headers: HeaderMap| {
                 let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
                 async move {
                     attempts.fetch_add(1, Ordering::SeqCst);

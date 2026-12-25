@@ -13,9 +13,10 @@ publish.workspace = true
 wafi-core = { path = "../wafi-core" }
 wafi-auth = { path = "../wafi-auth" }
 wafi-guard = { path = "../wafi-guard" }
+wafi-http.workspace = true
+http.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true
-axum.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 wafi-common.workspace = true
@@ -31,4 +32,3 @@ toml.workspace = true
 tracing.workspace = true
 regex = "1"
 http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }

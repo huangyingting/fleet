@@ -13,10 +13,10 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, HeaderValue};
-use axum::middleware::Next;
-use axum::response::Response;
+use wafi_http::router::{ConnectInfo, Request, State};
+use http::{HeaderMap, HeaderValue};
+use wafi_http::router::middleware::Next;
+use wafi_http::router::Response;
 use serde_json::{Value, json};
 
 use crate::App;
@@ -405,9 +405,9 @@ pub async fn trace_requests(
         (
             "network.protocol.version",
             Value::from(match req.version() {
-                axum::http::Version::HTTP_2 => "2",
-                axum::http::Version::HTTP_3 => "3",
-                axum::http::Version::HTTP_10 => "1.0",
+                http::Version::HTTP_2 => "2",
+                http::Version::HTTP_3 => "3",
+                http::Version::HTTP_10 => "1.0",
                 _ => "1.1",
             }),
         ),
@@ -446,7 +446,7 @@ pub async fn trace_requests(
     // Ends with the body (streams included), or when it is dropped.
     let (parts, body) = response.into_parts();
     let ending = SpanEnd(Some((tracer, span)));
-    let body = axum::body::Body::new(EndWith {
+    let body = wafi_http::Body::new(EndWith {
         inner: body,
         end: ending,
     });
@@ -466,13 +466,13 @@ impl Drop for SpanEnd {
 
 /// A body that ends its span when it ends (or is dropped).
 struct EndWith {
-    inner: axum::body::Body,
+    inner: wafi_http::Body,
     end: SpanEnd,
 }
 
 impl http_body::Body for EndWith {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
+    type Data = bytes::Bytes;
+    type Error = wafi_http::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,

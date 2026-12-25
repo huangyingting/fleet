@@ -1051,3 +1051,116 @@ async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
     );
 }
 
+#[tokio::test]
+async fn server_rejects_mismatched_absolute_form_and_authority_form_targets() {
+    use http_body_util::Full;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_test_server(Default::default(), rx, move |_req| {
+        let h = hits_srv.clone();
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            http::Response::new(Full::new(Bytes::from_static(b"ok")))
+        }
+    })
+    .await;
+
+    // 1. Absolute-form authority conflicts with Host header -> 400 (prevents cache poisoning / vhost bypass)
+    let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s1.write_all(b"GET http://public.example.com/page HTTP/1.1\r\nHost: admin.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out1 = Vec::new();
+    s1.read_to_end(&mut out1).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&out1).starts_with("HTTP/1.1 400"),
+        "expected 400 for mismatched Host vs absolute-form, got: {:?}",
+        String::from_utf8_lossy(&out1)
+    );
+
+    // 2. Non-CONNECT authority-form -> 400
+    let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s2.write_all(b"GET public.example.com HTTP/1.1\r\nHost: public.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out2 = Vec::new();
+    s2.read_to_end(&mut out2).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&out2).starts_with("HTTP/1.1 400"),
+        "expected 400 for non-CONNECT authority-form, got: {:?}",
+        String::from_utf8_lossy(&out2)
+    );
+
+    // 3. Matching absolute-form target + Host -> 200 OK
+    let mut s3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s3.write_all(
+        b"GET http://public.example.com/page HTTP/1.1\r\nHost: PUBLIC.EXAMPLE.COM\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut out3 = Vec::new();
+    s3.read_to_end(&mut out3).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&out3).starts_with("HTTP/1.1 200"),
+        "expected 200 for matching absolute-form, got: {:?}",
+        String::from_utf8_lossy(&out3)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn upgrade_101_forbids_framing_headers_in_parser_and_server() {
+    use http_body_util::Full;
+
+    // Parser rejects 101 Switching Protocols carrying Content-Length or Transfer-Encoding
+    assert_eq!(
+        parse_resp(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 5\r\n\r\n",
+            false
+        ),
+        Err(ParseError::ConflictingFraming)
+    );
+    assert_eq!(
+        parse_resp(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\nTransfer-Encoding: chunked\r\n\r\n",
+            false
+        ),
+        Err(ParseError::ConflictingFraming)
+    );
+
+    // Server strips Content-Length and Transfer-Encoding from outgoing 101 responses
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_test_server(Default::default(), rx, |mut req| async move {
+        let on_upgrade = req
+            .extensions_mut()
+            .remove::<wafi_http::h1::server::OnUpgrade>()
+            .unwrap();
+        tokio::spawn(async move {
+            let mut io = on_upgrade.upgraded().await.unwrap();
+            let _ = io.write_all(b"OK").await;
+            let _ = io.shutdown().await;
+        });
+        http::Response::builder()
+            .status(101)
+            .header("upgrade", "websocket")
+            .header("connection", "upgrade")
+            .header("content-length", "42")
+            .header("transfer-encoding", "chunked")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    sock.write_all(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    sock.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 101 switching protocols\r\n"));
+    assert!(!text.contains("content-length:"), "101 must strip Content-Length: {text:?}");
+    assert!(!text.contains("transfer-encoding:"), "101 must strip Transfer-Encoding: {text:?}");
+}
+

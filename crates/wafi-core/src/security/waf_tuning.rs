@@ -333,7 +333,7 @@ mod tests {
     use super::*;
     use crate::config::Site;
     use crate::waf::{RequestHead, Waf, WafConfig, WafMode};
-    use axum::http::HeaderMap;
+    use http::HeaderMap;
     use std::path::PathBuf;
 
     fn site(hosts: &[&str], kind: SiteKind) -> Site {

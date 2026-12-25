@@ -3,7 +3,7 @@
 //! borrow a browser's User-Agent (curl, Python, Go, headless scripts)
 //! rarely fake the rest. The checks cost a few string comparisons.
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 
 /// The browser a User-Agent claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +88,7 @@ pub fn mismatch(
     h2: Option<&str>,
 ) -> Option<&'static str> {
     let ua = headers
-        .get(axum::http::header::USER_AGENT)
+        .get(http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())?;
     let browser = claimed_browser(ua)?;
     if let Some(fp) = ja4.and_then(parse_ja4) {
@@ -152,7 +152,7 @@ mod tests {
         let mut h = HeaderMap::new();
         for (k, v) in pairs {
             h.insert(
-                axum::http::HeaderName::try_from(*k).unwrap(),
+                http::HeaderName::try_from(*k).unwrap(),
                 v.parse().unwrap(),
             );
         }

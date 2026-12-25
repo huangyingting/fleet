@@ -8,9 +8,9 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
-use axum::response::Response;
+use wafi_http::Body;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
+use wafi_http::router::Response;
 use futures_util::StreamExt;
 
 use crate::App;

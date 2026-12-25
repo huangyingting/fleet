@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Json;
-use axum::response::IntoResponse;
+use wafi_http::router::Json;
+use wafi_http::router::IntoResponse;
 use serde_json::{Value, json};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::{Config, SecurityConfig};
@@ -69,11 +69,11 @@ async fn scripted_backend(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
                 events.push("data: [DONE]\n\n".into());
                 let stream = futures_util::stream::iter(events).then(|e| async move {
                     tokio::time::sleep(Duration::from_millis(5)).await;
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from(e))
+                    Ok::<_, std::io::Error>(bytes::Bytes::from(e))
                 });
                 (
                     [("content-type", "text/event-stream")],
-                    axum::body::Body::from_stream(stream),
+                    wafi_http::Body::from_stream(stream),
                 )
                     .into_response()
             } else {
@@ -92,8 +92,8 @@ async fn scripted_backend(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     use futures_util::StreamExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(handler));
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let router = wafi_http::router::Router::new().route("/v1/chat/completions", wafi_http::router::post(handler));
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -153,9 +153,9 @@ async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = public_router(app);
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()

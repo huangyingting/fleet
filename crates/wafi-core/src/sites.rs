@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::http::{Request, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use http::{Request, StatusCode, header};
+use wafi_http::router::{IntoResponse, Response};
 
 use crate::config::{Config, SiteKind};
 use crate::ext::Gateway;
@@ -78,8 +78,8 @@ impl Upstream {
 
 /// A directory served as files.
 pub type Files = tower::util::BoxCloneSyncService<
-    Request<axum::body::Body>,
-    axum::response::Response,
+    Request<wafi_http::Body>,
+    wafi_http::router::Response,
     std::convert::Infallible,
 >;
 
@@ -91,14 +91,14 @@ fn files(root: &std::path::Path, spa: bool) -> Files {
         .precompressed_br()
         .precompressed_gzip();
     type Body = tower_http::services::fs::ServeFileSystemResponseBody;
-    let map = |r: axum::http::Response<Body>| r.map(axum::body::Body::new);
+    let map = |r: http::Response<Body>| r.map(wafi_http::Body::new);
     if spa {
         let index = tower_http::services::ServeFile::new(root.join("index.html"));
         let service =
-            ServiceExt::<Request<axum::body::Body>>::map_response(dir.fallback(index), map);
+            ServiceExt::<Request<wafi_http::Body>>::map_response(dir.fallback(index), map);
         tower::util::BoxCloneSyncService::new(service)
     } else {
-        let service = ServiceExt::<Request<axum::body::Body>>::map_response(dir, map);
+        let service = ServiceExt::<Request<wafi_http::Body>>::map_response(dir, map);
         tower::util::BoxCloneSyncService::new(service)
     }
 }
@@ -477,7 +477,7 @@ pub struct Compress;
 pub async fn dispatch(
     gw: Arc<Gateway>,
     peer: std::net::SocketAddr,
-    mut req: axum::extract::Request,
+    mut req: wafi_http::router::Request,
 ) -> Response {
     let app = gw.app.clone();
     // The edge guard found the host and the site already.
@@ -506,7 +506,7 @@ pub async fn dispatch(
     let handler = gw.handler(&site).cloned();
     let serve = {
         let (app, site) = (app.clone(), site.clone());
-        move |req: axum::extract::Request| async move {
+        move |req: wafi_http::router::Request| async move {
             match (handler, site.cache.clone()) {
                 (Some(handler), _) => handler.handle(site, req).await,
                 (None, Some(cache)) => {

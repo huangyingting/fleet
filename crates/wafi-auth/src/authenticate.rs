@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use axum::http::{HeaderMap, header};
+use http::{HeaderMap, header};
 
 use crate::Auth;
 use crate::keys::{KEY_PREFIX, KeyEntry};

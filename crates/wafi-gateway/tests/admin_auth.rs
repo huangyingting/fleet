@@ -15,13 +15,13 @@ use wafi_core::config::{Config, SecurityConfig};
 use wafi_core::{admin_router, public_router};
 use wafi_gateway::{Settings, build};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -68,18 +68,18 @@ impl Idp {
             "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),
         });
-        let app = axum::Router::new()
+        let app = wafi_http::router::Router::new()
             .route(
                 "/.well-known/openid-configuration",
-                axum::routing::get(move || async move { axum::Json(discovery) }),
+                wafi_http::router::get(move || async move { wafi_http::router::Json(discovery) }),
             )
             .route(
                 "/keys",
-                axum::routing::get(move || async move { axum::Json(json!({"keys": [jwk]})) }),
+                wafi_http::router::get(move || async move { wafi_http::router::Json(json!({"keys": [jwk]})) }),
             )
             .route(
                 "/token",
-                axum::routing::post(move |body: String| {
+                wafi_http::router::post(move |body: String| {
                     let (challenge, roles, signer) = (challenge.clone(), roles.clone(), signer.clone());
                     async move {
                         let form: Vec<(String, String)> = serde_urlencoded::from_str(&body).unwrap();
@@ -90,15 +90,15 @@ impl Idp {
                         let expected = challenge.lock().unwrap().clone().unwrap();
                         let computed = wafi_common::base64::encode_url(sha2::Sha256::digest(verifier.as_bytes()));
                         if get("code").as_deref() != Some("good") || computed != expected {
-                            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_grant"})));
+                            return (http::StatusCode::BAD_REQUEST, wafi_http::router::Json(json!({"error": "invalid_grant"})));
                         }
                         let roles = roles.lock().unwrap().clone();
                         let token = signer(json!({"aud": CLIENT, "sub": "u-7", "preferred_username": "ann@example.com", "roles": roles}));
-                        (axum::http::StatusCode::OK, axum::Json(json!({"id_token": token, "access_token": "opaque"})))
+                        (http::StatusCode::OK, wafi_http::router::Json(json!({"id_token": token, "access_token": "opaque"})))
                     }
                 }),
             );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
         idp
     }
 

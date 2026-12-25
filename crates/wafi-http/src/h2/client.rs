@@ -583,7 +583,34 @@ impl H2Connection {
         let (parts, body) = req.into_parts();
         let is_head = parts.method == Method::HEAD;
         let method = parts.method.as_str().to_string();
-        let headers = sanitize_request_headers(&parts.headers);
+        let exact_body_len = if body.is_end_stream() {
+            Some(0u64)
+        } else {
+            body.size_hint().exact()
+        };
+        let mut headers = sanitize_request_headers(&parts.headers);
+        // RFC 9113 §8.1.1: never forward unverified, duplicate, malformed, or
+        // mismatched `content-length` headers alongside streamed DATA frames.
+        let cl_valid = match exact_body_len {
+            None => false,
+            Some(expected) => {
+                let mut seen_cl = false;
+                let mut all_match = true;
+                for (name, val) in &headers {
+                    if name.as_ref() == b"content-length" {
+                        seen_cl = true;
+                        if parse_content_length(val) != Some(expected) {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                }
+                !seen_cl || all_match
+            }
+        };
+        if !cl_valid {
+            headers.retain(|(name, _)| name.as_ref() != b"content-length");
+        }
         let req_body = if body.is_end_stream() {
             None
         } else {
@@ -629,7 +656,7 @@ struct PoolKey {
 enum DialState {
     InProgress,
     Ready(H2Connection),
-    Failed,
+    Failed(Arc<String>),
 }
 
 struct PoolEntry {
@@ -778,7 +805,11 @@ impl H2Client {
                                 }
                                 break;
                             }
-                            DialState::Failed => break,
+                            DialState::Failed(reason) => {
+                                return Err(H2ClientError::Connect(io::Error::other(
+                                    reason.as_str(),
+                                )));
+                            }
                         }
                     }
                 }
@@ -789,7 +820,13 @@ impl H2Client {
                         tx: Some(tx),
                         completed: false,
                     };
-                    let conn = self.dial_connection(key, connect_host).await?;
+                    let conn = match self.dial_connection(key, connect_host).await {
+                        Ok(conn) => conn,
+                        Err(err) => {
+                            guard.finish_failed(err.to_string());
+                            return Err(err);
+                        }
+                    };
                     // Reserve our own slot before publishing so the dialer always gets a slot.
                     conn.shared.active_streams.fetch_add(1, Ordering::AcqRel);
                     conn.shared.mark_active();
@@ -869,6 +906,26 @@ impl DialGuard {
             let _ = tx.send(DialState::Ready(conn));
         }
     }
+
+    fn finish_failed(&mut self, reason: String) {
+        self.completed = true;
+        {
+            let mut pool = self
+                .inner
+                .pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = pool.get_mut(&self.key) {
+                entry.dialing = None;
+                if entry.conns.is_empty() {
+                    pool.remove(&self.key);
+                }
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(DialState::Failed(Arc::new(reason)));
+        }
+    }
 }
 
 impl Drop for DialGuard {
@@ -888,7 +945,9 @@ impl Drop for DialGuard {
                 }
             }
             if let Some(tx) = self.tx.take() {
-                let _ = tx.send(DialState::Failed);
+                let _ = tx.send(DialState::Failed(Arc::new(
+                    "upstream dial cancelled".to_string(),
+                )));
             }
         }
     }
@@ -1168,7 +1227,9 @@ fn validate_response_trailers(fields: &[(Bytes, Bytes)]) -> Result<HeaderMap, Er
         if !is_valid_regular_header_name(name) || !is_valid_header_value(value) {
             return Err(ErrorCode::ProtocolError);
         }
-        if is_forbidden_response_header(name, value) {
+        if is_forbidden_response_header(name, value)
+            || crate::headers::is_forbidden_trailer(name)
+        {
             return Err(ErrorCode::ProtocolError);
         }
         let hname = HeaderName::from_bytes(name).map_err(|_| ErrorCode::ProtocolError)?;
@@ -1566,6 +1627,7 @@ where
     }
 
     fn poll_cancelled_waiters(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut had = false;
         let mut cancelled = Vec::new();
         for (&stream_id, st) in self.streams.iter_mut() {
             if let Some(ref mut tx) = st.resp_tx
@@ -1574,9 +1636,19 @@ where
                 cancelled.push(stream_id);
             }
         }
-        let had = !cancelled.is_empty();
-        for stream_id in cancelled {
-            self.cancel_stream_locally(stream_id, ErrorCode::Cancel);
+        if !cancelled.is_empty() {
+            had = true;
+            for stream_id in cancelled {
+                self.cancel_stream_locally(stream_id, ErrorCode::Cancel);
+            }
+        }
+        // Also prune cancelled queued requests waiting behind peer concurrency
+        // limits so they immediately release their `StreamPermit` and request body.
+        let before = self.pending_streams.len();
+        self.pending_streams
+            .retain_mut(|cmd| cmd.resp_tx.poll_closed(cx).is_pending());
+        if self.pending_streams.len() != before {
+            had = true;
         }
         had
     }
@@ -1815,6 +1887,9 @@ where
                     let sanitized = sanitize_request_headers(&trailers);
                     self.header_scratch.clear();
                     for (name, val) in &sanitized {
+                        if crate::headers::is_forbidden_trailer(name) {
+                            continue;
+                        }
                         self.hpack_encoder
                             .encode_header(name, val, &mut self.header_scratch);
                     }

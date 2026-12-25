@@ -13,7 +13,6 @@ wafi-common = { path = "crates/wafi-common" }
 wafi-http = { path = "crates/wafi-http" }
 anyhow = "1"
 arc-swap = "1"
-axum = { version = "0.8", features = ["http1", "http2", "json", "tokio"] }
 bytes = "1"
 dashmap = "6"
 futures-util = "0.3"

@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use wafi_http::router::{ConnectInfo, Request, State};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use wafi_http::router::middleware::Next;
+use wafi_http::router::{IntoResponse, Response};
 
 use crate::config::{Cors, HeaderOps, HeaderRules, Redirect, Rewrite};
 use crate::ext::Gateway;
@@ -656,10 +656,10 @@ async fn apply_site_rules(
 }
 
 /// `uri` with a new path and query.
-fn rewrite_uri(uri: &axum::http::Uri, target: &str) -> Option<axum::http::Uri> {
+fn rewrite_uri(uri: &http::Uri, target: &str) -> Option<http::Uri> {
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(target.parse().ok()?);
-    axum::http::Uri::from_parts(parts).ok()
+    http::Uri::from_parts(parts).ok()
 }
 
 /// The request header changes of a site and route, for a request going to

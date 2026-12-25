@@ -1368,8 +1368,8 @@ impl Config {
             );
             for (name, value) in &tracing.headers {
                 ensure!(
-                    axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok()
-                        && axum::http::HeaderValue::from_str(value).is_ok(),
+                    http::HeaderName::from_bytes(name.as_bytes()).is_ok()
+                        && http::HeaderValue::from_str(value).is_ok(),
                     "tracing.headers: {name}"
                 );
             }
@@ -1468,7 +1468,7 @@ impl Config {
                 );
                 for name in &auth.copy_headers {
                     ensure!(
-                        axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                        http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
                         "forward_auth.copy_headers: {name} is not a header name"
                     );
                 }
@@ -1823,13 +1823,13 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         );
         for method in &cors.allow_methods {
             ensure!(
-                axum::http::Method::from_bytes(method.as_bytes()).is_ok(),
+                http::Method::from_bytes(method.as_bytes()).is_ok(),
                 "cors.allow_methods: {method}"
             );
         }
         for name in cors.allow_headers.iter().chain(&cors.expose_headers) {
             ensure!(
-                name == "*" || axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                name == "*" || http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
                 "cors: {name} is not a header name"
             );
         }
@@ -1900,7 +1900,7 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         );
         if let Some(header) = &lb.header {
             ensure!(
-                axum::http::HeaderName::from_bytes(header.as_bytes()).is_ok(),
+                http::HeaderName::from_bytes(header.as_bytes()).is_ok(),
                 "lb.header: {header}"
             );
         }
@@ -1969,7 +1969,7 @@ fn check_header_ops(ops: &HeaderOps, protected: &[&str]) -> anyhow::Result<()> {
         .chain(&ops.remove);
     for name in names {
         ensure!(
-            axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+            http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
             "{name} is not a header name"
         );
         let lower = name.to_ascii_lowercase();
@@ -2025,7 +2025,7 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                 header,
                 scheme,
             } => {
-                let parsed = axum::http::HeaderName::from_bytes(header.as_bytes());
+                let parsed = http::HeaderName::from_bytes(header.as_bytes());
                 ensure!(
                     parsed.is_ok(),
                     "upstream_auth.header: {header} is not a header name"

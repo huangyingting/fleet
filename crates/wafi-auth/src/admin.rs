@@ -12,9 +12,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use wafi_http::router::{IntoResponse, Query, Response, Router, State, get, post};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -294,13 +293,13 @@ impl AdminAuthenticator for Authenticator {
         Box::pin(self.0.operator(token))
     }
 
-    fn login_routes(&self) -> Option<axum::Router> {
+    fn login_routes(&self) -> Option<Router> {
         self.0.config.redirect_url.as_ref()?;
         Some(
-            axum::Router::new()
-                .route("/admin/ui/login", axum::routing::get(login))
-                .route("/admin/ui/callback", axum::routing::get(callback))
-                .route("/admin/ui/logout", axum::routing::post(logout))
+            Router::new()
+                .route("/admin/ui/login", get(login))
+                .route("/admin/ui/callback", get(callback))
+                .route("/admin/ui/logout", post(logout))
                 .with_state(self.0.clone()),
         )
     }
@@ -390,7 +389,7 @@ struct Callback {
 /// operator, a session.
 async fn callback(
     State(auth): State<Arc<AdminAuth>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Query(back): Query<Callback>,
 ) -> Response {
     let refuse =
@@ -493,7 +492,7 @@ async fn callback(
 
 /// `POST /admin/ui/logout`: the session is revoked, not just forgotten by
 /// this browser.
-async fn logout(State(auth): State<Arc<AdminAuth>>, headers: axum::http::HeaderMap) -> Response {
+async fn logout(State(auth): State<Arc<AdminAuth>>, headers: HeaderMap) -> Response {
     if let Some(operator) = wafi_core::admin_auth::cookie(&headers, COOKIE)
         .and_then(|c| auth.app.admin_sessions.revoke(c))
     {

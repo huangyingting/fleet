@@ -35,7 +35,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use arc_swap::{ArcSwap, ArcSwapOption};
-use axum::http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName};
 
 use self::audit::{AuditLog, SecurityEvent};
 use self::bots::{Dns, DnsChecks};
@@ -1402,7 +1402,7 @@ impl Security {
             challenge::cookie_value(client.headers).is_some_and(|cookie| {
                 let ua = client
                     .headers
-                    .get(axum::http::header::USER_AGENT)
+                    .get(http::header::USER_AGENT)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
                 self.challenger.cleared(cookie, ip, ua, state::now())

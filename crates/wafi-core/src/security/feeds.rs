@@ -176,23 +176,23 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag = healthy.clone();
-        let app = axum::Router::new().route(
+        let app = wafi_http::router::Router::new().route(
             "/drop.txt",
-            axum::routing::get(move || {
+            wafi_http::router::get(move || {
                 let ok = flag.load(Ordering::Relaxed);
                 async move {
                     if ok {
                         (
-                            axum::http::StatusCode::OK,
+                            http::StatusCode::OK,
                             "; Spamhaus DROP\n192.0.2.0/24 ; SBL1\n",
                         )
                     } else {
-                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "")
+                        (http::StatusCode::SERVICE_UNAVAILABLE, "")
                     }
                 }
             }),
         );
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await });
         let url = format!("http://{addr}/drop.txt");
         let client = reqwest::Client::new();
 

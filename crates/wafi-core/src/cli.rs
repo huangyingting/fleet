@@ -561,14 +561,12 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     };
 
     tracing::info!(listen = %config.listen, admin = %config.admin_listen, "gateway started");
-    let admin_task = tokio::spawn(
-        axum::serve(
-            tokio::net::TcpListener::from_std(admin)?,
-            admin_router(gw.clone()).into_make_service(),
-        )
-        .with_graceful_shutdown(stopped())
-        .into_future(),
-    );
+    let admin_listener = tokio::net::TcpListener::from_std(admin)?;
+    let admin_app = admin_router(gw.clone());
+    let admin_stop = stopped();
+    let admin_task = tokio::spawn(async move {
+        wafi_http::router::serve_with_graceful_shutdown(admin_listener, admin_app, admin_stop).await
+    });
     let tls = crate::edge::tls_config(&app)?;
     if let Some(redirect) = redirect {
         let https_port = config.listen.port();

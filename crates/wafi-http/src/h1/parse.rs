@@ -675,6 +675,11 @@ fn resolve_response_framing(
 ) -> Result<BodyFraming, ParseError> {
     let has_te = headers.get_first(KnownHeader::TransferEncoding).is_some();
     let has_cl = headers.get_first(KnownHeader::ContentLength).is_some();
+    // RFC 9112 §6.3: 1xx responses (including 101 Switching Protocols) MUST NOT
+    // contain Content-Length or Transfer-Encoding.
+    if (100..200).contains(&status) && (has_cl || has_te) {
+        return Err(ParseError::ConflictingFraming);
+    }
     // Still reject smuggled CL+TE from a broken/malicious upstream!
     if has_te && has_cl {
         return Err(ParseError::ConflictingFraming);

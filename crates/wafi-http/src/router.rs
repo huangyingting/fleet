@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use crate::body::{Body, to_bytes};
 use crate::buf::ConnBuf;
 use crate::h1::server::{NoopHooks, ServerConfig};
+use crate::h2::server::{H2ServerConfig, NoopH2Hooks};
 use crate::sse::{Event, Sse};
 
 /// HTTP request with WaFi's zero-boxing [`Body`].
@@ -562,7 +563,7 @@ where
                 .map_err(|_| {
                     (StatusCode::PAYLOAD_TOO_LARGE, "JSON payload too large").into_response()
                 })?;
-            if bytes.is_empty() {
+            if bytes.is_empty() && ct.is_none() {
                 return Ok(None);
             }
             if ct.is_none() {
@@ -752,6 +753,26 @@ impl<S: Clone + Send + Sync + 'static> MethodRouter<S> {
         self
     }
 
+    fn merge_disjoint(mut self, other: Self, path: &str) -> Self {
+        fn merge_slot<S>(dst: &mut Option<StateEndpoint<S>>, src: Option<StateEndpoint<S>>, method: &str, path: &str) {
+            if let Some(h) = src {
+                assert!(
+                    dst.is_none(),
+                    "overlapping method route `{method} {path}`"
+                );
+                *dst = Some(h);
+            }
+        }
+        merge_slot(&mut self.get, other.get, "GET", path);
+        merge_slot(&mut self.head, other.head, "HEAD", path);
+        merge_slot(&mut self.post, other.post, "POST", path);
+        merge_slot(&mut self.put, other.put, "PUT", path);
+        merge_slot(&mut self.delete, other.delete, "DELETE", path);
+        merge_slot(&mut self.patch, other.patch, "PATCH", path);
+        merge_slot(&mut self.any, other.any, "ANY", path);
+        self
+    }
+
     fn into_endpoint(self) -> StateEndpoint<S> {
         let allow = self.allow_header();
         Arc::new(move |req: Request, state: S| {
@@ -768,15 +789,12 @@ impl<S: Clone + Send + Sync + 'static> MethodRouter<S> {
             }
             if method == Method::HEAD {
                 if let Some(h) = &self.head {
-                    return h(req, state);
+                    let fut = h(req, state);
+                    return Box::pin(async move { strip_head_body(fut.await) });
                 }
                 if let Some(h) = &self.get {
                     let fut = h(req, state);
-                    return Box::pin(async move {
-                        let resp = fut.await;
-                        let (parts, _body) = resp.into_parts();
-                        http::Response::from_parts(parts, Body::empty())
-                    });
+                    return Box::pin(async move { strip_head_body(fut.await) });
                 }
             }
             if method == Method::POST
@@ -800,7 +818,12 @@ impl<S: Clone + Send + Sync + 'static> MethodRouter<S> {
                 return h(req, state);
             }
             if let Some(h) = &self.any {
-                return h(req, state);
+                let is_head = method == Method::HEAD;
+                let fut = h(req, state);
+                if is_head {
+                    return Box::pin(async move { strip_head_body(fut.await) });
+                }
+                return fut;
             }
             let allow = allow.clone();
             Box::pin(async move {
@@ -924,6 +947,7 @@ pub trait Layer: Clone + Send + Sync + 'static {
 
 pub mod middleware {
     use super::*;
+    pub use super::Next;
 
     /// Handler trait for middleware functions passed to [`from_fn`] / [`from_fn_with_state`].
     pub trait MiddlewareFn<T, S>: Clone + Send + Sync + 'static {
@@ -1073,10 +1097,11 @@ pub mod middleware {
 // Path matching
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Segment {
     Literal(String),
     Param(String),
+    CatchAll(String),
 }
 
 #[derive(Clone, Debug)]
@@ -1085,6 +1110,7 @@ struct RoutePattern {
     static_path: Option<String>,
     segments: Vec<Segment>,
     trailing_slash: bool,
+    has_catch_all: bool,
 }
 
 enum MatchResult {
@@ -1103,17 +1129,32 @@ impl RoutePattern {
         let trimmed = pattern.trim_matches('/');
         let mut segments = Vec::new();
         let mut has_param = false;
+        let mut has_catch_all = false;
         if !trimmed.is_empty() {
-            for part in trimmed.split('/') {
+            let parts: Vec<&str> = trimmed.split('/').collect();
+            for (idx, part) in parts.iter().enumerate() {
                 if let Some(name) = part.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                     assert!(
                         !name.is_empty(),
                         "empty path parameter in pattern: {pattern:?}"
                     );
                     has_param = true;
-                    segments.push(Segment::Param(name.to_string()));
+                    if let Some(rest_name) = name.strip_prefix('*') {
+                        assert!(
+                            !rest_name.is_empty(),
+                            "empty catch-all parameter in pattern: {pattern:?}"
+                        );
+                        assert!(
+                            idx + 1 == parts.len(),
+                            "catch-all segment `{{*{rest_name}}}` must be the final segment in pattern: {pattern:?}"
+                        );
+                        has_catch_all = true;
+                        segments.push(Segment::CatchAll(rest_name.to_string()));
+                    } else {
+                        segments.push(Segment::Param(name.to_string()));
+                    }
                 } else {
-                    segments.push(Segment::Literal(part.to_string()));
+                    segments.push(Segment::Literal((*part).to_string()));
                 }
             }
         }
@@ -1122,7 +1163,29 @@ impl RoutePattern {
             static_path: (!has_param).then(|| pattern.to_string()),
             segments,
             trailing_slash,
+            has_catch_all,
         }
+    }
+
+    /// Descending specificity key: exact/non-catch-all beats catch-all, more
+    /// literal segments beat fewer, earlier literals beat earlier params.
+    fn specificity_key(&self) -> (u8, usize, usize, Vec<u8>) {
+        let non_catch_all = u8::from(!self.has_catch_all);
+        let literals = self
+            .segments
+            .iter()
+            .filter(|s| matches!(s, Segment::Literal(_)))
+            .count();
+        let kinds = self
+            .segments
+            .iter()
+            .map(|s| match s {
+                Segment::Literal(_) => 2,
+                Segment::Param(_) => 1,
+                Segment::CatchAll(_) => 0,
+            })
+            .collect();
+        (non_catch_all, literals, self.segments.len(), kinds)
     }
 
     /// Match a raw URL path strictly segment-by-segment without collapsing
@@ -1132,6 +1195,66 @@ impl RoutePattern {
         if !path.starts_with('/') {
             return MatchResult::NoMatch;
         }
+        if self.has_catch_all {
+            let prefix_len = self.segments.len() - 1;
+            let catch_name = match self.segments.last() {
+                Some(Segment::CatchAll(name)) => name,
+                _ => return MatchResult::NoMatch,
+            };
+            let path_trailing = path.len() > 1 && path.ends_with('/');
+            if path == "/" {
+                return MatchResult::NoMatch;
+            }
+            let inner = &path[1..path.len() - usize::from(path_trailing)];
+            if inner.is_empty() {
+                return MatchResult::NoMatch;
+            }
+            let actual_segs: Vec<&str> = inner.split('/').collect();
+            if actual_segs.len() <= prefix_len {
+                return MatchResult::NoMatch;
+            }
+            for &actual in &actual_segs {
+                if actual.is_empty() {
+                    return MatchResult::NoMatch;
+                }
+            }
+            for (seg, actual) in self.segments[..prefix_len].iter().zip(actual_segs.iter()) {
+                if let Segment::Literal(lit) = seg
+                    && actual != lit
+                {
+                    return MatchResult::NoMatch;
+                }
+            }
+            let mut params = Vec::new();
+            for (seg, actual) in self.segments[..prefix_len].iter().zip(actual_segs.iter()) {
+                if let Segment::Param(name) = seg {
+                    let Ok(decoded) = percent_decode_segment(actual) else {
+                        return MatchResult::InvalidParam;
+                    };
+                    if decoded.is_empty() || decoded == "." || decoded == ".." {
+                        return MatchResult::InvalidParam;
+                    }
+                    params.push((name.clone(), decoded));
+                }
+            }
+            let mut rest_parts = Vec::with_capacity(actual_segs.len() - prefix_len);
+            for actual in &actual_segs[prefix_len..] {
+                let Ok(decoded) = percent_decode_segment(actual) else {
+                    return MatchResult::InvalidParam;
+                };
+                if decoded.is_empty() || decoded == "." || decoded == ".." {
+                    return MatchResult::InvalidParam;
+                }
+                rest_parts.push(decoded);
+            }
+            let mut rest = rest_parts.join("/");
+            if path_trailing {
+                rest.push('/');
+            }
+            params.push((catch_name.clone(), rest));
+            return MatchResult::Matched(params);
+        }
+
         let path_trailing = path.len() > 1 && path.ends_with('/');
         if path_trailing != self.trailing_slash {
             return MatchResult::NoMatch;
@@ -1229,29 +1352,188 @@ fn hex_nibble(b: u8) -> Option<u8> {
 // Router
 // ---------------------------------------------------------------------------
 
+type LayerWrapFn = Arc<dyn Fn(Endpoint) -> Endpoint + Send + Sync>;
+
+/// Preserves exact `Content-Length` from a `HEAD` response body's size hint
+/// before replacing the body with `Body::empty()`.
+fn strip_head_body(resp: Response) -> Response {
+    let (mut parts, body) = resp.into_parts();
+    if !parts.headers.contains_key(header::CONTENT_LENGTH)
+        && let Some(len) = http_body::Body::size_hint(&body).exact()
+    {
+        parts
+            .headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    http::Response::from_parts(parts, Body::empty())
+}
+
+/// Either an already-stateless pre-compiled [`Endpoint`] (zero per-request
+/// closure allocation) or a stateful endpoint awaiting `.with_state(...)`.
+enum CompiledEndpoint<S> {
+    Stateless(Endpoint),
+    Stateful {
+        endpoint: StateEndpoint<S>,
+        layers: Vec<LayerWrapFn>,
+    },
+}
+
+impl<S> Clone for CompiledEndpoint<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Stateless(ep) => Self::Stateless(ep.clone()),
+            Self::Stateful { endpoint, layers } => Self::Stateful {
+                endpoint: endpoint.clone(),
+                layers: layers.clone(),
+            },
+        }
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static> CompiledEndpoint<S> {
+    fn from_state_endpoint(endpoint: StateEndpoint<S>) -> Self {
+        // When `S` is `()`, bind `()` immediately so subsequent `.layer(...)`
+        // calls compile once at startup instead of wrapping per request.
+        if std::any::TypeId::of::<S>() == std::any::TypeId::of::<()>() {
+            let ep = endpoint.clone();
+            let stateless: Endpoint = Arc::new(move |req| {
+                // Safe because `TypeId::of::<S>() == TypeId::of::<()>()`.
+                let unit: Box<dyn std::any::Any> = Box::new(());
+                let state = *unit.downcast::<S>().expect("S is ()");
+                ep(req, state)
+            });
+            Self::Stateless(stateless)
+        } else {
+            Self::Stateful {
+                endpoint,
+                layers: Vec::new(),
+            }
+        }
+    }
+
+    fn apply_layer(&mut self, wrap: &LayerWrapFn) {
+        match self {
+            Self::Stateless(ep) => {
+                *ep = wrap(ep.clone());
+            }
+            Self::Stateful { layers, .. } => {
+                layers.push(wrap.clone());
+            }
+        }
+    }
+
+    fn bind_state<S2>(self, state: S) -> CompiledEndpoint<S2>
+    where
+        S2: Clone + Send + Sync + 'static,
+    {
+        match self {
+            Self::Stateless(ep) => CompiledEndpoint::Stateless(ep),
+            Self::Stateful { endpoint, layers } => {
+                let mut ep: Endpoint = Arc::new(move |req| endpoint(req, state.clone()));
+                for layer in layers {
+                    ep = layer(ep);
+                }
+                CompiledEndpoint::Stateless(ep)
+            }
+        }
+    }
+
+    fn call_stateless(&self, req: Request) -> BoxFuture<'static, Response>
+    where
+        S: Default,
+    {
+        match self {
+            Self::Stateless(ep) => ep(req),
+            Self::Stateful { endpoint, layers } => {
+                let ep = endpoint.clone();
+                let mut bound: Endpoint = Arc::new(move |req| ep(req, S::default()));
+                for layer in layers {
+                    bound = layer(bound);
+                }
+                bound(req)
+            }
+        }
+    }
+}
+
+/// A route slot storing both the compiled endpoint for O(1) dispatch and, for
+/// unlayered routes, the underlying [`MethodRouter`] so disjoint methods on the
+/// same path can be merged.
+struct RouteSlot<S> {
+    methods: Option<MethodRouter<S>>,
+    compiled: CompiledEndpoint<S>,
+}
+
+impl<S> Clone for RouteSlot<S> {
+    fn clone(&self) -> Self {
+        Self {
+            methods: self.methods.clone(),
+            compiled: self.compiled.clone(),
+        }
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static> RouteSlot<S> {
+    fn from_methods(method_router: MethodRouter<S>) -> Self {
+        let compiled = CompiledEndpoint::from_state_endpoint(method_router.clone().into_endpoint());
+        Self {
+            methods: Some(method_router),
+            compiled,
+        }
+    }
+
+    fn merge_methods(self, other: MethodRouter<S>, path: &str) -> Self {
+        let existing = self
+            .methods
+            .unwrap_or_else(|| panic!("cannot merge route `{path}` onto an already-layered route"));
+        let merged = existing.merge_disjoint(other, path);
+        Self::from_methods(merged)
+    }
+
+    fn merge_slot(self, other: Self, path: &str) -> Self {
+        match (self.methods, other.methods) {
+            (Some(a), Some(b)) => Self::from_methods(a.merge_disjoint(b, path)),
+            _ => panic!("overlapping route `{path}`"),
+        }
+    }
+
+    fn apply_layer(&mut self, wrap: &LayerWrapFn) {
+        self.methods = None;
+        self.compiled.apply_layer(wrap);
+    }
+
+    fn bind_state<S2>(self, state: S) -> RouteSlot<S2>
+    where
+        S2: Clone + Send + Sync + 'static,
+    {
+        RouteSlot {
+            methods: None,
+            compiled: self.compiled.bind_state(state),
+        }
+    }
+}
+
 struct RouteEntry<S> {
     pattern: RoutePattern,
-    endpoint: StateEndpoint<S>,
+    slot: RouteSlot<S>,
 }
 
 impl<S> Clone for RouteEntry<S> {
     fn clone(&self) -> Self {
         Self {
             pattern: self.pattern.clone(),
-            endpoint: self.endpoint.clone(),
+            slot: self.slot.clone(),
         }
     }
 }
 
-/// Composable HTTP router with exact & `{param}` matching, per-route middleware
-/// scoping, and O(1) static route dispatch.
-pub struct Router<S = ()> {
-    static_routes: HashMap<String, StateEndpoint<S>>,
+struct RouterInner<S> {
+    static_routes: HashMap<String, RouteSlot<S>>,
     dynamic_routes: Vec<RouteEntry<S>>,
-    fallback: Option<StateEndpoint<S>>,
+    fallback: Option<CompiledEndpoint<S>>,
 }
 
-impl<S> Clone for Router<S> {
+impl<S> Clone for RouterInner<S> {
     fn clone(&self) -> Self {
         Self {
             static_routes: self.static_routes.clone(),
@@ -1261,12 +1543,30 @@ impl<S> Clone for Router<S> {
     }
 }
 
+/// Composable HTTP router with exact, `{param}`, and `{*rest}` matching,
+/// per-route middleware scoping, and O(1) `Arc`-shared cloning & static route
+/// dispatch.
+pub struct Router<S = ()> {
+    inner: Arc<RouterInner<S>>,
+}
+
+impl<S> Clone for Router<S> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
 impl<S> Default for Router<S> {
     fn default() -> Self {
         Self {
-            static_routes: HashMap::new(),
-            dynamic_routes: Vec::new(),
-            fallback: None,
+            inner: Arc::new(RouterInner {
+                static_routes: HashMap::new(),
+                dynamic_routes: Vec::new(),
+                fallback: None,
+            }),
         }
     }
 }
@@ -1276,15 +1576,33 @@ impl<S: Clone + Send + Sync + 'static> Router<S> {
         Self::default()
     }
 
-    /// Register a route pattern (literal or containing `{param}` segments).
+    /// Register a route pattern (literal, `{param}`, or trailing `{*rest}`).
+    /// Disjoint HTTP methods on the same path are merged; registering the same
+    /// method twice on the same path panics (matching `axum`).
     pub fn route(mut self, path: &str, method_router: MethodRouter<S>) -> Self {
         let pattern = RoutePattern::parse(path);
-        let endpoint = method_router.into_endpoint();
+        let inner = Arc::make_mut(&mut self.inner);
         if let Some(static_path) = pattern.static_path {
-            self.static_routes.insert(static_path, endpoint);
+            let slot = match inner.static_routes.remove(&static_path) {
+                Some(existing) => existing.merge_methods(method_router, &static_path),
+                None => RouteSlot::from_methods(method_router),
+            };
+            inner.static_routes.insert(static_path, slot);
+        } else if let Some(pos) = inner
+            .dynamic_routes
+            .iter()
+            .position(|r| r.pattern.raw == pattern.raw)
+        {
+            let existing = inner.dynamic_routes.remove(pos);
+            let slot = existing.slot.merge_methods(method_router, &pattern.raw);
+            inner.dynamic_routes.push(RouteEntry { pattern, slot });
+            sort_dynamic_routes(&mut inner.dynamic_routes);
         } else {
-            self.dynamic_routes.retain(|r| r.pattern.raw != pattern.raw);
-            self.dynamic_routes.push(RouteEntry { pattern, endpoint });
+            inner.dynamic_routes.push(RouteEntry {
+                pattern,
+                slot: RouteSlot::from_methods(method_router),
+            });
+            sort_dynamic_routes(&mut inner.dynamic_routes);
         }
         self
     }
@@ -1294,51 +1612,72 @@ impl<S: Clone + Send + Sync + 'static> Router<S> {
     where
         H: Handler<T, S>,
     {
-        self.fallback = Some(wrap_handler(handler));
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.fallback = Some(CompiledEndpoint::from_state_endpoint(wrap_handler(handler)));
         self
     }
 
-    /// Supply state `S`, producing a stateless router (or one awaiting outer state `S2`).
+    /// Supply state `S`, compiling all pending layers once at build time and
+    /// producing a stateless router (or one awaiting outer state `S2`).
     pub fn with_state<S2>(self, state: S) -> Router<S2>
     where
         S2: Clone + Send + Sync + 'static,
     {
-        let bind = |ep: StateEndpoint<S>, state: S| -> StateEndpoint<S2> {
-            Arc::new(move |req, _outer: S2| ep(req, state.clone()))
-        };
-        let static_routes = self
+        let inner = Arc::unwrap_or_clone(self.inner);
+        let static_routes = inner
             .static_routes
             .into_iter()
-            .map(|(k, ep)| (k, bind(ep, state.clone())))
+            .map(|(k, slot)| (k, slot.bind_state(state.clone())))
             .collect();
-        let dynamic_routes = self
+        let dynamic_routes = inner
             .dynamic_routes
             .into_iter()
             .map(|entry| RouteEntry {
                 pattern: entry.pattern,
-                endpoint: bind(entry.endpoint, state.clone()),
+                slot: entry.slot.bind_state(state.clone()),
             })
             .collect();
-        let fallback = self.fallback.map(|fb| bind(fb, state));
+        let fallback = inner.fallback.map(|fb| fb.bind_state(state));
         Router {
-            static_routes,
-            dynamic_routes,
-            fallback,
+            inner: Arc::new(RouterInner {
+                static_routes,
+                dynamic_routes,
+                fallback,
+            }),
         }
     }
 
-    /// Merge another router's routes into `self`.
+    /// Merge another router's routes into `self`. Disjoint methods on the same
+    /// unlayered path are merged; overlapping routes panic (matching `axum`).
     pub fn merge(mut self, other: Router<S>) -> Self {
-        for (k, ep) in other.static_routes {
-            self.static_routes.insert(k, ep);
+        let inner = Arc::make_mut(&mut self.inner);
+        let other = Arc::unwrap_or_clone(other.inner);
+        for (k, slot) in other.static_routes {
+            let merged = match inner.static_routes.remove(&k) {
+                Some(existing) => existing.merge_slot(slot, &k),
+                None => slot,
+            };
+            inner.static_routes.insert(k, merged);
         }
         for entry in other.dynamic_routes {
-            self.dynamic_routes
-                .retain(|r| r.pattern.raw != entry.pattern.raw);
-            self.dynamic_routes.push(entry);
+            if let Some(pos) = inner
+                .dynamic_routes
+                .iter()
+                .position(|r| r.pattern.raw == entry.pattern.raw)
+            {
+                let existing = inner.dynamic_routes.remove(pos);
+                let merged = existing.slot.merge_slot(entry.slot, &entry.pattern.raw);
+                inner.dynamic_routes.push(RouteEntry {
+                    pattern: entry.pattern,
+                    slot: merged,
+                });
+            } else {
+                inner.dynamic_routes.push(entry);
+            }
         }
-        if self.fallback.is_none() {
-            self.fallback = other.fallback;
+        sort_dynamic_routes(&mut inner.dynamic_routes);
+        if inner.fallback.is_none() {
+            inner.fallback = other.fallback;
         }
         self
     }
@@ -1350,59 +1689,78 @@ impl<S: Clone + Send + Sync + 'static> Router<S> {
     /// wrapped, matching `axum::Router::layer` security scoping (e.g. open
     /// `/admin/ui/login` routes registered after `require_admin`).
     pub fn layer<L: Layer>(mut self, layer: L) -> Self {
-        let wrap = |ep: StateEndpoint<S>| -> StateEndpoint<S> {
-            let layer = layer.clone();
-            Arc::new(move |req: Request, state: S| {
-                let ep = ep.clone();
-                let next: Endpoint = Arc::new(move |req| ep(req, state.clone()));
-                layer.wrap(next)(req)
-            })
-        };
-        self.static_routes = self
-            .static_routes
-            .into_iter()
-            .map(|(k, ep)| (k, wrap(ep)))
-            .collect();
-        self.dynamic_routes = self
-            .dynamic_routes
-            .into_iter()
-            .map(|entry| RouteEntry {
-                pattern: entry.pattern,
-                endpoint: wrap(entry.endpoint),
-            })
-            .collect();
-        let fb = self
-            .fallback
-            .unwrap_or_else(|| Arc::new(|_req, _state| Box::pin(async { StatusCode::NOT_FOUND.into_response() })));
-        self.fallback = Some(wrap(fb));
+        let wrap: LayerWrapFn = Arc::new(move |ep| layer.wrap(ep));
+        let inner = Arc::make_mut(&mut self.inner);
+        for slot in inner.static_routes.values_mut() {
+            slot.apply_layer(&wrap);
+        }
+        for entry in &mut inner.dynamic_routes {
+            entry.slot.apply_layer(&wrap);
+        }
+        let mut fb = inner.fallback.take().unwrap_or_else(|| {
+            CompiledEndpoint::Stateless(Arc::new(|_req| {
+                Box::pin(std::future::ready(StatusCode::NOT_FOUND.into_response()))
+            }))
+        });
+        fb.apply_layer(&wrap);
+        inner.fallback = Some(fb);
         self
     }
+}
+
+fn sort_dynamic_routes<S>(routes: &mut [RouteEntry<S>]) {
+    routes.sort_by(|a, b| {
+        b.pattern
+            .specificity_key()
+            .cmp(&a.pattern.specificity_key())
+            .then_with(|| a.pattern.raw.cmp(&b.pattern.raw))
+    });
 }
 
 impl Router<()> {
     /// Dispatch a single [`Request`] through this router.
     pub fn call(&self, mut req: Request) -> BoxFuture<'static, Response> {
+        let is_head = *req.method() == Method::HEAD;
         let path = req.uri().path();
-        if let Some(ep) = self.static_routes.get(path) {
-            return ep(req, ());
-        }
-        for entry in &self.dynamic_routes {
-            match entry.pattern.match_path(path) {
-                MatchResult::Matched(params) => {
-                    req.extensions_mut().insert(PathParams(params));
-                    return (entry.endpoint)(req, ());
+        let fut = if let Some(slot) = self.inner.static_routes.get(path) {
+            slot.compiled.call_stateless(req)
+        } else {
+            let mut matched_idx = None;
+            let mut matched_params = None;
+            let mut invalid_param = false;
+            for (idx, entry) in self.inner.dynamic_routes.iter().enumerate() {
+                match entry.pattern.match_path(path) {
+                    MatchResult::Matched(params) => {
+                        matched_idx = Some(idx);
+                        matched_params = Some(params);
+                        break;
+                    }
+                    MatchResult::InvalidParam => {
+                        matched_idx = Some(idx);
+                        invalid_param = true;
+                        break;
+                    }
+                    MatchResult::NoMatch => continue,
                 }
-                MatchResult::InvalidParam => {
-                    req.extensions_mut().insert(InvalidPathParam);
-                    return (entry.endpoint)(req, ());
-                }
-                MatchResult::NoMatch => continue,
             }
+            if let Some(idx) = matched_idx {
+                if let Some(params) = matched_params {
+                    req.extensions_mut().insert(PathParams(params));
+                } else if invalid_param {
+                    req.extensions_mut().insert(InvalidPathParam);
+                }
+                self.inner.dynamic_routes[idx].slot.compiled.call_stateless(req)
+            } else if let Some(fb) = &self.inner.fallback {
+                fb.call_stateless(req)
+            } else {
+                Box::pin(std::future::ready(StatusCode::NOT_FOUND.into_response()))
+            }
+        };
+        if is_head {
+            Box::pin(async move { strip_head_body(fut.await) })
+        } else {
+            fut
         }
-        if let Some(fb) = &self.fallback {
-            return fb(req, ());
-        }
-        Box::pin(std::future::ready(StatusCode::NOT_FOUND.into_response()))
     }
 
     /// Convenience alias for [`Router::call`] (matches `tower::ServiceExt::oneshot`).
@@ -1418,11 +1776,14 @@ impl Router<()> {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP/1.1 Server (`serve` / `serve_with_graceful_shutdown`)
+// HTTP/1.1 + HTTP/2 (h2c) Server (`serve` / `serve_with_graceful_shutdown`)
 // ---------------------------------------------------------------------------
 
-/// Serve a [`Router`] on a Tokio `TcpListener` using WaFi's direct HTTP/1.1
-/// engine (`wafi_http::h1::server`), automatically injecting
+/// RFC 9113 §3.5 HTTP/2 client connection preface.
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Serve a [`Router`] on a Tokio `TcpListener` using WaFi's HTTP/1.1 and
+/// HTTP/2 (h2c prior-knowledge) engines, automatically injecting
 /// [`ConnectInfo<SocketAddr>`] on every request.
 pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> io::Result<()> {
     serve_with_graceful_shutdown(listener, router, std::future::pending()).await
@@ -1432,8 +1793,12 @@ pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> io::Res
 /// [`serve_with_graceful_shutdown`].
 const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 
+/// Default graceful shutdown drain grace period before force-closing stalled
+/// connections.
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
 /// Serve a [`Router`] until `shutdown` resolves, then gracefully drain open
-/// HTTP/1.1 connections.
+/// connections (supports both HTTP/1.1 and HTTP/2 prior-knowledge h2c).
 pub async fn serve_with_graceful_shutdown<F>(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -1445,7 +1810,8 @@ where
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut conns = tokio::task::JoinSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONNECTIONS));
-    let cfg = ServerConfig::default();
+    let h1_cfg = ServerConfig::default();
+    let h2_cfg = H2ServerConfig::default();
     tokio::pin!(shutdown);
 
     loop {
@@ -1467,26 +1833,76 @@ where
                 };
                 let _ = tcp.set_nodelay(true);
                 let router = router.clone();
-                let drain = drain_rx.clone();
+                let mut drain = drain_rx.clone();
                 conns.spawn(async move {
                     let _permit = permit;
-                    let _ = crate::h1::server::serve(
-                        tcp,
-                        ConnBuf::new(),
-                        cfg,
-                        drain,
-                        NoopHooks,
-                        move |req| {
-                            let router = router.clone();
-                            async move {
-                                let (parts, server_body) = req.into_parts();
-                                let mut req = http::Request::from_parts(parts, Body::from(server_body));
-                                req.extensions_mut().insert(ConnectInfo(peer));
-                                router.call(req).await
-                            }
-                        },
-                    )
-                    .await;
+                    let mut tcp = tcp;
+                    let mut buf = ConnBuf::new();
+                    // Sniff up to the 24-byte HTTP/2 preface. Normal HTTP/1.1
+                    // requests mismatch on byte 0/1 after the very first read
+                    // and proceed immediately with zero extra syscalls.
+                    let sniff_timeout = h1_cfg.idle_timeout.unwrap_or(Duration::from_secs(60));
+                    let is_h2 = loop {
+                        if buf.len() >= H2_PREFACE.len() {
+                            break buf.filled().starts_with(H2_PREFACE);
+                        }
+                        if !buf.is_empty() && !H2_PREFACE.starts_with(buf.filled()) {
+                            break false;
+                        }
+                        let read_res = tokio::select! {
+                            biased;
+                            _ = drain.changed() => return,
+                            res = tokio::time::timeout(sniff_timeout, buf.read_more(&mut tcp, 1024)) => res,
+                        };
+                        match read_res {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                            Ok(Ok(_)) => {}
+                        }
+                    };
+
+                    if is_h2 {
+                        let _ = crate::h2::server::serve(
+                            tcp,
+                            buf.filled(),
+                            h2_cfg,
+                            drain,
+                            NoopH2Hooks,
+                            move |req| {
+                                let router = router.clone();
+                                async move {
+                                    let (parts, h2_body) = req.into_parts();
+                                    let body = if http_body::Body::is_end_stream(&h2_body) {
+                                        Body::empty()
+                                    } else {
+                                        Body::new(h2_body)
+                                    };
+                                    let mut req = http::Request::from_parts(parts, body);
+                                    req.extensions_mut().insert(ConnectInfo(peer));
+                                    router.call(req).await
+                                }
+                            },
+                        )
+                        .await;
+                    } else {
+                        let _ = crate::h1::server::serve(
+                            tcp,
+                            buf,
+                            h1_cfg,
+                            drain,
+                            NoopHooks,
+                            move |req| {
+                                let router = router.clone();
+                                async move {
+                                    let (parts, server_body) = req.into_parts();
+                                    let mut req =
+                                        http::Request::from_parts(parts, Body::from(server_body));
+                                    req.extensions_mut().insert(ConnectInfo(peer));
+                                    router.call(req).await
+                                }
+                            },
+                        )
+                        .await;
+                    }
                 });
             }
         }
@@ -1494,9 +1910,17 @@ where
 
     drop(listener);
     let _ = drain_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+    if tokio::time::timeout(DEFAULT_SHUTDOWN_GRACE, async {
         while conns.join_next().await.is_some() {}
     })
-    .await;
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            remaining = conns.len(),
+            grace_secs = DEFAULT_SHUTDOWN_GRACE.as_secs(),
+            "graceful shutdown deadline elapsed; aborting remaining connections"
+        );
+    }
     Ok(())
 }

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use axum::http::{HeaderMap, Uri};
+use http::{HeaderMap, Uri};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -117,7 +117,7 @@ impl SecurityEvent {
             path: clip(uri.path()),
             query: uri.query().map(clip),
             user_agent: headers
-                .get(axum::http::header::USER_AGENT)
+                .get(http::header::USER_AGENT)
                 .map(|v| clip(&String::from_utf8_lossy(v.as_bytes()))),
             headers: redacted,
             ja4: ctx.ja4.as_deref().map(str::to_string),
@@ -254,7 +254,7 @@ mod tests {
         headers.insert("cookie", "session=secret".parse().unwrap());
         headers.insert(
             "x-long",
-            axum::http::HeaderValue::from_bytes("é".repeat(400).as_bytes()).unwrap(),
+            http::HeaderValue::from_bytes("é".repeat(400).as_bytes()).unwrap(),
         );
         headers.append("x-multi", "a".parse().unwrap());
         headers.append("x-multi", "b".parse().unwrap());

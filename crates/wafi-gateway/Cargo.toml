@@ -27,7 +27,6 @@ mimalloc = { version = "0.1", default-features = false }
 wafi-common.workspace = true
 wafi-http.workspace = true
 wafi-mock-llm = { path = "../wafi-mock-llm" }
-axum = { version = "0.8", features = ["ws"] }
 bytes = "1"
 futures-util.workspace = true
 reqwest = { workspace = true, features = ["http2"] }

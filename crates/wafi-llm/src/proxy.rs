@@ -6,11 +6,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use futures_util::StreamExt;
+use http::{HeaderValue, StatusCode, header};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -18,6 +16,8 @@ use wafi_auth::keys::KeyEntry;
 use wafi_core::App;
 use wafi_core::ext::Principal;
 use wafi_core::guard::{WafDetected, context, denial_error, http_version, waf_verdict};
+use wafi_http::Body;
+use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, State};
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::Denial;
 use wafi_core::security::audit::SecurityEvent;
@@ -223,7 +223,7 @@ pub async fn list_models(
         .filter(|m| key.allows_model(m))
         .map(|m| json!({"id": m, "object": "model", "owned_by": "wafi"}))
         .collect();
-    axum::Json(json!({"object": "list", "data": data})).into_response()
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
 pub async fn completions(
@@ -313,7 +313,7 @@ pub async fn completions(
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
     let body = match timeout(
         body_timeout,
-        axum::body::to_bytes(req.into_body(), app.config.max_body_bytes),
+        wafi_http::body::to_bytes(req.into_body(), app.config.max_body_bytes),
     )
     .await
     {
@@ -776,7 +776,7 @@ async fn attempt(
         .header("x-request-id", fin.record.request_id.as_str())
         .body(payload);
     if let Some(trace) = &fin.trace {
-        let mut headers = axum::http::HeaderMap::new();
+        let mut headers = http::HeaderMap::new();
         trace.propagate(&mut headers, None);
         builder = builder.headers(headers);
     }

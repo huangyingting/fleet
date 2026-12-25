@@ -8,10 +8,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use wafi_http::router::{ConnectInfo, Request, State};
+use http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
+use wafi_http::router::middleware::Next;
+use wafi_http::router::{IntoResponse, Response};
 use tokio::time::timeout;
 
 use crate::App;
@@ -267,10 +267,10 @@ async fn solve_challenge(app: &App, ctx: &RequestContext, req: Request) -> Respo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = if parts.method == axum::http::Method::POST {
+    let body = if parts.method == http::Method::POST {
         timeout(
             std::time::Duration::from_secs(10),
-            axum::body::to_bytes(body, 4096),
+            wafi_http::body::to_bytes(body, 4096),
         )
         .await
         .ok()
@@ -764,7 +764,7 @@ where
                 if block {
                     let status =
                         StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST);
-                    let body = axum::Json(serde_json::json!({
+                    let body = wafi_http::router::Json(serde_json::json!({
                         "error": "request not in the API description",
                         "detail": violation.reason,
                     }));
@@ -982,20 +982,29 @@ fn refused(
     response
 }
 
-/// Whether a request carries a body: a Content-Length above zero, however
-/// written (`00` is zero; an unparsable one counts as a body), or without
-/// one, a body stream not ended with the headers (chunked, HTTP/2, HTTP/3).
-/// The edge guard and the handlers must agree on this, or a request could
-/// fall between their WAF phases.
-pub fn declares_body(headers: &HeaderMap, body: &axum::body::Body) -> bool {
-    match headers.get(header::CONTENT_LENGTH) {
-        Some(len) => len
+/// Whether a request carries a body: a body stream not yet ended with the
+/// headers (chunked, HTTP/2, HTTP/3), a `Transfer-Encoding` header, or any
+/// `Content-Length` header that is non-zero or unparsable.
+/// The edge guard, filters, and handlers must agree on this, or a request
+/// could fall between their WAF/filter phases.
+pub fn declares_body(headers: &HeaderMap, body: &wafi_http::Body) -> bool {
+    if !http_body::Body::is_end_stream(body) {
+        return true;
+    }
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return true;
+    }
+    for len in headers.get_all(header::CONTENT_LENGTH) {
+        let is_zero = len
             .to_str()
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .is_none_or(|n| n > 0),
-        None => !axum::body::HttpBody::is_end_stream(body),
+            .is_some_and(|n| n == 0);
+        if !is_zero {
+            return true;
+        }
     }
+    false
 }
 
 /// Set by the edge guard when it inspected only the head of a request: the

@@ -18,11 +18,10 @@ pub mod validate;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use axum::Json;
-use axum::extract::{Request, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use http::StatusCode;
+use wafi_http::router::{
+    FromRef, IntoResponse, Json, Request, Response, Router, State, get, post, put,
+};
 use futures_util::future::BoxFuture;
 use serde_json::json;
 use wafi_common::cli::{Arg, Command, Matches};
@@ -169,7 +168,7 @@ pub struct Llm {
     pub limiter: Limiter,
     pub metrics: LlmMetrics,
     pub backend_key: Option<String>,
-    api: axum::Router,
+    api: Router,
     me: Weak<Llm>,
 }
 
@@ -231,8 +230,8 @@ impl Llm {
 
 /// The API's routes. Built inside [`Llm::new`], before the `Arc` exists;
 /// the state is a weak handle (the extension owns its router).
-fn api_router(llm: Weak<Llm>) -> axum::Router {
-    axum::Router::new()
+fn api_router(llm: Weak<Llm>) -> Router {
+    Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/models", get(proxy::list_models))
         .route("/v1/chat/completions", post(proxy::completions))
@@ -250,7 +249,7 @@ fn api_router(llm: Weak<Llm>) -> axum::Router {
             post(proxy::completions),
         )
         .fallback(not_found)
-        .layer(axum::middleware::map_response(api_headers))
+        .layer(wafi_http::router::middleware::map_response(api_headers))
         .with_state(Handle(llm))
 }
 
@@ -265,7 +264,7 @@ async fn not_found() -> Response {
 
 /// The JSON API is never rendered or framed by browsers.
 async fn api_headers(mut response: Response) -> Response {
-    use axum::http::{HeaderValue, header};
+    use http::{HeaderValue, header};
     let headers = response.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
@@ -283,7 +282,7 @@ async fn api_headers(mut response: Response) -> Response {
 #[derive(Clone)]
 pub struct Handle(Weak<Llm>);
 
-impl axum::extract::FromRef<Handle> for Arc<Llm> {
+impl FromRef<Handle> for Arc<Llm> {
     fn from_ref(state: &Handle) -> Self {
         state.0.upgrade().expect("held by the gateway")
     }
@@ -303,13 +302,10 @@ impl Extension for Llm {
         })
     }
 
-    fn admin_routes(&self) -> Option<axum::Router> {
+    fn admin_routes(&self) -> Option<Router> {
         Some(
-            axum::Router::new()
-                .route(
-                    "/admin/v1/nodes",
-                    axum::routing::put(put_nodes).get(get_nodes),
-                )
+            Router::new()
+                .route("/admin/v1/nodes", put(put_nodes).get(get_nodes))
                 .with_state(Handle(self.me.clone())),
         )
     }
@@ -321,20 +317,14 @@ impl Extension for Llm {
 
 /// Serves `kind = "llm"` sites.
 struct LlmSite {
-    api: axum::Router,
+    api: Router,
     requests: wafi_common::metrics::IntCounterVec,
 }
 
 impl SiteHandler for LlmSite {
     fn handle(&self, _site: Arc<Site>, req: Request) -> BoxFuture<'static, Response> {
-        use tower::ServiceExt;
         let api = self.api.clone();
-        Box::pin(async move {
-            match api.oneshot(req).await {
-                Ok(response) => response,
-                Err(never) => match never {},
-            }
-        })
+        Box::pin(async move { api.oneshot(req).await })
     }
 
     fn requires_auth(&self) -> bool {

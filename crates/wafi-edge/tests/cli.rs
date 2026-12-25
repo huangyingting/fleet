@@ -101,9 +101,9 @@ async fn serves_proxy_sites() {
     let upstream = {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
-        let app = axum::Router::new()
-            .fallback(|uri: axum::http::Uri| async move { format!("upstream saw {uri}") });
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let app = wafi_http::router::Router::new()
+            .fallback(|uri: http::Uri| async move { format!("upstream saw {uri}") });
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
         addr
     };
     let dir = temp_dir();

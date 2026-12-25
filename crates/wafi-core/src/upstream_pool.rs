@@ -6,8 +6,8 @@
 //! connection from this thread's idle deque, writes and parses inline, and
 //! returns it immediately on completion (or closes it on early drop / error).
 
-use axum::body::Body;
-use axum::http::{Request, Response};
+use wafi_http::Body;
+use http::{Request, Response};
 
 pub use wafi_http::h1::client::{
     ClientConfig as Connector, Error, Origin, ResponseBody, UpgradeOutcome, UpgradedStream,
@@ -26,7 +26,7 @@ pub async fn send_raw(
 }
 
 /// Sends `req` (origin-form target) to `origin`, converting the response into
-/// an `axum::body::Body`.
+/// an `wafi_http::Body`.
 pub async fn send(
     connector: &Connector,
     origin: &Origin,
@@ -52,7 +52,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use axum::http::header;
+    use http::header;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// An upstream answering "hello" (closing after each response with
@@ -68,10 +68,7 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    loop {
-                        let Ok(n) = tcp.read(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(n) = tcp.read(&mut buf).await {
                         if n == 0 {
                             break;
                         }
@@ -105,10 +102,7 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    loop {
-                        let Ok(n) = tcp.read(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(n) = tcp.read(&mut buf).await {
                         if n == 0 {
                             break;
                         }
@@ -151,7 +145,7 @@ mod tests {
     }
 
     async fn read(response: Response<Body>) -> bytes::Bytes {
-        axum::body::to_bytes(response.into_body(), 1024)
+        wafi_http::body::to_bytes(response.into_body(), 1024)
             .await
             .unwrap()
     }

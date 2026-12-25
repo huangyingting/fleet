@@ -12,7 +12,7 @@ use std::io;
 use std::ops::{Deref, DerefMut};
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 /// A `Vec<u8>` owned by a connection that automatically returns itself to the
 /// current thread's warm buffer pool on drop.
@@ -22,6 +22,11 @@ impl PooledBuf {
     #[inline]
     pub fn new() -> Self {
         Self(take_buf())
+    }
+
+    #[inline]
+    pub fn new_large() -> Self {
+        Self(take_large_buf())
     }
 }
 
@@ -52,17 +57,23 @@ impl Drop for PooledBuf {
     }
 }
 
-/// Default initial buffer capacity for HTTP connection read/write buffers.
-pub const DEFAULT_BUF_CAP: usize = 16 * 1024;
+/// Default initial buffer capacity for HTTP/1.1 connection read/write buffers
+/// (headers + small <= 2 KiB coalesced bodies; larger payloads go vectored).
+pub const DEFAULT_BUF_CAP: usize = 8 * 1024;
+/// Large initial buffer capacity for upstream response reads and HTTP/2
+/// multiplexed framing (32 KiB fits 16 KiB responses + headers in one `read()`).
+pub const LARGE_BUF_CAP: usize = 32 * 1024;
 /// Maximum buffer capacity retained in the thread-local pool (larger
 /// buffers are dropped after the connection closes so a single huge request
 /// cannot bloat idle memory).
 const MAX_POOLED_CAP: usize = 64 * 1024;
 /// Maximum idle buffers kept per thread.
 const MAX_POOLED_BUFS: usize = 256;
+const MAX_LARGE_POOLED_BUFS: usize = 128;
 
 thread_local! {
     static BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static LARGE_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Take a warm unzeroed buffer of at least `DEFAULT_BUF_CAP` bytes from the
@@ -75,18 +86,35 @@ pub fn take_buf() -> Vec<u8> {
         .unwrap_or_else(|| Vec::with_capacity(DEFAULT_BUF_CAP))
 }
 
-/// Return a buffer to the current thread's pool for reuse.
+/// Take a warm unzeroed buffer of at least `LARGE_BUF_CAP` bytes from the
+/// current thread's large pool, or allocate one without zeroing.
+pub fn take_large_buf() -> Vec<u8> {
+    LARGE_BUF_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Vec::with_capacity(LARGE_BUF_CAP))
+}
+
+/// Return a buffer to the current thread's matching pool for reuse.
 pub fn put_buf(mut buf: Vec<u8>) {
     buf.clear();
-    if buf.capacity() < DEFAULT_BUF_CAP || buf.capacity() > MAX_POOLED_CAP {
-        return;
+    let cap = buf.capacity();
+    if (LARGE_BUF_CAP..=MAX_POOLED_CAP).contains(&cap) {
+        let _ = LARGE_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_LARGE_POOLED_BUFS {
+                pool.push(buf);
+            }
+        });
+    } else if (DEFAULT_BUF_CAP..LARGE_BUF_CAP).contains(&cap) {
+        let _ = BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_BUFS {
+                pool.push(buf);
+            }
+        });
     }
-    let _ = BUF_POOL.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if pool.len() < MAX_POOLED_BUFS {
-            pool.push(buf);
-        }
-    });
 }
 
 /// A cursor-backed reusable byte buffer for reading from a socket without
@@ -101,6 +129,14 @@ impl ConnBuf {
     pub fn new() -> Self {
         Self {
             buf: take_buf(),
+            pos: 0,
+        }
+    }
+
+    /// Acquire a warm large (32 KiB) buffer for upstream response reads or H2.
+    pub fn new_large() -> Self {
+        Self {
+            buf: take_large_buf(),
             pos: 0,
         }
     }
@@ -233,6 +269,74 @@ impl ConnBuf {
     }
 }
 
+/// Write `head` followed by `tail` using `AsyncWrite::poll_write_vectored`
+/// without copying payload bytes into an intermediate buffer or allocating on
+/// the heap.
+pub(crate) async fn write_all_slices<S, T>(io: &mut S, head: &[u8], tail: &[T]) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+    T: AsRef<[u8]>,
+{
+    let total_slices = 1 + tail.len();
+    let slice_at = |i: usize| -> &[u8] {
+        if i == 0 {
+            head
+        } else {
+            tail[i - 1].as_ref()
+        }
+    };
+
+    let mut idx = 0usize;
+    let mut offset = 0usize;
+    while idx < total_slices && slice_at(idx).is_empty() {
+        idx += 1;
+    }
+
+    while idx < total_slices {
+        let n = std::future::poll_fn(|cx| {
+            let mut ios = [io::IoSlice::new(&[]); 16];
+            let mut count = 0usize;
+            let mut cur = idx;
+            let mut cur_off = offset;
+            while cur < total_slices && count < ios.len() {
+                let s = &slice_at(cur)[cur_off..];
+                cur_off = 0;
+                cur += 1;
+                if !s.is_empty() {
+                    ios[count] = io::IoSlice::new(s);
+                    count += 1;
+                }
+            }
+            std::pin::Pin::new(&mut *io).poll_write_vectored(cx, &ios[..count])
+        })
+        .await?;
+
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole vectored response",
+            ));
+        }
+
+        let mut advance = n;
+        while advance > 0 && idx < total_slices {
+            let rem = slice_at(idx).len() - offset;
+            if advance < rem {
+                offset += advance;
+                advance = 0;
+            } else {
+                advance -= rem;
+                idx += 1;
+                offset = 0;
+                while idx < total_slices && slice_at(idx).is_empty() {
+                    idx += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Default for ConnBuf {
     fn default() -> Self {
         Self::new()
@@ -266,5 +370,113 @@ mod tests {
         assert!(b.is_empty());
         assert_eq!(b.pos, 0);
         assert_eq!(b.buf.capacity(), cap);
+    }
+
+    struct PartialVectoredSink {
+        max_per_call: usize,
+        out: Vec<u8>,
+        calls: usize,
+    }
+
+    impl AsyncWrite for PartialVectoredSink {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let n = buf.len().min(this.max_per_call);
+            this.out.extend_from_slice(&buf[..n]);
+            this.calls += 1;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_write_vectored(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            this.calls += 1;
+            let mut budget = this.max_per_call;
+            let mut written = 0usize;
+            for b in bufs {
+                if budget == 0 {
+                    break;
+                }
+                let take = b.len().min(budget);
+                this.out.extend_from_slice(&b[..take]);
+                written += take;
+                budget -= take;
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_all_slices_handles_partial_writes_many_chunks_and_write_zero() {
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        chunks.push(Vec::new());
+        for i in 0..24u8 {
+            chunks.push(vec![b'a' + (i % 26); (i as usize % 7) + 1]);
+            if i % 5 == 0 {
+                chunks.push(Vec::new());
+            }
+        }
+        let mut expected = head.to_vec();
+        for c in &chunks {
+            expected.extend_from_slice(c);
+        }
+
+        for max_per_call in [1usize, 5, 19, 1024] {
+            let mut sink = PartialVectoredSink {
+                max_per_call,
+                out: Vec::new(),
+                calls: 0,
+            };
+            write_all_slices(&mut sink, head, &chunks).await.unwrap();
+            assert_eq!(sink.out, expected, "mismatch for max_per_call={max_per_call}");
+        }
+
+        // Empty head + non-empty tail.
+        let mut sink = PartialVectoredSink {
+            max_per_call: 3,
+            out: Vec::new(),
+            calls: 0,
+        };
+        write_all_slices(&mut sink, b"", &[b"hello".as_slice(), b"world"])
+            .await
+            .unwrap();
+        assert_eq!(sink.out, b"helloworld");
+
+        // WriteZero terminates with an error rather than spinning.
+        let mut zero_sink = PartialVectoredSink {
+            max_per_call: 0,
+            out: Vec::new(),
+            calls: 0,
+        };
+        let err = write_all_slices(&mut zero_sink, b"abc", &[b"def".as_slice()])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 }

@@ -21,9 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, ensure};
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use http::{HeaderValue, StatusCode};
+use wafi_http::router::{IntoResponse, Request, Response, Router, State, post};
 use futures_util::future::BoxFuture;
 use wafi_common::cli::{Arg, Command, Matches};
 use wafi_core::App;
@@ -234,10 +233,10 @@ impl Extension for Auth {
         self.admin.as_ref().map(admin::authenticator)
     }
 
-    fn admin_routes(&self) -> Option<axum::Router> {
+    fn admin_routes(&self) -> Option<Router> {
         Some(
-            axum::Router::new()
-                .route("/admin/v1/keys/reload", axum::routing::post(reload_keys))
+            Router::new()
+                .route("/admin/v1/keys/reload", post(reload_keys))
                 .with_state(self.self_arc()),
         )
     }

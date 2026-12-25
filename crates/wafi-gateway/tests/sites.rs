@@ -5,9 +5,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use http::{HeaderMap, StatusCode};
+use wafi_http::router::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use wafi_auth::keys::KeyStore;
@@ -16,13 +15,13 @@ use wafi_core::public_router;
 use wafi_core::waf::{WafConfig, WafMode};
 use wafi_gateway::{Settings, build};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -33,10 +32,10 @@ async fn serve(router: axum::Router) -> SocketAddr {
 /// Upstream app: echoes what it received; also redirects, streams, and
 /// speaks WebSocket.
 async fn upstream(name: &'static str) -> SocketAddr {
-    let echo = move |method: axum::http::Method,
-                     uri: axum::http::Uri,
+    let echo = move |method: http::Method,
+                     uri: http::Uri,
                      headers: HeaderMap,
-                     body: axum::body::Bytes| async move {
+                     body: bytes::Bytes| async move {
         let h: serde_json::Map<String, Value> = headers
             .iter()
             .map(|(k, v)| {
@@ -46,7 +45,7 @@ async fn upstream(name: &'static str) -> SocketAddr {
                 )
             })
             .collect();
-        axum::Json(
+        wafi_http::router::Json(
             json!({"upstream": name, "method": method.as_str(), "uri": uri.to_string(), "headers": h,
             "body": String::from_utf8_lossy(&body)}),
         )
@@ -59,29 +58,52 @@ async fn upstream(name: &'static str) -> SocketAddr {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
             Some((
-                Ok::<_, std::io::Error>(axum::body::Bytes::from(format!("data: {i}\n\n"))),
+                Ok::<_, std::io::Error>(bytes::Bytes::from(format!("data: {i}\n\n"))),
                 i + 1,
             ))
         });
         (
             [("content-type", "text/event-stream")],
-            axum::body::Body::from_stream(s),
+            wafi_http::Body::from_stream(s),
         )
     };
-    let ws = |upgrade: WebSocketUpgrade| async move {
-        upgrade.on_upgrade(|mut socket| async move {
-            while let Some(Ok(msg)) = socket.recv().await {
+    let ws = |mut req: wafi_http::router::Request| async move {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key, protocol::Role};
+        let key = req
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let accept = derive_accept_key(key.as_bytes());
+        let on_upgrade = req
+            .extensions_mut()
+            .remove::<wafi_http::h1::server::OnUpgrade>();
+        tokio::spawn(async move {
+            let Some(u) = on_upgrade else { return };
+            let Ok(io) = u.upgraded().await else { return };
+            let mut socket =
+                tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+            while let Some(Ok(msg)) = socket.next().await {
                 if let Message::Text(t) = msg {
                     let _ = socket.send(Message::Text(format!("echo:{t}").into())).await;
                 }
             }
-        })
+        });
+        http::Response::builder()
+            .status(http::StatusCode::SWITCHING_PROTOCOLS)
+            .header(http::header::CONNECTION, "upgrade")
+            .header(http::header::UPGRADE, "websocket")
+            .header("sec-websocket-accept", accept)
+            .body(wafi_http::Body::empty())
+            .unwrap()
     };
     serve(
-        axum::Router::new()
-            .route("/redirect", axum::routing::get(redirect))
-            .route("/stream", axum::routing::get(stream))
-            .route("/ws", axum::routing::get(ws))
+        wafi_http::router::Router::new()
+            .route("/redirect", wafi_http::router::get(redirect))
+            .route("/stream", wafi_http::router::get(stream))
+            .route("/ws", wafi_http::router::get(ws))
             .fallback(echo),
     )
     .await
@@ -841,10 +863,10 @@ async fn health_checks_take_failing_upstreams_out() {
     let healthy = Arc::new(AtomicBool::new(false));
     let flag = healthy.clone();
     let flaky = serve(
-        axum::Router::new()
+        wafi_http::router::Router::new()
             .route(
                 "/health",
-                axum::routing::get(move || {
+                wafi_http::router::get(move || {
                     let ok = flag.load(Ordering::SeqCst);
                     async move {
                         if ok {
@@ -855,7 +877,7 @@ async fn health_checks_take_failing_upstreams_out() {
                     }
                 }),
             )
-            .fallback(|| async { axum::Json(json!({"upstream": "flaky"})) }),
+            .fallback(|| async { wafi_http::router::Json(json!({"upstream": "flaky"})) }),
     )
     .await;
     let mut site = proxy_site(
@@ -921,9 +943,9 @@ async fn forward_auth_guards_sites() {
     let seen: Arc<Mutex<Vec<HeaderMap>>> = Arc::default();
     let auth = {
         let seen = seen.clone();
-        serve(axum::Router::new().route(
+        serve(wafi_http::router::Router::new().route(
             "/verify",
-            axum::routing::get(move |headers: HeaderMap| {
+            wafi_http::router::get(move |headers: HeaderMap| {
                 let seen = seen.clone();
                 async move {
                     seen.lock().unwrap().push(headers.clone());
@@ -1039,4 +1061,66 @@ async fn forward_auth_guards_sites() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 503);
+}
+
+#[tokio::test]
+async fn rejects_forged_websocket_101_accept_and_framing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn raw_upstream(raw_response: &'static [u8]) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(raw_response).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    // 1. Upstream returns 101 with wrong Sec-WebSocket-Accept -> 502 (no raw tunnel!)
+    let bad_accept = raw_upstream(
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+    )
+    .await;
+    // 2. Upstream returns 101 with Content-Length (RFC 9112 smuggling) -> 502!
+    let framed_101 = raw_upstream(
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nContent-Length: 5\r\n\r\n",
+    )
+    .await;
+
+    let gw = gateway(Config {
+        sites: vec![
+            proxy_site("bad-accept.test", vec![format!("http://{bad_accept}")], vec![], None),
+            proxy_site("framed.test", vec![format!("http://{framed_101}")], vec![], None),
+        ],
+        ..Config::default()
+    })
+    .await;
+
+    for host in ["bad-accept.test", "framed.test"] {
+        let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        resp.extend_from_slice(&buf[..n]);
+        let head = String::from_utf8_lossy(&resp);
+        assert!(
+            head.starts_with("HTTP/1.1 502"),
+            "host={host}: expected 502 on forged/framed 101, got: {head:?}"
+        );
+    }
 }

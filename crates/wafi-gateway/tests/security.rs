@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use serde_json::Value;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
@@ -15,13 +15,13 @@ use wafi_core::waf::{WafConfig, WafMode};
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -30,8 +30,7 @@ async fn serve(router: axum::Router) -> SocketAddr {
 }
 
 async fn upstream() -> SocketAddr {
-    use axum::extract::ws::{Message, WebSocketUpgrade};
-    let echo = |uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| async move {
+    let echo = |uri: http::Uri, headers: HeaderMap, body: bytes::Bytes| async move {
         let encoding = headers
             .get("accept-encoding")
             .and_then(|v| v.to_str().ok())
@@ -50,20 +49,43 @@ async fn upstream() -> SocketAddr {
         )
     };
     let image = || async { ([("content-type", "image/png")], SQL_ERROR) };
-    let ws = |upgrade: WebSocketUpgrade| async move {
-        upgrade.on_upgrade(|mut socket| async move {
-            while let Some(Ok(msg)) = socket.recv().await {
+    let ws = |mut req: wafi_http::router::Request| async move {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key, protocol::Role};
+        let key = req
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let accept = derive_accept_key(key.as_bytes());
+        let on_upgrade = req
+            .extensions_mut()
+            .remove::<wafi_http::h1::server::OnUpgrade>();
+        tokio::spawn(async move {
+            let Some(u) = on_upgrade else { return };
+            let Ok(io) = u.upgraded().await else { return };
+            let mut socket =
+                tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+            while let Some(Ok(msg)) = socket.next().await {
                 if let Message::Text(t) = msg {
                     let _ = socket.send(Message::Text(format!("echo:{t}").into())).await;
                 }
             }
-        })
+        });
+        http::Response::builder()
+            .status(http::StatusCode::SWITCHING_PROTOCOLS)
+            .header(http::header::CONNECTION, "upgrade")
+            .header(http::header::UPGRADE, "websocket")
+            .header("sec-websocket-accept", accept)
+            .body(wafi_http::Body::empty())
+            .unwrap()
     };
     serve(
-        axum::Router::new()
-            .route("/leak", axum::routing::get(leak))
-            .route("/image", axum::routing::get(image))
-            .route("/ws", axum::routing::get(ws))
+        wafi_http::router::Router::new()
+            .route("/leak", wafi_http::router::get(leak))
+            .route("/image", wafi_http::router::get(image))
+            .route("/ws", wafi_http::router::get(ws))
             .fallback(echo),
     )
     .await

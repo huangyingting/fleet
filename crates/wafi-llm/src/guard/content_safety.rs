@@ -264,7 +264,7 @@ impl ContentSafety {
 /// "ATTACK" and text containing "HARMFUL" (Violence, severity 6).
 #[doc(hidden)]
 pub async fn fake_service() -> std::net::SocketAddr {
-    use axum::Json;
+    use wafi_http::router::{Json, Router, post, serve};
     let shield = |Json(body): Json<Value>| async move {
         let attack = body["userPrompt"].as_str().unwrap_or("").contains("ATTACK");
         let docs: Vec<Value> = body["documents"]
@@ -286,15 +286,12 @@ pub async fn fake_service() -> std::net::SocketAddr {
             {"category": "Violence", "severity": severity},
         ]}))
     };
-    let router = axum::Router::new()
-        .route(
-            "/contentsafety/text:shieldPrompt",
-            axum::routing::post(shield),
-        )
-        .route("/contentsafety/text:analyze", axum::routing::post(analyze));
+    let router = Router::new()
+        .route("/contentsafety/text:shieldPrompt", post(shield))
+        .route("/contentsafety/text:analyze", post(analyze));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await });
+    tokio::spawn(async move { serve(listener, router).await });
     addr
 }
 

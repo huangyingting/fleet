@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use serde_json::Value;
 use wafi_auth::keys::KeyStore;
 use wafi_core::config::{Config, Edge, SecurityConfig, Site, SiteKind};
@@ -17,13 +17,13 @@ use wafi_gateway::{Settings, build};
 
 type Seen = Arc<Mutex<Vec<(String, HeaderMap, String)>>>;
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
+        wafi_http::router::serve(
             listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            router,
         )
         .await
         .unwrap()
@@ -33,7 +33,7 @@ async fn serve(router: axum::Router) -> SocketAddr {
 
 /// Records (path and query, headers, decompressed body).
 async fn collector(seen: Seen) -> SocketAddr {
-    let record = move |uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+    let record = move |uri: http::Uri, headers: HeaderMap, body: bytes::Bytes| {
         let seen = seen.clone();
         async move {
             let text = if headers.get("content-encoding").is_some_and(|v| v == "gzip") {
@@ -46,10 +46,10 @@ async fn collector(seen: Seen) -> SocketAddr {
                 String::from_utf8_lossy(&body).to_string()
             };
             seen.lock().unwrap().push((uri.to_string(), headers, text));
-            axum::http::StatusCode::NO_CONTENT
+            http::StatusCode::NO_CONTENT
         }
     };
-    serve(axum::Router::new().fallback(record)).await
+    serve(wafi_http::router::Router::new().fallback(record)).await
 }
 
 async fn gateway(dir: &std::path::Path, exporters: Vec<ExporterConfig>) -> String {
@@ -58,7 +58,7 @@ async fn gateway(dir: &std::path::Path, exporters: Vec<ExporterConfig>) -> Strin
         "[[rules]]\nname = \"admin\"\naction = \"block\"\nwhen = { path = [\"/admin\"] }\n\n[[rules]]\nname = \"watch\"\naction = \"log\"\nwhen = { path = [\"/watch\"] }\n",
     )
     .unwrap();
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let config = Config {
         sites: vec![Site {
             hosts: vec![],
@@ -191,15 +191,15 @@ async fn azure_monitor_logs_ingestion() {
     std::fs::create_dir_all(&dir).unwrap();
     let tokens: Seen = Arc::default();
     let token_log = tokens.clone();
-    let imds = serve(axum::Router::new().fallback(
-        move |uri: axum::http::Uri, headers: HeaderMap| {
+    let imds = serve(wafi_http::router::Router::new().fallback(
+        move |uri: http::Uri, headers: HeaderMap| {
             let token_log = token_log.clone();
             async move {
                 token_log
                     .lock()
                     .unwrap()
                     .push((uri.to_string(), headers, String::new()));
-                axum::Json(serde_json::json!({"access_token": "mi-token", "expires_in": "3600"}))
+                wafi_http::router::Json(serde_json::json!({"access_token": "mi-token", "expires_in": "3600"}))
             }
         },
     ))

@@ -31,7 +31,7 @@ use http_body_util::BodyExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use crate::buf::{ConnBuf, PooledBuf};
+use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
 use crate::h1::client::UpgradedStream;
 use crate::h1::parse::{
     BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseError, ParseStatus, has_connection_token,
@@ -279,7 +279,8 @@ where
                 return Ok(());
             }
         };
-        let uri: http::Uri = match head.target(filled).try_into() {
+        let raw_target = head.target(filled);
+        let uri: http::Uri = match raw_target.try_into() {
             Ok(u) => u,
             Err(_) => {
                 let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
@@ -295,6 +296,39 @@ where
                 return Ok(());
             }
         };
+        // RFC 9112 §3.2: validate request-target form and reject absolute-form
+        // targets whose authority conflicts with the `Host` header (prevents
+        // cache poisoning and virtual-host/WAF/auth confusion).
+        if method != Method::CONNECT {
+            if raw_target == b"*" {
+                if method != Method::OPTIONS {
+                    let _ =
+                        write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                            .await;
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                }
+            } else if !raw_target.starts_with(b"/") {
+                // Authority-form is only valid for CONNECT; non-origin targets
+                // must be absolute-form with scheme + authority matching Host.
+                let (Some(_scheme), Some(auth)) = (uri.scheme(), uri.authority()) else {
+                    let _ =
+                        write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                            .await;
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                };
+                if let Some(host_hdr) = header_map.get(http::header::HOST)
+                    && !auth.as_str().as_bytes().eq_ignore_ascii_case(host_hdr.as_bytes())
+                {
+                    let _ =
+                        write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                            .await;
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                }
+            }
+        }
         let is_head_req = method == Method::HEAD;
         let version = head.version.to_http();
         let mut keep_alive = head.keep_alive;
@@ -828,6 +862,12 @@ async fn write_upgrade_response<S: AsyncWrite + Unpin, H: ServerHooks>(
         if !is_valid_header_value(vb) {
             continue;
         }
+        // RFC 9112 §6.3: 101 Switching Protocols MUST NOT carry framing headers.
+        if nb.eq_ignore_ascii_case(b"content-length")
+            || nb.eq_ignore_ascii_case(b"transfer-encoding")
+        {
+            continue;
+        }
         if nb.eq_ignore_ascii_case(b"date") {
             has_date = true;
         }
@@ -919,13 +959,14 @@ where
         false
     };
 
-    // Fast path: coalesce small complete response bodies (<= 32 KiB) into
-    // `write_buf` right after the headers for a single `write_all` syscall,
-    // avoiding any intermediate Vec allocation for the common single-frame case.
+    // Fast path: collect complete response bodies (<= 32 KiB) so we can emit
+    // headers + body in a single syscall — coalesced into `write_buf` for small
+    // payloads (<= 2 KiB) or sent zero-copy via `poll_write_vectored` above that.
+    const VECTORED_THRESHOLD: usize = 2048;
     enum Coalesced {
         Empty,
         One(Bytes),
-        Multi(Vec<u8>),
+        Multi { chunks: Vec<Bytes>, total: usize },
     }
     let mut coalesced: Option<Coalesced> = None;
     let mut final_exact_len = exact_len;
@@ -937,7 +978,7 @@ where
             coalesced = Some(Coalesced::Empty);
         } else {
             let mut single: Option<Bytes> = None;
-            let mut multi: Option<Vec<u8>> = None;
+            let mut multi: Option<Vec<Bytes>> = None;
             let mut total: usize = 0;
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|e| io::Error::other(e.to_string()))?;
@@ -953,13 +994,10 @@ where
                             "response body exceeded Content-Length",
                         ));
                     }
-                    if let Some(buf) = multi.as_mut() {
-                        buf.extend_from_slice(&data);
+                    if let Some(chunks) = multi.as_mut() {
+                        chunks.push(data);
                     } else if let Some(first) = single.take() {
-                        let mut buf = Vec::with_capacity((len as usize).max(total));
-                        buf.extend_from_slice(&first);
-                        buf.extend_from_slice(&data);
-                        multi = Some(buf);
+                        multi = Some(vec![first, data]);
                     } else {
                         single = Some(data);
                     }
@@ -976,7 +1014,7 @@ where
             }
             final_exact_len = Some(total as u64);
             coalesced = Some(match (multi, single) {
-                (Some(buf), _) => Coalesced::Multi(buf),
+                (Some(chunks), _) => Coalesced::Multi { chunks, total },
                 (None, Some(b)) => Coalesced::One(b),
                 (None, None) => Coalesced::Empty,
             });
@@ -1049,16 +1087,33 @@ where
     }
     write_buf.extend_from_slice(b"\r\n");
 
-    // 1. Coalesced single-syscall path (Empty or <= 32 KiB complete body).
+    // 1. Coalesced / vectored single-syscall path (Empty or <= 32 KiB complete body).
     if let Some(data) = coalesced {
-        match &data {
-            Coalesced::Empty => {}
-            Coalesced::One(b) => write_buf.extend_from_slice(b),
-            Coalesced::Multi(v) => write_buf.extend_from_slice(v),
-        }
         hooks.on_write_start();
         let res = async {
-            io.write_all(write_buf).await?;
+            match &data {
+                Coalesced::Empty => {
+                    io.write_all(write_buf).await?;
+                }
+                Coalesced::One(b) if b.len() > VECTORED_THRESHOLD && io.is_write_vectored() => {
+                    write_all_slices(io, write_buf, std::slice::from_ref(b)).await?;
+                }
+                Coalesced::One(b) => {
+                    write_buf.extend_from_slice(b);
+                    io.write_all(write_buf).await?;
+                }
+                Coalesced::Multi { chunks, total }
+                    if *total > VECTORED_THRESHOLD && io.is_write_vectored() =>
+                {
+                    write_all_slices(io, write_buf, chunks).await?;
+                }
+                Coalesced::Multi { chunks, .. } => {
+                    for c in chunks {
+                        write_buf.extend_from_slice(c);
+                    }
+                    io.write_all(write_buf).await?;
+                }
+            }
             io.flush().await
         }
         .await;
@@ -1102,7 +1157,13 @@ where
                     write_buf.clear();
                     write_hex_usize(write_buf, data.len());
                     write_buf.extend_from_slice(b"\r\n");
-                    if data.len() <= 32 * 1024 {
+                    if data.len() > VECTORED_THRESHOLD && io.is_write_vectored() {
+                        hooks.on_write_start();
+                        let tail: [&[u8]; 2] = [data.as_ref(), b"\r\n"];
+                        let r = write_all_slices(io, write_buf, &tail).await;
+                        hooks.on_write_end();
+                        r?;
+                    } else if data.len() <= 32 * 1024 {
                         write_buf.extend_from_slice(&data);
                         write_buf.extend_from_slice(b"\r\n");
                         hooks.on_write_start();

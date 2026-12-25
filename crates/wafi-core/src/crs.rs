@@ -212,7 +212,7 @@ pub fn smoke_test(config: &Config, dir: &Path, candidate: &Path) -> anyhow::Resu
     trial.waf = Some(candidate_rules(config, dir, candidate));
     let (_, waf) = crate::security::Security::check(&trial).context("the new rules do not load")?;
     let waf: Waf = waf.context("WAF did not load")?;
-    let mut headers = axum::http::HeaderMap::new();
+    let mut headers = http::HeaderMap::new();
     headers.insert("host", "wafi.example".parse()?);
     headers.insert("accept", "*/*".parse()?);
     headers.insert("user-agent", "Mozilla/5.0".parse()?);
