@@ -513,7 +513,8 @@ impl Default for BulkheadConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Cache {
-    /// Memory for the site's entries (least recently used go first).
+    /// Memory for the site's entries (those least likely to be used again,
+    /// approximately least recently used, go first).
     #[serde(default = "default_cache_bytes")]
     pub max_bytes: u64,
     /// Larger responses are not kept.

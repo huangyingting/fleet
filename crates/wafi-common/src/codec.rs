@@ -5,9 +5,13 @@
 //! Hexadecimal, Base64 and the search for escapes run vector kernels where
 //! the CPU has them (AVX2 on x86-64-v3, and AVX-512 VBMI for Base64 on
 //! x86-64-v4 CPUs with it; NEON on Arm; see `crate::simd`), chosen once;
-//! each kernel handles whole blocks and the plain code the rest.
+//! each kernel handles whole blocks and the plain code the rest. The
+//! hexadecimal and Base64 functions are compiled whole once per path
+//! (`Path::run`), so short inputs pay no call into a kernel, and write
+//! their output into uninitialised memory (`written`).
 //! `WAFI_SIMD=portable` keeps to the plain code.
 
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 #[cfg(target_arch = "aarch64")]
@@ -15,14 +19,75 @@ mod arm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+/// Runs `$body`, with `$p` bound to `$path`, compiled for the path's
+/// instructions: `$body` (kernels and plain code alike) is inlined into one
+/// copy per path, so calling a kernel costs nothing, even on inputs of a
+/// few bytes. (A macro, not a function taking a closure: each copy is then
+/// a closure of its own, called once, which the compiler inlines.) Bodies
+/// fill output allocated by the caller and return what fits in registers:
+/// a `String` returned from the copy through memory, read back at once
+/// with wider loads than it was written with, stalled callers about 8 ns
+/// (store forwarding failing; quiet Ice Lake VM). For the same reason the
+/// public functions, which only allocate and dispatch, are always inlined.
+macro_rules! run {
+    ($path:expr, |$p:ident| $body:expr) => {{
+        use $crate::codec::Path;
+        match $path {
+            Path::Portable => {
+                let f = || {
+                    let $p = Path::Portable;
+                    $body
+                };
+                $crate::codec::plain(f)
+            }
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx2 => {
+                let f = || {
+                    let $p = Path::Avx2;
+                    $body
+                };
+                // SAFETY: `Avx2` is made only where x86-64-v3 is detected.
+                unsafe { $crate::codec::x86::avx2(f) }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Path::Vbmi => {
+                let f = || {
+                    let $p = Path::Vbmi;
+                    $body
+                };
+                // SAFETY: `Vbmi` is made only where x86-64-v4 and AVX-512
+                // VBMI are detected.
+                unsafe { $crate::codec::x86::vbmi(f) }
+            }
+            // NEON is in every 64-bit Arm CPU, plain code included.
+            #[cfg(target_arch = "aarch64")]
+            Path::Neon => {
+                let f = || {
+                    let $p = Path::Neon;
+                    $body
+                };
+                $crate::codec::plain(f)
+            }
+        }
+    }};
+}
+
+/// Runs `f`, kept out of line (as the other paths' copies are), so that
+/// callers inline only allocation and dispatch.
+#[inline(never)]
+fn plain<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// The kernels the codecs run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Path {
     Portable,
-    /// Made only where AVX2 is detected.
+    /// Made only where AVX2 (and the rest of x86-64-v3) is detected.
     #[cfg(target_arch = "x86_64")]
     Avx2,
-    /// AVX2 with AVX-512 VBMI for Base64: made only where both are detected.
+    /// AVX2 with AVX-512 VBMI for Base64: made only where both (and the
+    /// rest of x86-64-v4) are detected.
     #[cfg(target_arch = "x86_64")]
     Vbmi,
     /// Made only on Arm, where NEON always is.
@@ -30,9 +95,11 @@ enum Path {
     Neon,
 }
 
-/// Bytes (or characters) from which Base64 runs 512-bit blocks.
+/// Characters from which Base64 decoding runs 512-bit blocks (below,
+/// 256-bit and masked 128-bit ones are faster; measured). Encoding runs
+/// them from the first byte.
 #[cfg(target_arch = "x86_64")]
-const VBMI_FROM: usize = 256;
+const VBMI_DECODE_FROM: usize = 64;
 
 impl Path {
     /// The best this CPU has (as `crate::simd` allows), decided once.
@@ -64,24 +131,24 @@ impl Path {
     }
 
     /// Base64-encodes whole blocks of `input` into `out`: the bytes done.
-    fn base64_encode(self, input: &[u8], out: &mut [u8], alphabet: &[u8; 64]) -> usize {
+    #[inline(always)]
+    fn base64_encode(
+        self,
+        input: &[u8],
+        out: &mut [MaybeUninit<u8>],
+        alphabet: &[u8; 64],
+        vectors: &Vectors,
+    ) -> usize {
+        let _ = (alphabet, vectors); // (not all paths use both)
         match self {
             Path::Portable => 0,
             // SAFETY: `Avx2` is made only where AVX2 is detected.
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2 => unsafe { x86::base64_encode(input, out, alphabet) },
+            Path::Avx2 => unsafe { x86::base64_encode(input, out, vectors) },
             // SAFETY: `Vbmi` is made only where AVX-512 VBMI (and AVX2) is
             // detected.
             #[cfg(target_arch = "x86_64")]
-            Path::Vbmi => unsafe {
-                // 512-bit blocks pay from a few hundred bytes on (measured).
-                let done = match input.len() {
-                    VBMI_FROM.. => x86::base64_encode_vbmi(input, out, alphabet),
-                    _ => 0,
-                };
-                let more = x86::base64_encode(&input[done..], &mut out[done / 3 * 4..], alphabet);
-                done + more
-            },
+            Path::Vbmi => unsafe { x86::base64_encode_vbmi(input, out, alphabet) },
             // SAFETY: NEON is in every 64-bit Arm CPU.
             #[cfg(target_arch = "aarch64")]
             #[allow(unused_unsafe)]
@@ -90,48 +157,55 @@ impl Path {
     }
 
     /// Base64-decodes whole blocks of `text` into `out`: the characters
-    /// done, and whether they all were in the alphabet.
+    /// done, and whether they all were in the alphabet (that of `vectors`
+    /// and `values`).
+    #[inline(always)]
     fn base64_decode(
         self,
         text: &[u8],
-        out: &mut [u8],
-        alphabet: &[u8; 64],
+        out: &mut [MaybeUninit<u8>],
+        vectors: &Vectors,
         values: &[u8; 256],
     ) -> (usize, bool) {
+        let _ = (vectors, values); // (not all paths use both)
         match self {
             Path::Portable => (0, true),
             // SAFETY: `Avx2` is made only where AVX2 is detected.
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2 => unsafe { x86::base64_decode(text, out, alphabet) },
+            Path::Avx2 => unsafe { x86::base64_decode(text, out, vectors) },
             // SAFETY: `Vbmi` is made only where AVX-512 VBMI (and AVX2) is
             // detected.
             #[cfg(target_arch = "x86_64")]
             Path::Vbmi => unsafe {
-                let (done, good) = match text.len() {
-                    VBMI_FROM.. => x86::base64_decode_vbmi(text, out, values),
-                    _ => (0, true),
-                };
-                let (more, also) =
-                    x86::base64_decode(&text[done..], &mut out[done / 4 * 3..], alphabet);
-                (done + more, good && also)
+                match text.len() {
+                    VBMI_DECODE_FROM.. => x86::base64_decode_vbmi(text, out, values),
+                    16.. => x86::base64_decode(text, out, vectors),
+                    _ => x86::base64_decode_masked(text, out, vectors),
+                }
             },
             // SAFETY: NEON is in every 64-bit Arm CPU.
             #[cfg(target_arch = "aarch64")]
             #[allow(unused_unsafe)]
-            Path::Neon => {
-                let _ = alphabet; // (in `values` too)
-                unsafe { arm::base64_decode(text, out, values) }
-            }
+            Path::Neon => unsafe { arm::base64_decode(text, out, vectors) },
         }
     }
 
     /// Hex-encodes whole blocks of `input` into `out`: the bytes done.
-    fn hex_encode(self, input: &[u8], out: &mut [u8]) -> usize {
+    #[inline(always)]
+    fn hex_encode(self, input: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
         match self {
             Path::Portable => 0,
-            // SAFETY: `Avx2` and `Vbmi` are made only where AVX2 is detected.
+            // SAFETY: `Avx2` is made only where AVX2 is detected.
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2 | Path::Vbmi => unsafe { x86::hex_encode(input, out) },
+            Path::Avx2 => unsafe { x86::hex_encode(input, out) },
+            // SAFETY: `Vbmi` is made only where x86-64-v4 is detected.
+            #[cfg(target_arch = "x86_64")]
+            Path::Vbmi => unsafe {
+                match input.len() {
+                    8.. => x86::hex_encode(input, out),
+                    _ => x86::hex_encode_masked(input, out),
+                }
+            },
             // SAFETY: NEON is in every 64-bit Arm CPU.
             #[cfg(target_arch = "aarch64")]
             #[allow(unused_unsafe)]
@@ -141,12 +215,21 @@ impl Path {
 
     /// Hex-decodes whole blocks of `text` into `out`: the digits done, and
     /// whether they all were digits.
-    fn hex_decode(self, text: &[u8], out: &mut [u8]) -> (usize, bool) {
+    #[inline(always)]
+    fn hex_decode(self, text: &[u8], out: &mut [MaybeUninit<u8>]) -> (usize, bool) {
         match self {
             Path::Portable => (0, true),
-            // SAFETY: `Avx2` and `Vbmi` are made only where AVX2 is detected.
+            // SAFETY: `Avx2` is made only where AVX2 is detected.
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2 | Path::Vbmi => unsafe { x86::hex_decode(text, out) },
+            Path::Avx2 => unsafe { x86::hex_decode(text, out) },
+            // SAFETY: `Vbmi` is made only where x86-64-v4 is detected.
+            #[cfg(target_arch = "x86_64")]
+            Path::Vbmi => unsafe {
+                match text.len() {
+                    16.. => x86::hex_decode(text, out),
+                    _ => x86::hex_decode_masked(text, out),
+                }
+            },
             // SAFETY: NEON is in every 64-bit Arm CPU.
             #[cfg(target_arch = "aarch64")]
             #[allow(unused_unsafe)]
@@ -168,6 +251,39 @@ impl Path {
             Path::Neon => unsafe { arm::find(bytes, plus) },
         }
     }
+}
+
+/// `len` bytes, written by `fill` into memory not zeroed first (as zeroing
+/// would cost, `calloc` or `memset`): `fill` gets exactly `len` bytes of
+/// uninitialised memory, must write every one of them and returns how many
+/// it wrote, or fails.
+#[inline(always)]
+fn written<E>(
+    len: usize,
+    fill: impl Fn(&mut [MaybeUninit<u8>]) -> Result<usize, E>,
+) -> Result<Vec<u8>, E> {
+    let mut out = Vec::with_capacity(len);
+    let wrote = fill(&mut out.spare_capacity_mut()[..len])?;
+    debug_assert_eq!(wrote, len, "every byte written");
+    // In debug builds, that every byte is written: two more runs, over
+    // memory filled differently, agree.
+    #[cfg(debug_assertions)]
+    {
+        let runs = [0u8, 0xff].map(|byte| {
+            let mut run = vec![MaybeUninit::new(byte); len];
+            let _ = fill(&mut run);
+            // SAFETY: `vec!` initialised every byte, and `fill` writes
+            // bytes only.
+            run.into_iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect::<Vec<u8>>()
+        });
+        assert!(runs[0] == runs[1], "every byte written");
+    }
+    // SAFETY: `fill` wrote the first `len` bytes of the capacity, every
+    // one (as it promises, checked above in debug builds).
+    unsafe { out.set_len(len) };
+    Ok(out)
 }
 
 /// An encoder's output, every byte of which it took from its alphabet
@@ -198,9 +314,106 @@ const HEX_VALUES: [u8; 256] = {
     table
 };
 
+/// Tables of a Base64 alphabet for the vector kernels (Wojciech Muła's
+/// methods), made once as constants.
+///
+/// Decoding goes by nibbles: a character is in the alphabet if its low
+/// nibble's entry in `low` and its high nibble's in `high` share no bit,
+/// and its value is itself plus `roll`'s entry for its high nibble (that
+/// plus 8 for the alphabet's last character, `last`). Encoding adds to
+/// each 6-bit value the `offsets` entry of its range: 0 for a..z (26 to
+/// 51), 1 to 10 for digits, 11 and 12 for the last two, 13 for A..Z.
+#[allow(dead_code)] // (not every architecture's kernels use them all)
+struct Vectors {
+    low: [u8; 16],
+    high: [u8; 16],
+    roll: [u8; 16],
+    last: u8,
+    offsets: [u8; 16],
+}
+
+impl Vectors {
+    /// The tables for `alphabet`, which must have at most eight distinct
+    /// sets of low nibbles by high nibble, and one offset from character
+    /// to value by high nibble but for its last character, as the RFC 4648
+    /// alphabets do (checked as the constants are made).
+    const fn of(alphabet: &[u8; 64]) -> Vectors {
+        // The low nibbles in the alphabet, by high nibble.
+        let mut valid = [0u16; 16];
+        let mut k = 0;
+        while k < 64 {
+            let c = alphabet[k];
+            valid[(c >> 4) as usize] |= 1 << (c & 15);
+            k += 1;
+        }
+        // A bit for each distinct set: a high nibble's.
+        let mut kinds = [0u16; 8];
+        let mut count = 0;
+        let mut high = [0u8; 16];
+        let mut h = 0;
+        while h < 16 {
+            let mut kind = 0;
+            while kind < count && kinds[kind] != valid[h] {
+                kind += 1;
+            }
+            if kind == count {
+                assert!(count < 8, "at most eight kinds of high nibble");
+                kinds[count] = valid[h];
+                count += 1;
+            }
+            high[h] = 1 << kind;
+            h += 1;
+        }
+        // A low nibble's: the bits of the sets without it.
+        let mut low = [0u8; 16];
+        let mut l = 0;
+        while l < 16 {
+            let mut kind = 0;
+            while kind < count {
+                if kinds[kind] >> l & 1 == 0 {
+                    low[l] |= 1 << kind;
+                }
+                kind += 1;
+            }
+            l += 1;
+        }
+        let mut roll = [0u8; 16];
+        let mut set = [false; 16];
+        let mut k = 0;
+        while k < 64 {
+            let c = alphabet[k];
+            let at = (c >> 4) as usize + if k == 63 { 8 } else { 0 };
+            let offset = (k as u8).wrapping_sub(c);
+            assert!(!set[at] || roll[at] == offset, "one offset by high nibble");
+            roll[at] = offset;
+            set[at] = true;
+            k += 1;
+        }
+        let mut offsets = [0u8; 16];
+        offsets[0] = b'a'.wrapping_sub(26);
+        let mut k = 1;
+        while k <= 10 {
+            offsets[k] = b'0'.wrapping_sub(52);
+            k += 1;
+        }
+        offsets[11] = alphabet[62].wrapping_sub(62);
+        offsets[12] = alphabet[63].wrapping_sub(63);
+        offsets[13] = b'A';
+        Vectors {
+            low,
+            high,
+            roll,
+            last: alphabet[63],
+            offsets,
+        }
+    }
+}
+
 /// Lower-case hexadecimal.
 pub mod hex {
     use super::{HEX_VALUES, Path};
+    use std::convert::Infallible;
+    use std::mem::MaybeUninit;
 
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -215,18 +428,38 @@ pub mod hex {
         table
     };
 
+    #[inline(always)]
     pub fn encode(bytes: impl AsRef<[u8]>) -> String {
         encode_with(bytes.as_ref(), Path::chosen())
     }
 
+    #[inline(always)]
     fn encode_with(bytes: &[u8], path: Path) -> String {
-        let mut out = vec![0; bytes.len() * 2];
-        let done = path.hex_encode(bytes, &mut out);
+        // Compiled for AVX-512, the kernel's interleaving becomes VPERMT2B,
+        // which Ice Lake runs on one port only (16% slower there; quiet VM):
+        // the AVX2 copy runs it, the AVX-512 one only what is too short.
+        #[cfg(target_arch = "x86_64")]
+        let path = match path {
+            Path::Vbmi if bytes.len() >= 8 => Path::Avx2,
+            path => path,
+        };
+        let Ok(out) = super::written(
+            bytes.len() * 2,
+            #[inline(always)]
+            |out| Ok::<_, Infallible>(run!(path, |path| encode_into(bytes, out, path))),
+        );
+        super::ascii(out)
+    }
+
+    /// `bytes` into `out` (twice as long): the digits written.
+    #[inline(always)]
+    fn encode_into(bytes: &[u8], out: &mut [MaybeUninit<u8>], path: Path) -> usize {
+        let done = path.hex_encode(bytes, out);
         let pairs = out[2 * done..].as_chunks_mut::<2>().0;
         for (pair, b) in pairs.iter_mut().zip(&bytes[done..]) {
-            *pair = PAIRS[*b as usize];
+            *pair = PAIRS[*b as usize].map(MaybeUninit::new);
         }
-        super::ascii(out)
+        2 * done + 2 * pairs.len().min(bytes.len() - done)
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -249,36 +482,47 @@ pub mod hex {
     impl std::error::Error for Error {}
 
     /// `text` (twice as long as `out`) into `out`, checking the digits all
-    /// at once (a failure names the first that is not one).
-    fn decode_into(text: &[u8], out: &mut [u8], path: Path) -> Result<(), Error> {
+    /// at once (a failure names the first that is not one): the bytes
+    /// written.
+    #[inline(always)]
+    fn decode_into(text: &[u8], out: &mut [MaybeUninit<u8>], path: Path) -> Result<usize, Error> {
         let (done, mut good) = path.hex_decode(text, out);
         let mut bad = 0;
         let pairs = text[done..].as_chunks::<2>().0;
-        for (o, [high, low]) in out[done / 2..].iter_mut().zip(pairs) {
+        let tail = &mut out[done / 2..];
+        for (o, [high, low]) in tail.iter_mut().zip(pairs) {
             let (high, low) = (HEX_VALUES[*high as usize], HEX_VALUES[*low as usize]);
             bad |= high | low;
-            *o = high << 4 | low;
+            *o = MaybeUninit::new(high << 4 | low);
         }
         good &= bad <= 15;
         if !good {
             let c = text.iter().find(|c| HEX_VALUES[**c as usize] > 15);
             return Err(Error::InvalidDigit(*c.expect("a non-digit") as char));
         }
-        Ok(())
+        Ok(done / 2 + tail.len().min(pairs.len()))
     }
 
-    /// Either case.
-    pub fn decode(text: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
-        let text = text.as_ref();
+    #[inline(always)]
+    fn decode_with(text: &[u8], path: Path) -> Result<Vec<u8>, Error> {
         if text.len() % 2 != 0 {
             return Err(Error::OddLength);
         }
-        let mut out = vec![0; text.len() / 2];
-        decode_into(text, &mut out, Path::chosen())?;
-        Ok(out)
+        super::written(
+            text.len() / 2,
+            #[inline(always)]
+            |out| run!(path, |path| decode_into(text, out, path)),
+        )
+    }
+
+    /// Either case.
+    #[inline(always)]
+    pub fn decode(text: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
+        decode_with(text.as_ref(), Path::chosen())
     }
 
     /// Into `out`, which the digits must fill exactly.
+    #[inline(always)]
     pub fn decode_to_slice(text: impl AsRef<[u8]>, out: &mut [u8]) -> Result<(), Error> {
         let text = text.as_ref();
         if text.len() % 2 != 0 {
@@ -287,17 +531,16 @@ pub mod hex {
         if text.len() / 2 != out.len() {
             return Err(Error::WrongLength);
         }
-        decode_into(text, out, Path::chosen())
+        // SAFETY: the decoder writes initialised bytes only, so `out`
+        // stays initialised.
+        let out = unsafe { &mut *(out as *mut [u8] as *mut [MaybeUninit<u8>]) };
+        run!(Path::chosen(), |path| decode_into(text, out, path)
+            .map(|_| ()))
     }
 
     #[cfg(test)]
     pub(super) fn with_path(text: &[u8], path: Path) -> (String, Result<Vec<u8>, Error>) {
-        let mut out = vec![0; text.len() / 2];
-        let decoded = match text.len() % 2 {
-            0 => decode_into(text, &mut out, path).map(|()| out),
-            _ => Err(Error::OddLength),
-        };
-        (encode_with(text, path), decoded)
+        (encode_with(text, path), decode_with(text, path))
     }
 }
 
@@ -309,7 +552,9 @@ pub mod hex {
 /// per 12 bits, decoding or-s four pre-shifted values per group and checks
 /// the characters all at once.
 pub mod base64 {
-    use super::Path;
+    use super::{Path, Vectors};
+    use std::convert::Infallible;
+    use std::mem::MaybeUninit;
 
     const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -327,6 +572,8 @@ pub mod base64 {
 
     const STANDARD_VALUES: [u8; 256] = values(STANDARD);
     const URL_SAFE_VALUES: [u8; 256] = values(URL_SAFE);
+    static STANDARD_VECTORS: Vectors = Vectors::of(STANDARD);
+    static URL_SAFE_VECTORS: Vectors = Vectors::of(URL_SAFE);
 
     /// The two characters of each 12-bit value: encoding looks up two
     /// characters at once.
@@ -377,25 +624,51 @@ pub mod base64 {
 
     impl std::error::Error for Error {}
 
-    fn encode_with(bytes: &[u8], alphabet: &[u8; 64], pad: bool, path: Path) -> String {
+    /// The standard alphabet, padded, or the URL-safe one, unpadded (a
+    /// constant, so that each copy's tables are too).
+    #[inline(always)]
+    fn encode_with<const URL: bool>(bytes: &[u8], path: Path) -> String {
         let (triples, rest) = bytes.as_chunks::<3>();
-        let len = match (rest.len(), pad) {
+        let len = match (rest.len(), !URL) {
             (0, _) => triples.len() * 4,
             (_, true) => triples.len() * 4 + 4,
             (n, false) => triples.len() * 4 + n + 1,
         };
-        let mut out = vec![b'='; len];
-        // The kernels pay from 28 bytes on (measured).
-        let done = match bytes.len() {
-            28.. => path.base64_encode(bytes, &mut out, alphabet),
-            _ => 0,
-        };
-        encode_rest(&bytes[done..], &mut out[done / 3 * 4..], alphabet);
+        let Ok(out) = super::written(
+            len,
+            #[inline(always)]
+            |out| Ok::<_, Infallible>(run!(path, |path| encode_into::<URL>(bytes, out, path))),
+        );
         super::ascii(out)
     }
 
-    /// `bytes` into `out` (sized for them, padding already in place).
-    fn encode_rest(bytes: &[u8], out: &mut [u8], alphabet: &[u8; 64]) {
+    /// `bytes` into `out` (sized for them): the characters written. The
+    /// alphabet's tables are chosen here, in each path's copy, so that they
+    /// are constants there.
+    #[inline(always)]
+    fn encode_into<const URL: bool>(
+        bytes: &[u8],
+        out: &mut [MaybeUninit<u8>],
+        path: Path,
+    ) -> usize {
+        let (alphabet, vectors, pad) = match URL {
+            false => (STANDARD, &STANDARD_VECTORS, true),
+            true => (URL_SAFE, &URL_SAFE_VECTORS, false),
+        };
+        let done = path.base64_encode(bytes, out, alphabet, vectors);
+        let more = encode_rest(&bytes[done..], &mut out[done / 3 * 4..], alphabet, pad);
+        done / 3 * 4 + more
+    }
+
+    /// `bytes` into `out` (sized for them), padded if `pad`: the
+    /// characters written.
+    #[inline(always)]
+    fn encode_rest(
+        bytes: &[u8],
+        out: &mut [MaybeUninit<u8>],
+        alphabet: &[u8; 64],
+        pad: bool,
+    ) -> usize {
         let pairs = match alphabet[62] {
             b'+' => &STANDARD_PAIRS,
             _ => &URL_SAFE_PAIRS,
@@ -416,39 +689,51 @@ pub mod base64 {
             *sixteen = [
                 a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1], e[0], e[1], f[0], f[1], g[0], g[1],
                 h[0], h[1],
-            ];
+            ]
+            .map(MaybeUninit::new);
         }
         let wide = 2 * wide;
         let quads = out[8 * wide..].as_chunks_mut::<4>().0;
         for (quad, [a, b, c]) in quads.iter_mut().zip(&triples[2 * wide..]) {
             let v = u64::from(*a) << 16 | u64::from(*b) << 8 | u64::from(*c);
             let [a, b] = [pair(v, 12), pair(v, 0)];
-            *quad = [a[0], a[1], b[0], b[1]];
+            *quad = [a[0], a[1], b[0], b[1]].map(MaybeUninit::new);
         }
-        if let [a, more @ ..] = rest {
-            let v = u64::from(*a) << 16 | u64::from(more.first().copied().unwrap_or(0)) << 8;
-            let tail = &mut out[triples.len() * 4..];
-            for (i, o) in tail[..=rest.len()].iter_mut().enumerate() {
-                *o = char(v, 18 - 6 * i as u32);
-            }
+        let wrote = 4 * triples.len();
+        // The last one or two bytes, spelled out (see `last`).
+        let [a, b] = match *rest {
+            [] => return wrote,
+            [a] => [a, 0],
+            [a, b, ..] => [a, b],
+        };
+        let v = u64::from(a) << 16 | u64::from(b) << 8;
+        let third = if rest.len() > 1 { char(v, 6) } else { b'=' };
+        let tail = &mut out[wrote..];
+        tail[0] = MaybeUninit::new(char(v, 18));
+        tail[1] = MaybeUninit::new(char(v, 12));
+        let three = pad || rest.len() > 1;
+        if three {
+            tail[2] = MaybeUninit::new(third);
         }
+        if pad {
+            tail[3] = MaybeUninit::new(b'=');
+        }
+        wrote + 2 + usize::from(three) + usize::from(pad)
     }
 
-    fn decode_with(
-        text: &[u8],
-        alphabet: &[u8; 64],
-        values: &[u8; 256],
-        padded: bool,
-        path: Path,
-    ) -> Result<Vec<u8>, Error> {
-        let body = if padded {
+    /// As `encode_with`.
+    #[inline(always)]
+    fn decode_with<const URL: bool>(text: &[u8], path: Path) -> Result<Vec<u8>, Error> {
+        let body = if !URL {
             if text.len() % 4 != 0 {
                 return Err(Error);
             }
-            let pads = text.iter().rev().take_while(|&&c| c == b'=').count();
-            if pads > 2 {
-                return Err(Error);
-            }
+            let pads = match text {
+                [.., b'=', b'=', b'='] => return Err(Error),
+                [.., b'=', b'='] => 2,
+                [.., b'='] => 1,
+                _ => 0,
+            };
             &text[..text.len() - pads]
         } else {
             text
@@ -458,23 +743,40 @@ pub mod base64 {
             return Err(Error);
         }
         let len = quads.len() * 3 + rest.len().saturating_sub(1);
-        // Short texts are appended to the output, which then needs no
-        // zeroing first (`calloc`); longer ones are written into it, which
-        // is faster per byte, by the kernels where the CPU has them (all
-        // measured: 64 characters is about where each starts to pay).
-        let full = quads.as_flattened();
-        if full.len() < 64 {
-            return decode_plain(body, len, values);
+        super::written(
+            len,
+            #[inline(always)]
+            |out| {
+                run!(path, |path| decode_into::<URL>(
+                    body,
+                    quads.len(),
+                    out,
+                    path
+                ))
+            },
+        )
+    }
+
+    /// `body` (unpadded, `quads` whole groups of four, then the rest) into
+    /// `out` (sized for it): the bytes written. As `encode_into`.
+    #[inline(always)]
+    fn decode_into<const URL: bool>(
+        body: &[u8],
+        quads: usize,
+        out: &mut [MaybeUninit<u8>],
+        path: Path,
+    ) -> Result<usize, Error> {
+        let (values, vectors) = match URL {
+            false => (&STANDARD_VALUES, &STANDARD_VECTORS),
+            true => (&URL_SAFE_VALUES, &URL_SAFE_VECTORS),
+        };
+        match path.base64_decode(&body[..4 * quads], out, vectors, values) {
+            (done, true) => {
+                let more = decode_rest(&body[done..], &mut out[done / 4 * 3..], values)?;
+                Ok(done / 4 * 3 + more)
+            }
+            (_, false) => Err(Error),
         }
-        // Filled with a non-zero byte, which allocates plainly (zeros make
-        // it `calloc`, slower for short outputs); every byte is written.
-        let mut out = vec![0xff; len];
-        let (done, good) = path.base64_decode(full, &mut out, alphabet, values);
-        if !good {
-            return Err(Error);
-        }
-        decode_rest(&body[done..], &mut out[done / 4 * 3..], values)?;
-        Ok(out)
     }
 
     /// The pre-shifted tables for the alphabet of `values`.
@@ -486,6 +788,7 @@ pub mod base64 {
     }
 
     /// A group of four characters' 24 bits (top byte set if one is bad).
+    #[inline(always)]
     fn group(placed: &[[u32; 256]; 4], q: &[u8; 4]) -> u32 {
         placed[0][q[0] as usize]
             | placed[1][q[1] as usize]
@@ -496,10 +799,10 @@ pub mod base64 {
     /// The last 2 or 3 characters' one or two bytes (as `group`); the bits
     /// past the last byte must be zero (one encoding each).
     fn last(placed: &[[u32; 256]; 4], rest: &[u8]) -> Result<u32, Error> {
-        let mut v = 0;
-        for (k, &c) in rest.iter().enumerate() {
-            v |= placed[k][c as usize];
-        }
+        // Spelled out, not a loop: loops this short the compiler would
+        // otherwise make AVX-512 gathers of, several times slower.
+        let at = |k: usize| placed[k][rest[k] as usize];
+        let v = at(0) | at(1) | if rest.len() > 2 { at(2) } else { 0 };
         let bytes = rest.len() - 1;
         if v << (8 * bytes) & 0x00ff_ffff != 0 {
             return Err(Error);
@@ -507,41 +810,13 @@ pub mod base64 {
         Ok(v)
     }
 
-    /// `body` (unpadded), appended to output of `len` bytes reserved.
-    fn decode_plain(body: &[u8], len: usize, values: &[u8; 256]) -> Result<Vec<u8>, Error> {
-        let placed = placed(values);
-        let (quads, rest) = body.as_chunks::<4>();
-        let mut out = Vec::with_capacity(len);
-        let mut bad = 0;
-        // Eight characters to six bytes, then four to three.
-        let (pairs, odd) = quads.as_chunks::<2>();
-        for [a, b] in pairs {
-            let (a, b) = (group(placed, a), group(placed, b));
-            bad |= a | b;
-            let v = u64::from(a) << 24 | u64::from(b);
-            out.extend_from_slice(&v.to_be_bytes()[2..]);
-        }
-        for quad in odd {
-            let v = group(placed, quad);
-            bad |= v;
-            out.extend_from_slice(&v.to_be_bytes()[1..]);
-        }
-        if !rest.is_empty() {
-            let v = last(placed, rest)?;
-            bad |= v;
-            match rest.len() {
-                2 => out.push((v >> 16) as u8),
-                _ => out.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8]),
-            }
-        }
-        match bad >> 24 {
-            0 => Ok(out),
-            _ => Err(Error),
-        }
-    }
-
-    /// `body` (unpadded) into `out` (sized for it).
-    fn decode_rest(body: &[u8], out: &mut [u8], values: &[u8; 256]) -> Result<(), Error> {
+    /// `body` (unpadded) into `out` (sized for it): the bytes written.
+    #[inline(always)]
+    fn decode_rest(
+        body: &[u8],
+        out: &mut [MaybeUninit<u8>],
+        values: &[u8; 256],
+    ) -> Result<usize, Error> {
         let placed = placed(values);
         let (quads, rest) = body.as_chunks::<4>();
         // The groups or-ed: the top byte set if any character is not in
@@ -550,61 +825,71 @@ pub mod base64 {
         // Sixteen characters to twelve bytes (four groups a round, which
         // overlap in the processor), then four to three.
         let (fours, odd) = quads.as_chunks::<4>();
-        for (twelve, [a, b, c, d]) in out.as_chunks_mut::<12>().0.iter_mut().zip(fours) {
+        let (twelves, _) = out.as_chunks_mut::<12>();
+        for (twelve, [a, b, c, d]) in twelves.iter_mut().zip(fours) {
             let [a, b, c, d] = [a, b, c, d].map(|q| group(placed, q));
             bad |= a | b | c | d;
-            let x = (u64::from(a) << 40 | u64::from(b) << 16).to_be_bytes();
-            let y = (u64::from(c) << 40 | u64::from(d) << 16).to_be_bytes();
-            twelve[..6].copy_from_slice(&x[..6]);
-            twelve[6..].copy_from_slice(&y[..6]);
+            // Eight bytes and four, two stores (twelve single-byte stores
+            // on Arm otherwise, slower than the base64 crate there; quiet
+            // Cobalt 100 VM). The top bytes, set if a group is bad, spoil
+            // only output then dropped.
+            let (a, b, c, d) = (u64::from(a), u64::from(b), u64::from(c), d & 0xff_ffff);
+            let high = (a << 40 | b << 16 | c >> 8).to_be_bytes();
+            let low = ((c as u32) << 24 | d).to_be_bytes();
+            twelve[..8].write_copy_of_slice(&high);
+            twelve[8..].write_copy_of_slice(&low);
         }
         let (triples, tail) = out[12 * fours.len()..].as_chunks_mut::<3>();
-        for (triple, quad) in triples.iter_mut().zip(odd) {
-            let v = group(placed, quad);
+        // At most three groups, spelled out (see `last`).
+        let mut triple = |k: usize| {
+            let v = group(placed, &odd[k]);
             bad |= v;
-            *triple = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+            triples[k] = [(v >> 16) as u8, (v >> 8) as u8, v as u8].map(MaybeUninit::new);
+        };
+        if !odd.is_empty() {
+            triple(0);
+        }
+        if odd.len() > 1 {
+            triple(1);
+        }
+        if odd.len() > 2 {
+            triple(2);
         }
         if !rest.is_empty() {
             let v = last(placed, rest)?;
             bad |= v;
-            for (i, o) in tail.iter_mut().enumerate() {
-                *o = (v >> (16 - 8 * i)) as u8;
+            // One or two bytes, spelled out (see `last`).
+            tail[0] = MaybeUninit::new((v >> 16) as u8);
+            if let Some(o) = tail.get_mut(1) {
+                *o = MaybeUninit::new((v >> 8) as u8);
             }
         }
         match bad >> 24 {
-            0 => Ok(()),
+            0 => Ok(12 * fours.len() + 3 * odd.len() + tail.len()),
             _ => Err(Error),
         }
     }
 
     /// Standard alphabet, padded.
+    #[inline(always)]
     pub fn encode(bytes: impl AsRef<[u8]>) -> String {
-        encode_with(bytes.as_ref(), STANDARD, true, Path::chosen())
+        encode_with::<false>(bytes.as_ref(), Path::chosen())
     }
 
+    #[inline(always)]
     pub fn decode(text: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
-        decode_with(
-            text.as_ref(),
-            STANDARD,
-            &STANDARD_VALUES,
-            true,
-            Path::chosen(),
-        )
+        decode_with::<false>(text.as_ref(), Path::chosen())
     }
 
     /// URL-safe alphabet, unpadded (JWTs, PKCE).
+    #[inline(always)]
     pub fn encode_url(bytes: impl AsRef<[u8]>) -> String {
-        encode_with(bytes.as_ref(), URL_SAFE, false, Path::chosen())
+        encode_with::<true>(bytes.as_ref(), Path::chosen())
     }
 
+    #[inline(always)]
     pub fn decode_url(text: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
-        decode_with(
-            text.as_ref(),
-            URL_SAFE,
-            &URL_SAFE_VALUES,
-            false,
-            Path::chosen(),
-        )
+        decode_with::<true>(text.as_ref(), Path::chosen())
     }
 
     /// Both alphabets' encodings and decodings on `path`.
@@ -612,12 +897,12 @@ pub mod base64 {
     pub(super) fn with_path(bytes: &[u8], path: Path) -> [(String, Result<Vec<u8>, Error>); 2] {
         [
             (
-                encode_with(bytes, STANDARD, true, path),
-                decode_with(bytes, STANDARD, &STANDARD_VALUES, true, path),
+                encode_with::<false>(bytes, path),
+                decode_with::<false>(bytes, path),
             ),
             (
-                encode_with(bytes, URL_SAFE, false, path),
-                decode_with(bytes, URL_SAFE, &URL_SAFE_VALUES, false, path),
+                encode_with::<true>(bytes, path),
+                decode_with::<true>(bytes, path),
             ),
         ]
     }

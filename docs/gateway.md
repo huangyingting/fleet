@@ -417,7 +417,7 @@ in place of nginx's `proxy_cache` or Varnish.
 
 ```toml
   [sites.cache]
-  max_bytes = 268435456          # 256 MiB, least recently used dropped first
+  max_bytes = 268435456          # 256 MiB; entries least likely to be used again (about least recently used) go first
   max_entry_bytes = 8388608      # larger responses are not kept
   default_ttl_secs = 0           # for 200s that say nothing (nginx's proxy_cache_valid)
   stale_if_error_secs = 0        # serve stale when the upstream fails
