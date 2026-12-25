@@ -7,6 +7,7 @@
 //! decodes the record only the first time (a country database has a few
 //! hundred records for millions of networks).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -103,7 +104,9 @@ impl Geo {
     }
 
     /// The networks of `countries` and `asns` (aggregated), for dropping
-    /// them before the network stack (the XDP guard).
+    /// them before the network stack (the XDP guard). Each database's tree
+    /// is walked once, keeping only the matching networks; a record's
+    /// answer is decoded once, however many networks share it.
     pub fn networks(
         &self,
         countries: &[String],
@@ -116,14 +119,16 @@ impl Geo {
                 .as_ref()
                 .context("no country database ([geo] country_database)")?;
             let wanted: Vec<String> = countries.iter().map(|c| c.to_ascii_uppercase()).collect();
-            for item in db.networks()? {
-                let code: Option<String> = db.network_get(&item, &["country", "iso_code"])?;
-                if code.is_some_and(|c: String| {
-                    wanted.iter().any(|w| w.eq_ignore_ascii_case(c.as_str()))
-                }) {
-                    out.push(item.network);
+            let mut answers: HashMap<usize, bool> = HashMap::new();
+            out.extend(db.networks(|record| {
+                if let Some(&keep) = answers.get(&record) {
+                    return Ok(keep);
                 }
-            }
+                let code: Option<String> = db.get(record, &["country", "iso_code"])?;
+                let keep = code.is_some_and(|c| wanted.iter().any(|w| w.eq_ignore_ascii_case(&c)));
+                answers.insert(record, keep);
+                Ok(keep)
+            })?);
         }
         if !asns.is_empty() {
             let db = self
@@ -131,12 +136,16 @@ impl Geo {
                 .as_ref()
                 .or(self.country.as_ref())
                 .context("no ASN database ([geo] asn_database)")?;
-            for item in db.networks()? {
-                let asn: Option<u32> = db.network_get(&item, &["autonomous_system_number"])?;
-                if asn.is_some_and(|a| asns.contains(&a)) {
-                    out.push(item.network);
+            let mut answers: HashMap<usize, bool> = HashMap::new();
+            out.extend(db.networks(|record| {
+                if let Some(&keep) = answers.get(&record) {
+                    return Ok(keep);
                 }
-            }
+                let asn: Option<u32> = db.get(record, &["autonomous_system_number"])?;
+                let keep = asn.is_some_and(|a| asns.contains(&a));
+                answers.insert(record, keep);
+                Ok(keep)
+            })?);
         }
         Ok(ipnet::IpNet::aggregate(&out))
     }

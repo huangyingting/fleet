@@ -331,12 +331,9 @@ pub(crate) struct Reader {
 /// entries for IPv4 (512 KiB), which saves 16 of a walk's 20 to 32 steps.
 const V4_INDEX_BITS: usize = 16;
 const V6_INDEX_BITS: usize = 8;
-
-/// A network of the database and its record (an offset in the data).
-pub(crate) struct Network {
-    pub(crate) network: ipnet::IpNet,
-    record: usize,
-}
+/// Steps a listing of the networks may take, per node of the tree (see
+/// [`Reader::networks`]).
+const WALK_STEPS_PER_NODE: usize = 64;
 
 impl Reader {
     pub(crate) fn from_bytes(bytes: Vec<u8>) -> anyhow::Result<Self> {
@@ -538,31 +535,51 @@ impl Reader {
             .transpose()
     }
 
-    /// Every network with a record: IPv4 ones (an IPv6 tree's `::/96`) as
-    /// IPv4, the IPv4 tree's other names in IPv6 (as `::ffff:0:0/96`)
-    /// left out.
-    pub(crate) fn networks(&self) -> anyhow::Result<Vec<Network>> {
+    /// Every network whose record `keep` accepts: IPv4 ones (an IPv6
+    /// tree's `::/96`) as IPv4, the IPv4 tree's other names in IPv6 (as
+    /// `::ffff:0:0/96`) left out.
+    ///
+    /// The walk follows every path, so a subtree reached by several (a
+    /// writer such as MaxMind's `mmdbwriter` merges identical ones) is
+    /// walked once for each. A tree without shared subtrees takes
+    /// `2 * node_count + 1` steps; one taking [`WALK_STEPS_PER_NODE`] times
+    /// its size is refused. A crafted tree of 32 nodes, each one's two
+    /// records the next node, has 2^32 paths: refused at once, a corrupt or
+    /// hostile download fails the reload instead of exhausting memory.
+    /// (MaxMind's test databases, written with shared subtrees, take up to
+    /// 3.4 steps a node; the DB-IP ones, without, 2.)
+    pub(crate) fn networks(
+        &self,
+        mut keep: impl FnMut(usize) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<Vec<ipnet::IpNet>> {
         let mut out = Vec::new();
         let width = if self.ip_version == 6 { 128 } else { 32 };
+        let ipv4_tree = self.ip_version == 6 && self.ipv4_start < self.node_count;
+        let budget = WALK_STEPS_PER_NODE.saturating_mul(self.node_count + 1);
+        let mut steps = 0usize;
         // (node, the address bits so far, their count)
         let mut stack = vec![(0usize, 0u128, 0usize)];
         while let Some((node, bits, depth)) = stack.pop() {
+            steps += 1;
+            ensure!(
+                steps <= budget,
+                "MaxMind tree has too many paths to list ({budget} steps for {} nodes)",
+                self.node_count
+            );
             // The IPv4 tree reached by another way than ::/96 (as
             // ::ffff:0:0/96, or Teredo's 2001::/32, 6to4's 2002::/16): an
             // alias.
-            let ipv4_tree = self.ip_version == 6 && self.ipv4_start < self.node_count;
             if ipv4_tree && node == self.ipv4_start && !(depth == self.ipv4_depth && bits == 0) {
                 continue;
             }
             if node >= self.node_count {
-                if node > self.node_count {
-                    let record = self.data_offset(node)?;
+                if node > self.node_count && keep(self.data_offset(node)?)? {
                     let full = if depth == width {
                         bits
                     } else {
                         bits << (width - depth)
                     };
-                    let network = if width == 32 {
+                    out.push(if width == 32 {
                         ipnet::IpNet::new(IpAddr::V4(Ipv4Addr::from(full as u32)), depth as u8)?
                     } else if depth >= 96 && full >> 32 == 0 && self.ipv4_depth == 96 {
                         ipnet::IpNet::new(
@@ -571,8 +588,7 @@ impl Reader {
                         )?
                     } else {
                         ipnet::IpNet::new(IpAddr::V6(Ipv6Addr::from(full)), depth as u8)?
-                    };
-                    out.push(Network { network, record });
+                    });
                 }
                 continue;
             }
@@ -582,15 +598,6 @@ impl Reader {
             stack.push((self.record(node, 0)?, bits << 1, depth + 1));
         }
         Ok(out)
-    }
-
-    /// The value at `path` in a network's record.
-    pub(crate) fn network_get<T: Field>(
-        &self,
-        network: &Network,
-        path: &[&str],
-    ) -> anyhow::Result<Option<T>> {
-        self.get(network.record, path)
     }
 }
 
