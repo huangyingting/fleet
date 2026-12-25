@@ -4111,8 +4111,9 @@ mod formats {
     }
 
     fn time(s: &str) -> bool {
+        // (A time is ASCII; other text would be sliced inside a character.)
         let b = s.as_bytes();
-        if b.len() < 9 || b[2] != b':' || b[5] != b':' {
+        if !s.is_ascii() || b.len() < 9 || b[2] != b':' || b[5] != b':' {
             return false;
         }
         let (Some(h), Some(m), Some(sec)) = (
@@ -4590,6 +4591,31 @@ mod tests {
         // Defined: asserted.
         assert!(!check(d6, "json-pointer", "nope") && !check(d7, "date", "nope"));
         assert!(!check(d4, "ipv4", "1.2.3"));
+    }
+
+    /// Date and time formats meet text that is not ASCII: refused, wherever
+    /// a character of two, three or four bytes falls.
+    #[test]
+    fn date_and_time_formats_take_any_text() {
+        let d7 = "http://json-schema.org/draft-07/schema#";
+        for format in ["date", "time", "date-time"] {
+            let v = Validator::from_value(&json!({"$schema": d7, "format": format})).unwrap();
+            for valid in ["2026-12-25", "00:00:00Z", "2026-12-25T00:00:00.5+08:00"] {
+                for wide in ["\u{325}", "\u{2028}", "\u{1f600}"] {
+                    for at in 0..valid.len() {
+                        // Inserted before byte `at`, and in place of it.
+                        let (head, tail) = valid.split_at(at);
+                        for text in [
+                            format!("{head}{wide}{tail}"),
+                            format!("{head}{wide}{}", &tail[1..]),
+                        ] {
+                            let refused = !v.is_valid(&Value::String(text.clone()));
+                            assert!(refused, "{format} {text:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
