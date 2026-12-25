@@ -756,6 +756,28 @@ impl SitePolicy {
                 .iter()
                 .any(|t| t.eq_ignore_ascii_case(&media))
     }
+
+    /// Whether a response with `headers` should be inspected: checks every
+    /// `Content-Type` header value and treats duplicate or non-UTF-8
+    /// `Content-Type` headers as inspectable when response inspection is on.
+    pub fn inspects_headers(&self, headers: &http::HeaderMap) -> bool {
+        if !self.inspect_responses {
+            return false;
+        }
+        let mut cts = headers.get_all(http::header::CONTENT_TYPE).iter();
+        let Some(first) = cts.next() else {
+            return self.inspects(None);
+        };
+        let mut matched = first.to_str().map_or(true, |s| self.inspects(Some(s)));
+        let mut duplicate = false;
+        for next in cts {
+            duplicate = true;
+            if next.to_str().map_or(true, |s| self.inspects(Some(s))) {
+                matched = true;
+            }
+        }
+        matched || duplicate
+    }
 }
 
 fn regex(field: &str, rule: &str, pattern: &str) -> anyhow::Result<Regex> {
@@ -1698,5 +1720,34 @@ mod tests {
             !err.contains(secret),
             "IpSet::parse error leaked raw content: {err}"
         );
+    }
+
+    #[test]
+    fn pass6_inspects_headers_checks_all_content_type_values() {
+        let insp = SitePolicy {
+            inspect_responses: true,
+            response_types: vec!["text/html".into(), "application/json".into()],
+            response_limit_bytes: 1024,
+            schemas: Vec::new(),
+            scan_uploads: false,
+            websocket: None,
+        };
+        let mut single_safe = http::HeaderMap::new();
+        single_safe.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("image/png"),
+        );
+        assert!(!insp.inspects_headers(&single_safe));
+
+        let mut dup = http::HeaderMap::new();
+        dup.append(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("image/png"),
+        );
+        dup.append(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/html"),
+        );
+        assert!(insp.inspects_headers(&dup));
     }
 }

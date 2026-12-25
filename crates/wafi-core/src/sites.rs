@@ -1068,12 +1068,24 @@ pub async fn dispatch(
             match (handler, site.cache.clone()) {
                 (Some(handler), _) => handler.handle(site, req).await,
                 (None, Some(cache)) => {
-                    // A caller the gateway (or forward_auth) authenticated:
+                    // A caller the gateway, forward_auth, or mTLS authenticated:
                     // only responses meant for any caller are shared.
                     let authenticated = site.forward_auth.is_some()
+                        || site.client_certs.is_some()
+                        || has_verified_client_cert(&req)
                         || req.extensions().get::<crate::ext::Principal>().is_some();
-                    Box::pin(cache.serve(req, authenticated, |req| {
-                        crate::site_proxy::handle(app, site.clone(), peer, host, req)
+                    let mut req = req;
+                    prepare_cached_client_cert(&site, &mut req);
+                    let rule_ctx = site.has_response_rules().then(|| {
+                        crate::rules::ResponseRuleContext::capture(&app, peer, &host, &req)
+                    });
+                    Box::pin(cache.serve(req, authenticated, move |req| async move {
+                        let mut resp =
+                            crate::site_proxy::handle(app, site.clone(), peer, host, req).await;
+                        if let Some(rule_ctx) = rule_ctx {
+                            rule_ctx.apply(&site, &mut resp);
+                        }
+                        resp
                     }))
                     .await
                 }
@@ -1223,9 +1235,21 @@ async fn dispatch_cold(
                 (Some(handler), _) => handler.handle(site, req).await,
                 (None, Some(cache)) => {
                     let authenticated = site.forward_auth.is_some()
+                        || site.client_certs.is_some()
+                        || has_verified_client_cert(&req)
                         || req.extensions().get::<crate::ext::Principal>().is_some();
-                    Box::pin(cache.serve(req, authenticated, |req| {
-                        crate::site_proxy::handle(app, site.clone(), peer, host, req)
+                    let mut req = req;
+                    prepare_cached_client_cert(&site, &mut req);
+                    let rule_ctx = site.has_response_rules().then(|| {
+                        crate::rules::ResponseRuleContext::capture(&app, peer, &host, &req)
+                    });
+                    Box::pin(cache.serve(req, authenticated, move |req| async move {
+                        let mut resp =
+                            crate::site_proxy::handle(app, site.clone(), peer, host, req).await;
+                        if let Some(rule_ctx) = rule_ctx {
+                            rule_ctx.apply(&site, &mut resp);
+                        }
+                        resp
                     }))
                     .await
                 }
@@ -1242,6 +1266,45 @@ async fn dispatch_cold(
         response.extensions_mut().insert(Compress);
     }
     response
+}
+
+fn has_verified_client_cert(req: &wafi_http::router::Request) -> bool {
+    req.extensions()
+        .get::<Arc<crate::edge::TlsInfo>>()
+        .and_then(|t| t.client_cert.as_ref())
+        .is_some()
+}
+
+impl Site {
+    pub(crate) fn has_response_rules(&self) -> bool {
+        !self.rules.headers.response.is_empty()
+            || self.rules.cors.is_some()
+            || self.routes.iter().any(|r| !r.headers.response.is_empty())
+    }
+}
+
+/// Replace any client-supplied `Client-Cert` / `Client-Cert-Chain` headers with
+/// the verified TLS client certificate before `Cache::serve` clones request
+/// headers for `Vary` matching, preventing spoofed or missing `Vary: Client-Cert`
+/// cache keys.
+fn prepare_cached_client_cert(site: &Site, req: &mut wafi_http::router::Request) {
+    let cert = if site.forward_client_cert {
+        req.extensions()
+            .get::<Arc<crate::edge::TlsInfo>>()
+            .and_then(|t| t.client_cert.as_ref())
+            .map(|c| c.rfc9440())
+    } else {
+        None
+    };
+    let headers = req.headers_mut();
+    headers.remove("client-cert");
+    headers.remove("client-cert-chain");
+    if let Some((leaf, chain)) = cert {
+        headers.insert(http::HeaderName::from_static("client-cert"), leaf);
+        if let Some(chain) = chain {
+            headers.insert(http::HeaderName::from_static("client-cert-chain"), chain);
+        }
+    }
 }
 
 /// Host of a request (HTTP/2 authority or Host header), lower case, no port,

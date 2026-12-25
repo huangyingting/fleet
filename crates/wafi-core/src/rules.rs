@@ -519,7 +519,7 @@ impl SiteRules {
         })
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.rewrites.is_empty()
             && self.redirects.is_empty()
             && self.headers.response.is_empty()
@@ -534,6 +534,92 @@ fn safe_path(target: String) -> String {
         format!("/{}", target.trim_start_matches(['/', '\\']))
     } else {
         target
+    }
+}
+
+/// Extension marker indicating site/route response headers and CORS were
+/// already applied (e.g. inside the cache miss/revalidation path before
+/// `Cache::storable`/`Cache::refresh`), preventing double application in
+/// `site_rules`.
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseRulesApplied;
+
+/// Snapshot of request metadata needed to evaluate site/route response header
+/// rules and CORS before `Cache::serve` decides whether a response is storable.
+pub(crate) struct ResponseRuleContext {
+    client_ip: String,
+    host: String,
+    method: String,
+    path: String,
+    query: String,
+    scheme: &'static str,
+    request_id: String,
+    trace_id: String,
+    origin: Option<String>,
+}
+
+impl ResponseRuleContext {
+    pub(crate) fn capture(
+        app: &crate::App,
+        peer: std::net::SocketAddr,
+        host: &str,
+        req: &Request,
+    ) -> Self {
+        let request_id = req
+            .extensions()
+            .get::<RequestId>()
+            .map(|r| r.0.to_string())
+            .unwrap_or_default();
+        let trace_id = req
+            .extensions()
+            .get::<crate::trace::TraceContext>()
+            .map(|t| t.trace_id())
+            .unwrap_or_default();
+        Self {
+            client_ip: crate::guard::client_ip(app, peer, req.headers()).to_string(),
+            host: host.to_string(),
+            method: req.method().as_str().to_string(),
+            path: req.uri().path().to_string(),
+            query: req.uri().query().unwrap_or("").to_string(),
+            scheme: if app.config.tls.is_some() {
+                "https"
+            } else {
+                "http"
+            },
+            request_id,
+            trace_id,
+            origin: req
+                .headers()
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        }
+    }
+
+    pub(crate) fn apply(&self, site: &crate::sites::Site, response: &mut Response) {
+        if response.extensions().get::<ResponseRulesApplied>().is_some() {
+            return;
+        }
+        let vars = Vars {
+            client_ip: self.client_ip.clone(),
+            host: &self.host,
+            method: &self.method,
+            path: &self.path,
+            query: &self.query,
+            scheme: self.scheme,
+            request_id: &self.request_id,
+            trace_id: &self.trace_id,
+            principal: "",
+        };
+        let headers = response.headers_mut();
+        site.rules.headers.response.apply(headers, &vars);
+        if let Some(route) = site.route(&self.path) {
+            route.headers.response.apply(headers, &vars);
+        }
+        if let Some(cors) = &site.rules.cors {
+            cors.decorate(self.origin.as_deref(), headers);
+        }
+        response.extensions_mut().insert(ResponseRulesApplied);
     }
 }
 
@@ -566,7 +652,7 @@ async fn apply_site_rules(
     let Some(site) = app
         .sites
         .find(host.as_deref())
-        .filter(|s| !s.rules.is_empty())
+        .filter(|s| !s.rules.is_empty() || s.has_response_rules())
     else {
         return next.run(req).await;
     };
@@ -644,13 +730,19 @@ async fn apply_site_rules(
         }
         None => next.run(req).await,
     };
-    let headers = response.headers_mut();
-    site.rules.headers.response.apply(headers, &vars);
-    if let Some(route) = site.route(&path) {
-        route.headers.response.apply(headers, &vars);
-    }
-    if let Some(cors) = &site.rules.cors {
-        cors.decorate(origin.as_deref(), headers);
+    if response
+        .extensions_mut()
+        .remove::<ResponseRulesApplied>()
+        .is_none()
+    {
+        let headers = response.headers_mut();
+        site.rules.headers.response.apply(headers, &vars);
+        if let Some(route) = site.route(&path) {
+            route.headers.response.apply(headers, &vars);
+        }
+        if let Some(cors) = &site.rules.cors {
+            cors.decorate(origin.as_deref(), headers);
+        }
     }
     response
 }

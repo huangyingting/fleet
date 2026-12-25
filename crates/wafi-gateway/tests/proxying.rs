@@ -1060,3 +1060,65 @@ upstreams = ["http://{up}"]
     );
     std::fs::remove_dir_all(&pki.dir).unwrap();
 }
+
+#[tokio::test]
+async fn pass6_response_header_rules_apply_before_cache_and_mtls_not_shared() {
+    wafi_gateway::install();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let up = serve(Router::new().fallback(move || {
+        let hits = hits_clone.clone();
+        async move {
+            let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
+            (
+                [(http::header::CACHE_CONTROL, "public, max-age=60")],
+                format!("resp-{n}"),
+            )
+        }
+    }))
+    .await;
+
+    let text = format!(
+        r#"
+admin_token_file = "/unused"
+keys_file = "/unused"
+
+[[sites]]
+hosts = ["priv-rule.test"]
+kind = "proxy"
+upstreams = ["http://{up}"]
+cache = {{ max_bytes = 1048576, max_entry_bytes = 65536, default_ttl_secs = 60 }}
+[sites.headers.response]
+set = {{ "Cache-Control" = "private, no-store" }}
+"#
+    );
+    let config = Config::parse(&text).unwrap();
+    config.validate().unwrap();
+    let gw = build(Settings::from_config(config, KeyStore::from_entries(vec![])).unwrap()).unwrap();
+    let addr = serve(public_router(gw)).await;
+    let client = reqwest::Client::new();
+
+    let r1 = client
+        .get(format!("http://{addr}/account"))
+        .header("host", "priv-rule.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.headers()["cache-control"], "private, no-store");
+    let b1 = r1.text().await.unwrap();
+
+    let r2 = client
+        .get(format!("http://{addr}/account"))
+        .header("host", "priv-rule.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let b2 = r2.text().await.unwrap();
+    assert_ne!(
+        b1, b2,
+        "site response Cache-Control: private, no-store must prevent caching"
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+}

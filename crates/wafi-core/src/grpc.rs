@@ -39,6 +39,14 @@ pub mod code {
 /// A gRPC request (not gRPC-Web, which browsers speak over HTTP/1).
 pub fn is_grpc(headers: &HeaderMap) -> bool {
     const PREFIX: &str = "application/grpc";
+    if headers
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .nth(1)
+        .is_some()
+    {
+        return false;
+    }
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -141,7 +149,7 @@ pub async fn forward(
     // gRPC needs this hop-by-hop header on every hop.
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     headers.remove(header::HOST);
-    let (parts, body) = req.into_parts();
+    let (_parts, body) = req.into_parts();
     let oversized = Arc::new(AtomicBool::new(false));
     let body = Body::new(MessageLimit {
         inner: body,
@@ -152,7 +160,7 @@ pub async fn forward(
         oversized: oversized.clone(),
     });
     let mut upstream = http::Request::builder()
-        .method(parts.method)
+        .method(http::Method::POST)
         .uri(url)
         .version(http::Version::HTTP_2)
         .body(body)
@@ -177,6 +185,14 @@ pub async fn forward(
                 (code::UNAVAILABLE, format!("upstream unavailable: {e}"))
             }
         })?;
+    if !is_grpc(response.headers()) {
+        let code = if response.status().is_success() {
+            code::UNAVAILABLE
+        } else {
+            status_for(response.status())
+        };
+        return Err((code, "upstream returned a non-gRPC response".to_string()));
+    }
     let (parts, body) = response.into_parts();
     let mut out = Response::from_parts(parts, Body::new(body.map_err(wafi_http::Error::new)));
     // The client's protocol, not the upstream's.
@@ -276,6 +292,16 @@ mod tests {
         assert!(with("Application/GRPC; charset=utf-8"));
         assert!(!with("application/grpc-web"));
         assert!(!with("application/json"));
+        let mut dup = HeaderMap::new();
+        dup.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        dup.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(!is_grpc(&dup));
         assert_eq!(status_for(StatusCode::FORBIDDEN), code::PERMISSION_DENIED);
         assert_eq!(
             status_for(StatusCode::TOO_MANY_REQUESTS),

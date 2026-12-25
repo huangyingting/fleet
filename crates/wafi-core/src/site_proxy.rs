@@ -1298,6 +1298,13 @@ async fn handle_inner(
                 "gRPC is not enabled for this site",
             );
         }
+        if req.method() != http::Method::POST || req.version() != http::Version::HTTP_2 {
+            log.finish(&app, &site, 200, None, "rejected:grpc_protocol");
+            return crate::grpc::error(
+                crate::grpc::code::INVALID_ARGUMENT,
+                "gRPC requires HTTP/2 POST",
+            );
+        }
         crate::guard::ensure_request_id(&mut ctx);
         if req
             .extensions_mut()
@@ -2089,12 +2096,7 @@ async fn handle_inner(
                 let headers = response_parts.headers;
                 let out_body = match (&waf, &inspection) {
                     (Some(waf), Some(insp))
-                        if inspect_responses
-                            && insp.inspects(
-                                headers
-                                    .get(header::CONTENT_TYPE)
-                                    .and_then(|v| v.to_str().ok()),
-                            ) =>
+                        if inspect_responses && insp.inspects_headers(&headers) =>
                     {
                         crate::guard::ensure_request_id(&mut ctx);
                         let head = RequestHead {

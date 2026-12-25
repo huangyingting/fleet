@@ -509,7 +509,14 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     {
         return FastGuard::Slow(req);
     }
-    if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
+    if req.headers().get_all(header::HOST).iter().nth(1).is_some()
+        || req
+            .headers()
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .nth(1)
+            .is_some()
+    {
         return FastGuard::Slow(req);
     }
     let Some(site) = app
@@ -679,6 +686,15 @@ async fn guarded_inner(
     // (RFC 9112 §3.2.2).
     if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
         return Err((StatusCode::BAD_REQUEST, "more than one Host header").into_response());
+    }
+    if req
+        .headers()
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .nth(1)
+        .is_some()
+    {
+        return Err((StatusCode::BAD_REQUEST, "more than one Content-Type header").into_response());
     }
     if let Some(host) = req.uri().host() {
         // Without any userinfo the authority may carry.

@@ -198,9 +198,37 @@ impl Cache {
     pub fn purge(&self, prefix: Option<&str>) {
         match prefix {
             None => self.entries.clear(),
-            Some(prefix) => self
-                .entries
-                .retain(|key, _| !key.find('/').is_some_and(|i| key[i..].starts_with(prefix))),
+            Some(prefix) => {
+                let norm = crate::security::policy::normalize_path(prefix);
+                self.entries.retain(|key, _| {
+                    !key.find('/').is_some_and(|i| key[i..].starts_with(&norm))
+                });
+            }
+        }
+        self.bytes.set(self.entries.weight() as i64);
+    }
+
+    fn cache_key(host: &str, uri: &http::Uri) -> String {
+        let norm_path = crate::security::policy::normalize_path(uri.path());
+        match uri.query() {
+            Some(q) => format!("{host}{norm_path}?{q}"),
+            None => format!("{host}{norm_path}"),
+        }
+    }
+
+    fn evict_variant(&self, key: &str, vary: &[(HeaderName, Option<HeaderValue>)]) {
+        let Some(existing) = self.entries.get(key) else {
+            return;
+        };
+        let mut variants: Vec<Arc<Entry>> = existing.0.as_ref().clone();
+        variants.retain(|e| e.vary != vary);
+        if variants.is_empty() {
+            self.entries.retain(|k, _| k != key);
+        } else {
+            let ttl = variants.iter().map(|e| e.retention()).max();
+            let weight = variants.iter().map(|e| e.weight()).sum();
+            self.entries
+                .insert(key.to_string(), Variants(Arc::new(variants)), weight, ttl);
         }
         self.bytes.set(self.entries.weight() as i64);
     }
@@ -234,10 +262,7 @@ impl Cache {
         }
         let authenticated = authenticated || req.headers().contains_key(header::AUTHORIZATION);
         let host = crate::sites::request_host(&req).unwrap_or_default();
-        let key = format!(
-            "{host}{}",
-            req.uri().path_and_query().map_or("/", |p| p.as_str())
-        );
+        let key = Self::cache_key(&host, req.uri());
         let client_no_cache = self.config.honor_client_no_cache && {
             let d = directives(req.headers());
             d.no_cache || d.no_store || d.max_age == Some(0)
@@ -297,15 +322,41 @@ impl Cache {
 
         if let Some(entry) = &stale {
             if revalidating && status == StatusCode::NOT_MODIFIED {
-                let refreshed = self.refresh(entry, response.headers());
-                self.put(&key, refreshed.clone(), &request_headers);
-                self.count("revalidated");
-                return self.respond(
-                    &refreshed,
-                    &method,
-                    &request_headers,
-                    "hit; fwd=stale; fwd-status=304",
-                );
+                match self.refresh(entry, response.headers(), authenticated, &request_headers) {
+                    Ok(refreshed) => {
+                        if refreshed.vary != entry.vary {
+                            self.evict_variant(&key, &entry.vary);
+                        }
+                        self.put(&key, refreshed.clone(), &request_headers);
+                        self.count("revalidated");
+                        return self.respond(
+                            &refreshed,
+                            &method,
+                            &request_headers,
+                            "hit; fwd=stale; fwd-status=304",
+                        );
+                    }
+                    Err(merged_headers) => {
+                        // The 304 response updated directives or Vary in a way
+                        // that forbids shared caching (e.g. private, no-store,
+                        // no-cache, Set-Cookie, Vary: *). Evict the stale
+                        // entry and serve this caller once without storing.
+                        self.evict_variant(&key, &entry.vary);
+                        self.count("expired");
+                        let body = if method == Method::HEAD {
+                            Body::empty()
+                        } else {
+                            Body::from(entry.body.clone())
+                        };
+                        let mut out = Response::new(body);
+                        *out.status_mut() = entry.status;
+                        *out.headers_mut() = merged_headers;
+                        mark(&mut out, "fwd=stale; fwd-status=304");
+                        out.extensions_mut()
+                            .insert(crate::rules::ResponseRulesApplied);
+                        return out;
+                    }
+                }
             }
             let stale_window = entry
                 .stale_if_error
@@ -440,8 +491,16 @@ impl Cache {
         self.bytes.set(self.entries.weight() as i64);
     }
 
-    /// A stale entry renewed by a 304 (its headers updated).
-    fn refresh(&self, entry: &Entry, not_modified: &HeaderMap) -> Arc<Entry> {
+    /// A stale entry renewed by a 304 (all values of updated headers merged,
+    /// and storability / Vary / auth rules re-evaluated). Returns `Err(headers)`
+    /// when the refreshed representation must NOT remain in the shared cache.
+    fn refresh(
+        &self,
+        entry: &Entry,
+        not_modified: &HeaderMap,
+        authenticated: bool,
+        request_headers: &HeaderMap,
+    ) -> Result<Arc<Entry>, HeaderMap> {
         let mut headers = entry.headers.clone();
         for name in [
             header::CACHE_CONTROL,
@@ -450,23 +509,35 @@ impl Cache {
             header::ETAG,
             header::LAST_MODIFIED,
             header::VARY,
+            header::AGE,
+            header::SET_COOKIE,
         ] {
-            if let Some(value) = not_modified.get(&name) {
-                headers.insert(name, value.clone());
+            if not_modified.contains_key(&name) {
+                headers.remove(&name);
+                for value in not_modified.get_all(&name) {
+                    headers.append(name.clone(), value.clone());
+                }
             }
         }
         let d = directives(&headers);
+        if d.no_store || d.private || d.no_cache || headers.contains_key(header::SET_COOKIE) {
+            return Err(headers);
+        }
+        let Some(vary_list) = vary_names(&headers) else {
+            return Err(headers);
+        };
+        let shared_with_auth = d.public || d.s_maxage.is_some() || d.must_revalidate;
+        if authenticated && !shared_with_auth {
+            return Err(headers);
+        }
         let fresh_for = d
             .s_maxage
             .or(d.max_age)
             .map(Duration::from_secs)
             .or_else(|| {
                 let expires = date(&headers, header::EXPIRES)?;
-                Some(
-                    expires
-                        .duration_since(SystemTime::now())
-                        .unwrap_or_default(),
-                )
+                let now = date(&headers, header::DATE).unwrap_or_else(SystemTime::now);
+                Some(expires.duration_since(now).unwrap_or_default())
             })
             .unwrap_or_else(|| {
                 if self.config.default_ttl_secs > 0 {
@@ -475,17 +546,34 @@ impl Cache {
                     entry.fresh_for
                 }
             });
-        Arc::new(Entry {
+        if fresh_for.is_zero()
+            && !headers.contains_key(header::ETAG)
+            && !headers.contains_key(header::LAST_MODIFIED)
+        {
+            return Err(headers);
+        }
+        let initial_age = headers
+            .get(header::AGE)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .map_or(Duration::ZERO, Duration::from_secs);
+        let vary = vary_list
+            .into_iter()
+            .map(|name| {
+                let value = joined(request_headers, &name);
+                (name, value)
+            })
+            .collect();
+        Ok(Arc::new(Entry {
             status: entry.status,
-            headers,
+            headers: stored_headers(&headers),
             body: entry.body.clone(),
-            vary: entry.vary.clone(),
+            vary,
             stored: Instant::now(),
-            initial_age: Duration::ZERO,
+            initial_age,
             fresh_for,
-            stale_if_error: entry.stale_if_error,
-            shared_with_auth: entry.shared_with_auth,
-        })
+            stale_if_error: Duration::from_secs(d.stale_if_error.unwrap_or(0)),
+            shared_with_auth,
+        }))
     }
 
     fn answer(&self, entry: &Entry, req: &Request, status: &str) -> Response {
@@ -525,8 +613,8 @@ impl Cache {
                 header::LAST_MODIFIED,
                 header::DATE,
             ] {
-                if let Some(v) = entry.headers.get(&name) {
-                    r.headers_mut().insert(name, v.clone());
+                for v in entry.headers.get_all(&name) {
+                    r.headers_mut().append(name.clone(), v.clone());
                 }
             }
             r
@@ -546,6 +634,9 @@ impl Cache {
         if let Ok(v) = HeaderValue::from_str(&format!("{NAME}; {status}; ttl={ttl}")) {
             headers.insert("cache-status", v);
         }
+        response
+            .extensions_mut()
+            .insert(crate::rules::ResponseRulesApplied);
         response
     }
 }
@@ -764,5 +855,179 @@ mod tests {
         );
         v.insert(header::VARY, "*".parse().unwrap());
         assert!(vary_names(&v).is_none());
+    }
+
+    fn test_cache() -> Arc<Cache> {
+        let reg = wafi_common::metrics::Registry::new();
+        let lookups = wafi_common::metrics::IntCounterVec::new(
+            wafi_common::metrics::Opts::new("test_cache_lookups", "lookups"),
+            &["site", "result"],
+        )
+        .unwrap();
+        let bytes = wafi_common::metrics::IntGauge::new("test_cache_bytes", "bytes").unwrap();
+        let _ = reg.register(Box::new(lookups.clone()));
+        let _ = reg.register(Box::new(bytes.clone()));
+        Arc::new(Cache::new(
+            &crate::config::Cache {
+                max_bytes: 1 << 20,
+                max_entry_bytes: 1 << 16,
+                default_ttl_secs: 0,
+                stale_if_error_secs: 0,
+                honor_client_no_cache: false,
+                lock_timeout_ms: 0,
+            },
+            "test",
+            lookups,
+            bytes,
+        ))
+    }
+
+    fn make_req(uri: &str, headers: &[(&str, &str)]) -> Request {
+        let mut b = http::Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::HOST, "example.test");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn normalized_cache_key_matches_purge_prefix() {
+        let cache = test_cache();
+        for uri in ["/a/../secret", "/%73ecret?x=1", "//secret"] {
+            let resp = cache
+                .serve(make_req(uri, &[]), false, |_| async {
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "public, max-age=60")
+                        .body(Body::from("secret-data"))
+                        .unwrap()
+                })
+                .await;
+            let _ = http_body_util::BodyExt::collect(resp.into_body()).await;
+        }
+        // Canonical path hits immediately before purge.
+        let hit = cache
+            .serve(make_req("/secret", &[]), false, |_| async {
+                panic!("should hit normalized cache key");
+            })
+            .await;
+        assert!(
+            hit.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("hit")
+        );
+        // Purging /secret evicts all non-canonical spellings too.
+        cache.purge(Some("/secret"));
+        for uri in ["/secret", "/a/../secret", "/%73ecret?x=1"] {
+            let miss = cache
+                .serve(make_req(uri, &[]), false, |_| async {
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("fresh"))
+                        .unwrap()
+                })
+                .await;
+            assert!(
+                miss.headers()["cache-status"]
+                    .to_str()
+                    .unwrap()
+                    .contains("fwd=miss"),
+                "URI {uri} survived purge"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_304_merges_multi_headers_evicts_private_and_updates_vary() {
+        let cache = test_cache();
+        // Prime an immediately stale entry (max-age=0 with ETag).
+        let first = cache
+            .serve(make_req("/doc", &[("x-tenant", "a")]), false, |_| async {
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, "\"v1\"")
+                    .header(header::CACHE_CONTROL, "public, max-age=0")
+                    .body(Body::from("body-a"))
+                    .unwrap()
+            })
+            .await;
+        let _ = http_body_util::BodyExt::collect(first.into_body()).await;
+
+        // 304 adds Vary: X-Tenant and extends TTL.
+        let reval = cache
+            .serve(make_req("/doc", &[("x-tenant", "a")]), false, |_| async {
+                http::Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::CACHE_CONTROL, "public, max-age=60")
+                    .header(header::VARY, "X-Tenant")
+                    .body(Body::empty())
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(reval.status(), StatusCode::OK);
+
+        // Tenant B must NOT hit Tenant A's refreshed entry after Vary updated.
+        let tenant_b = cache
+            .serve(make_req("/doc", &[("x-tenant", "b")]), false, |_| async {
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::from("body-b"))
+                    .unwrap()
+            })
+            .await;
+        assert!(
+            tenant_b.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("fwd=miss")
+        );
+
+        // Now prime a stale entry and revalidate with multi-header Cache-Control: private.
+        let stale = cache
+            .serve(make_req("/priv", &[]), false, |_| async {
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, "\"p1\"")
+                    .header(header::CACHE_CONTROL, "public, max-age=0")
+                    .body(Body::from("was-public"))
+                    .unwrap()
+            })
+            .await;
+        let _ = http_body_util::BodyExt::collect(stale.into_body()).await;
+
+        let reval_priv = cache
+            .serve(make_req("/priv", &[]), false, |_| async {
+                http::Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::CACHE_CONTROL, "max-age=60")
+                    .header(header::CACHE_CONTROL, "private")
+                    .body(Body::empty())
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(reval_priv.status(), StatusCode::OK);
+
+        // Entry must have been evicted so the next caller misses.
+        let after = cache
+            .serve(make_req("/priv", &[]), false, |_| async {
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::from("now-private"))
+                    .unwrap()
+            })
+            .await;
+        assert!(
+            after.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("fwd=miss")
+        );
     }
 }

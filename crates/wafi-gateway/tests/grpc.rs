@@ -678,3 +678,55 @@ forward_auth = {{ url = "http://{dead}/check" }}
     let out = status(&[], "authdown.test").await;
     assert_eq!(out.status.as_deref(), Some("14"), "{out:?}");
 }
+
+#[tokio::test]
+async fn pass6_rejects_non_post_http1_and_duplicate_ct_grpc_requests() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = grpc_server(seen.clone()).await;
+    let gw = gateway(SITES, up).await;
+
+    // 1. HTTP/2 GET claiming Content-Type: application/grpc must be rejected
+    // with INVALID_ARGUMENT (3) without reaching upstream.
+    let tcp = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+    let (client, connection) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(connection);
+    let mut client = client.ready().await.unwrap();
+    let req = http::Request::get("http://grpc.test/test.Echo/Unary")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let (resp, _) = client.send_request(req, true).unwrap();
+    let resp = resp.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["grpc-status"], "3");
+    assert!(seen.lock().unwrap().is_empty());
+
+    // 2. HTTP/1.1 POST claiming Content-Type: application/grpc must be rejected
+    // with INVALID_ARGUMENT (3) without reaching upstream.
+    let http1 = reqwest::Client::builder().http1_only().build().unwrap();
+    let r = http1
+        .post(format!("http://{}/test.Echo/Unary", gw.addr))
+        .header("host", "grpc.test")
+        .header("content-type", "application/grpc")
+        .body("not-grpc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers().get("grpc-status").map(|v| v.as_bytes()), Some(&b"3"[..]));
+    assert!(seen.lock().unwrap().is_empty());
+
+    // 3. Duplicate Content-Type header rejected with 400 Bad Request at guard.
+    let mut dup_headers = reqwest::header::HeaderMap::new();
+    dup_headers.append("content-type", "application/grpc".parse().unwrap());
+    dup_headers.append("content-type", "application/json".parse().unwrap());
+    let r = http1
+        .post(format!("http://{}/test.Echo/Unary", gw.addr))
+        .header("host", "grpc.test")
+        .headers(dup_headers)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(seen.lock().unwrap().is_empty());
+}
