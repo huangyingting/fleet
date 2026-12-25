@@ -7,8 +7,9 @@ publish.workspace = true
 
 [dependencies]
 wafi-common.workspace = true
+wafi-http.workspace = true
 anyhow.workspace = true
-axum.workspace = true
+http.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

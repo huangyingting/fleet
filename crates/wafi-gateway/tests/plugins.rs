@@ -67,7 +67,7 @@ async fn completions_stream_through_plugins() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = wafi_mock_llm::router(MockState::new(args, None));
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
         addr
     };
     let text = format!(

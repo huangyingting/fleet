@@ -78,7 +78,7 @@ async fn start(config: Config) -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = listener.local_addr().unwrap();
     let mock = wafi_mock_llm::router(MockState::new(args, None));
-    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, mock).await.unwrap() });
     running
         .llm
         .nodes

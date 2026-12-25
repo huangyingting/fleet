@@ -3283,8 +3283,8 @@ name = "wafi-controller"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
  "bytes",
+ "http",
  "reqwest",
  "serde",
  "serde_json",
@@ -3292,6 +3292,7 @@ dependencies = [
  "toml",
  "tracing",
  "wafi-common",
+ "wafi-http",
 ]
 
 [[package]]
@@ -3399,6 +3400,7 @@ dependencies = [
  "wafi-auth",
  "wafi-common",
  "wafi-core",
+ "wafi-http",
  "wafi-llm",
  "wafi-mock-llm",
  "wafi-wasm",
@@ -3471,15 +3473,16 @@ name = "wafi-mock-llm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
  "bytes",
  "futures-util",
+ "http",
  "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
  "tracing",
  "wafi-common",
+ "wafi-http",
 ]
 
 [[package]]
@@ -3508,7 +3511,7 @@ name = "wafi-node-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
+ "http",
  "reqwest",
  "serde",
  "serde_json",
@@ -3516,6 +3519,7 @@ dependencies = [
  "toml",
  "tracing",
  "wafi-common",
+ "wafi-http",
 ]
 
 [[package]]

@@ -12,6 +12,6 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(args, api_key);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "mock LLM listening");
-    axum::serve(listener, router(state)).await?;
+    wafi_http::router::serve(listener, router(state)).await?;
     Ok(())
 }

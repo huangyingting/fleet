@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -49,19 +48,14 @@ async fn main() -> anyhow::Result<()> {
     let agent = tokio::net::TcpListener::bind(agent_listen).await?;
     let agent_app = server::agent_router(shared.clone());
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(
-            agent,
-            agent_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
+        if let Err(e) = wafi_http::router::serve(agent, agent_app).await {
             tracing::error!(error = %e, "agent listener failed");
         }
     });
     let admin = tokio::net::TcpListener::bind(admin_listen).await?;
     let admin_app = server::admin_router(shared.clone());
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(admin, admin_app).await {
+        if let Err(e) = wafi_http::router::serve(admin, admin_app).await {
             tracing::error!(error = %e, "admin listener failed");
         }
     });

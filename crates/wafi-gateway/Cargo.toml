@@ -25,6 +25,7 @@ mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 wafi-common.workspace = true
+wafi-http.workspace = true
 wafi-mock-llm = { path = "../wafi-mock-llm" }
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1"

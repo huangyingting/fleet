@@ -58,7 +58,11 @@ async fn mock_backend(model: &str, node: &str) -> SocketAddr {
         max_running: 16,
         node_id: node.into(),
     };
-    serve(wafi_mock_llm::router(MockState::new(args, None))).await
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = wafi_mock_llm::router(MockState::new(args, None));
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
+    addr
 }
 
 /// An external OpenAI-compatible provider. Requires `api-key: pk`; answers

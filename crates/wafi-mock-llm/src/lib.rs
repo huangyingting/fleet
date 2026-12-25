@@ -8,16 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use bytes::Bytes;
+use http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use wafi_common::cli::{Arg, Command, Matches};
+use wafi_http::Body;
+use wafi_http::router::{IntoResponse, Json, Response, Router, State, get, post};
 
 #[derive(Debug, Clone)]
 pub struct Args {

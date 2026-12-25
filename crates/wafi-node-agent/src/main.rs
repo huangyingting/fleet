@@ -7,15 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use http::StatusCode;
 use serde::Deserialize;
 use tokio::sync::Notify;
 use wafi_common::agent::{EvictionNotice, Heartbeat, HeartbeatAck};
 use wafi_common::cli::{Arg, Command};
+use wafi_http::router::{IntoResponse, Json, Response, Router, State, get};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,13 +136,13 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(watch_scheduled_events(agent.clone()));
     tokio::spawn(send_heartbeats(agent.clone()));
 
-    let router = axum::Router::new()
+    let router = Router::new()
         .route("/ready", get(ready))
         .route("/status", get(status))
         .with_state(agent);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, node = %config.node_id, "node agent started");
-    axum::serve(listener, router).await?;
+    wafi_http::router::serve(listener, router).await?;
     Ok(())
 }
 
