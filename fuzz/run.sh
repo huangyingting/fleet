@@ -10,7 +10,10 @@
 # e.g. fuzz/run.sh 60 (every target, a minute each), fuzz/run.sh 600 yaml.
 # The codec targets run a second time at WAFI_SIMD=portable (the vector
 # kernels and the plain code). Needs cargo-fuzz and a nightly toolchain.
-# JOBS (default 1) runs that many fuzzing processes per target.
+# JOBS (default 1) runs that many fuzzing processes per target, AT_ONCE
+# (default 1) that many targets at the same time (on a VM: JOBS × AT_ONCE
+# cores). Each target runs in logs/<target>/, where the processes of
+# JOBS > 1 write their fuzz-<n>.log, and its output goes to run.log.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 SECONDS_EACH=${1:?usage: fuzz/run.sh <seconds per target> [target...]}
@@ -38,31 +41,45 @@ if [ "$JOBS" -gt 1 ]; then
   parallel=(-jobs="$JOBS" -workers="$JOBS")
 fi
 
-failed=()
+# Failures, one file per failed run (runs may be in the background).
+FAILED=$(mktemp -d)
+trap 'rm -rf "$FAILED"' EXIT
+
 run() { # target [env...]
   local t=$1
   shift
-  mkdir -p "corpus/$t" "artifacts/$t"
+  local name=$t${1:+-${1#*=}}
+  mkdir -p "corpus/$t" "artifacts/$t" "logs/$name"
   local seed_dirs=()
-  [ -d "$(seeds "$t")" ] && seed_dirs=("$(seeds "$t")")
-  echo "== $t ($SECONDS_EACH s) $*"
-  if ! env "$@" "$BIN/$t" "corpus/$t" "${seed_dirs[@]}" \
-      -max_total_time="$SECONDS_EACH" -timeout=10 -rss_limit_mb=4096 \
-      -max_len=65536 "${parallel[@]}" -print_final_stats=1 \
-      -artifact_prefix="artifacts/$t/" 2>&1 | tail -n 25; then
-    failed+=("$t $*")
-  fi
+  [ -d "$(seeds "$t")" ] && seed_dirs=("$PWD/$(seeds "$t")")
+  (cd "logs/$name" && env "$@" "$BIN/$t" "$OLDPWD/corpus/$t" "${seed_dirs[@]}" \
+    -max_total_time="$SECONDS_EACH" -timeout=10 -rss_limit_mb=4096 \
+    -max_len=65536 "${parallel[@]}" -print_final_stats=1 \
+    -artifact_prefix="$OLDPWD/artifacts/$t/" >run.log 2>&1)
+  local status=$?
+  printf '== %s (%s s) %s\n%s\n' "$t" "$SECONDS_EACH" "$*" "$(tail -n 25 "logs/$name/run.log")"
+  [ $status -eq 0 ] || echo "$t $*" >"$FAILED/$name"
 }
 
+AT_ONCE=${AT_ONCE:-1}
+runs=()
 for t in "${TARGETS[@]}"; do
-  run "$t"
+  runs+=("$t")
   case $t in
-    codecs | diff_codecs) run "$t" WAFI_SIMD=portable ;;
+    codecs | diff_codecs) runs+=("$t WAFI_SIMD=portable") ;;
   esac
 done
+for r in "${runs[@]}"; do
+  while [ "$(jobs -rp | wc -l)" -ge "$AT_ONCE" ]; do
+    wait -n
+  done
+  # shellcheck disable=SC2086 # a target and its environment
+  run $r &
+done
+wait
 
-if [ ${#failed[@]} -gt 0 ]; then
-  echo "failed: ${failed[*]} (inputs in fuzz/artifacts/)"
+if [ -n "$(ls -A "$FAILED")" ]; then
+  echo "failed: $(cat "$FAILED"/* | paste -sd ',') (inputs in fuzz/artifacts/)"
   exit 1
 fi
 echo "all ${#TARGETS[@]} targets ran $SECONDS_EACH s each without a failure"
