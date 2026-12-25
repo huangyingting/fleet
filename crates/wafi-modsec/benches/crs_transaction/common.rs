@@ -105,7 +105,11 @@ pub fn drive(engines: &[(&str, &dyn Engine)]) {
                 let mut ratios: Vec<f64> = (0..rounds)
                     .map(|r| times[e][i][r] / times[0][i][r])
                     .collect();
-                line += &format!("  {:+6.1}% vs {}", (median(&mut ratios) - 1.0) * 100.0, engines[0].0);
+                line += &format!(
+                    "  {:+6.1}% vs {}",
+                    (median(&mut ratios) - 1.0) * 100.0,
+                    engines[0].0
+                );
             }
             println!("{line}");
         }

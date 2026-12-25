@@ -151,11 +151,15 @@ pub fn inspect(engine: &ModSecurity, s: &Scenario) -> Transaction {
 pub fn outcome(tx: &Transaction) -> String {
     let mut out = format!(
         "intervention={:?}\nrules={:?}\n",
-        tx.intervention().map(|i| (i.status, i.rule_ids.clone(), i.log.clone())),
+        tx.intervention()
+            .map(|i| (i.status, i.rule_ids.clone(), i.log.clone())),
         tx.matched_rules()
     );
     for m in tx.messages() {
-        out += &format!("msg {:?} {:?} {:?} {:?}\n", m.rule_id, m.msg, m.data, m.severity);
+        out += &format!(
+            "msg {:?} {:?} {:?} {:?}\n",
+            m.rule_id, m.msg, m.data, m.severity
+        );
     }
     for d in tx.matched_data() {
         out += &format!(

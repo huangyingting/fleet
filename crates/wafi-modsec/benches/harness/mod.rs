@@ -141,12 +141,24 @@ impl BenchmarkGroup<'_> {
     pub fn finish(self) {}
 
     fn run(&mut self, name: String, mut f: impl FnMut(&mut Bencher)) {
-        let full = if name.is_empty() { self.name.clone() } else { format!("{}/{name}", self.name) };
-        if self.criterion.filter.as_deref().is_some_and(|filter| !full.contains(filter)) {
+        let full = if name.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}/{name}", self.name)
+        };
+        if self
+            .criterion
+            .filter
+            .as_deref()
+            .is_some_and(|filter| !full.contains(filter))
+        {
             return;
         }
         // Warm up, doubling the iterations, to estimate an iteration's time.
-        let mut b = Bencher { iterations: 1, elapsed: Duration::ZERO };
+        let mut b = Bencher {
+            iterations: 1,
+            elapsed: Duration::ZERO,
+        };
         let start = Instant::now();
         let mut done = 0u64;
         let mut spent = Duration::ZERO;
@@ -168,11 +180,18 @@ impl BenchmarkGroup<'_> {
         times.sort_by(f64::total_cmp);
         let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
         let (low, median, high) = (at(0.25), at(0.5), at(0.75));
-        let mut line = format!("{full:<48} {:>12} [{} .. {}]", ns(median), ns(low), ns(high));
+        let mut line = format!(
+            "{full:<48} {:>12} [{} .. {}]",
+            ns(median),
+            ns(low),
+            ns(high)
+        );
         if let Some(t) = self.throughput {
             let per_second = 1e9 / median;
             line += &match t {
-                Throughput::Bytes(n) => format!("  {:.1} MiB/s", n as f64 * per_second / (1 << 20) as f64),
+                Throughput::Bytes(n) => {
+                    format!("  {:.1} MiB/s", n as f64 * per_second / (1 << 20) as f64)
+                }
                 Throughput::Elements(n) => format!("  {:.0} /s", n as f64 * per_second),
             };
         }

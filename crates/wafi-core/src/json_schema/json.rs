@@ -24,6 +24,7 @@ const EXACT_DIGITS: usize = 4096;
 const SMALL_DIGITS: usize = 18;
 
 #[derive(Clone, Debug, PartialEq)]
+#[repr(u8)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -143,6 +144,11 @@ impl Map {
 
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &Value> + ExactSizeIterator {
         self.0.iter().map(|(_, v)| v)
+    }
+
+    /// The value of the member at `i`.
+    pub fn value(&self, i: usize) -> &Value {
+        &self.0[i].1
     }
 
     /// The members as a slice, in key order.
@@ -1013,9 +1019,12 @@ fn string_run(bytes: &[u8], mut at: usize) -> usize {
 }
 
 thread_local! {
-    static SCRATCH: std::cell::Cell<(Vec<Value>, Vec<(String, Value)>)> =
+    static SCRATCH: std::cell::Cell<Scratch> =
         const { std::cell::Cell::new((Vec::new(), Vec::new())) };
 }
+
+/// A reader's items and members, kept between documents.
+type Scratch = (Vec<Value>, Vec<(String, Value)>);
 
 /// The most scratch entries a thread keeps.
 const SCRATCH_KEPT: usize = 1024;
