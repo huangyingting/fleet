@@ -147,7 +147,8 @@ pub mod httpdate {
     /// `Sun, 06 Nov 1994 08:49:37 GMT`, `Sunday, 06-Nov-94 08:49:37 GMT`
     /// or `Sun Nov  6 08:49:37 1994`.
     pub fn parse(text: &str) -> Option<SystemTime> {
-        let text = text.trim();
+        // Optional white space is SP and HTAB only (RFC 9110 5.6.3).
+        let text = text.trim_matches([' ', '\t']);
         let b = text.as_bytes();
         let fixed = match b.len() {
             29 => b.try_into().ok().and_then(fixdate),

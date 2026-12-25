@@ -6,7 +6,7 @@
 //! IdnaTestV2 18); the crates follow older versions, so characters
 //! assigned, or given new properties, since differ: inputs holding a
 //! character unassigned to the crates (`newer_unicode`) pass whatever
-//! the answers.
+//! the answers. Ours bounds Punycode's length (`punycode`).
 
 use ::idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 use wafi_common::{idna, unicode};
@@ -65,16 +65,24 @@ pub fn uts46(name: &str) -> Result<(), String> {
     same("to_unicode", ours, theirs)
 }
 
-/// Punycode of `s`, both ways, against `idna`'s.
+/// Punycode of `s`, both ways, against `idna`'s. Ours refuses to encode
+/// more than 1,000 characters and to decode more than 2,000 bytes (their
+/// time grows with the square of the length; a DNS label is at most 63
+/// bytes); `idna` takes any length: those are left out.
 pub fn punycode(s: &str) -> Result<(), String> {
-    same(
-        "encode",
-        idna::punycode::encode(s),
-        ::idna::punycode::encode_str(s),
-    )?;
-    same(
-        "decode",
-        idna::punycode::decode(s),
-        ::idna::punycode::decode_to_string(s),
-    )
+    if s.chars().count() <= 1000 {
+        same(
+            "encode",
+            idna::punycode::encode(s),
+            ::idna::punycode::encode_str(s),
+        )?;
+    }
+    if s.len() <= 2000 {
+        same(
+            "decode",
+            idna::punycode::decode(s),
+            ::idna::punycode::decode_to_string(s),
+        )?;
+    }
+    Ok(())
 }

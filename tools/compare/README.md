@@ -86,7 +86,8 @@ describes its own. All of them:
 (percent-encoding's `Cow` borrows when nothing was decoded).
 
 **httpdate.**
-- Ours trims surrounding whitespace.
+- Ours trims surrounding whitespace. It also trims white space HTTP does not
+  have (VT, FF, U+0085, U+2002…); reported, and left out until decided.
 - Ours reads years before 1970.
 - Ours reads asctime with any spacing between fields.
 - Ours reads RFC 850 two-digit years with RFC 9110's 50-year window
@@ -143,6 +144,9 @@ describes its own. All of them:
 - `hostname` with A-labels is checked against idna.
 - R-LDH labels (`ab--cd`) are accepted by ours, refused by jsonschema and UTS 46
   CheckHyphens (for the owner to confirm).
+- Ours refuses Punycode past 1,000 characters to encode or 2,000 bytes to
+  decode (quadratic time; a DNS label is 63 bytes at most). idna takes any
+  length, so longer strings are left out.
 
 **JSON reader.**
 - Numbers are kept exactly (compared as serde_json holds them).

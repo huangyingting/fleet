@@ -12,7 +12,10 @@
 //! - RFC 850 dates' two-digit years: ours reads them as RFC 9110 says (in
 //!   this century unless more than 50 years ahead), `httpdate` as 19yy
 //!   from 70 on and 20yy below; years the rules put in different
-//!   centuries are left out.
+//!   centuries are left out;
+//! - ours also trims white space HTTP does not have around a value (VT,
+//!   FF, U+0085, U+2002 and the rest Unicode counts): reported
+//!   2026-12-25, left out until decided.
 
 use std::time::UNIX_EPOCH;
 
@@ -34,6 +37,9 @@ fn rfc850_year(text: &str) -> Option<i64> {
 /// `text` read by both (and, when read, written back by both).
 pub fn compare(text: &str) -> Result<(), String> {
     let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    if text != text.trim() {
+        return Ok(());
+    }
     let theirs = ::httpdate::parse_http_date(text).ok();
     let ours = httpdate::parse(text);
     if let Some(yy) = rfc850_year(text) {

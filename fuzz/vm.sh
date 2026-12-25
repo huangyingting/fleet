@@ -4,6 +4,7 @@
 # (no SSH), looked at and fetched while it runs, the VM deleted after.
 #
 #   fuzz/vm.sh start <vm> <size> <seconds per target> [target...]
+#   fuzz/vm.sh run <vm> <seconds per target> [target...]   # again, on HEAD
 #   fuzz/vm.sh status <vm>
 #   fuzz/vm.sh fetch <vm>      # artifacts, logs, corpus to ~/wafi-work/fuzz-vm/<vm>/
 #   fuzz/vm.sh delete <vm>
@@ -19,7 +20,7 @@ STORAGE=${WAFI_BENCH_STORAGE:?set WAFI_BENCH_STORAGE to a storage account}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${WAFI_WORK:-$HOME/wafi-work}
 CMD=${1:-} VM=${2:-}
-[ -n "$VM" ] || { sed -n '2,15p' "$0" >&2; exit 2; }
+[ -n "$VM" ] || { sed -n '2,16p' "$0" >&2; exit 2; }
 
 sas() { # container, blob, permissions
   az storage blob generate-sas --auth-mode login --as-user --account-name "$STORAGE" -c "$1" -n "$2" \
@@ -36,16 +37,23 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP=$(date +%Y%m%d-%H%M%S)
 
 case $CMD in
-start)
-  SIZE=${3:?size} SECONDS_EACH=${4:?seconds per target}
-  shift 4
-  az network public-ip create -g "$RG" -n "$VM-ip" --sku Standard -o none
-  az vm create -g "$RG" -n "$VM" --image Canonical:ubuntu-24_04-lts:server:latest --size "$SIZE" \
-    --vnet-name bench-vnet --subnet vms --public-ip-address "$VM-ip" --nsg bench-nsg \
-    --priority Spot --eviction-policy Delete --max-price -1 --os-disk-size-gb 128 \
-    --admin-username azureuser --generate-ssh-keys --os-disk-delete-option Delete \
-    --nic-delete-option Delete -o none
-  # The committed tree, with fuzz/'s scripts as they are here.
+start | run)
+  if [ "$CMD" = start ]; then
+    SIZE=${3:?size}
+    shift 3
+    az network public-ip create -g "$RG" -n "$VM-ip" --sku Standard -o none
+    az vm create -g "$RG" -n "$VM" --image Canonical:ubuntu-24_04-lts:server:latest --size "$SIZE" \
+      --vnet-name bench-vnet --subnet vms --public-ip-address "$VM-ip" --nsg bench-nsg \
+      --priority Spot --eviction-policy Delete --max-price -1 --os-disk-size-gb 128 \
+      --admin-username azureuser --generate-ssh-keys --os-disk-delete-option Delete \
+      --nic-delete-option Delete -o none
+  else
+    shift 2
+  fi
+  SECONDS_EACH=${1:?seconds per target}
+  shift
+  # The committed tree, with fuzz/'s scripts as they are here. (Again:
+  # the corpus stays, the artifacts and logs of the run before go.)
   git -C "$REPO" archive --format=tar HEAD >"$TMP/fleet.tar"
   tar -rf "$TMP/fleet.tar" -C "$REPO" fuzz/run.sh fuzz/.gitignore
   gzip "$TMP/fleet.tar"
@@ -57,13 +65,16 @@ start)
 set -uo pipefail
 export HOME=/root DEBIAN_FRONTEND=noninteractive
 cd /root
-apt-get update -q >/dev/null 2>&1; apt-get install -y -q build-essential curl >/dev/null 2>&1
-curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable >/dev/null 2>&1
+pgrep -f fuzz/run.sh >/dev/null && { echo "a campaign is running"; exit 1; }
+command -v cc >/dev/null || { apt-get update -q >/dev/null 2>&1; apt-get install -y -q build-essential curl >/dev/null 2>&1; }
+[ -x /root/.cargo/bin/cargo ] || curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable >/dev/null 2>&1
 source /root/.cargo/env
 rustup toolchain install nightly --profile minimal >/dev/null 2>&1
-cargo install cargo-fuzz --locked >/dev/null 2>&1
-mkdir -p /root/Fleet && curl -sf '$URL' | tar -xz -C /root/Fleet
-cd /root/Fleet
+[ -x /root/.cargo/bin/cargo-fuzz ] || cargo install cargo-fuzz --locked >/dev/null 2>&1
+mkdir -p /root/Fleet/fuzz && cd /root/Fleet
+find . -mindepth 1 -maxdepth 1 ! -name fuzz -exec rm -rf {} +
+find fuzz -mindepth 1 -maxdepth 1 ! -name corpus ! -name target -exec rm -rf {} +
+curl -sf '$URL' | tar -xz -C /root/Fleet
 nohup setsid bash -c 'source /root/.cargo/env; JOBS=${JOBS:-8} AT_ONCE=${AT_ONCE:-1} fuzz/run.sh $SECONDS_EACH $*; echo "exit \$?"' \
   >/root/campaign.log 2>&1 </dev/null &
 sleep 5; tail -3 /root/campaign.log; cargo +nightly fuzz --version
@@ -99,7 +110,7 @@ delete)
   az network public-ip delete -g "$RG" -n "$VM-ip" -o none 2>/dev/null || true
   ;;
 *)
-  sed -n '2,15p' "$0" >&2
+  sed -n '2,16p' "$0" >&2
   exit 2
   ;;
 esac
