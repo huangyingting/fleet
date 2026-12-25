@@ -420,6 +420,9 @@ fn parse(msg: &[u8], id: u16, name: &str, kind: u16) -> anyhow::Result<Answer> {
 fn read_name(msg: &[u8], mut at: usize) -> anyhow::Result<(String, usize)> {
     let mut name = String::new();
     let mut end = None;
+    // The name's length on the wire: each label's length byte and bytes,
+    // and the root's zero byte; RFC 1035 allows 255 (pointers aside).
+    let mut octets = 1;
     // Pointers must go backwards, so there are no loops; the length is
     // bounded too.
     let mut limit = at;
@@ -445,7 +448,8 @@ fn read_name(msg: &[u8], mut at: usize) -> anyhow::Result<(String, usize)> {
                     }
                 }
                 name.push('.');
-                ensure!(name.len() <= 1024, "DNS name too long");
+                octets += 1 + usize::from(len);
+                ensure!(octets <= 255, "DNS name longer than 255 octets");
                 at += 1 + usize::from(len);
             }
             3 => {
@@ -500,6 +504,29 @@ mod tests {
         assert_eq!((truncated, rcode), (true, 0));
         assert_eq!(data, [Data::A(Ipv4Addr::new(192, 0, 2, 1))]);
         assert!(parse_answer(&msg, 8, "a.example", A).is_err());
+    }
+
+    #[test]
+    fn names_are_at_most_255_octets() {
+        // Three labels of 63 and one of `last`, then the root.
+        let name = |last: usize| {
+            let mut wire = Vec::new();
+            for len in [63, 63, 63, last] {
+                wire.push(len as u8);
+                wire.extend(std::iter::repeat_n(b'a', len));
+            }
+            wire.push(0);
+            wire
+        };
+        let (text, end) = read_name(&name(61), 0).unwrap();
+        assert_eq!((text.len(), end), (254, 255));
+        assert!(read_name(&name(62), 0).is_err());
+        // Through a pointer, the octets it points at count too.
+        let mut msg = name(61);
+        msg.splice(0..0, [1, b'b']);
+        let at = msg.len();
+        msg.extend([1, b'c', 0xC0, 2]);
+        assert!(read_name(&msg, at).is_err());
     }
 
     #[test]

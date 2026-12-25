@@ -184,6 +184,28 @@ impl<'a> Section<'a> {
         u64::try_from(value).context("MaxMind integer out of range")
     }
 
+    /// The keys of the map at `at`, each a string and none twice (the
+    /// specification refuses a map that breaks either); for each, where its
+    /// value is.
+    fn keys(&self, at: usize) -> anyhow::Result<Vec<(&'a str, usize)>> {
+        let (map, _) = self.item(at)?;
+        ensure!(map.kind == MAP, "MaxMind metadata is not a map");
+        let mut keys: Vec<(&'a str, usize)> = Vec::new();
+        let mut next = map.start;
+        for _ in 0..map.size {
+            let (name, after) = self.item(next)?;
+            ensure!(name.kind == STRING, "MaxMind map key is not a string");
+            let name = self.string(name)?;
+            ensure!(
+                keys.iter().all(|(key, _)| *key != name),
+                "MaxMind map key {name:?} is repeated"
+            );
+            keys.push((name, after));
+            next = self.skip(after, 1)?;
+        }
+        Ok(keys)
+    }
+
     /// The value at `path` (map keys) from the value at `at`.
     fn find(&self, at: usize, path: &[&str]) -> anyhow::Result<Option<Item>> {
         let (mut item, _) = self.item(at)?;
@@ -233,8 +255,9 @@ pub(crate) struct Reader {
     node_count: usize,
     record_size: usize,
     ip_version: u8,
-    /// Where the data section starts.
+    /// Where the data section starts, and ends (at the metadata).
     data: usize,
+    data_end: usize,
     /// The node IPv4 addresses start from (after 96 zero bits, in an IPv6
     /// tree), and its depth.
     ipv4_start: usize,
@@ -257,6 +280,13 @@ impl Reader {
         let metadata = Section {
             bytes: &bytes[window + marker + METADATA_MARKER.len()..],
         };
+        // Only the keys the reader needs are decoded, but the map's keys,
+        // and those of `description`, must be distinct strings.
+        for (key, at) in metadata.keys(0)? {
+            if key == "description" {
+                metadata.keys(at).context("MaxMind metadata description")?;
+            }
+        }
         let number = |key: &str| -> anyhow::Result<usize> {
             let item = metadata
                 .find(0, &[key])?
@@ -293,6 +323,7 @@ impl Reader {
             record_size,
             ip_version,
             data,
+            data_end: window + marker,
             ipv4_start: 0,
             ipv4_depth: 0,
         };
@@ -328,7 +359,7 @@ impl Reader {
 
     fn section(&self) -> Section<'_> {
         Section {
-            bytes: &self.bytes[self.data..],
+            bytes: &self.bytes[self.data..self.data_end],
         }
     }
 
@@ -338,7 +369,7 @@ impl Reader {
         // separator between the tree and the data: not valid records.
         let offset = value
             .checked_sub(self.node_count + 16)
-            .filter(|&offset| offset < self.bytes.len() - self.data);
+            .filter(|&offset| offset < self.data_end - self.data);
         offset.ok_or_else(|| anyhow::anyhow!("MaxMind record points outside the data"))
     }
 
@@ -457,5 +488,52 @@ mod tests {
             .find(0, &["b"]);
         }
         assert!(Reader::from_bytes(b"not a database".to_vec()).is_err());
+    }
+
+    /// A database of one node: its left record (0.0.0.0/1) the data's first
+    /// value, its right one (128.0.0.0/1) `right`; then `metadata`.
+    fn database(right: u32, metadata: &[(&str, u8)]) -> Vec<u8> {
+        let mut db = Vec::new();
+        db.extend_from_slice(&17u32.to_be_bytes()[1..]);
+        db.extend_from_slice(&right.to_be_bytes()[1..]);
+        db.extend([0; 16]);
+        db.extend([0xE1, 0x41, b'k', 0x41, b'v']); // {"k": "v"}
+        db.extend_from_slice(METADATA_MARKER);
+        db.push(0xE0 | metadata.len() as u8);
+        for (key, value) in metadata {
+            db.push(0x40 | key.len() as u8);
+            db.extend_from_slice(key.as_bytes());
+            db.extend([0xA1, *value]); // uint16
+        }
+        db
+    }
+
+    const METADATA: [(&str, u8); 4] = [
+        ("binary_format_major_version", 2),
+        ("node_count", 1),
+        ("record_size", 24),
+        ("ip_version", 4),
+    ];
+
+    #[test]
+    fn records_point_into_the_data_only() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let ok = Reader::from_bytes(database(17, &METADATA)).unwrap();
+        let record = ok.record_of(ip("10.0.0.1")).unwrap().unwrap();
+        assert_eq!(
+            ok.get::<String>(record, &["k"]).unwrap().as_deref(),
+            Some("v")
+        );
+        // One past the data's 5 bytes is the metadata: refused.
+        let past = Reader::from_bytes(database(17 + 5, &METADATA)).unwrap();
+        assert!(past.record_of(ip("200.0.0.1")).is_err());
+        assert!(past.record_of(ip("10.0.0.1")).unwrap().is_some());
+    }
+
+    #[test]
+    fn metadata_keys_are_distinct() {
+        let mut repeated = METADATA.to_vec();
+        repeated.push(("node_count", 1));
+        assert!(Reader::from_bytes(database(17, &repeated)).is_err());
     }
 }

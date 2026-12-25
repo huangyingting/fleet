@@ -164,19 +164,31 @@ impl Parser {
         let (kind, text) = (line.as_bytes()[0], line.get(1..).unwrap_or_default());
         let number = || -> anyhow::Result<i64> {
             text.parse()
-                .with_context(|| format!("Redis: bad length {text:?}"))
+                .with_context(|| format!("Redis: bad number {text:?}"))
+        };
+        // A length, as hiredis reads one: -1 (nil, as `None`) or digits, no
+        // sign; any other negative length is no reply.
+        let length = || -> anyhow::Result<Option<usize>> {
+            if text == "-1" {
+                return Ok(None);
+            }
+            ensure!(
+                !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
+                "Redis: bad length {text:?}"
+            );
+            Ok(Some(
+                text.parse()
+                    .with_context(|| format!("Redis: bad length {text:?}"))?,
+            ))
         };
         let head = end + 1;
         let item = match kind {
             b'+' => Item::Value(Value::Simple(text.to_string())),
             b'-' => Item::Value(Value::Error(text.to_string())),
             b':' => Item::Value(Value::Int(number()?)),
-            b'$' => {
-                let len = number()?;
-                if len < 0 {
-                    Item::Value(Value::Nil)
-                } else {
-                    let len = usize::try_from(len)?;
+            b'$' => match length()? {
+                None => Item::Value(Value::Nil),
+                Some(len) => {
                     ensure!(len <= MAX_BULK, "Redis reply of {len} bytes is too large");
                     let Some(body) = rest.get(head..head + len + 2) else {
                         return Ok(Item::Need(head + len + 2 - rest.len()));
@@ -185,13 +197,10 @@ impl Parser {
                     *pos += head + len + 2;
                     return Ok(Item::Value(Value::Bulk(body[..len].to_vec())));
                 }
-            }
-            b'*' => {
-                let count = number()?;
-                if count < 0 {
-                    Item::Value(Value::Nil)
-                } else {
-                    let count = usize::try_from(count)?;
+            },
+            b'*' => match length()? {
+                None => Item::Value(Value::Nil),
+                Some(count) => {
                     ensure!(
                         count <= MAX_ARRAY,
                         "Redis reply of {count} items is too long"
@@ -202,7 +211,7 @@ impl Parser {
                         Item::Array(count)
                     }
                 }
-            }
+            },
             _ => {
                 let kind = line.chars().next().unwrap_or_default();
                 bail!("Redis: unknown reply type {:?}", kind.to_string())
@@ -658,8 +667,10 @@ impl Client {
 
 type Reply = oneshot::Sender<anyhow::Result<Value>>;
 
-/// Bytes of requests gathered into one write, at most.
-const MAX_BATCH: usize = 64 * 1024;
+/// Bytes of requests gathered into one write, at most: what Redis reads
+/// of a client at a time (`PROTO_IOBUF_LEN`), so that a batch is read, run
+/// and answered in one pass of its event loop rather than two.
+const MAX_BATCH: usize = 16 * 1024;
 
 /// The connection's task: requests written as they come (those waiting
 /// together, in one write), each reply to the oldest waiting request (a
@@ -845,6 +856,22 @@ mod tests {
         let long = format!("+{}\r\n", "a".repeat(MAX_LINE - 2));
         assert!(parse(long.as_bytes()).await.is_err());
         assert!(parse(b"\xff\r\n").await.is_err());
+        // Lengths as hiredis reads them: -1 is nil, no other negative, no
+        // sign; leading zeros are fine.
+        assert_eq!(parse(b"*-1\r\n").await.unwrap(), Value::Nil);
+        for bad in [
+            &b"*-2\r\n"[..],
+            b"$-2\r\n",
+            b"$+3\r\nabc\r\n",
+            b"*+1\r\n:1\r\n",
+            b"$\r\n",
+        ] {
+            assert!(parse(bad).await.is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            parse(b"$03\r\nabc\r\n").await.unwrap(),
+            Value::Bulk(b"abc".to_vec())
+        );
         assert!(parse(b"+OK\n").await.is_err());
     }
 
