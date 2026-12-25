@@ -391,9 +391,23 @@ fn parse_action(input: &str) -> Result<Action> {
             Ok(Action::Metadata(MetadataAction::Id(id)))
         }
         "phase" => {
+            // As v3's `Phase::init` (actions/phase.cc): a number as `stoi`
+            // reads it, else the names `request`, `response` and `logging`
+            // (phases 2, 4 and 5), in any case.
             let phase: u8 = argument
                 .as_ref()
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| {
+                    let s = s.trim_matches(|c| c == '\'' || c == '"');
+                    match crate::operators::stoi(s) {
+                        Some(n) => u8::try_from(n).ok(),
+                        None => match s.to_ascii_lowercase().as_str() {
+                            "request" => Some(2),
+                            "response" => Some(4),
+                            "logging" => Some(5),
+                            _ => None,
+                        },
+                    }
+                })
                 .ok_or_else(|| Error::InvalidActionArgument {
                     action: "phase".to_string(),
                     message: "invalid phase".to_string(),

@@ -44,6 +44,13 @@ pub enum Directive {
     SecResponseBodyAccess(bool),
     /// SecRequestBodyLimit directive.
     SecRequestBodyLimit(usize),
+    /// SecRequestBodyNoFilesLimit: most request body bytes other than the
+    /// files of a multipart body.
+    SecRequestBodyNoFilesLimit(usize),
+    /// SecArgumentsLimit: most arguments, query and body together.
+    SecArgumentsLimit(usize),
+    /// SecRequestBodyJsonDepthLimit: most nested JSON arrays and objects.
+    SecRequestBodyJsonDepthLimit(usize),
     /// SecResponseBodyLimit directive.
     SecResponseBodyLimit(usize),
     /// Action when the request body exceeds its limit.

@@ -374,6 +374,13 @@ fn argument_names_repeating_a_long_key_are_refused_in_bounded_time() {
     let json = format!("{{\"{key}\":{{{}\"a\":1}}}}", leaves(4095, "\"a\":1,"));
     let xml = format!("<{key}>{}</{key}>", leaves(4096, "<a>1</a>"));
     for (content_type, body) in [("application/json", json), ("text/xml", xml)] {
+        // Only the request is timed: the rules are loaded, and the patterns
+        // compiled on first use, by an ordinary request first
+        let ordinary: &[u8] = match content_type {
+            "text/xml" => b"<order><item>book</item></order>",
+            _ => br#"{"order":{"item":"book"}}"#,
+        };
+        assert_eq!(post(content_type, ordinary).0, None, "{content_type}");
         let started = std::time::Instant::now();
         let outcome = post(content_type, body.as_bytes());
         let elapsed = started.elapsed();

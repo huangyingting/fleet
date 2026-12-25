@@ -28,6 +28,9 @@ regex = "1.10"
 # Syntax validation without building the automaton, so an invalid pattern is a
 # load error while compilation itself stays lazy.
 regex-syntax = "0.8"
+# The engine under `regex`, for searching with a cache of our own per thread
+# (src/line_regex.rs). Already in the tree through regex.
+regex-automata = "0.4"
 aho-corasick = "1.1"
 # Substring search over raw bytes (multipart boundaries). Already in the tree
 # through regex and aho-corasick.
@@ -57,6 +60,10 @@ thiserror = "2.0"
 # part of the result (MATCHED_VAR, captures), so it must not depend on a hash
 # seed (#53).
 indexmap = "2"
+# The hash of those collections and of TX: keyed (seeded at random per map),
+# as request arguments and header names choose their keys, and several times
+# faster than the standard library's SipHash. Already in the tree.
+foldhash = "0.2"
 
 # TIME variables: the local time, read as libmodsecurity reads it.
 [target.'cfg(unix)'.dependencies]

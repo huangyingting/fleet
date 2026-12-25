@@ -61,6 +61,17 @@ impl fmt::Display for ResolvedName<'_> {
 pub type ResolvedValue<'a> = (ResolvedName<'a>, Cow<'a, str>);
 
 /// Hand a scalar variable's single value to `visit`.
+/// The host a `Host` header names, without its port or a trailing dot, in
+/// lower case; an IPv6 literal keeps its brackets.
+fn server_name(host: &str) -> String {
+    let host = host.trim();
+    let name = match host.find(']') {
+        Some(end) if host.starts_with('[') => &host[..=end],
+        _ => host.split(':').next().unwrap_or_default(),
+    };
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
 fn scalar<'s>(
     visit: &mut impl FnMut(ResolvedName<'s>, Cow<'s, str>),
     name: &'static str,
@@ -242,6 +253,18 @@ impl<'a> VariableResolver<'a> {
         }
     }
 
+    /// Visit every value of `variable`, as a target naming it without a key
+    /// selection or exclusions does.
+    pub(crate) fn visit_all<'s>(
+        &self,
+        variable: VariableName,
+        mut visit: impl FnMut(ResolvedName<'s>, Cow<'s, str>),
+    ) where
+        'a: 's,
+    {
+        self.visit_variable(variable, &None, &mut visit);
+    }
+
     /// Visit `TX:key` for a rule whose plan holds the key as `TX` stores it
     /// and its position among the shared variables (see
     /// [`TxCollection::values_at`]). Names the values as
@@ -322,6 +345,7 @@ impl<'a> VariableResolver<'a> {
             VariableName::RequestProtocol => scalar(visit, "REQUEST_PROTOCOL", &request.protocol),
             VariableName::QueryString => scalar(visit, "QUERY_STRING", &request.query_string),
             VariableName::RequestFilename => scalar(visit, "REQUEST_FILENAME", &request.path),
+            VariableName::PathInfo => scalar(visit, "PATH_INFO", &request.path),
             VariableName::RequestLine => {
                 // The request line as it arrived. CRS 920100 tests this with a
                 // negated regex, so leaving it unresolved made that rule match
@@ -648,7 +672,23 @@ impl<'a> VariableResolver<'a> {
             VariableName::RemotePort => {
                 scalar(visit, "REMOTE_PORT", request.client_port.to_string())
             }
-            VariableName::ServerName => scalar(visit, "SERVER_NAME", &request.server_name),
+            // As v3 fills them from the request: SERVER_NAME from the Host
+            // header unless the embedder named the server, REMOTE_HOST as the
+            // client's address (no reverse lookup), AUTH_TYPE as the scheme
+            // of the Authorization header.
+            VariableName::ServerName => match request.headers.values("host").first() {
+                Some(host) if request.server_name.is_empty() => {
+                    scalar(visit, "SERVER_NAME", server_name(host))
+                }
+                _ => scalar(visit, "SERVER_NAME", &request.server_name),
+            },
+            VariableName::RemoteHost => scalar(visit, "REMOTE_HOST", &request.client_ip),
+            VariableName::AuthType => {
+                if let Some(credentials) = request.headers.values("authorization").first() {
+                    let scheme = credentials.trim_start().split([' ', '\t']).next();
+                    scalar(visit, "AUTH_TYPE", scheme.unwrap_or_default())
+                }
+            }
             VariableName::ServerAddr => scalar(visit, "SERVER_ADDR", &request.server_addr),
             VariableName::ServerPort => {
                 scalar(visit, "SERVER_PORT", request.server_port.to_string())

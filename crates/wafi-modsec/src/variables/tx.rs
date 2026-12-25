@@ -243,7 +243,44 @@ impl TxCollection {
                 return;
             }
         }
-        self.data.set(key.into_owned(), value);
+        match key {
+            Cow::Borrowed(key) => self.data.set_ref(key, value),
+            Cow::Owned(key) => self.data.set(key, value),
+        }
+    }
+
+    /// Set the lowercased `key` to the number `n`, writing it over the text
+    /// of the value it replaces where there is one, as for a score raised
+    /// rule after rule.
+    fn set_number(&mut self, key: Cow<'_, str>, n: i64) {
+        use std::fmt::Write;
+        let held = match self.shared_position(&key) {
+            Some(position) => match self
+                .changes
+                .iter_mut()
+                .find(|(changed, _)| *changed == position)
+            {
+                Some((_, Change::Set([value]))) => Some(value),
+                // Deleted: a variable of the transaction's own now
+                Some((_, Change::Deleted)) => self.data.single_mut(&key),
+                None => None,
+            },
+            None => self.data.single_mut(&key),
+        };
+        match held {
+            Some(value) => {
+                self.capture_slots |= capture_slot(&key);
+                value.clear();
+                let _ = write!(value, "{n}");
+            }
+            None => self.set_lowered(key, n.to_string()),
+        }
+    }
+
+    /// [`MutableCollection::set`] with the key borrowed: copied only when the
+    /// collection has to keep a new key.
+    pub(crate) fn set_str(&mut self, key: &str, value: String) {
+        self.set_lowered(normalize(key), value);
     }
 
     /// The first value of a lowercased key as a number, or 0 when it is
@@ -302,13 +339,13 @@ impl MutableCollection for TxCollection {
         // Saturating, as in `HashMapCollection`.
         let key = normalize(key);
         let sum = self.numeric(&key).saturating_add(amount);
-        self.set_lowered(key, sum.to_string());
+        self.set_number(key, sum);
     }
 
     fn decrement(&mut self, key: &str, amount: i64) {
         let key = normalize(key);
         let difference = self.numeric(&key).saturating_sub(amount);
-        self.set_lowered(key, difference.to_string());
+        self.set_number(key, difference);
     }
 }
 

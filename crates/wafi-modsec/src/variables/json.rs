@@ -46,10 +46,14 @@ pub(super) const MAX_JSON_DEPTH: usize = 64;
 ///
 /// Returns the reason the body could not be processed in full. The arguments
 /// added before that point stay in `args`.
+/// At most `room` arguments are added (SecArgumentsLimit); one more stops
+/// the parse, an error, as in v3.
 pub(super) fn flatten_json_body(
     body: &[u8],
     args: &mut HashMapCollection,
     v2_names: bool,
+    room: usize,
+    max_depth: Option<usize>,
 ) -> Result<(), String> {
     // The arguments a body may build are bounded by bytes, as in v3.0.19
     // (super::budget), not by count: an embedding request's token ids are
@@ -61,6 +65,9 @@ pub(super) fn flatten_json_body(
         path: String::from("json"),
         args,
         budget: ArgumentBudget::new(body.len()),
+        room,
+        over_room: false,
+        max_depth: max_depth.unwrap_or(MAX_JSON_DEPTH),
         depth_hit: false,
         v2: v2_names.then(V2Names::default),
     };
@@ -74,13 +81,18 @@ pub(super) fn flatten_json_body(
 
     match parsed {
         Ok(()) => Ok(()),
+        Err(_) if flattener.over_room => {
+            Err("JSON parsing error: SecArgumentsLimit exceeded".into())
+        }
         Err(_) if flattener.budget.exceeded() => Err(format!(
             "JSON parsing error: {}",
             flattener.budget.message()
         )),
+        // v3's message ends so (`json_depth_limit_exceeded_msg`)
         Err(_) if flattener.depth_hit => Err(format!(
-            "JSON body nested more than {MAX_JSON_DEPTH} levels; only part of the body \
-             was inspected"
+            "JSON parsing error: more than {} nested arrays and objects. Parsing depth \
+             limit exceeded",
+            flattener.max_depth
         )),
         Err(e) => Err(format!("JSON parsing error: {e}")),
     }
@@ -93,7 +105,14 @@ struct Flattener<'a> {
     path: String,
     args: &'a mut HashMapCollection,
     budget: ArgumentBudget,
-    /// Whether parsing stopped at [`MAX_JSON_DEPTH`].
+    /// How many more arguments SecArgumentsLimit allows
+    room: usize,
+    /// Whether parsing stopped there
+    over_room: bool,
+    /// Most nested arrays and objects: `SecRequestBodyJsonDepthLimit`, or
+    /// [`MAX_JSON_DEPTH`]
+    max_depth: usize,
+    /// Whether parsing stopped there.
     depth_hit: bool,
     /// ModSecurity v2 naming (`SecJsonArgNames V2`), when selected.
     v2: Option<V2Names>,
@@ -155,9 +174,14 @@ impl Flattener<'_> {
             Some(v2) => v2.name(),
             None => self.path.clone(),
         };
+        if self.room == 0 {
+            self.over_room = true;
+            return Err(E::custom("SecArgumentsLimit exceeded"));
+        }
         if !self.budget.charge(name.len(), value.len()) {
             return Err(E::custom("JSON argument budget exceeded"));
         }
+        self.room -= 1;
         self.args.add(name, value);
         Ok(())
     }
@@ -184,10 +208,16 @@ impl<'a> Node<'_, 'a> {
     }
 
     fn scalar<E: de::Error>(self, value: String) -> Result<(), E> {
-        if self.depth > MAX_JSON_DEPTH {
+        self.flattener.push(value)
+    }
+
+    /// An array or object opens here: it is the `depth + 1`th nested one,
+    /// over the limit as v3 counts (`m_current_depth > m_max_depth`).
+    fn open<E: de::Error>(&mut self) -> Result<(), E> {
+        if self.depth + 1 > self.flattener.max_depth {
             return Err(self.flattener.limit());
         }
-        self.flattener.push(value)
+        Ok(())
     }
 }
 
@@ -231,18 +261,17 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
         self.scalar(v.to_string())
     }
 
+    // The request's own text (crate::bytes), before the budget counts it
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
-        self.scalar(v.to_string())
+        self.scalar(crate::bytes::text_str(v).into_owned())
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
-        self.scalar(v)
+        self.scalar(crate::bytes::text_string(v))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(self.flattener.limit());
-        }
+        self.open()?;
         if let Some(v2) = self.flattener.v2.as_mut() {
             v2.start_array();
         }
@@ -264,13 +293,12 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(self.flattener.limit());
-        }
+        self.open()?;
         let pushed = self.flattener.v2.as_mut().is_some_and(V2Names::start_map);
         // Each key arrives on its own, so a duplicated key adds every value
         // under the same name.
         while let Some(key) = map.next_key::<String>()? {
+            let key = crate::bytes::text_string(key);
             if let Some(v2) = self.flattener.v2.as_mut() {
                 v2.current = Some(key.clone());
             }
@@ -298,7 +326,7 @@ mod tests {
     /// full.
     fn flatten(body: &str) -> (Vec<(String, String)>, Result<(), String>) {
         let mut args = HashMapCollection::new();
-        let result = flatten_json_body(body.as_bytes(), &mut args, false);
+        let result = flatten_json_body(body.as_bytes(), &mut args, false, usize::MAX, None);
         let args = args
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -434,7 +462,9 @@ mod tests {
             "]".repeat(MAX_JSON_DEPTH)
         );
         let (args, result) = flatten(&over);
-        assert!(result.unwrap_err().contains("nested more than"));
+        assert!(result
+            .unwrap_err()
+            .ends_with("Parsing depth limit exceeded"));
         assert_eq!(args, pairs(&[("json.0", "x")]));
     }
 }

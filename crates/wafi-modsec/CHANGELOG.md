@@ -9,6 +9,25 @@ pins (see [`docs/conformance.md`](docs/conformance.md)).
 
 ## [Unreleased]
 
+Read **Changed** before upgrading: `MATCHED_VAR` and its relatives now end with
+the rule that set them, as in ModSecurity v3.
+
+### Added
+
+- `SERVER_NAME` from the `Host` header when the embedder names no server (lower case, without the port or a trailing dot; an IPv6 literal keeps its brackets), `REMOTE_HOST` as the client address, `AUTH_TYPE` as the scheme of the `Authorization` header, and `PATH_INFO` as the decoded path, as v3 fills them (`Transaction::addRequestHeader`, `Transaction::processURI`).
+- Quoted collection keys, `ARGS:'id'` and `ARGS:'/^(url|next)$/'`, in rule targets, exclusions and `SecRuleUpdateTargetBy*`; a `|` inside the quotes does not end the target. A quote left open, text after the closing quote, or a quoted expression that is empty or lacks its closing slash fails the load ("Invalid collection key selector"), as in v3.
+
+### Changed
+
+- `MATCHED_VAR`, `MATCHED_VARS`, `MATCHED_VAR_NAME` and `MATCHED_VARS_NAMES` are cleared after every rule, as v3's `RulesSet::cleanMatchedVars`; a later rule, or the next phase, no longer sees an earlier rule's match. Within a chain, `MATCHED_VARS` and `MATCHED_VARS_NAMES` now hold the matches of the starter and every link so far. The CRS count is unchanged.
+- A request target that starts with a scheme in any case (`HTTP://host/a`, `svn+ssh://host/a`, `http:/a`, `http:?a=b`) gives `REQUEST_FILENAME`, `REQUEST_BASENAME`, `REQUEST_URI` and the query from its path and query; `scheme://host` alone is `/` (`*` for `OPTIONS`). A target whose "scheme" is not one (`1http:`, `ht_tp:`, `:`) or is followed by something else (`host:443`) is kept as sent.
+
+### Fixed
+
+- `phase:request`, `phase:response` and `phase:logging` (any case) name phases 2, 4 and 5, as v3 reads them; they failed the load.
+- A chain link's `status:` sets the status of the starter's `deny` unless the starter names one.
+- A `SecAction` takes its phase's `SecDefaultAction` `status`, and its `block` runs that default's disruptive action.
+
 ## [0.20.0] - 2026-12-22
 
 CRS conformance: 5,063 of 5,184 runnable cases, unchanged. Read **Changed**

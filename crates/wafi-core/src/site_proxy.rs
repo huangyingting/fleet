@@ -2308,7 +2308,8 @@ async fn body_phase(
         authority: parts.uri.authority().map(|a| a.as_str()),
         peer: SocketAddr::new(ctx.ip, peer.port()),
     };
-    let verdict = waf.check_body(&head, bytes)?;
+    let pending = parts.extensions.get::<crate::waf::PendingHead>();
+    let verdict = waf.check_body_after(&head, bytes, pending)?;
     let (tag, denial) = crate::guard::waf_verdict(
         app,
         ctx,

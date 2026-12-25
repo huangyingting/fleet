@@ -102,6 +102,10 @@ pub(super) struct RulePlan {
     /// Lengths below which a value of a narrow alphabet cannot match, as it
     /// stands before the rule's transformations.
     pub(super) too_short: Option<TooShort>,
+    /// The rule's group, the rules of its phase with its transformation
+    /// chain whose operators need a string, and its slot in the group
+    /// (super::literals).
+    pub(super) literal_slot: Option<(u32, u32)>,
 }
 
 /// What a rule's operator needs of a value made only of token bytes (letters,
@@ -121,6 +125,18 @@ impl TooShort {
         len <= 64
             && (len < self.token && value.iter().copied().all(is_token)
                 || len < self.alphanumeric && value.iter().all(u8::is_ascii_alphanumeric))
+    }
+
+    /// Whether a value whose bytes have `profile` cannot match once
+    /// transformed: what [`rules_out`](Self::rules_out) checks, for a value
+    /// of any length.
+    #[inline]
+    pub(super) fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        use crate::operators::requirements::{ALPHANUMERIC, DOTTED, TOKEN};
+        let len = profile.len();
+        len < self.token && profile.within(&TOKEN)
+            || len < self.dotted && profile.within(&DOTTED)
+            || len < self.alphanumeric && profile.within(&ALPHANUMERIC)
     }
 
     /// Whether no value of a collection as wide as `width` can match.
@@ -243,6 +259,7 @@ impl RulePlan {
             },
             sources,
             too_short: TooShort::of(rule),
+            literal_slot: None,
             targets: rule
                 .variables
                 .iter()
@@ -706,8 +723,9 @@ mod tests {
         let rules = r#"
             SecRule REQUEST_METHOD "@streq POST" "id:10,phase:1,pass"
             SecRule TX:LEVEL "@lt 3" "id:11,phase:1,pass,log,msg:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR}'"
-            SecRule TX:limit "@gt 4" "id:12,phase:1,pass"
-            SecRule MATCHED_VAR "@streq 5" "id:13,phase:1,pass,setvar:'tx.level=9'"
+            SecRule TX:limit "@gt 4" "id:12,phase:1,pass,log,msg:'%{MATCHED_VARS_NAMES}'"
+            SecRule MATCHED_VAR "@unconditionalMatch" "id:20,phase:1,pass"
+            SecRule TX:limit "@streq 5" "id:13,phase:1,pass,setvar:'tx.level=9'"
             SecRule TX:Level "@lt 3" "id:14,phase:2,pass"
             SecRule TX:Level "@gt 3" "id:15,phase:2,pass,setvar:'!tx.level'"
             SecRule TX:LEVEL "@gt 3" "id:16,phase:2,pass"
@@ -716,6 +734,14 @@ mod tests {
             SecRule TX:limit "@eq 5" "id:19,phase:2,pass"
         "#;
         same_with_and_without_plans(rules, &["10", "11", "12", "13", "15", "17", "18"]);
+        // A rule's matches are gone when the next rule starts, as in
+        // ModSecurity v3.
+        let ruleset = CompiledRuleset::from_string(&format!("{SETUP}{rules}")).unwrap();
+        assert!(!outcome(ruleset, false, &REQUEST)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("\"20\""));
     }
 
     #[test]

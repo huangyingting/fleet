@@ -108,11 +108,7 @@ fn leading_number(text: &[u8], radix: u32) -> i64 {
             n.saturating_mul(i64::from(radix))
                 .saturating_add(i64::from(d))
         });
-    if negative {
-        -magnitude
-    } else {
-        magnitude
-    }
+    if negative { -magnitude } else { magnitude }
 }
 
 #[cfg(test)]

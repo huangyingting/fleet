@@ -8,7 +8,7 @@ mod initial;
 mod record;
 
 pub(super) use initial::InitialState;
-use record::{MatchDataLog, MessageRecord, Records, RuleAt};
+use record::{DataRecord, MatchDataLog, MessageRecord, Records, RuleAt};
 
 use super::chain::ChainState;
 use super::control::{CtlDirective, TransactionControls};
@@ -18,17 +18,19 @@ use super::phase::Phase;
 use super::plan::{RulePlan, TargetPlan, Widths};
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
 use super::scoring::ANOMALY_SCORE;
+use super::values::ValueCache;
 use crate::actions::{
-    DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation, named_status,
+    named_status, DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation,
 };
 use crate::error::Result;
-use crate::operators::{Operator, compile_operator};
+use crate::operators::{compile_operator, Operator};
 use crate::parser::{
     Action, ControlAction, DataAction, DisruptiveAction, OperatorSpec, VariableSpec,
 };
+use crate::transformations::TransformationPipeline;
 use crate::variables::{
-    CAPTURE_KEYS, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
-    TxCollection, VariableResolver, since_epoch,
+    since_epoch, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
+    TxCollection, VariableResolver, CAPTURE_KEYS,
 };
 
 /// Whether a lowercased Content-Type denotes a JSON body.
@@ -130,13 +132,15 @@ struct RuleMatch {
     matched_variable: Option<MatchedVariable>,
 }
 
-/// Where the record of the rule that matched last is while its variable and
-/// value are still only in `matched_vars`: the last entry of the transaction's
-/// records, or of those held for a chain that has not completed.
+/// Where the record of the rule (or chain starter) that matched last is while
+/// its variable and value are still only in `matched_vars`, the rule's first
+/// match: an entry of the transaction's records, or of those held for a chain
+/// that has not completed. It takes them when the rule is over
+/// (`Transaction::close_rule`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenRecord {
-    Recorded,
-    Held,
+    Recorded(usize),
+    Held(usize),
 }
 
 /// The scope of an `allow`, as ModSecurity v3 names it
@@ -235,6 +239,11 @@ pub struct SetVarEffect {
 }
 
 impl Transaction {
+    /// The rules this transaction runs.
+    pub fn ruleset(&self) -> &CompiledRuleset {
+        &self.ruleset
+    }
+
     /// The audit mode selected by the last `ctl:auditEngine` action, if any.
     /// The embedding application is responsible for writing the audit log.
     pub fn audit_engine_override(&self) -> Option<super::control::AuditEngineMode> {
@@ -256,6 +265,7 @@ impl Transaction {
         // when no processor ran: CRS 901340 (`!@rx`) relies on it to force
         // REQUEST_BODY for unknown content types.
         request.body_processor_empty_present = !ruleset.body_config().request_body_variable_always;
+        request.limits = ruleset.body_config().limits;
         Self {
             ruleset,
             request,
@@ -374,9 +384,10 @@ impl Transaction {
     /// (`Transaction::processURI`, `src/transaction.cc`); CRS 920430 checks
     /// the result against `tx.allowed_http_versions`.
     pub fn process_uri(&mut self, uri: &str, method: &str, protocol: &str) -> Result<()> {
-        self.request.set_uri(uri);
-        self.request.set_method(method);
-        self.request.set_protocol(protocol);
+        // The request's own text (crate::bytes)
+        self.request.set_method(&crate::bytes::text_str(method));
+        self.request.set_uri(&crate::bytes::text_str(uri));
+        self.request.set_protocol(&crate::bytes::text_str(protocol));
         Ok(())
     }
 
@@ -389,16 +400,20 @@ impl Transaction {
     /// so byte-aware operators inspect it without replacement characters, as
     /// with [`add_request_header_bytes`](Self::add_request_header_bytes).
     pub fn process_uri_bytes(&mut self, uri: &[u8], method: &[u8], protocol: &[u8]) -> Result<()> {
-        self.process_uri(
-            &crate::bytes::text_cow(uri),
-            &crate::bytes::text_cow(method),
-            &crate::bytes::text_cow(protocol),
-        )
+        // Made text once: process_uri would escape the stand-ins again
+        self.request.set_method(&crate::bytes::text_cow(method));
+        self.request.set_uri(&crate::bytes::text_cow(uri));
+        self.request.set_protocol(&crate::bytes::text_cow(protocol));
+        Ok(())
     }
 
     /// Add a request header.
     pub fn add_request_header(&mut self, name: &str, value: &str) -> Result<()> {
-        self.request.add_header(name, value);
+        // The request's own text (crate::bytes)
+        self.request.add_header(
+            &crate::bytes::text_str(name),
+            &crate::bytes::text_str(value),
+        );
         Ok(())
     }
 
@@ -409,10 +424,12 @@ impl Transaction {
     /// has the same matching semantics and limitations as body byte input; it
     /// does not change the engine's internal string-based collections.
     pub fn add_request_header_bytes(&mut self, name: &[u8], value: &[u8]) -> Result<()> {
-        self.add_request_header(
+        // Made text once: add_request_header would escape the stand-ins again
+        self.request.add_header(
             &crate::bytes::text_cow(name),
             &crate::bytes::text_cow(value),
-        )
+        );
+        Ok(())
     }
 
     /// Process request headers (Phase 1).
@@ -595,7 +612,11 @@ impl Transaction {
 
     /// Add a response header.
     pub fn add_response_header(&mut self, name: &str, value: &str) -> Result<()> {
-        self.response.add_header(name, value);
+        // The response's own text (crate::bytes)
+        self.response.add_header(
+            &crate::bytes::text_str(name),
+            &crate::bytes::text_str(value),
+        );
         Ok(())
     }
 
@@ -606,10 +627,12 @@ impl Transaction {
     /// has the same matching semantics and limitations as body byte input; it
     /// does not change the engine's internal string-based collections.
     pub fn add_response_header_bytes(&mut self, name: &[u8], value: &[u8]) -> Result<()> {
-        self.add_response_header(
+        // Made text once: add_response_header would escape the stand-ins again
+        self.response.add_header(
             &crate::bytes::text_cow(name),
             &crate::bytes::text_cow(value),
-        )
+        );
+        Ok(())
     }
 
     /// Process response headers (Phase 3).
@@ -772,18 +795,25 @@ impl Transaction {
     fn run_phase(&mut self, phase: Phase) -> Result<()> {
         let mut open_record = None;
         let result = self.run_rules(phase, &mut open_record);
-        // The phase is over and its last match stays `MATCHED_VAR` for the
-        // next one, so this one record gets a copy.
-        if open_record == Some(OpenRecord::Recorded) {
-            if let (Some(record), Some((name, value))) = (
-                self.matched_data.records_mut().last_mut(),
-                self.matched_vars.first(),
-            ) {
-                record.variable.clone_from(name);
-                record.value.clone_from(value);
-            }
-        }
+        self.close_rule(&mut open_record);
         result
+    }
+
+    /// A rule (or a chain, links and all) is over: as ModSecurity v3 clears
+    /// MATCHED_VAR, MATCHED_VARS and their names after each rule
+    /// (`RulesSet::cleanMatchedVars`), the rule's record takes its first
+    /// match's variable and value from them, and they are emptied.
+    fn close_rule(&mut self, open_record: &mut Option<OpenRecord>) {
+        if let Some(OpenRecord::Recorded(at)) = *open_record {
+            if let (Some((variable, value)), Some((name, matched))) =
+                (self.matched_data.get_mut(at), self.matched_vars.first_mut())
+            {
+                *variable = std::mem::take(name);
+                *value = std::mem::take(matched);
+            }
+            *open_record = None;
+        }
+        self.matched_vars.clear();
     }
 
     /// Run the rules of a phase. `open_record` is set while the last record
@@ -831,7 +861,10 @@ impl Transaction {
             }
             _ => 0,
         };
-        self.run_rules_from(rules, plans, start, phase, open_record)
+        let mut values = ValueCache::take();
+        let result = self.run_rules_from(rules, plans, start, phase, open_record, &mut values);
+        values.give_back();
+        result
     }
 
     /// Run `rules`, the rules of `phase`, from the one at `start`. `plans`
@@ -843,6 +876,7 @@ impl Transaction {
         start: usize,
         phase: Phase,
         open_record: &mut Option<OpenRecord>,
+        values: &mut ValueCache,
     ) -> Result<()> {
         let mut chain_state = ChainState::new();
         // A chain is one logical rule: the starter's actions fire only when
@@ -852,7 +886,7 @@ impl Transaction {
         let mut pending_chain_actions: Option<(usize, Vec<&ControlAction>)> = None;
         // What each link matched, held with the starter's id: a chain that
         // fails part-way did not match, so it leaves nothing in matched_data.
-        let mut pending_chain_data: Vec<MatchedData> = Vec::new();
+        let mut pending_chain_data: Vec<DataRecord> = Vec::new();
         let mut skip_count: u32 = 0;
         // Set by a matched `skipAfter`: where to resume, which is `None` when
         // the marker does not exist. Resolved at load time
@@ -864,6 +898,12 @@ impl Transaction {
         let mut matches = Vec::new();
         let mut idx = start;
         while idx < rules.len() {
+            // Each rule starts with no MATCHED_VARS but its own; a chain's
+            // links add theirs to the starter's.
+            if !chain_state.in_chain {
+                self.close_rule(open_record);
+            }
+
             // Handle skip. A chain is one rule, as in ModSecurity v3, whose
             // links are children of their starter: its links are passed over
             // with it.
@@ -908,14 +948,15 @@ impl Transaction {
             // starter. A removal selects a chain by its starter: the id or a
             // tag of a link takes nothing out of a chain that is running.
             if !chain_state.in_chain
-                && (self.controls.is_rule_removed(rule.id.as_deref())
-                    || self.controls.is_rule_removed_by_tag(rule.tags()))
+                && self
+                    .controls
+                    .removes_rule(rule.id_number, rule.tag_bloom, rule.tags())
             {
                 if rule.is_chain {
                     chain_state.reset();
                     pending_chain_actions = None;
                     pending_chain_data.clear();
-                    open_record.take_if(|open| *open == OpenRecord::Held);
+                    open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     idx += 1;
                     while idx < rules.len() && rules[idx - 1].is_chain {
                         idx += 1;
@@ -946,10 +987,11 @@ impl Transaction {
                             self.tx.uses_default(initial.tx(), comparison.position)
                         })
                         && !self.controls.has_target_removals(rule.id.as_deref())
-                        && !self.controls.has_tag_target_removals(rule.tags())
+                        && !(self.controls.may_remove_targets_by_tag(rule.tag_bloom)
+                            && self.controls.has_tag_target_removals(rule.tags()))
                 });
             if comparison.is_none() && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths)) {
-                self.evaluate_rule(rule, plan, &mut matches)?;
+                self.evaluate_rule(rule, plan, &mut matches, values)?;
             }
             let prepared = comparison.and_then(|comparison| comparison.record.as_ref());
             let matched = prepared.is_some() || !matches.is_empty();
@@ -957,36 +999,14 @@ impl Transaction {
             let mut captures = Vec::new();
 
             if matched {
-                // MATCHED_VARS is scoped to the current rule in ModSecurity,
-                // so this replaces rather than appends -- otherwise a later
-                // rule would read the previous rule's matches. The record of
-                // the rule before takes its variable and value from there
-                // now that no rule reads them any more.
-                if let Some(open) = open_record.take() {
-                    let record = match open {
-                        OpenRecord::Recorded => self.matched_data.records_mut().last_mut(),
-                        OpenRecord::Held => pending_chain_data.last_mut(),
-                    };
-                    if let (Some(record), Some((name, value))) =
-                        (record, self.matched_vars.first_mut())
-                    {
-                        record.variable = std::mem::take(name);
-                        record.value = std::mem::take(value);
-                    }
-                }
+                // MATCHED_VARS hold the matches of this rule, and of the
+                // links before it in a chain (`close_rule` empties them when
+                // a rule is over).
                 if let Some(record) = prepared {
                     self.matched_data
                         .push_prepared(RuleAt { phase, index: idx }, &self.ruleset);
-                    self.matched_vars.truncate(1);
-                    if let Some((name, value)) = self.matched_vars.first_mut() {
-                        name.clone_from(&record.variable);
-                        value.clone_from(&record.value);
-                    } else {
-                        self.matched_vars
-                            .push((record.variable.clone(), record.value.clone()));
-                    }
-                } else {
-                    self.matched_vars.clear();
+                    self.matched_vars
+                        .push((record.variable.clone(), record.value.clone()));
                 }
 
                 // What a match does was worked out when the rules loaded.
@@ -1000,6 +1020,18 @@ impl Transaction {
                         .as_ref()
                         .and_then(|(start, _)| rules[*start].id.as_deref())
                 });
+                // The rule whose id that is, for the records.
+                let link_rule = if rule.id.is_some() {
+                    Some(RuleAt { phase, index: idx })
+                } else {
+                    pending_chain_actions
+                        .as_ref()
+                        .filter(|(start, _)| rules[*start].id.is_some())
+                        .map(|&(start, _)| RuleAt {
+                            phase,
+                            index: start,
+                        })
+                };
 
                 // `capture` and `setvar` run once for each variable the
                 // operator matched, in order, as libmodsecurity does
@@ -1018,23 +1050,36 @@ impl Transaction {
                     if let Some(var) = m.matched_variable {
                         whole = var.portion;
                         // The audit record keeps the first match only: one
-                        // entry per rule, however many values it hit. Its
-                        // variable and value stay in `matched_vars` until the
-                        // next match replaces them (`OpenRecord`).
+                        // entry per rule, however many values it hit. A rule's
+                        // or a chain starter's variable and value stay in
+                        // `matched_vars` until the rule is over
+                        // (`OpenRecord`); a later link's are copied.
                         // A chain link's entry waits for the chain to complete.
                         if n == 0 {
-                            let entry = MatchedData {
-                                rule_id: link_rule_id.map(str::to_string),
-                                variable: String::new(),
-                                value: String::new(),
+                            let link = chain_state.in_chain;
+                            let entry = DataRecord {
+                                rule: link_rule,
+                                variable: if link {
+                                    var.name.clone()
+                                } else {
+                                    String::new()
+                                },
+                                value: if link {
+                                    var.value.clone()
+                                } else {
+                                    String::new()
+                                },
                                 matched_portion: if capture { whole.clone() } else { whole.take() },
                             };
-                            if rule.is_chain || chain_state.in_chain {
+                            if link {
                                 pending_chain_data.push(entry);
-                                *open_record = Some(OpenRecord::Held);
+                            } else if rule.is_chain {
+                                pending_chain_data.push(entry);
+                                *open_record = Some(OpenRecord::Held(pending_chain_data.len() - 1));
                             } else {
-                                self.matched_data.records_mut().push(entry);
-                                *open_record = Some(OpenRecord::Recorded);
+                                let at = self.matched_data.len();
+                                self.matched_data.push(entry, &self.ruleset);
+                                *open_record = Some(OpenRecord::Recorded(at));
                             }
                         }
                         self.matched_vars.push((var.name, var.value));
@@ -1075,11 +1120,11 @@ impl Transaction {
                 let record_id = !chain_state.in_chain || pending_chain_actions.is_some();
                 let (acting_index, held_controls) = if chain_state.in_chain {
                     chain_state.reset();
+                    let base = self.matched_data.len();
                     self.matched_data
-                        .records_mut()
-                        .append(&mut pending_chain_data);
-                    if *open_record == Some(OpenRecord::Held) {
-                        *open_record = Some(OpenRecord::Recorded);
+                        .append(&mut pending_chain_data, &self.ruleset);
+                    if let Some(OpenRecord::Held(at)) = *open_record {
+                        *open_record = Some(OpenRecord::Recorded(base + at));
                     }
                     pending_chain_actions.take().unwrap_or((idx, Vec::new()))
                 } else {
@@ -1254,7 +1299,7 @@ impl Transaction {
                     chain_state.reset();
                     pending_chain_actions = None;
                     pending_chain_data.clear();
-                    open_record.take_if(|open| *open == OpenRecord::Held);
+                    open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     while idx < rules.len() && rules[idx].is_chain {
                         idx += 1;
                     }
@@ -1285,6 +1330,7 @@ impl Transaction {
         rule: &CompiledRule,
         plan: Option<&RulePlan>,
         matches: &mut Vec<RuleMatch>,
+        values: &mut ValueCache,
     ) -> Result<()> {
         let resolver = VariableResolver::new(
             &self.request,
@@ -1328,6 +1374,8 @@ impl Transaction {
         let expands_operand = !rule.operand_unresolvable && rule.operand_has_macro;
         let mut within_list = None;
         let mut dynamic_operator: Option<Option<Arc<dyn Operator>>> = None;
+        // A numeric comparison is built in place rather than compiled.
+        let mut numeric_operator: Option<Option<crate::operators::comparison::Numeric>> = None;
 
         // Apply transformations and match every value, as the resolver
         // produces it: no target's values are gathered first.
@@ -1343,7 +1391,17 @@ impl Transaction {
         // always has a value, the count. The same holds for a rule whose
         // targets `ctl:` exclusions removed entirely.
         let too_short = plan.and_then(|plan| plan.too_short.as_ref());
-        let mut test = |name: TargetName<'_>, value: Cow<'_, str>| {
+        let chain = rule.transformations.id();
+        let literal_slot = plan
+            .and_then(|plan| plan.literal_slot)
+            .and_then(|(group, slot)| Some((self.ruleset.chain_literals(group)?, slot)));
+        // The last value (by where the request holds it) the rule did not
+        // match.
+        let mut last_miss: Option<(usize, usize)> = None;
+        let mut test = |name: TargetName<'_>,
+                        value: Cow<'_, str>,
+                        cacheable: bool,
+                        values: &mut ValueCache| {
             let operator: &dyn Operator = if !expands_operand {
                 rule.operator.as_ref()
             } else if let Some(key) = plan.and_then(|p| p.within_tx_key.as_deref()) {
@@ -1351,6 +1409,19 @@ impl Transaction {
                     let list = self.tx.values(key).first().map_or("", String::as_str);
                     crate::operators::WithinList::new(list)
                 })
+            } else if let Some(numeric) = numeric_operator.get_or_insert_with(|| {
+                use crate::parser::OperatorName::{Eq, Ge, Gt, Le, Lt};
+                matches!(rule.operator_spec.name, Eq | Gt | Lt | Ge | Le)
+                    .then(|| {
+                        let expanded = self.expand_operator_macros(&rule.operator_spec.argument);
+                        crate::operators::comparison::Numeric::new(
+                            rule.operator_spec.name,
+                            &expanded,
+                        )
+                    })
+                    .flatten()
+            }) {
+                numeric.as_operator()
             } else {
                 let compiled = dynamic_operator.get_or_insert_with(|| {
                     let expanded = self.expand_operator_macros(&rule.operator_spec.argument);
@@ -1383,6 +1454,113 @@ impl Transaction {
                 }
             };
 
+            // What the operator made of the value, transformed: the match is
+            // recorded with the variable's name and that text.
+            // Whether the value matched (and was recorded).
+            let mut record = |transformed: &str, result: crate::operators::OperatorResult| {
+                let hit = result.matched != rule.operator_negated;
+                if hit {
+                    let matched = MatchedVariable {
+                        name: name.rendered(),
+                        // ModSecurity's MATCHED_VAR is the *variable's* value,
+                        // not the portion the operator hit. The portion is
+                        // reported separately, since an audit log wants both:
+                        // the value to judge the match, the portion to see
+                        // what triggered it.
+                        value: transformed.to_owned(),
+                        portion: result.matched_value,
+                    };
+                    matches.push(RuleMatch {
+                        captures: result.captures,
+                        matched_variable: Some(matched),
+                    });
+                }
+                hit
+            };
+
+            // A value the request holds is transformed once per chain in a
+            // phase, and the profile of what that made of it answers the
+            // operator's checks for every rule with the chain
+            // (super::values).
+            // A value the request holds that this rule found no match in
+            // before (the same string, as a repeated argument name is) is
+            // not tested again: its result is the same.
+            let held = match &value {
+                Cow::Borrowed(value) if cacheable => Some((value.as_ptr() as usize, value.len())),
+                _ => None,
+            };
+            if held.is_some() && held == last_miss {
+                return;
+            }
+
+            // multiMatch: see `match_stages`.
+            if let (Cow::Borrowed(value), true) = (&value, cacheable && rule.multi_match) {
+                match match_stages(values, value, rule, operator, too_short) {
+                    Ok(Some((stage, result))) => {
+                        record(values.get(stage, value).0, result);
+                        return;
+                    }
+                    Ok(None) => {
+                        last_miss = held;
+                        return;
+                    }
+                    // The cache is full: every stage again, uncached.
+                    Err(()) => {}
+                }
+            }
+
+            if let (Cow::Borrowed(value), true) = (&value, cacheable && !rule.multi_match) {
+                let entry = match values.find(value, chain) {
+                    Some(entry) => entry,
+                    None => {
+                        // A value the rule's regex cannot match whatever the
+                        // transformations make of it is not transformed.
+                        if let Some(bounds) = too_short {
+                            let ruled_out = match values.untransformed(value) {
+                                Some(profile) => bounds.rules_out_profile(profile),
+                                None => bounds.rules_out(value.as_bytes()),
+                            };
+                            if ruled_out {
+                                last_miss = held;
+                                return;
+                            }
+                        }
+                        match values.insert(value, chain, rule.transformations.apply(value)) {
+                            Ok(entry) => entry,
+                            Err(transformed) => {
+                                let result =
+                                    operator.execute_for_rule(&transformed, rule.operator_negated);
+                                if !record(&transformed, result) {
+                                    last_miss = held;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                };
+                // A rule whose regex needs a string the value does not hold
+                // does not match (super::literals). The strings are looked
+                // for once a rule's own checks leave the value in question.
+                let profile = *values.get(entry, value).1;
+                let ruled_out = operator.rules_out_profile(&profile)
+                    || literal_slot.is_some_and(|(literals, slot)| {
+                        !values.has_literal(entry, value, literals, slot)
+                    });
+                let (transformed, profile) = values.get(entry, value);
+                let hit = record(
+                    transformed,
+                    if ruled_out {
+                        crate::operators::OperatorResult::no_match()
+                    } else {
+                        operator.execute_profiled(transformed, rule.operator_negated, profile)
+                    },
+                );
+                if !hit {
+                    last_miss = held;
+                }
+                return;
+            }
+
             // A value the rule's regex cannot match whatever the
             // transformations make of it is not transformed.
             if too_short.is_some_and(|bounds| bounds.rules_out(value.as_bytes())) {
@@ -1405,28 +1583,7 @@ impl Transaction {
                 let result = operator.execute_for_rule(&transformed, rule.operator_negated);
                 (transformed, result)
             };
-
-            let final_match = if rule.operator_negated {
-                !result.matched
-            } else {
-                result.matched
-            };
-
-            if final_match {
-                let matched = MatchedVariable {
-                    name: name.rendered(),
-                    // ModSecurity's MATCHED_VAR is the *variable's* value, not
-                    // the portion the operator hit. The portion is reported
-                    // separately, since an audit log wants both: the value to
-                    // judge the match, the portion to see what triggered it.
-                    value: transformed.into_owned(),
-                    portion: result.matched_value,
-                };
-                matches.push(RuleMatch {
-                    captures: result.captures,
-                    matched_variable: Some(matched),
-                });
-            }
+            record(&transformed, result);
         };
 
         // A spec in count mode (`&VAR`) contributes the *number* of matching
@@ -1440,7 +1597,8 @@ impl Transaction {
         // are hoisted so rules with no exclusion -- effectively all of them --
         // pay one comparison rather than a scan per variable.
         let filter_by_id = self.controls.has_target_removals(rule.id.as_deref());
-        let filter_by_tag = self.controls.has_tag_target_removals(rule.tags());
+        let filter_by_tag = self.controls.may_remove_targets_by_tag(rule.tag_bloom)
+            && self.controls.has_tag_target_removals(rule.tags());
         let rule_has_removals = filter_by_id || filter_by_tag;
 
         for (position, spec) in rule.variables.iter().enumerate() {
@@ -1456,6 +1614,34 @@ impl Transaction {
                 && self
                     .controls
                     .removes_from_variable(rule.id.as_deref(), rule.tags(), spec);
+            let cacheable = chain != 0 && super::values::holds_request_data(spec.name);
+            // A rule that no value of the target can match, by what the
+            // values hold together, passes over the whole target: its
+            // operator's checks of the values' profiles, and the strings its
+            // regex needs (super::literals). A negated one would match every
+            // value, and a count counts them.
+            if cacheable
+                && spec.selection.is_none()
+                && !spec.count_mode
+                && !rule.operator_negated
+                && !rule.multi_match
+                && !expands_operand
+            {
+                let summary = values.summary(
+                    spec.name,
+                    &rule.transformations,
+                    literal_slot.map(|(literals, _)| literals),
+                    |visit| resolver.visit_all(spec.name, |_, value| visit(value)),
+                );
+                if summary.is_some_and(|summary| {
+                    summary
+                        .profile
+                        .is_some_and(|profile| rule.operator.rules_out_profile(profile))
+                        || literal_slot.is_some_and(|(_, slot)| !summary.holds(slot))
+                }) {
+                    continue;
+                }
+            }
             let each = |name: ResolvedName<'_>, value: Cow<'_, str>| {
                 if filter_targets {
                     // Rendered only for a target a `ctl:` exclusion can concern.
@@ -1475,7 +1661,7 @@ impl Transaction {
                 if spec.count_mode {
                     count += 1;
                 } else {
-                    test(TargetName::Value(name), value);
+                    test(TargetName::Value(name), value, cacheable, values);
                 }
             };
             // A target the plan prepared is read where the plan says; the
@@ -1499,7 +1685,13 @@ impl Transaction {
                 Some(TargetPlan::Resolver) | None => resolver.visit(spec, each),
             }
             if spec.count_mode {
-                test(TargetName::Count(spec), Cow::Owned(count.to_string()));
+                let mut digits = [0u8; 20];
+                test(
+                    TargetName::Count(spec),
+                    Cow::Borrowed(decimal(count, &mut digits)),
+                    false,
+                    values,
+                );
             }
         }
 
@@ -1633,11 +1825,84 @@ impl Transaction {
 
         // The rule's own text is copied only where TX has to own it.
         match change {
-            SetVarChange::Set(value) => self.tx.set(name.into_owned(), value),
+            SetVarChange::Set(value) => self.tx.set_str(&name, value),
             SetVarChange::Increment(n) => self.tx.increment(&name, n),
             SetVarChange::Decrement(n) => self.tx.decrement(&name, n),
             SetVarChange::Delete => self.tx.delete(&name),
         }
+    }
+}
+
+/// `n` in decimal, written into `digits`.
+fn decimal(mut n: usize, digits: &mut [u8; 20]) -> &str {
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&digits[at..]).expect("ASCII digits")
+}
+
+/// The first stage of `value` at which `rule`'s `operator` (with the rule's
+/// negation) matches, a `multiMatch` rule's match, as
+/// `TransformationPipeline::find_stage` finds it: the value before any
+/// transformation, then after each transformation that changed it. Each
+/// stage is the entry of the chain of the transformations so far
+/// (`CompiledRule::stage_pipelines`), made from the stage before and kept for
+/// the other rules with that chain. The entry of the stage that matched and
+/// the operator's result; `Err` when the cache is full.
+#[inline(never)]
+fn match_stages(
+    values: &mut ValueCache,
+    value: &str,
+    rule: &CompiledRule,
+    operator: &dyn Operator,
+    too_short: Option<&super::plan::TooShort>,
+) -> std::result::Result<Option<(usize, crate::operators::OperatorResult)>, ()> {
+    if too_short.is_some_and(|bounds| {
+        values
+            .untransformed(value)
+            .is_some_and(|profile| bounds.rules_out_profile(profile))
+    }) {
+        return Ok(None);
+    }
+    let mut stage = values.untransformed_entry(value).ok_or(())?;
+    let mut changed = true;
+    let mut stages = rule
+        .stage_pipelines
+        .get(1..)
+        .unwrap_or_default()
+        .iter()
+        .map(TransformationPipeline::id)
+        .zip(rule.transformations.transformations());
+    loop {
+        if changed {
+            let (text, profile) = values.get(stage, value);
+            // A stage holding none of the strings the operator needs is
+            // not searched.
+            let result = if operator.rules_out_profile(profile)
+                || operator.rules_out_bytes(&profile.bytes(text))
+            {
+                crate::operators::OperatorResult::no_match()
+            } else {
+                operator.execute_profiled(text, rule.operator_negated, profile)
+            };
+            if result.matched != rule.operator_negated {
+                return Ok(Some((stage, result)));
+            }
+        }
+        let Some((chain, transformation)) = stages.next() else {
+            return Ok(None);
+        };
+        let next = values
+            .derive(value, stage, chain, transformation)
+            .ok_or(())?;
+        changed = next != stage;
+        stage = next;
     }
 }
 
@@ -1736,6 +2001,13 @@ fn generate_unique_id(now: std::time::Duration) -> String {
 mod tests {
     use super::*;
     use crate::variables::Collection;
+
+    #[test]
+    fn counts_are_written_in_decimal() {
+        for n in [0, 7, 10, 4096, usize::MAX] {
+            assert_eq!(super::decimal(n, &mut [0; 20]), n.to_string());
+        }
+    }
 
     fn make_ruleset(rules: &str) -> Arc<CompiledRuleset> {
         Arc::new(CompiledRuleset::from_string(rules).unwrap())

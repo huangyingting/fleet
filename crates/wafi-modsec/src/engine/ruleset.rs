@@ -1,8 +1,11 @@
 //! Compiled ruleset for efficient rule matching.
 
+use super::control::tag_bloom;
+use super::literals::ChainLiterals;
+use super::values::UNTRANSFORMED;
 use crate::actions::{
-    apply_logging, execute_actions_without_metadata, rule_metadata, rule_metadata_after_defaults,
-    ActionResult, RuleMetadata, SetVarOp,
+    apply_logging, execute_actions_without_metadata, named_status, rule_metadata,
+    rule_metadata_after_defaults, ActionResult, DisruptiveOutcome, RuleMetadata, SetVarOp,
 };
 use crate::error::{Error, Result};
 use crate::operators::{
@@ -54,6 +57,16 @@ pub struct CompiledRule {
     /// Collected at load time: once a `ctl:ruleRemoveTargetByTag` has fired,
     /// every rule evaluated after it is asked for its tags.
     pub tags: Vec<String>,
+    /// The tags hashed into one word ([`tag_bloom`]): a transaction whose
+    /// `ctl:` removed rules or targets by tag compares the strings only of a
+    /// rule whose word shares a bit with the removed tags'.
+    pub(crate) tag_bloom: u64,
+    /// The id as a number, as `ctl:ruleRemoveById` ranges compare it.
+    pub(crate) id_number: Option<u64>,
+    /// For a `multiMatch` rule, the chain of each stage of its
+    /// transformations, numbered: none, the first transformation, the first
+    /// two, and so on (super::values). Empty for any other rule.
+    pub(crate) stage_pipelines: Box<[TransformationPipeline]>,
     /// Whether the operator runs at every stage of the transformation
     /// pipeline (`multiMatch`), not only on the transformed value. Collected
     /// at load time with the tags.
@@ -160,6 +173,10 @@ impl Rules {
     /// before running its parent's `executeActionsAfterFullMatch`
     /// (`src/rule_with_operator.cc`).
     ///
+    /// The same order decides the status of the starter's `deny`: a link's
+    /// `status` sets it (`Status::evaluate`) unless one run after it, nearer
+    /// the starter, does.
+    ///
     /// Called once the rules' actions are final, after the action updates.
     fn apply_chain_logging(&mut self) {
         for rules in self.by_phase.values_mut() {
@@ -179,9 +196,24 @@ impl Rules {
                     apply_logging(&rules[link].actions, &mut flags);
                 }
                 apply_logging(&rules[start].actions, &mut flags);
-                let metadata = &mut rules[start].metadata;
-                metadata.nolog = flags.nolog;
-                metadata.no_audit_log = flags.no_audit_log;
+                let link_status = chain
+                    .iter()
+                    .find_map(|&link| named_status(&rules[link].actions));
+                let starter = &mut rules[start];
+                starter.metadata.nolog = flags.nolog;
+                starter.metadata.no_audit_log = flags.no_audit_log;
+                if let Some(status) =
+                    link_status.filter(|_| named_status(&starter.actions).is_none())
+                {
+                    starter
+                        .actions
+                        .insert(0, Action::Metadata(MetadataAction::Status(status)));
+                    if let Some(DisruptiveOutcome::Deny(_) | DisruptiveOutcome::Block) =
+                        starter.on_match.disruptive
+                    {
+                        starter.on_match.disruptive = Some(DisruptiveOutcome::Deny(status));
+                    }
+                }
             }
         }
     }
@@ -200,6 +232,44 @@ impl Rules {
                     .and_then(|name| markers.get(name))
                     .and_then(|positions| positions.get(phase))
                     .copied();
+            }
+        }
+    }
+
+    /// Number every rule's transformation chain, the same chains alike and
+    /// no transformation as [`UNTRANSFORMED`], so that a phase can keep what
+    /// a chain made of a value for every rule with that chain
+    /// (super::values).
+    ///
+    /// Called once the rules' actions are final, after the action updates.
+    fn number_chains(&mut self) {
+        let mut numbers = HashMap::new();
+        let mut number = |identity| {
+            let next = UNTRANSFORMED + 1 + numbers.len() as u32;
+            *numbers.entry(identity).or_insert(next)
+        };
+        for rules in self.by_phase.values_mut() {
+            for rule in rules {
+                let pipeline = &rule.transformations;
+                let id = if pipeline.is_empty() {
+                    UNTRANSFORMED
+                } else {
+                    number(pipeline.identity())
+                };
+                if rule.multi_match {
+                    rule.stage_pipelines = (0..=pipeline.len())
+                        .map(|len| {
+                            let mut stage = pipeline.prefix(len);
+                            stage.set_id(if len == 0 {
+                                UNTRANSFORMED
+                            } else {
+                                number(pipeline.prefix_identity(len))
+                            });
+                            stage
+                        })
+                        .collect();
+                }
+                rule.transformations.set_id(id);
             }
         }
     }
@@ -223,6 +293,9 @@ pub struct CompiledRuleset {
     initial_state: Option<InitialState>,
     /// A plan for every rule, by phase and position.
     plans: HashMap<Phase, Vec<RulePlan>>,
+    /// The strings the operators of each group of rules need, a group being
+    /// the rules of a phase with one transformation chain (super::literals).
+    chain_literals: Vec<Option<ChainLiterals>>,
     /// The `SecComponentSignature` names, in the order written.
     components: Vec<String>,
 }
@@ -253,6 +326,7 @@ impl CompiledRuleset {
             body_config: super::body::BodyConfig::default(),
             initial_state: None,
             plans: HashMap::new(),
+            chain_literals: Vec::new(),
             components: Vec::new(),
         }
     }
@@ -330,6 +404,15 @@ impl CompiledRuleset {
                     ruleset.body_config.response_access = value
                 }
                 Directive::SecRequestBodyLimit(value) => ruleset.body_config.request_limit = value,
+                Directive::SecRequestBodyNoFilesLimit(value) => {
+                    ruleset.body_config.limits.no_files = Some(value)
+                }
+                Directive::SecArgumentsLimit(value) => {
+                    ruleset.body_config.limits.arguments = Some(value)
+                }
+                Directive::SecRequestBodyJsonDepthLimit(value) => {
+                    ruleset.body_config.limits.json_depth = Some(value)
+                }
                 Directive::SecResponseBodyLimit(value) => {
                     ruleset.body_config.response_limit = value
                 }
@@ -397,7 +480,10 @@ impl CompiledRuleset {
                         compile_operator_reporting(&rule.operator, &id)?
                     };
 
+                    let tags = extract_tags(&rule.actions);
                     let compiled = CompiledRule {
+                        id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
+                        stage_pipelines: Box::default(),
                         id,
                         phase,
                         variables: rule.variables,
@@ -407,7 +493,8 @@ impl CompiledRuleset {
                         operand_has_macro: operator_spec.argument.contains("%{"),
                         operator_spec,
                         transformations,
-                        tags: extract_tags(&rule.actions),
+                        tag_bloom: tags.iter().map(|tag| tag_bloom(tag)).fold(0, |a, b| a | b),
+                        tags,
                         multi_match: has_multi_match(&rule.actions),
                         skip_after_index: None,
                         on_match: execute_actions_without_metadata(&rule.actions, None),
@@ -448,9 +535,31 @@ impl CompiledRuleset {
                         pending_chain = Some((phase, idx));
                     }
                 }
-                Directive::SecAction(sec_action) => {
+                Directive::SecAction(mut sec_action) => {
                     // SecAction is like a rule that always matches
                     let phase = extract_phase(&sec_action.actions);
+                    // It runs the phase's `SecDefaultAction` first: a
+                    // `status` there is the status of its own `deny`, and its
+                    // `block` runs the defaults' disruptive action
+                    // (`Block::evaluate`, `src/actions/block.cc`), as the
+                    // parser resolves a rule's.
+                    let phase_defaults = defaults.get(&phase).map_or(&[][..], Vec::as_slice);
+                    if named_status(&sec_action.actions).is_none() {
+                        if let Some(status) = named_status(phase_defaults) {
+                            sec_action
+                                .actions
+                                .insert(0, Action::Metadata(MetadataAction::Status(status)));
+                        }
+                    }
+                    if let Some(inherited) = phase_defaults.iter().find(|a| {
+                        matches!(a, Action::Disruptive(d) if !matches!(d, DisruptiveAction::Block))
+                    }) {
+                        for action in &mut sec_action.actions {
+                            if *action == Action::Disruptive(DisruptiveAction::Block) {
+                                *action = inherited.clone();
+                            }
+                        }
+                    }
                     let id = extract_id(&sec_action.actions);
                     let transformations =
                         extract_transformations(&sec_action.actions, unicode_map.as_ref())?;
@@ -463,7 +572,10 @@ impl CompiledRuleset {
                     };
                     let operator = compile_operator(&operator_spec)?;
 
+                    let tags = extract_tags(&sec_action.actions);
                     let compiled = CompiledRule {
+                        id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
+                        stage_pipelines: Box::default(),
                         id,
                         phase,
                         variables: vec![],
@@ -473,7 +585,8 @@ impl CompiledRuleset {
                         operand_has_macro: operator_spec.argument.contains("%{"),
                         operator_spec,
                         transformations,
-                        tags: extract_tags(&sec_action.actions),
+                        tag_bloom: tags.iter().map(|tag| tag_bloom(tag)).fold(0, |a, b| a | b),
+                        tags,
                         multi_match: has_multi_match(&sec_action.actions),
                         skip_after_index: None,
                         on_match: execute_actions_without_metadata(&sec_action.actions, None),
@@ -533,6 +646,7 @@ impl CompiledRuleset {
         apply_action_updates(&mut ruleset, updated_rules, unicode_map.as_ref());
         ruleset.rules.apply_chain_logging();
         ruleset.rules.resolve_skip_targets();
+        ruleset.rules.number_chains();
         report_unresolvable_operands(&unresolvable_operands);
 
         // The rules are final now. An engine that is off runs none of them.
@@ -553,6 +667,13 @@ impl CompiledRuleset {
                 (*phase, plans)
             })
             .collect();
+        let rules = &ruleset.rules;
+        ruleset.chain_literals = super::literals::prepare(
+            ruleset
+                .plans
+                .iter_mut()
+                .map(|(phase, plans)| (rules.for_phase(*phase), plans.as_mut_slice())),
+        );
 
         Ok(ruleset)
     }
@@ -565,6 +686,12 @@ impl CompiledRuleset {
     /// The plans of a phase's rules, by position.
     pub(super) fn plans_for_phase(&self, phase: Phase) -> &[RulePlan] {
         self.plans.get(&phase).map_or(&[], Vec::as_slice)
+    }
+
+    /// The strings the operators of the rules of group `group` need.
+    #[inline]
+    pub(super) fn chain_literals(&self, group: u32) -> Option<&ChainLiterals> {
+        self.chain_literals.get(group as usize)?.as_ref()
     }
 
     /// This ruleset with no plans, so that every rule resolves its targets

@@ -354,6 +354,25 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
             }
+            if c == '\'' && s.contains(':') {
+                // A quoted collection key (`ARGS:'/^(a|b)$/'`, or the quotes
+                // of an XPath key) is part of the variable, quotes and all,
+                // as v3's scanner reads it. It ends at the line's end if the
+                // quote is not closed, which the variable parser refuses.
+                s.push(c);
+                self.advance();
+                while let Some(&c) = self.input.peek() {
+                    if is_line_terminator(c) {
+                        break;
+                    }
+                    s.push(c);
+                    self.advance();
+                    if c == '\'' {
+                        break;
+                    }
+                }
+                continue;
+            }
             if c.is_whitespace() || c == '"' || c == '\'' || c == '#' {
                 break;
             }
@@ -374,6 +393,20 @@ mod tests {
         let mut lexer = Lexer::new("SecRule");
         let token = lexer.next_token().unwrap();
         assert!(matches!(token.kind, TokenKind::Directive(s) if s == "SecRule"));
+    }
+
+    #[test]
+    fn a_quoted_collection_key_is_part_of_the_word() {
+        let mut lexer = Lexer::new("SecRule ARGS:'/a b|c/'|XML:/r/a[@b='c'] \"@rx x\"");
+        lexer.next_token();
+        let words: Vec<_> = std::iter::from_fn(|| lexer.next_token())
+            .map(|token| token.kind)
+            .collect();
+        assert!(
+            matches!(&words[..], [TokenKind::Word(w), TokenKind::QuotedString(op)]
+                if w == "ARGS:'/a b|c/'|XML:/r/a[@b='c']" && op == "@rx x"),
+            "{words:?}"
+        );
     }
 
     #[test]

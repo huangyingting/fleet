@@ -99,6 +99,22 @@ pub struct RequestData {
     pub server_addr: String,
     /// Server port.
     pub server_port: u16,
+    /// `SecArgumentsLimit` and `SecRequestBodyNoFilesLimit`, set by the
+    /// transaction before the request is read.
+    pub limits: BodyLimits,
+}
+
+/// `SecArgumentsLimit` and `SecRequestBodyNoFilesLimit`, when set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodyLimits {
+    /// Most arguments, query and body together (v3 counts `ARGS`); the ones
+    /// over it are not added.
+    pub arguments: Option<usize>,
+    /// Most request body bytes other than the files of a multipart body;
+    /// over it the body is a request body error.
+    pub no_files: Option<usize>,
+    /// `SecRequestBodyJsonDepthLimit`: most nested JSON arrays and objects.
+    pub json_depth: Option<usize>,
 }
 
 impl RequestData {
@@ -114,12 +130,16 @@ impl RequestData {
     /// from everything else. `REQUEST_FILENAME` (and `REQUEST_BASENAME`) is
     /// the path before the first `?`, and `REQUEST_URI` the whole URI, both
     /// `%XX`-decoded by `uri_decode` (a `+` and an invalid escape kept);
-    /// `REQUEST_URI` of an absolute-form URI starts at its path.
+    /// of a target that starts with a scheme, all but `REQUEST_URI_RAW`
+    /// start at its path ([`origin_form`]), which is `*` for an `OPTIONS`
+    /// request ([`set_method`](Self::set_method) first) that names none.
     /// `QUERY_STRING` stays raw; its arguments are form-decoded.
     pub fn set_uri(&mut self, uri: &str) {
         self.uri_raw = uri.to_string();
         let uri = uri.split_once('#').map_or(uri, |(before, _)| before);
-        self.uri = request_uri(&uri_decode(uri));
+        let target = origin_form(uri, self.method.eq_ignore_ascii_case("OPTIONS"));
+        let uri = target.as_ref();
+        self.uri = uri_decode(uri);
 
         if let Some((path, query)) = uri.split_once('?') {
             self.path = uri_decode(path);
@@ -182,7 +202,17 @@ impl RequestData {
 
     /// Parse query string into args_get.
     fn parse_query_string(&mut self, qs: &str) {
+        let mut room = self.argument_room();
         for pair in qs.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            // Past SecArgumentsLimit the rest are skipped, as in v3; not
+            // an error for the query string or a urlencoded body
+            if room == 0 {
+                break;
+            }
+            room -= 1;
             if let Some(pos) = pair.find('=') {
                 let key = &pair[..pos];
                 let value = &pair[pos + 1..];
@@ -190,11 +220,34 @@ impl RequestData {
                 let key = form_decode(key);
                 let value = form_decode(value);
                 self.args_get.add(key, value);
-            } else if !pair.is_empty() {
+            } else {
                 let key = form_decode(pair);
                 self.args_get.add(key, String::new());
             }
         }
+    }
+
+    /// How many more arguments SecArgumentsLimit allows (v3 counts `ARGS`,
+    /// the query's and the body's together).
+    fn argument_room(&self) -> usize {
+        self.limits.arguments.map_or(usize::MAX, |limit| {
+            limit.saturating_sub(self.args_get.count() + self.args_post.count())
+        })
+    }
+
+    /// SecRequestBodyNoFilesLimit for a body all of which counts (urlencoded,
+    /// JSON, XML): over it, the body is an error and is not parsed, as in v3.
+    fn over_no_files_limit(&mut self) -> bool {
+        if self
+            .limits
+            .no_files
+            .is_some_and(|limit| self.body.len() > limit)
+        {
+            self.inbound_data_error = true;
+            self.body_error = Some(NO_FILES_LIMIT_EXCEEDED.into());
+            return true;
+        }
+        false
     }
 
     /// Parse a `multipart/form-data` body with libmodsecurity v3's processor
@@ -217,7 +270,7 @@ impl RequestData {
     /// not valid UTF-8, and a lossy conversion would change its length,
     /// which `FILES_SIZES` and `FILES_COMBINED_SIZE` must report exactly.
     pub fn parse_multipart_body(&mut self, content_type: &str) -> bool {
-        let mp = super::multipart::parse(content_type, &self.body);
+        let mp = super::multipart::parse(content_type, &self.body, self.limits.no_files);
         for (name, line) in mp.part_headers {
             self.multipart_part_headers.add(name, line);
         }
@@ -234,6 +287,8 @@ impl RequestData {
         for name in mp.names {
             self.multipart_names.add(name.clone(), name);
         }
+        let mut room = self.argument_room();
+        let mut arguments_skipped = false;
         for part in mp.parts {
             if part.is_file() {
                 let size = part.value.len() as u64;
@@ -242,7 +297,12 @@ impl RequestData {
                 for filename in part.filenames {
                     self.files.add(part.name.clone(), filename);
                 }
+            } else if room == 0 {
+                // Over SecArgumentsLimit: skipped, the others still tried,
+                // and the skip reported (v3.0.19, GHSA-44gg-v9jw-j7ch)
+                arguments_skipped = true;
             } else {
+                room -= 1;
                 self.args_post
                     .add(part.name, crate::bytes::text_from_vec(part.value));
             }
@@ -251,12 +311,19 @@ impl RequestData {
         if let Some(e) = mp.error {
             self.body_error
                 .get_or_insert_with(|| format!("Multipart parsing error: {e}"));
-        } else if mp.part_headers_limit_exceeded {
-            // As v3.0.19 reports it (`Transaction::processRequestBody`)
+        } else if mp.part_headers_limit_exceeded
+            || self
+                .limits
+                .no_files
+                .is_some_and(|limit| mp.no_files_length > limit)
+        {
+            // As v3.0.19 reports them (`Transaction::processRequestBody`)
             self.inbound_data_error = true;
-            self.body_error.get_or_insert_with(|| {
-                "Request body excluding files is bigger than the maximum expected.".into()
-            });
+            self.body_error
+                .get_or_insert_with(|| NO_FILES_LIMIT_EXCEEDED.into());
+        } else if arguments_skipped {
+            self.body_error
+                .get_or_insert_with(|| "SecArgumentsLimit exceeded".into());
         }
         let parsed = !mp.flags.fatal;
         self.multipart = Some(mp.flags);
@@ -265,15 +332,34 @@ impl RequestData {
 
     /// Parse form body into args_post.
     pub fn parse_form_body(&mut self) {
+        // The transaction also reads bodies of no known type this way; v3
+        // applies the limit to urlencoded ones only
+        let urlencoded = self.headers.get("content-type").is_some_and(|v| {
+            v.first().is_some_and(|ct| {
+                ct.get(..33)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+            })
+        });
+        if urlencoded && self.over_no_files_limit() {
+            return;
+        }
         let body_str = self.body_str();
+        let mut room = self.argument_room();
         for pair in body_str.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            if room == 0 {
+                break;
+            }
+            room -= 1;
             if let Some(pos) = pair.find('=') {
                 let key = &pair[..pos];
                 let value = &pair[pos + 1..];
                 let key = form_decode(key);
                 let value = form_decode(value);
                 self.args_post.add(key, value);
-            } else if !pair.is_empty() {
+            } else {
                 // A parameter with no `=` is a name with an empty value, which
                 // is how application frameworks parse it. Dropping it here was
                 // a bypass: percent-encoding the `=` leaves a body with no
@@ -314,11 +400,21 @@ impl RequestData {
         if self.body.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(());
         }
+        if self.over_no_files_limit() {
+            return Err(NO_FILES_LIMIT_EXCEEDED.into());
+        }
 
         // Arguments are added while the body is parsed, so a body that turns
         // out to be malformed, such as one cut short by `ProcessPartial`,
         // keeps what came before the error (see `super::json`).
-        if let Err(msg) = flatten_json_body(&self.body, &mut self.args_post, v2_names) {
+        let room = self.argument_room();
+        if let Err(msg) = flatten_json_body(
+            &self.body,
+            &mut self.args_post,
+            v2_names,
+            room,
+            self.limits.json_depth,
+        ) {
             self.body_error = Some(msg.clone());
             return Err(msg);
         }
@@ -371,6 +467,11 @@ impl RequestData {
         if self.body.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(());
         }
+        if self.over_no_files_limit() {
+            return Err(NO_FILES_LIMIT_EXCEEDED.into());
+        }
+        // SecArgumentsLimit counts ARGS; the `xml` collection is not ARGS
+        let mut room = self.argument_room();
 
         // The body is refused before anything is extracted.
         macro_rules! refuse {
@@ -431,7 +532,10 @@ impl RequestData {
         // The body is not well-formed XML, which libxml2 would not read.
         macro_rules! parse_error {
             ($error:expr) => {{
-                let msg = format!("XML parsing error: {}", $error);
+                let msg = format!(
+                    "XML parsing error: XML: Failed to parse document ({}).",
+                    $error
+                );
                 self.body_error = Some(msg.clone());
                 return Err(msg);
             }};
@@ -466,8 +570,8 @@ impl RequestData {
                 Ok(Event::Start(e)) => {
                     if path.len() >= MAX_XML_DEPTH {
                         let msg = format!(
-                            "XML body exceeded {MAX_XML_DEPTH} levels of nesting; \
-                             only part of the body was inspected"
+                            "XML parsing error: XML: Failed to parse document (more than \
+                             {MAX_XML_DEPTH} levels of nesting)."
                         );
                         self.body_error = Some(msg.clone());
                         return Err(msg);
@@ -503,7 +607,8 @@ impl RequestData {
                             quick_xml::XmlVersion::Implicit1_0,
                             reader.decoder(),
                         ) {
-                            Ok(value) => value.into_owned(),
+                            // The document's own text (crate::bytes)
+                            Ok(value) => crate::bytes::text_str(&value).into_owned(),
                             // A custom entity, as in text below: not
                             // expanded, and reported; the value is
                             // inspected as written. Dropping the value
@@ -530,6 +635,14 @@ impl RequestData {
                             cap!(xml, xml_budget, name, trimmed.to_string());
                         }
                         if into_args && has_child.last() == Some(&false) {
+                            // Over SecArgumentsLimit the parse stops, an
+                            // error, as v3's SAX handler stops it
+                            if room == 0 {
+                                let msg = "XML parsing error: XML: SecArgumentsLimit exceeded";
+                                self.body_error = Some(msg.into());
+                                return Err(msg.into());
+                            }
+                            room -= 1;
                             let name = format!("xml.{}", local_path.join("."));
                             cap!(args_post, args_budget, name, collected);
                         }
@@ -540,7 +653,7 @@ impl RequestData {
                 }
                 Ok(Event::Text(e)) => {
                     if let (Some(current), Ok(t)) = (text.last_mut(), e.decode()) {
-                        current.push_str(t.as_ref());
+                        current.push_str(&crate::bytes::text_str(&t));
                     }
                 }
                 Ok(Event::CData(e)) => {
@@ -555,7 +668,7 @@ impl RequestData {
                     match resolve_entity(&name) {
                         Some(resolved) => {
                             if let Some(current) = text.last_mut() {
-                                current.push_str(&resolved);
+                                current.push_str(&crate::bytes::text_str(&resolved));
                             }
                         }
                         None => {
@@ -582,8 +695,8 @@ impl RequestData {
         // in it.
         if !path.is_empty() {
             let msg = format!(
-                "XML body ended with {} element(s) still open; the document is truncated \
-                 and was only partly inspected",
+                "XML parsing error: XML: Failed to parse document (it ends with {} \
+                 element(s) still open).",
                 path.len()
             );
             self.body_error = Some(msg.clone());
@@ -612,6 +725,10 @@ impl RequestData {
         all
     }
 }
+
+/// v3's message for a body over SecRequestBodyNoFilesLimit.
+const NO_FILES_LIMIT_EXCEEDED: &str =
+    "Request body excluding files is bigger than the maximum expected.";
 
 /// v3.0.19's `kInternalSubsetError`.
 const XML_INTERNAL_SUBSET: &str = "XML: DTD internal subset is not allowed.";
@@ -818,7 +935,9 @@ fn uri_decode(s: &str) -> String {
         return s.to_string();
     }
     let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let b = s.as_bytes();
+    // The request's bytes (crate::bytes)
+    let raw = crate::bytes::request_bytes(s);
+    let b = &*raw;
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -835,22 +954,37 @@ fn uri_decode(s: &str) -> String {
     crate::bytes::text_from_vec(out)
 }
 
-/// `REQUEST_URI` from the decoded URI, as `processURI` derives it: an
-/// absolute-form URI (`scheme://host/path`) starts at its path.
-fn request_uri(decoded: &str) -> String {
-    if decoded.is_empty() || decoded.starts_with('/') {
-        return decoded.to_string();
+/// The path and query of a request target that starts with a scheme
+/// (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`, in any case): after
+/// `scheme://authority`, with a `/` for an empty path, or after `scheme:`
+/// that a `/`, a `?` or nothing follows; the empty path of `scheme://host`
+/// is `*` for an `OPTIONS` request (`asterisk`). Any other target is kept as
+/// sent:
+/// an origin form, `*`, an authority form (`host:443`), `http:admin`, or a
+/// "scheme" that is not one (`1http:`, `ht_tp:`, `:`).
+fn origin_form(target: &str, asterisk: bool) -> Cow<'_, str> {
+    let scheme_len = target
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+        .unwrap_or(target.len());
+    if scheme_len == 0
+        || !target.as_bytes()[0].is_ascii_alphabetic()
+        || target.as_bytes().get(scheme_len) != Some(&b':')
+    {
+        return Cow::Borrowed(target);
     }
-    let Some(colon) = decoded.find(':') else {
-        return decoded.to_string();
-    };
-    let netloc = colon + 1;
-    if !decoded[netloc..].starts_with("//") {
-        return decoded.to_string();
+    let rest = &target[scheme_len + 1..];
+    if let Some(authority) = rest.strip_prefix("//") {
+        let empty_path = if asterisk { "*" } else { "/" };
+        return match authority.find(['/', '?']) {
+            Some(end) if authority.as_bytes()[end] == b'/' => Cow::Borrowed(&authority[end..]),
+            Some(end) => Cow::Owned(format!("{empty_path}{}", &authority[end..])),
+            None => Cow::Borrowed(empty_path),
+        };
     }
-    match decoded[netloc + 2..].find('/') {
-        Some(path) => decoded[netloc + 2 + path..].to_string(),
-        None => decoded.to_string(),
+    match rest.bytes().next() {
+        None | Some(b'/' | b'?') => Cow::Borrowed(rest),
+        Some(_) => Cow::Borrowed(target),
     }
 }
 
@@ -945,6 +1079,90 @@ mod tests {
             Some("Multipart parsing error: Multipart: Boundary not found in C-T.")
         );
         assert!(req.multipart.as_ref().is_some_and(|f| f.strict_error()));
+    }
+
+    fn limited(arguments: Option<usize>, no_files: Option<usize>, body: &[u8]) -> RequestData {
+        let mut req = RequestData::new();
+        req.limits = BodyLimits {
+            arguments,
+            no_files,
+            json_depth: None,
+        };
+        req.append_body(body);
+        req
+    }
+
+    #[test]
+    fn sec_arguments_limit_counts_query_and_body_arguments() {
+        // The query's arguments come first; the rest of the urlencoded body
+        // is skipped, which is not an error (v3)
+        let mut req = limited(Some(3), None, b"c=3&d=4&e=5");
+        req.add_header("Content-Type", "application/x-www-form-urlencoded");
+        req.set_uri("/?a=1&b=2");
+        req.parse_form_body();
+        assert_eq!(req.args_get.count() + req.args_post.count(), 3);
+        assert_eq!(req.args_post.get("c"), Some(vec!["3"]));
+        assert_eq!(req.body_error, None);
+
+        // Multipart: form fields over it are skipped, files do not count,
+        // and the skip is an error
+        let body =
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n\
+            --b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n\
+            --b\r\nContent-Disposition: form-data; name=\"y\"\r\n\r\n2\r\n--b--\r\n";
+        let mut req = limited(Some(1), None, body);
+        req.parse_multipart_body("multipart/form-data; boundary=b");
+        assert_eq!(req.files.get("f"), Some(vec!["a.txt"]));
+        assert_eq!(req.args_post.get("x"), Some(vec!["1"]));
+        assert_eq!(req.args_post.get("y"), None);
+        assert_eq!(
+            req.body_error.as_deref(),
+            Some("SecArgumentsLimit exceeded")
+        );
+
+        // JSON and XML (as ARGS): the parse stops, an error
+        let mut req = limited(Some(2), None, br#"{"a":1,"b":2,"c":3}"#);
+        let err = req.parse_json_body(false).unwrap_err();
+        assert_eq!(err, "JSON parsing error: SecArgumentsLimit exceeded");
+        assert_eq!(req.args_post.count(), 2);
+        let mut req = limited(Some(2), None, b"<r><a>1</a><b>2</b><c>3</c></r>");
+        let err = req
+            .parse_xml_body(crate::parser::XmlArgsMode::OnlyArgs)
+            .unwrap_err();
+        assert_eq!(err, "XML parsing error: XML: SecArgumentsLimit exceeded");
+        assert_eq!(req.args_post.count(), 2);
+    }
+
+    #[test]
+    fn sec_request_body_no_files_limit() {
+        let over = "Request body excluding files is bigger than the maximum expected.";
+        // A urlencoded, JSON or XML body over it is not parsed
+        let mut req = limited(None, Some(10), b"param1=value1&param2=value2");
+        req.add_header("Content-Type", "application/x-www-form-urlencoded");
+        req.parse_form_body();
+        assert_eq!(req.body_error.as_deref(), Some(over));
+        assert!(req.inbound_data_error && req.args_post.count() == 0);
+        let mut req = limited(None, Some(10), br#"{"param1":"value1"}"#);
+        assert_eq!(req.parse_json_body(false).unwrap_err(), over);
+        let mut req = limited(None, Some(10), b"<a><b>value</b></a>");
+        assert_eq!(
+            req.parse_xml_body(crate::parser::XmlArgsMode::Off)
+                .unwrap_err(),
+            over
+        );
+        // At it, parsed
+        let mut req = limited(None, Some(19), br#"{"param1":"value1"}"#);
+        assert_eq!(req.parse_json_body(false), Ok(()));
+
+        // Multipart: header lines and form fields count, file content not
+        let body = b"--0000\nContent-Disposition: form-data; name=\"a\"\n\n1\n\
+            --0000\nContent-Disposition: form-data; name=\"b\"; filename=\"c.txt\"\n\n\
+            2222222222222222222222222222222222222222222222222222222222222222222222\n--0000--\n";
+        for (limit, error) in [(80, Some(over)), (120, None)] {
+            let mut req = limited(None, Some(limit), body);
+            req.parse_multipart_body("multipart/form-data; boundary=0000");
+            assert_eq!(req.body_error.as_deref(), error, "{limit}");
+        }
     }
 
     #[test]

@@ -8,12 +8,13 @@
 //! them once at load, with the interpreter that would run them for a request,
 //! and a transaction that starts with nothing in it takes the result over.
 
-use super::record::{MessageRecord, RuleAt};
-use super::{MatchedData, OpenRecord, Transaction};
+use super::record::{DataRecord, MessageRecord, RuleAt};
+use super::{OpenRecord, Transaction};
 use crate::actions::{DisruptiveOutcome, FlowOutcome, SetVarOperation};
 use crate::engine::operand_macro;
 use crate::engine::phase::Phase;
 use crate::engine::ruleset::CompiledRule;
+use crate::engine::values::ValueCache;
 use crate::parser::{OperatorName, VariableName};
 use crate::variables::HashMapCollection;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ pub(in crate::engine) struct InitialState {
     matched_vars: Vec<(String, String)>,
     messages: Vec<MessageRecord>,
     captures: Vec<String>,
-    pub(super) matched_data: Vec<MatchedData>,
+    pub(super) matched_data: Vec<DataRecord>,
     /// Whether the last record still waits for its variable and value.
     open_record: Option<OpenRecord>,
 }
@@ -46,13 +47,17 @@ impl InitialState {
         let mut open_record = None;
         let mut count = 0;
         let mut matches = Vec::new();
+        let mut values = ValueCache::default();
         for rule in rules {
             if !decides_on_tx(rule) {
                 break;
             }
             // A rule that does not match does nothing, whatever its actions.
             matches.clear();
-            if scratch.evaluate_rule(rule, None, &mut matches).is_err() {
+            if scratch
+                .evaluate_rule(rule, None, &mut matches, &mut values)
+                .is_err()
+            {
                 break;
             }
             if !matches.is_empty() && !acts_on_tx(rule) {
@@ -69,6 +74,7 @@ impl InitialState {
                     count,
                     Phase::RequestHeaders,
                     &mut open_record,
+                    &mut values,
                 )
                 .ok()?;
             count = next;
@@ -85,7 +91,7 @@ impl InitialState {
             matched_vars: scratch.matched_vars,
             messages: scratch.messages.into_pending(),
             captures: scratch.captures,
-            matched_data: std::mem::take(scratch.matched_data.records_mut()),
+            matched_data: scratch.matched_data.take_owned(),
             open_record,
         })
     }
@@ -110,7 +116,9 @@ impl InitialState {
         transaction
             .matched_data
             .restore(&self.matched_data, self.open_record.is_some());
-        *open_record = self.open_record;
+        // The open record, the last, is the one record the transaction holds
+        // of its own.
+        *open_record = self.open_record.map(|_| OpenRecord::Recorded(0));
         self.rules
     }
 }

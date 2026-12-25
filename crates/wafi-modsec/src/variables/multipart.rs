@@ -152,6 +152,11 @@ pub struct Multipart {
     /// went over [`PART_HEADERS_NAME_LIMIT`]; the lines after that are not
     /// stored. A request body error (GHSA-rhcj-369w-cjx7).
     pub part_headers_limit_exceeded: bool,
+    /// What `SecRequestBodyNoFilesLimit` counts (v3's
+    /// `m_reqbody_no_files_length`): the part header lines, the content of
+    /// the form fields and, when that limit is set, the part names
+    /// `MULTIPART_PART_HEADERS` repeats.
+    pub no_files_length: usize,
     /// The flags.
     pub flags: MultipartFlags,
     /// The first error, for `REQBODY_ERROR_MSG`; any error sets `REQBODY_ERROR`.
@@ -179,8 +184,9 @@ const MAX_HEADER: usize = 4096;
 /// part name that `MULTIPART_PART_HEADERS` stores, one per header line.
 pub const PART_HEADERS_NAME_LIMIT: usize = 1 << 20;
 
-/// Parse a `multipart/form-data` body given its Content-Type.
-pub fn parse(content_type: &str, body: &[u8]) -> Multipart {
+/// Parse a `multipart/form-data` body given its Content-Type, and
+/// `SecRequestBodyNoFilesLimit` if set.
+pub fn parse(content_type: &str, body: &[u8], no_files_limit: Option<usize>) -> Multipart {
     let mut mp = Multipart::default();
     // Whitespace around a header value is not part of it (RFC 9110, section
     // 5.5); v3.0.19 trims it when the header is added
@@ -192,7 +198,7 @@ pub fn parse(content_type: &str, body: &[u8]) -> Multipart {
             return mp;
         }
     };
-    Parser::new(&boundary, &mut mp).run(body);
+    Parser::new(&boundary, &mut mp, no_files_limit).run(body);
     mp
 }
 
@@ -373,6 +379,9 @@ struct Current {
     lines: Vec<Vec<u8>>,
     value: Vec<u8>,
     in_headers: bool,
+    /// A file part (a non-empty `filename`), whose content is not counted
+    /// toward `SecRequestBodyNoFilesLimit`
+    is_file: bool,
 }
 
 impl Current {
@@ -444,10 +453,13 @@ struct Parser<'a> {
     unmatched_in_preamble: bool,
     /// The part name copies `MULTIPART_PART_HEADERS` holds, in bytes
     name_copies: usize,
+    /// `SecRequestBodyNoFilesLimit`: with it, the name copies count toward
+    /// it rather than toward [`PART_HEADERS_NAME_LIMIT`]
+    no_files_limit: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(boundary: &'a str, mp: &'a mut Multipart) -> Self {
+    fn new(boundary: &'a str, mp: &'a mut Multipart, no_files_limit: Option<usize>) -> Self {
         let delimiter = [b"--", boundary.as_bytes()].concat();
         Parser {
             boundary: boundary.as_bytes(),
@@ -461,6 +473,7 @@ impl<'a> Parser<'a> {
             data_read: false,
             unmatched_in_preamble: false,
             name_copies: 0,
+            no_files_limit,
         }
     }
 
@@ -561,6 +574,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Some(current) => {
+                    if !current.is_file {
+                        self.mp.no_files_length += self.held.bytes().len() + content.len();
+                    }
                     current.value.extend_from_slice(self.held.bytes());
                     current.value.extend_from_slice(content);
                     self.data_read = true;
@@ -619,13 +635,21 @@ impl<'a> Parser<'a> {
         let Some(c) = self.current.take() else {
             return;
         };
+        // Each entry copies the part name. They count toward
+        // SecRequestBodyNoFilesLimit when it is set, else on their own
+        // toward v3's default (GHSA-rhcj-369w-cjx7); past it, no more are
+        // stored.
+        let (counted, limit) = match self.no_files_limit {
+            Some(limit) => (&mut self.mp.no_files_length, limit),
+            None => (&mut self.name_copies, PART_HEADERS_NAME_LIMIT),
+        };
         for line in &c.lines {
-            if self.name_copies > PART_HEADERS_NAME_LIMIT {
+            if *counted > limit {
                 break;
             }
-            self.name_copies += c.name.len();
-            if self.name_copies > PART_HEADERS_NAME_LIMIT {
-                self.mp.part_headers_limit_exceeded = true;
+            *counted += c.name.len();
+            if *counted > limit {
+                self.mp.part_headers_limit_exceeded |= self.no_files_limit.is_none();
                 break;
             }
             self.mp
@@ -709,6 +733,7 @@ impl<'a> Parser<'a> {
         if line.contains(&0) {
             return Err("Multipart: Nul byte in part headers.".into());
         }
+        self.mp.no_files_length += line.len();
         let mut content = &line[..line.len() - 1];
         if let Some(c) = content.strip_suffix(b"\r") {
             self.mp.flags.crlf_line = true;
@@ -837,6 +862,7 @@ impl<'a> Parser<'a> {
             }
         }
         current.in_headers = false;
+        current.is_file = !current.filename.is_empty();
         current.last_header = None;
         self.data_read = false;
         Ok(())
@@ -1287,6 +1313,11 @@ fn charset_check(charset: &str, value: &[u8]) -> CharsetCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without SecRequestBodyNoFilesLimit.
+    fn parse(content_type: &str, body: &[u8]) -> Multipart {
+        super::parse(content_type, body, None)
+    }
 
     const CT: &str = "multipart/form-data; boundary=XyZ";
 

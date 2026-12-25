@@ -3390,11 +3390,13 @@ name = "wafi-modsec"
 version = "0.20.0"
 dependencies = [
  "aho-corasick",
+ "foldhash",
  "indexmap",
  "libc",
  "memchr",
  "quick-xml",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "serde",
  "serde_json",

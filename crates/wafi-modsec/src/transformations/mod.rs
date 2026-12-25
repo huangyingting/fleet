@@ -98,9 +98,9 @@ pub(crate) fn create_transformation_with_unicode_map(
         "sqlhexdecode" => Ok(Arc::new(SqlHexDecode)),
         "utf8tounicode" => Ok(Arc::new(Utf8ToUnicode)),
         "escapeseqdecode" => Ok(Arc::new(EscapeSeqDecode)),
-        "parityeven7bit" | "parityodd7bit" | "parityzero7bit" => {
-            Ok(Arc::new(None_)) // Placeholder - pass through
-        }
+        "parityeven7bit" => Ok(Arc::new(Parity7bit::Even)),
+        "parityodd7bit" => Ok(Arc::new(Parity7bit::Odd)),
+        "parityzero7bit" => Ok(Arc::new(Parity7bit::Zero)),
         "sha256" => Ok(Arc::new(Sha256)),
 
         _ => Err(Error::UnknownTransformation {

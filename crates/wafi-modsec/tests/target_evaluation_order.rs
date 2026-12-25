@@ -110,8 +110,8 @@ fn multi_match_reports_the_first_matching_stage_of_each_value() {
 #[test]
 fn capture_and_matched_var_hold_the_last_match() {
     let tx = run(&format!(
-        "SecRule ARGS|REQUEST_METHOD \"@rx ^(.)\" \"id:2,phase:1,pass,capture,{RECORD}\"\n\
-         SecRule MATCHED_VAR|MATCHED_VAR_NAME|TX:1 \"@rx .\" \"id:3,phase:1,pass,{RECORD}\""
+        "SecRule ARGS|REQUEST_METHOD \"@rx ^(.)\" \"id:2,phase:1,pass,capture,{RECORD},chain\"\n\
+         SecRule MATCHED_VAR|MATCHED_VAR_NAME|TX:1 \"@rx .\" \"{RECORD}\""
     ));
     assert_eq!(
         order(&tx),

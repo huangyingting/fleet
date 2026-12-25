@@ -51,6 +51,8 @@ fn order_json() -> String {
 pub fn scenarios() -> Vec<Scenario> {
     let form = b"username=alice&password=correct-horse-battery-staple&remember=1&redirect=%2Fdashboard%3Ftab%3Dorders".to_vec();
     let json = order_json().into_bytes();
+    let ids: Vec<String> = (0..4000).map(|i| (i * 7919 % 50000).to_string()).collect();
+    let tokens = format!(r#"{{"input":[{}]}}"#, ids.join(",")).into_bytes();
     vec![
         Scenario {
             name: "get_query",
@@ -100,6 +102,20 @@ pub fn scenarios() -> Vec<Scenario> {
             headers: vec![("host", "app.test".into())],
             body: Vec::new(),
             blocked: true,
+        },
+        // An embeddings request of token ids: 4000 values, and as many
+        // identical argument names (`input.input`).
+        Scenario {
+            name: "tokens",
+            method: "POST",
+            uri: "/api/embed",
+            headers: vec![
+                ("host", "app.test".into()),
+                ("content-type", "application/json".into()),
+                ("content-length", tokens.len().to_string()),
+            ],
+            body: tokens,
+            blocked: false,
         },
     ]
 }

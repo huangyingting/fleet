@@ -56,24 +56,34 @@ enum ExcludedMember {
 }
 
 impl TargetExclusion {
-    /// Read an exclusion's text (without its `!`).
+    /// Read an exclusion's text (without its `!`), one
+    /// [`try_parse`](Self::try_parse) accepted.
     pub fn parse(text: &str) -> Self {
+        Self::try_parse(text).unwrap_or_else(|_| Self {
+            text: text.to_string(),
+            collection: text.to_string(),
+            member: None,
+        })
+    }
+
+    /// Read an exclusion's text (without its `!`), refusing a malformed
+    /// quoted key.
+    pub fn try_parse(text: &str) -> Result<Self> {
         let (collection, member) = match text.split_once(':') {
             Some((collection, sel)) => {
-                let member = if sel.len() > 2 && sel.starts_with('/') && sel.ends_with('/') {
-                    ExcludedMember::Regex(KeyRegex::new(&sel[1..sel.len() - 1]))
-                } else {
-                    ExcludedMember::Key(sel.to_string())
+                let member = match key_selector(sel)? {
+                    KeySelector::Regex(pattern) => ExcludedMember::Regex(KeyRegex::new(pattern)),
+                    KeySelector::Key(key) => ExcludedMember::Key(key.to_string()),
                 };
                 (collection, Some(member))
             }
             None => (text, None),
         };
-        Self {
+        Ok(Self {
             text: text.to_string(),
             collection: collection.to_string(),
             member,
-        }
+        })
     }
 
     /// Whether a resolved value of `collection` (and `member`, for a member of
@@ -135,6 +145,8 @@ pub enum VariableName {
     RequestFilename,
     /// `REQUEST_BASENAME`
     RequestBasename,
+    /// `PATH_INFO`: in v3, the decoded path, as `REQUEST_FILENAME`.
+    PathInfo,
     /// `REQUEST_LINE`
     RequestLine,
     /// `REQUEST_METHOD`
@@ -401,6 +413,7 @@ impl VariableName {
             | VariableName::RequestUriRaw
             | VariableName::RequestFilename
             | VariableName::RequestBasename
+            | VariableName::PathInfo
             | VariableName::RequestLine
             | VariableName::RequestMethod
             | VariableName::RequestProtocol
@@ -468,11 +481,12 @@ impl VariableName {
             | VariableName::TimeWday
             | VariableName::TimeMon
             | VariableName::TimeYear
-            | VariableName::Duration => true,
+            | VariableName::Duration
+            | VariableName::RemoteHost
+            | VariableName::AuthType => true,
 
             VariableName::ResponseProtocol
             | VariableName::ResponseContentLength
-            | VariableName::RemoteHost
             | VariableName::RemoteUser
             | VariableName::Session
             | VariableName::Env
@@ -488,8 +502,7 @@ impl VariableName {
             | VariableName::HighestSeverity
             | VariableName::StatusLine
             | VariableName::FullRequest
-            | VariableName::FullRequestLength
-            | VariableName::AuthType => false,
+            | VariableName::FullRequestLength => false,
         }
     }
 }
@@ -534,6 +547,7 @@ variable_names! {
     "REQUEST_URI_RAW" => VariableName::RequestUriRaw,
     "REQUEST_FILENAME" => VariableName::RequestFilename,
     "REQUEST_BASENAME" => VariableName::RequestBasename,
+    "PATH_INFO" => VariableName::PathInfo,
     "REQUEST_LINE" => VariableName::RequestLine,
     "REQUEST_METHOD" => VariableName::RequestMethod,
     "REQUEST_PROTOCOL" => VariableName::RequestProtocol,
@@ -681,6 +695,61 @@ impl VariableName {
     }
 }
 
+/// What follows a collection's `:`.
+enum KeySelector<'a> {
+    Key(&'a str),
+    /// The expression, without its slashes.
+    Regex(&'a str),
+}
+
+/// Read a collection key: `key`, `/regex/`, or either in single quotes
+/// (`'key'`, `'/regex/'`), which may hold a `|`. As in ModSecurity v3, a
+/// quote left open, text after the closing quote, or a quoted expression that
+/// is empty or lacks its closing slash is refused.
+fn key_selector(sel: &str) -> Result<KeySelector<'_>> {
+    let Some(quoted) = sel.strip_prefix('\'') else {
+        return Ok(
+            if sel.len() > 2 && sel.starts_with('/') && sel.ends_with('/') {
+                KeySelector::Regex(&sel[1..sel.len() - 1])
+            } else {
+                KeySelector::Key(sel)
+            },
+        );
+    };
+    let invalid = || {
+        Error::parse(
+            format!("Invalid collection key selector: {sel}"),
+            String::new(),
+        )
+    };
+    let inner = quoted.strip_suffix('\'').ok_or_else(invalid)?;
+    if inner.contains('\'') {
+        return Err(invalid());
+    }
+    match inner.strip_prefix('/') {
+        Some(pattern) => match pattern.strip_suffix('/') {
+            Some(pattern) if !pattern.is_empty() => Ok(KeySelector::Regex(pattern)),
+            _ => Err(invalid()),
+        },
+        None => Ok(KeySelector::Key(inner)),
+    }
+}
+
+/// The `|`-separated targets of `input`, a `|` inside a quoted key not
+/// separating.
+fn split_targets(input: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    input
+        .split(move |c| {
+            if c == '\'' {
+                quoted = !quoted;
+            }
+            c == '|' && !quoted
+        })
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
 /// Parse a variable specification string.
 #[inline]
 pub fn parse_variables(input: &str) -> Result<Vec<VariableSpec>> {
@@ -688,15 +757,10 @@ pub fn parse_variables(input: &str) -> Result<Vec<VariableSpec>> {
     let mut exclusions: Vec<TargetExclusion> = Vec::new();
 
     // Split by | for OR conditions
-    for part in input.split('|') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-
+    for part in split_targets(input) {
         // Handle exclusions (!VAR)
         if let Some(excluded) = part.strip_prefix('!') {
-            exclusions.push(TargetExclusion::parse(excluded));
+            exclusions.push(TargetExclusion::try_parse(excluded)?);
             continue;
         }
 
@@ -724,11 +788,7 @@ pub fn parse_update_targets(input: &str) -> Result<(Vec<VariableSpec>, Vec<Strin
     let mut additions = Vec::new();
     let mut exclusions = Vec::new();
 
-    for part in input.split('|') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
+    for part in split_targets(input) {
         if let Some(excl) = part.strip_prefix('!') {
             // Validate the collection name so a typo'd exclusion is a load
             // error rather than a silently dead exclusion.
@@ -739,6 +799,7 @@ pub fn parse_update_targets(input: &str) -> Result<(Vec<VariableSpec>, Vec<Strin
                     name: name_str.to_string(),
                 });
             }
+            TargetExclusion::try_parse(excl)?;
             exclusions.push(excl.to_string());
         } else {
             additions.push(parse_single_variable(part)?);
@@ -769,14 +830,10 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
             let name = &input[..pos];
             let sel_str = &input[pos + 1..];
 
-            let selection =
-                if sel_str.starts_with('/') && sel_str.ends_with('/') && sel_str.len() > 2 {
-                    Some(Selection::Regex(KeyRegex::new(
-                        &sel_str[1..sel_str.len() - 1],
-                    )))
-                } else {
-                    Some(Selection::Key(sel_str.to_string()))
-                };
+            let selection = Some(match key_selector(sel_str)? {
+                KeySelector::Regex(pattern) => Selection::Regex(KeyRegex::new(pattern)),
+                KeySelector::Key(key) => Selection::Key(key.to_string()),
+            });
 
             (name, selection)
         }
@@ -806,6 +863,42 @@ mod tests {
         assert_eq!(vars[0].name, VariableName::RequestUri);
         assert!(vars[0].selection.is_none());
         assert!(!vars[0].count_mode);
+    }
+
+    #[test]
+    fn a_quoted_key_may_hold_a_pipe_and_is_read_without_its_quotes() {
+        let vars = parse_variables(
+            "ARGS:'/^(url|next)$/'|REQUEST_COOKIES|REQUEST_HEADERS:'X-Next'|!ARGS:'id'",
+        )
+        .unwrap();
+        assert_eq!(vars.len(), 3);
+        assert!(
+            matches!(&vars[0].selection, Some(Selection::Regex(r)) if r.as_str() == "^(url|next)$")
+        );
+        assert!(vars[1].selection.is_none());
+        assert!(matches!(&vars[2].selection, Some(Selection::Key(k)) if k == "X-Next"));
+        assert!(vars[0].exclusions[0].matches("ARGS", Some("ID")));
+        let (_, exclusions) = parse_update_targets("!ARGS:'/^i/'").unwrap();
+        assert!(TargetExclusion::parse(&exclusions[0]).matches("ARGS", Some("id")));
+    }
+
+    #[test]
+    fn a_malformed_quoted_key_is_refused() {
+        for bad in [
+            "ARGS:'id",
+            "ARGS:'id'x",
+            "ARGS:'//'",
+            "ARGS:'/a'|ARGS:'/b/'",
+            "!ARGS:'id",
+        ] {
+            let error = parse_variables(bad).unwrap_err().to_string();
+            assert!(
+                error.contains("Invalid collection key selector"),
+                "{bad}: {error}"
+            );
+        }
+        // Quotes inside an unquoted XPath key are the expression's own.
+        assert!(parse_variables("XML:/root/a[@b='c']").is_ok());
     }
 
     #[test]

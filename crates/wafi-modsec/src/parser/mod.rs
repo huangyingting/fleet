@@ -278,6 +278,13 @@ impl Parser {
             "secrequestbodyaccess" => self.parse_boolean_directive(lexer, "SecRequestBodyAccess"),
             "secresponsebodyaccess" => self.parse_boolean_directive(lexer, "SecResponseBodyAccess"),
             "secrequestbodylimit" => self.parse_body_limit(lexer, Directive::SecRequestBodyLimit),
+            "secrequestbodynofileslimit" => {
+                self.parse_body_limit(lexer, Directive::SecRequestBodyNoFilesLimit)
+            }
+            "secargumentslimit" => self.parse_body_limit(lexer, Directive::SecArgumentsLimit),
+            "secrequestbodyjsondepthlimit" => {
+                self.parse_body_limit(lexer, Directive::SecRequestBodyJsonDepthLimit)
+            }
             "secresponsebodylimit" => self.parse_body_limit(lexer, Directive::SecResponseBodyLimit),
             "secrequestbodylimitaction" => {
                 self.parse_limit_action(lexer, Directive::SecRequestBodyLimitAction)

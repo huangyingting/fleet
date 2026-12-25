@@ -1109,8 +1109,11 @@ async fn guarded_inner(
         // query arguments in phase 2); bodies are inspected after
         // authentication by the handler.
         let has_body = declares_body(req.headers(), req.body());
+        let mut pending = None;
         let verdict = if has_body {
-            waf.check_head(&head)
+            let (verdict, head) = waf.check_head_keeping(&head);
+            pending = Some(head);
+            verdict
         } else {
             waf.check_body(&head, b"")
         };
@@ -1133,8 +1136,12 @@ async fn guarded_inner(
             }
         }
         if has_body {
-            // Only the head was inspected: the handler owes the body phase.
+            // Only the head was inspected: the handler owes the body phase,
+            // which goes on with phase 1 (`Waf::check_body_after`).
             req.extensions_mut().insert(WafBodyPending);
+            if let Some(pending) = pending {
+                req.extensions_mut().insert(pending);
+            }
         }
     }
 

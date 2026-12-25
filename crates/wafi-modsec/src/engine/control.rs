@@ -37,6 +37,11 @@ pub struct RuleIdRange {
 }
 
 impl RuleIdRange {
+    /// Whether the range holds the rule whose id is the number `id`.
+    fn holds(&self, id: u64) -> bool {
+        id >= self.start && id <= self.end
+    }
+
     fn contains(&self, id: &str) -> bool {
         match id.trim().parse::<u64>() {
             Ok(n) => n >= self.start && n <= self.end,
@@ -323,6 +328,22 @@ pub struct TransactionControls {
     /// Unsupported directives already reported, so a rule that fires on every
     /// request does not produce a warning per request.
     reported: HashSet<String>,
+    /// [`tag_bloom`] of `removed_tags`, and of the tags of
+    /// `removed_targets_by_tag`.
+    removed_tags_bloom: u64,
+    target_tags_bloom: u64,
+}
+
+/// A bit for `tag`, of 64, from a hash of it. A rule's tags give it a word
+/// of their bits (`CompiledRule::tag_bloom`), as do the tags `ctl:` removes
+/// rules or targets by; where the words share no bit, no tag is shared, and
+/// the strings need no comparing.
+pub(crate) fn tag_bloom(tag: &str) -> u64 {
+    // FNV-1a
+    let hash = tag.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    1 << (hash >> 58)
 }
 
 impl TransactionControls {
@@ -366,6 +387,7 @@ impl TransactionControls {
             }
             CtlDirective::RuleRemoveByTag(tag) => {
                 if !self.removed_tags.contains(&tag) {
+                    self.removed_tags_bloom |= tag_bloom(&tag);
                     self.removed_tags.push(tag);
                 }
             }
@@ -380,6 +402,7 @@ impl TransactionControls {
                     return;
                 }
                 if let Some(spec) = self.parse_target("ruleRemoveTargetByTag", &tag, &target) {
+                    self.target_tags_bloom |= tag_bloom(&tag);
                     self.removed_targets_by_tag.push((tag, target, spec));
                 }
             }
@@ -444,6 +467,28 @@ impl TransactionControls {
     /// Engine mode for this transaction, given the ruleset's configured mode.
     pub fn engine_mode(&self, ruleset_mode: RuleEngineMode) -> RuleEngineMode {
         self.engine_mode.unwrap_or(ruleset_mode)
+    }
+
+    /// [`is_rule_removed`](Self::is_rule_removed) or
+    /// [`is_rule_removed_by_tag`](Self::is_rule_removed_by_tag), for a rule
+    /// whose id is the number `id_number` (`None` for one without a numeric
+    /// id) and whose tags hash to `tag_bloom`, with the tags themselves.
+    #[inline]
+    pub(crate) fn removes_rule<'a>(
+        &self,
+        id_number: Option<u64>,
+        tag_bloom: u64,
+        tags: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        id_number.is_some_and(|id| self.removed_rules.iter().any(|r| r.holds(id)))
+            || self.removed_tags_bloom & tag_bloom != 0 && self.is_rule_removed_by_tag(tags)
+    }
+
+    /// Whether a `ctl:ruleRemoveTargetByTag` may concern a rule whose tags
+    /// hash to `tag_bloom`: when not, it concerns none of them.
+    #[inline]
+    pub(crate) fn may_remove_targets_by_tag(&self, tag_bloom: u64) -> bool {
+        self.target_tags_bloom & tag_bloom != 0
     }
 
     /// Whether `ctl:ruleRemoveById` has excluded this rule.
@@ -641,10 +686,10 @@ fn target_matches_resolved(var: &VariableSpec, target: &VariableSpec, resolved_n
 
 /// Whether member keys of this variable's collection compare case-insensitively.
 ///
-/// Only the HTTP header collections do — the resolver looks those up with a
-/// lowercased key. Argument names are case-sensitive in ModSecurity, and
-/// matching them loosely would silently widen an exclusion beyond what the
-/// operator wrote.
+/// Only the HTTP header collections do. v3 compares every collection's keys
+/// without case, but an exclusion must never widen past what the operator
+/// wrote: excluding `ARGS:password` must not leave `PASSWORD` uninspected on
+/// a backend that reads both as one parameter.
 fn header_keys_are_case_insensitive(var: &VariableSpec) -> bool {
     matches!(
         var.name,
@@ -868,8 +913,8 @@ mod tests {
         assert!(!controls.is_target_removed(Some("942100"), &whole_args, "ARGS:json.query"));
     }
 
-    /// Argument names are case sensitive in ModSecurity, unlike header names.
-    /// Matching them loosely would widen an exclusion past what was written.
+    /// Argument names are matched exactly, unlike header names: matching them
+    /// loosely would widen an exclusion past what was written.
     #[test]
     fn argument_keys_are_matched_case_sensitively() {
         let mut controls = TransactionControls::default();
@@ -881,6 +926,7 @@ mod tests {
         let args = crate::parser::parse_single_variable("ARGS").unwrap();
         assert!(controls.is_target_removed(Some("1"), &args, "ARGS:Token"));
         assert!(!controls.is_target_removed(Some("1"), &args, "ARGS:token"));
+        assert!(!controls.is_target_removed(Some("1"), &args, "ARGS:tokens"));
     }
 
     /// A keyed target cannot select a scalar variable, which has no members.

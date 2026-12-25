@@ -21,7 +21,7 @@ use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, Stat
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::Denial;
 use wafi_core::security::audit::SecurityEvent;
-use wafi_core::waf::{RequestHead, WafMode};
+use wafi_core::waf::{PendingHead, RequestHead, WafMode};
 
 use crate::Llm;
 use crate::error::{openai_error, with_retry_after};
@@ -310,6 +310,7 @@ pub async fn completions(
     let method = req.method().as_str().to_owned();
     let version = http_version(req.version());
     let authority = req.uri().authority().map(|a| a.as_str().to_owned());
+    let pending_head = req.extensions().get::<PendingHead>().cloned();
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
     let body = match timeout(
         body_timeout,
@@ -350,7 +351,7 @@ pub async fn completions(
             authority: authority.as_deref(),
             peer: SocketAddr::new(ip, peer.port()),
         };
-        if let Some(verdict) = waf.check_body(&head, &body) {
+        if let Some(verdict) = waf.check_body_after(&head, &body, pending_head.as_ref()) {
             let (tag, denial) = waf_verdict(
                 &app,
                 &ctx,

@@ -28,6 +28,9 @@ fn sdk_plugin() -> PathBuf {
                 "--manifest-path",
             ])
             .arg(dir.join("Cargo.toml"))
+            // Where the plugin is read from below, whatever CARGO_TARGET_DIR says.
+            .arg("--target-dir")
+            .arg(dir.join("target"))
             .status()
             .expect("cargo");
         assert!(status.success(), "building the test plugin failed");

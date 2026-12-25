@@ -128,6 +128,28 @@ impl<R: Record> Records<R> {
     }
 }
 
+/// What a rule matched, as [`MatchedData`] reports it, with the rule held by
+/// its position: its id is copied only if the records are read.
+#[derive(Debug, Clone)]
+pub(in crate::engine) struct DataRecord {
+    /// The rule whose id the record carries, if it has one.
+    pub(super) rule: Option<RuleAt>,
+    pub(super) variable: String,
+    pub(super) value: String,
+    pub(super) matched_portion: Option<String>,
+}
+
+impl DataRecord {
+    fn publish(self, ruleset: &CompiledRuleset) -> MatchedData {
+        MatchedData {
+            rule_id: self.rule.and_then(|at| at.rule(ruleset)?.id.clone()),
+            variable: self.variable,
+            value: self.value,
+            matched_portion: self.matched_portion,
+        }
+    }
+}
+
 /// Completed records from phase initialization live in the ruleset. A transaction
 /// owns the unfinished last record and every record produced by later rules.
 #[derive(Default)]
@@ -139,7 +161,7 @@ pub(super) struct MatchDataLog {
 
 #[derive(Default)]
 struct MatchDataSuffix {
-    owned: Vec<MatchedData>,
+    owned: Vec<DataRecord>,
     /// Prepared records interleave with owned ones. The index is the number
     /// of owned records preceding this one.
     prepared: Vec<(usize, RuleAt)>,
@@ -156,7 +178,7 @@ impl RuleAt {
 }
 
 impl MatchDataLog {
-    pub(super) fn restore(&mut self, prepared: &[MatchedData], last_is_open: bool) {
+    pub(super) fn restore(&mut self, prepared: &[DataRecord], last_is_open: bool) {
         self.prefix_len = prepared.len() - usize::from(last_is_open);
         self.published.take();
         let suffix = self.suffix.get_mut().unwrap();
@@ -165,11 +187,53 @@ impl MatchDataLog {
         suffix.owned.extend_from_slice(&prepared[self.prefix_len..]);
     }
 
-    pub(super) fn records_mut(&mut self) -> &mut Vec<MatchedData> {
+    /// Add a record after the others.
+    pub(super) fn push(&mut self, record: DataRecord, ruleset: &CompiledRuleset) {
         match self.published.get_mut() {
-            Some(records) => records,
-            None => &mut self.suffix.get_mut().unwrap().owned,
+            Some(records) => records.push(record.publish(ruleset)),
+            None => self.suffix.get_mut().unwrap().owned.push(record),
         }
+    }
+
+    /// Add `records` after the others, leaving it empty.
+    pub(super) fn append(&mut self, records: &mut Vec<DataRecord>, ruleset: &CompiledRuleset) {
+        match self.published.get_mut() {
+            Some(published) => {
+                published.extend(records.drain(..).map(|record| record.publish(ruleset)))
+            }
+            None => self.suffix.get_mut().unwrap().owned.append(records),
+        }
+    }
+
+    /// How many records the transaction holds of its own.
+    pub(super) fn len(&mut self) -> usize {
+        match self.published.get_mut() {
+            Some(records) => records.len(),
+            None => self.suffix.get_mut().unwrap().owned.len(),
+        }
+    }
+
+    /// The variable and value of record `at` (counted as [`len`](Self::len)
+    /// counts), to fill in.
+    pub(super) fn get_mut(&mut self, at: usize) -> Option<(&mut String, &mut String)> {
+        match self.published.get_mut() {
+            Some(records) => records
+                .get_mut(at)
+                .map(|record| (&mut record.variable, &mut record.value)),
+            None => self
+                .suffix
+                .get_mut()
+                .unwrap()
+                .owned
+                .get_mut(at)
+                .map(|record| (&mut record.variable, &mut record.value)),
+        }
+    }
+
+    /// The records a transaction that published none made, taken.
+    pub(super) fn take_owned(&mut self) -> Vec<DataRecord> {
+        debug_assert!(self.published.get().is_none());
+        std::mem::take(&mut self.suffix.get_mut().unwrap().owned)
     }
 
     pub(super) fn push_prepared(&mut self, at: RuleAt, ruleset: &CompiledRuleset) {
@@ -186,16 +250,20 @@ impl MatchDataLog {
             // Readers share &Transaction. Only the first one takes ownership of
             // the suffix, and subsequent phases append to the published vector.
             let suffix = std::mem::take(&mut *self.suffix.lock().unwrap());
-            if self.prefix_len == 0 && suffix.prepared.is_empty() {
-                return suffix.owned;
-            }
             let mut records =
                 Vec::with_capacity(self.prefix_len + suffix.owned.len() + suffix.prepared.len());
             if self.prefix_len != 0 {
                 let initial = ruleset.initial_state().expect("prepared match data");
-                records.extend_from_slice(&initial.matched_data[..self.prefix_len]);
+                records.extend(
+                    initial.matched_data[..self.prefix_len]
+                        .iter()
+                        .map(|record| record.clone().publish(ruleset)),
+                );
             }
-            let mut owned = suffix.owned.into_iter();
+            let mut owned = suffix
+                .owned
+                .into_iter()
+                .map(|record| record.publish(ruleset));
             let mut consumed = 0;
             for (before, at) in suffix.prepared {
                 records.extend(owned.by_ref().take(before - consumed));

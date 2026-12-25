@@ -1,15 +1,16 @@
 //! Operator implementations for ModSecurity.
 
-mod comparison;
+pub(crate) mod comparison;
 mod detection;
 mod network;
 mod pattern;
-mod requirements;
+pub(crate) mod requirements;
 pub(crate) use requirements::{is_dotted, is_token};
 mod traits;
 mod validation;
 mod verify;
 
+pub use crate::bytes::Profile;
 pub use comparison::{BeginsWithOperator, ContainsOperator, EndsWithOperator, StreqOperator};
 pub use comparison::{EqOperator, GeOperator, GtOperator, LeOperator, LtOperator};
 pub use detection::{DetectSqliOperator, DetectXssOperator};
@@ -120,6 +121,8 @@ impl Operator for UnconditionalMatchOperator {
 /// Validates that all bytes are within specified ranges.
 pub struct ValidateByteRangeOperator {
     ranges: Vec<(u8, u8)>,
+    /// The bytes of `ranges`.
+    allowed: crate::bytes::ByteSet,
 }
 
 /// A `@validateByteRange` entry ModSecurity v3 rejects, with v3's reason.
@@ -169,7 +172,13 @@ impl ValidateByteRangeOperator {
                 }),
             }
         }
-        (Self { ranges }, invalid)
+        let mut allowed: crate::bytes::ByteSet = [0; 4];
+        for &(start, end) in &ranges {
+            for byte in start..=end {
+                allowed[usize::from(byte >> 6)] |= 1 << (byte & 63);
+            }
+        }
+        (Self { ranges, allowed }, invalid)
     }
 }
 
@@ -195,7 +204,7 @@ fn byte_range(entry: &str) -> std::result::Result<(u8, u8), String> {
 /// The number `std::stoi` reads: after leading white space, an optional sign
 /// and at least one decimal digit; whatever follows the digits is ignored.
 /// `None` where `stoi` throws, for no digit or a value outside `int`.
-fn stoi(text: &str) -> Option<i32> {
+pub(crate) fn stoi(text: &str) -> Option<i32> {
     let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
     let digits_from = usize::from(text.starts_with(['+', '-']));
     let digits = text[digits_from..]
@@ -223,6 +232,11 @@ impl Operator for ValidateByteRangeOperator {
             }
         }
         OperatorResult::no_match()
+    }
+
+    fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        // Every byte allowed: nothing to report.
+        profile.within(&self.allowed)
     }
 
     fn name(&self) -> &'static str {

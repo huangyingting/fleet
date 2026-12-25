@@ -50,7 +50,7 @@ pub trait MutableCollection: Collection {
 /// The name is kept for API compatibility.
 #[derive(Debug, Clone, Default)]
 pub struct HashMapCollection {
-    data: IndexMap<String, MemberValues>,
+    data: IndexMap<String, MemberValues, foldhash::fast::RandomState>,
 }
 
 /// Most keys have one value. Allocate a list when another value arrives.
@@ -95,6 +95,25 @@ impl HashMapCollection {
                 entry.insert(MemberValues::One(value));
             }
             indexmap::map::Entry::Occupied(mut entry) => entry.get_mut().push(value),
+        }
+    }
+
+    /// [`MutableCollection::set`] with the key borrowed: copied only when
+    /// the key is new.
+    pub(crate) fn set_ref(&mut self, key: &str, value: String) {
+        match self.data.get_mut(key) {
+            Some(values) => *values = MemberValues::One(value),
+            None => {
+                self.data.insert(key.to_owned(), MemberValues::One(value));
+            }
+        }
+    }
+
+    /// The value of `key`, if it has exactly one, to change in place.
+    pub(crate) fn single_mut(&mut self, key: &str) -> Option<&mut String> {
+        match self.data.get_mut(key)? {
+            MemberValues::One(value) => Some(value),
+            MemberValues::Many(_) => None,
         }
     }
 

@@ -9,8 +9,10 @@
 //!
 //! `detect` mode records what would have been blocked without blocking.
 
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Context;
 use http::HeaderMap;
@@ -71,6 +73,34 @@ pub fn matched_variable(data: &str) -> Option<String> {
 pub struct Waf {
     engine: ModSecurity,
     pub mode: WafMode,
+}
+
+/// Phase 1 of a request whose body is inspected later
+/// ([`Waf::check_head_keeping`]), so that the body phase goes on with it
+/// rather than evaluating the head again ([`Waf::check_body_after`]). Kept in
+/// the request's extensions: it belongs to that request alone, and is
+/// dropped with it when no body phase runs.
+#[derive(Clone)]
+pub struct PendingHead(Arc<Mutex<Option<(u64, wafi_modsec::engine::Transaction)>>>);
+
+/// What phase 1 read of a request, hashed with a key random per process: a
+/// body phase whose head differs (a later step changed a header) evaluates
+/// the head again, as it did before phase 1 was kept.
+fn head_fingerprint(head: &RequestHead<'_>) -> u64 {
+    static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    let mut h = KEY.get_or_init(Default::default).build_hasher();
+    (
+        head.method,
+        head.uri,
+        head.version,
+        head.authority,
+        head.peer,
+    )
+        .hash(&mut h);
+    for (name, value) in head.headers {
+        (name.as_str(), value.as_bytes()).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// The request line and headers as seen on the wire.
@@ -234,6 +264,55 @@ impl Waf {
         }
     }
 
+    /// [`check_head`](Self::check_head), keeping the transaction for the
+    /// body phase ([`check_body_after`](Self::check_body_after)).
+    pub fn check_head_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
+        match self.transaction(head) {
+            Ok(tx) => {
+                let verdict = Self::verdict(&tx);
+                let kept = (head_fingerprint(head), tx);
+                (verdict, PendingHead(Arc::new(Mutex::new(Some(kept)))))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "WAF could not evaluate request headers");
+                (None, PendingHead(Arc::default()))
+            }
+        }
+    }
+
+    /// [`check_body`](Self::check_body), going on with the transaction phase
+    /// 1 left in `pending` when it is this request's head, evaluated by these
+    /// rules; the result is the one evaluating the head again would give.
+    pub fn check_body_after(
+        &self,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        pending: Option<&PendingHead>,
+    ) -> Option<Verdict> {
+        let kept = pending
+            .and_then(|pending| pending.0.lock().ok()?.take())
+            .filter(|(fingerprint, tx)| {
+                *fingerprint == head_fingerprint(head)
+                    && std::ptr::eq(tx.ruleset(), self.engine.ruleset())
+            });
+        let Some((_, mut tx)) = kept else {
+            return self.check_body(head, body);
+        };
+        if let Some(v) = Self::verdict(&tx) {
+            return Some(v);
+        }
+        let result = tx
+            .append_request_body(body)
+            .and_then(|()| tx.process_request_body());
+        match result {
+            Ok(()) => Self::verdict(&tx),
+            Err(e) => {
+                tracing::warn!(error = %e, "WAF could not evaluate request body");
+                None
+            }
+        }
+    }
+
     /// Response phases (3 and 4) for a request that was allowed: the request
     /// is replayed through phases 1 and 2 first so CRS state is initialised.
     pub fn check_response(
@@ -367,6 +446,22 @@ mod tests {
             waf.check_head(&head("GET", "/v1/models", &headers(&[]))),
             None
         );
+        // Texts to embed, and token ids, are model input too
+        let ids: Vec<String> = (0..8191)
+            .map(|i| (i * 7919 % 100_000).to_string())
+            .collect();
+        for (path, body) in [
+            (
+                "/v1/embeddings",
+                br#"{"model":"e","input":["SELECT * FROM users WHERE id=1 OR 1=1; cat /etc/passwd"]}"#.to_vec(),
+            ),
+            (
+                "/openai/deployments/emb/embeddings",
+                format!(r#"{{"input":[[{}]]}}"#, ids.join(",")).into_bytes(),
+            ),
+        ] {
+            assert_eq!(waf.check_body(&head("POST", path, &h), &body), None, "{path}");
+        }
     }
 
     #[test]
@@ -458,5 +553,84 @@ mod tests {
             verdict.rules.iter().any(|r| r.starts_with("942")),
             "{verdict:?}"
         );
+    }
+
+    /// The body phase gone on from a kept phase 1, and evaluating the head
+    /// again, as before phase 1 was kept.
+    fn kept_and_replayed(
+        waf: &Waf,
+        head: &RequestHead<'_>,
+        body: &[u8],
+    ) -> (Option<Verdict>, Option<Verdict>, Option<Verdict>) {
+        let (first, pending) = waf.check_head_keeping(head);
+        let kept = waf.check_body_after(head, body, Some(&pending));
+        // Taken: a second body phase cannot go on from it.
+        assert!(pending.0.lock().unwrap().is_none());
+        (first, kept, waf.check_body(head, body))
+    }
+
+    #[test]
+    fn a_kept_head_scores_on_into_the_body_as_a_replay_does() {
+        let waf = test_waf();
+        let h = headers(&[("content-type", "application/json")]);
+        let head = head("POST", "/v1/other", &h);
+        // Phase 1 alone passes; the body's injection takes the score over the
+        // threshold.
+        let body = br#"{"q":"1' UNION SELECT password FROM users--"}"#;
+        let (first, kept, replayed) = kept_and_replayed(&waf, &head, body);
+        assert_eq!(first, None);
+        assert!(kept.is_some(), "the body must be blocked");
+        assert_eq!(kept, replayed);
+        // And a clean body passes either way.
+        let (_, kept, replayed) = kept_and_replayed(&waf, &head, br#"{"q":"books"}"#);
+        assert_eq!((kept.clone(), replayed), (None, None));
+    }
+
+    #[test]
+    fn a_phase_one_rule_removal_carries_into_the_body_phase() {
+        let rules =
+            std::env::temp_dir().join(format!("wafi-kept-head-{}.conf", std::process::id()));
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecRule REQUEST_HEADERS:X-Skip \"@streq 1\" \"id:1,phase:1,pass,nolog,ctl:ruleRemoveById=3\"\n\
+             SecRule ARGS:q \"@contains bad\" \"id:3,phase:2,deny,status:403,msg:'bad'\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules.clone()],
+        })
+        .unwrap()
+        .unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        let form = ("content-type", "application/x-www-form-urlencoded");
+        for (skip, blocked) in [(true, false), (false, true)] {
+            let h = if skip {
+                headers(&[form, ("x-skip", "1")])
+            } else {
+                headers(&[form])
+            };
+            let head = head("POST", "/submit", &h);
+            let (first, kept, replayed) = kept_and_replayed(&waf, &head, b"q=bad");
+            assert_eq!(first, None);
+            assert_eq!(kept.is_some(), blocked, "x-skip {skip}");
+            assert_eq!(kept, replayed);
+        }
+    }
+
+    #[test]
+    fn a_head_changed_after_phase_one_is_evaluated_again() {
+        let waf = test_waf();
+        let h = headers(&[("content-type", "application/json")]);
+        let (_, pending) = waf.check_head_keeping(&head("POST", "/v1/other", &h));
+        // A later step added a header the rules react to.
+        let changed = headers(&[
+            ("content-type", "application/json"),
+            ("x-forwarded-host", "${jndi:ldap://x}"),
+        ]);
+        let head = head("POST", "/v1/other", &changed);
+        let kept = waf.check_body_after(&head, b"{}", Some(&pending));
+        assert_eq!(kept, waf.check_body(&head, b"{}"));
     }
 }
