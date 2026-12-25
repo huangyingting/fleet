@@ -1228,12 +1228,24 @@ The model takes about 740 MB on disk.
 **Precision.** `precision` sets how the weights are held in memory and
 which reduced-precision products the classifier may use:
 
-| `precision` | Weights in memory | Verdicts vs f32 | Runs on |
+| `precision` | Resident after load | Verdicts vs f32 | Runs on |
 | --- | --- | --- | --- |
-| `f16` (default) | 350 MB | identical | every CPU; bf16x3 where faster (below) |
-| `f32` | 530 MB | — | every CPU |
+| `f16` (default) | 293 MB | identical | every CPU; bf16x3 where faster (below) |
+| `f32` | 471 MB | — | every CPU |
 | `bf16` (opt-in) | about as `f16` (2 bytes per weight) | 1–2 of 779 evaluation texts change | AMX, AVX-512 BF16, Arm BF16 (BFMMLA); `f16` elsewhere |
-| `int8` (opt-in) | 305 MB | 37–46 of 779 evaluation texts change | AMX, AVX-512 VNNI, Arm I8MM; `f16` elsewhere |
+| `int8` (opt-in) | 246 MB | 37–46 of 779 evaluation texts change | AMX, AVX-512 VNNI, Arm I8MM; `f16` elsewhere |
+
+Memory was measured on a Xeon 8370C with 4 threads, right after loading and
+before the first text. An earlier build, measured in steady state while
+scoring, took 530 MB (`f32`), 350 MB (`f16`) and 305 MB (`int8`). Scoring
+also uses scratch memory for each thread:
+- 32 KiB to widen `f16` blocks;
+- with bf16x3, up to 384 KiB for the split weights, plus a temporary
+  copy of each product's input (about 6 MB for a 512-token feed-forward
+  output).
+
+Where the CPU lacks the instructions, `bf16` and `int8` silently run as
+`f16`. Nothing is logged.
 
 Verdicts were compared with the `f32` path on 779 texts on each of five CPU
 families:
