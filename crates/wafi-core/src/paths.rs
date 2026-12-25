@@ -5,7 +5,13 @@
 /// `/public/../admin` is not under `/public`; paths with `;` (parameters some
 /// servers strip, as in `/public/..;/admin`) are under none.
 pub fn under_any(prefixes: &[String], raw_path: &str) -> bool {
-    if prefixes.is_empty() || raw_path.contains(';') {
+    if prefixes.is_empty()
+        || raw_path.contains(';')
+        || raw_path
+            .as_bytes()
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"%3b"))
+    {
         return false;
     }
     let path = crate::security::policy::normalize_path(raw_path);
@@ -35,6 +41,8 @@ mod tests {
         assert!(!under_any(&prefixes, "/public/..%2Fadmin"));
         assert!(!under_any(&prefixes, "/public\\..\\admin"));
         assert!(!under_any(&prefixes, "/public/..;/admin"));
+        assert!(!under_any(&prefixes, "/public/..%3b/admin"));
+        assert!(!under_any(&prefixes, "/public/%3B/admin"));
         assert!(!under_any(&prefixes, "/admin"));
         assert!(!under_any(&[], "/public"));
     }

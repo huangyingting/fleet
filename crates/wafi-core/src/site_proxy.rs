@@ -1439,15 +1439,16 @@ async fn handle_inner(
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::guard::declares_body(req.headers(), req.body());
-    let api_operation = if has_body {
-        req.extensions()
-            .get::<crate::api::ApiOperation>()
-            .filter(|o| o.0.body.is_some())
-            .cloned()
-    } else {
-        None
-    };
-    let content_type = if has_body && (inspection.is_some() || api_operation.is_some()) {
+    // Resolve API operation, standalone JSON schema, and Content-Type even when
+    // `!has_body` so required request bodies (`requestBody.required = true` or
+    // `[sites.schemas]`) cannot be bypassed by omitting Content-Length or
+    // sending Content-Length: 0.
+    let api_operation = req
+        .extensions()
+        .get::<crate::api::ApiOperation>()
+        .filter(|o| o.0.body.is_some())
+        .cloned();
+    let content_type = if inspection.is_some() || api_operation.is_some() {
         req.headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -1455,13 +1456,9 @@ async fn handle_inner(
     } else {
         None
     };
-    let schema = if has_body {
-        inspection
-            .as_ref()
-            .and_then(|i| i.schema_for(req.method().as_str(), path))
-    } else {
-        None
-    };
+    let schema = inspection
+        .as_ref()
+        .and_then(|i| i.schema_for(req.method().as_str(), path));
     let antivirus = if has_body {
         inspection
             .as_ref()
@@ -1690,21 +1687,56 @@ async fn handle_inner(
         drop(inspected);
         drop(_decoded_permit);
         buffered = Some(bytes);
-    } else if let (Some(waf), true) = (&waf, mode != WafMode::Off)
-        && parts
-            .extensions
-            .get::<crate::guard::WafBodyPending>()
-            .is_some()
-    {
-        crate::guard::ensure_request_id(&mut ctx);
-        if let Some((tag, denial)) =
-            Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
+    } else {
+        if let (Some(waf), true) = (&waf, mode != WafMode::Off)
+            && parts
+                .extensions
+                .get::<crate::guard::WafBodyPending>()
+                .is_some()
         {
-            // The edge guard inspected only the head, and no body was read
-            // here: the body phase (where CRS checks arguments) still runs.
-            log.set_waf(tag);
-            log.finish(&app, &site, denial.status, None, "rejected:waf");
-            return crate::guard::denial_response(&denial, None);
+            crate::guard::ensure_request_id(&mut ctx);
+            if let Some((tag, denial)) =
+                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
+            {
+                // The edge guard inspected only the head, and no body was read
+                // here: the body phase (where CRS checks arguments) still runs.
+                log.set_waf(tag);
+                log.finish(&app, &site, denial.status, None, "rejected:waf");
+                return crate::guard::denial_response(&denial, None);
+            }
+        }
+        if let Some(schema) = schema
+            && let Err(errors) = check_schema(schema, content_type.as_deref(), b"")
+        {
+            crate::guard::ensure_request_id(&mut ctx);
+            let event = SecurityEvent::new(
+                &ctx,
+                parts.method.as_str(),
+                &parts.uri,
+                &parts.headers,
+                "block",
+                "schema",
+                400,
+            );
+            app.security.audit.record(event.detail(format!(
+                "{}: {}",
+                schema.file.display(),
+                errors.join("; ")
+            )));
+            log.finish(&app, &site, 400, None, "rejected:schema");
+            return (
+                StatusCode::BAD_REQUEST,
+                wafi_http::router::Json(serde_json::json!({
+                    "error": "request body does not match the schema",
+                    "details": errors,
+                })),
+            )
+                .into_response();
+        }
+        if let Some(operation) = &api_operation
+            && let Err(violation) = operation.0.check_body(content_type.as_deref(), b"")
+        {
+            api_violation = Some(violation);
         }
     }
     if let Some(violation) = api_violation {

@@ -114,6 +114,7 @@ impl App {
             Some(path) => RequestLog::spawn(path.clone(), metrics.log_dropped.clone())?,
             None => RequestLog::disabled(metrics.log_dropped.clone()),
         };
+        let dns_resolver = Arc::new(SafeBackendDnsResolver);
         let client = reqwest::Client::builder()
             .connect_timeout(config.timeouts.connect())
             .pool_idle_timeout(std::time::Duration::from_secs(90))
@@ -121,6 +122,7 @@ impl App {
             .tcp_nodelay(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(dns_resolver.clone())
             .build()?;
         Ok(Arc::new(Self {
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
@@ -136,6 +138,7 @@ impl App {
                 .tcp_nodelay(true)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(dns_resolver)
                 .build()?,
             imds: reqwest::Client::builder()
                 .no_proxy()
@@ -538,4 +541,203 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
         }
     }
     router
+}
+
+/// Returns `true` for link-local / cloud-metadata / unspecified / multicast /
+/// broadcast IPv4 addresses that outbound backend/guardrail clients must never
+/// target.
+pub fn is_forbidden_backend_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_unspecified()
+        || o[0] == 0
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        // Alibaba Cloud metadata endpoint
+        || o == [100, 100, 100, 200]
+}
+
+/// Returns `true` for link-local / cloud-metadata (including AWS EC2 IPv6
+/// IMDSv2 `fd00:ec2::/32`) / NAT64 (`64:ff9b::/96` wrapping forbidden IPv4 and
+/// `64:ff9b:1::/48`) / IPv4-mapped / IPv4-compatible / IPv4-translated
+/// (`::ffff:0:0:0/96`) / 6to4 / Teredo wrapping forbidden IPv4 / unspecified /
+/// multicast / deprecated site-local IPv6 addresses.
+pub fn is_forbidden_backend_v6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_backend_v4(v4);
+    }
+    let segs = ip.segments();
+    let tail_v4 = std::net::Ipv4Addr::new(
+        (segs[6] >> 8) as u8,
+        segs[6] as u8,
+        (segs[7] >> 8) as u8,
+        segs[7] as u8,
+    );
+    // IPv4-compatible (`::a.b.c.d`, excluding `::` and `::1`).
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        return is_forbidden_backend_v4(tail_v4);
+    }
+    // IPv4-translated / SIIT (`::ffff:0:a.b.c.d`, RFC 2765).
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return is_forbidden_backend_v4(tail_v4);
+    }
+    // NAT64 well-known prefix (`64:ff9b::/96`, RFC 6052).
+    if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return is_forbidden_backend_v4(tail_v4);
+    }
+    // NAT64 local-use prefix (`64:ff9b:1::/48`, RFC 8215 — variable embedded v4 offset).
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
+    }
+    // 6to4 (`2002::/16`, RFC 3056) with embedded IPv4 in segments 1..3.
+    if segs[0] == 0x2002 {
+        let embedded = std::net::Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        );
+        if is_forbidden_backend_v4(embedded) {
+            return true;
+        }
+    }
+    // Teredo (`2001:0000::/32`, RFC 4380) with obfuscated client IPv4 in segments 6..8.
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let client_v4 = std::net::Ipv4Addr::new(
+            ((segs[6] >> 8) as u8) ^ 0xff,
+            (segs[6] as u8) ^ 0xff,
+            ((segs[7] >> 8) as u8) ^ 0xff,
+            (segs[7] as u8) ^ 0xff,
+        );
+        if is_forbidden_backend_v4(client_v4) {
+            return true;
+        }
+    }
+    // AWS EC2 IPv6 IMDSv2 / VPC link services (`fd00:ec2::/32`, notably `fd00:ec2::254`).
+    let is_aws_ec2_imds = segs[0] == 0xfd00 && segs[1] == 0x0ec2;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    ip.is_unspecified() || ip.is_multicast() || is_link_local || is_site_local || is_aws_ec2_imds
+}
+
+pub fn is_forbidden_backend_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_forbidden_backend_v4(v4),
+        std::net::IpAddr::V6(v6) => is_forbidden_backend_v6(v6),
+    }
+}
+
+pub fn is_forbidden_metadata_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+            | "metadata.azure.internal"
+            | "metadata.azure.com"
+    )
+}
+
+/// Connect-time `reqwest::dns::Resolve` wrapper that rejects metadata hostnames
+/// and any DNS answer containing link-local, cloud-metadata, NAT64-metadata,
+/// unspecified, multicast, or broadcast IP addresses (defending against DNS
+/// rebinding on outbound HTTP clients).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SafeBackendDnsResolver;
+
+impl reqwest::dns::Resolve for SafeBackendDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_forbidden_metadata_host(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("outbound connection to metadata host {host:?} is forbidden"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("no DNS records for {host:?}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Some(bad) = addrs.iter().find(|a| is_forbidden_backend_ip(a.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "outbound DNS resolution for {host:?} returned forbidden IP {}",
+                        bad.ip()
+                    ),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+#[cfg(test)]
+mod net_guard_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn forbidden_backend_ip_blocks_ipv6_metadata_nat64_siit_and_tunnel_wrappings() {
+        for bad in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "0.1.2.3",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "fd00:ec2::254",
+            "fd00:ec2::253",
+            "::ffff:169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0:4136:e378:8000:63bf:5601:5601", // Teredo XOR of 169.254.169.254
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(is_forbidden_backend_ip(ip), "{bad} must be forbidden");
+        }
+        for allowed in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.5",
+            "192.168.1.10",
+            "93.184.216.34",
+            "64:ff9b::93.184.216.34",
+            "fd12:3456:789a::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_forbidden_backend_ip(ip), "{allowed} should be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_backend_dns_resolver_rejects_metadata_hostname() {
+        use reqwest::dns::Resolve;
+        let resolver = SafeBackendDnsResolver;
+        let name: reqwest::dns::Name = "metadata.google.internal".parse().unwrap();
+        let res = resolver.resolve(name).await;
+        assert!(
+            res.is_err(),
+            "metadata hostname must be rejected at DNS resolve time"
+        );
+    }
 }

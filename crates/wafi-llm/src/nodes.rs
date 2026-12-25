@@ -1,67 +1,14 @@
 //! Routable nodes and backend selection.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
-
-/// Returns `true` for link-local / cloud-metadata / unspecified / multicast /
-/// broadcast addresses that an outbound backend or guardrail client must never
-/// target.
-pub(crate) fn is_forbidden_backend_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_unspecified()
-        || o[0] == 0
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        // Alibaba Cloud metadata endpoint
-        || o == [100, 100, 100, 200]
-}
-
-pub(crate) fn is_forbidden_backend_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_forbidden_backend_v4(v4);
-    }
-    let segs = ip.segments();
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
-        let v4 = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            segs[6] as u8,
-            (segs[7] >> 8) as u8,
-            segs[7] as u8,
-        );
-        return is_forbidden_backend_v4(v4);
-    }
-    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
-    ip.is_unspecified() || ip.is_multicast() || is_link_local || is_site_local
-}
-
-pub(crate) fn is_forbidden_backend_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_backend_v4(v4),
-        IpAddr::V6(v6) => is_forbidden_backend_v6(v6),
-    }
-}
-
-pub(crate) fn is_forbidden_metadata_host(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "metadata"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "instance-data"
-            | "instance-data.ec2.internal"
-            | "metadata.azure.internal"
-            | "metadata.azure.com"
-    )
-}
+pub(crate) use wafi_core::{is_forbidden_backend_ip, is_forbidden_metadata_host};
 
 /// Validate a node backend `base_url` as a strict `http://` or `https://`
 /// origin-only URL (no userinfo, path, query, or fragment) and reject

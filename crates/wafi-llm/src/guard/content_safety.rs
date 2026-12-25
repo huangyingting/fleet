@@ -224,6 +224,7 @@ impl ContentSafety {
                 .timeout(Duration::from_millis(config.timeout_ms))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(std::sync::Arc::new(wafi_core::SafeBackendDnsResolver))
                 .build()?,
             config,
             key,
@@ -513,6 +514,9 @@ mod tests {
         for bad_ep in [
             "http://my-res.cognitiveservices.azure.com",
             "https://169.254.169.254",
+            "https://[fd00:ec2::254]",
+            "https://[64:ff9b::169.254.169.254]",
+            "https://[::ffff:0:169.254.169.254]",
             "https://metadata.google.internal",
             "https://user:pass@my-res.cognitiveservices.azure.com",
             "https://my-res.cognitiveservices.azure.com?foo=bar",

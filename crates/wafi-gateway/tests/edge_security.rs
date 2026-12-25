@@ -1306,6 +1306,20 @@ async fn api_requests_are_held_to_the_description() {
         post(r#"{"item":"book","qty":2}"#).await.unwrap().status(),
         200
     );
+    // Empty POST (no body / Content-Length: 0) must still enforce
+    // `requestBody.required: true`!
+    assert_eq!(
+        edge.http
+            .post(format!("{}/v1/orders", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400,
+        "empty POST must not bypass OpenAPI requestBody.required"
+    );
     let unknown = edge.get(ip, "/v1/users", false).await;
     assert_eq!(unknown.status(), 404);
     assert_eq!(

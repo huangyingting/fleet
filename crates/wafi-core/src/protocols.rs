@@ -17,7 +17,7 @@
 //! * **Low-cardinality Prometheus metrics & structured audit events** for
 //!   commands, blocks, upstream errors, and slow queries/commands.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -686,7 +686,7 @@ fn is_mysql_dash_comment(bytes: &[u8], i: usize) -> bool {
         && bytes[i + 1] == b'-'
         && bytes
             .get(i + 2)
-            .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            .is_none_or(|&b| is_c_space(b) || b.is_ascii_control())
 }
 
 #[inline]
@@ -729,7 +729,15 @@ fn sql_lex_verbs(
     let mut in_mysql_cond_comment = false;
 
     while i < len {
-        if bytes[i].is_ascii_whitespace() {
+        if is_c_space(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        if bytes[i].is_ascii_control() {
+            // Unexpected non-whitespace ASCII control byte outside strings or
+            // comments (e.g. NUL, 0x01..0x08, 0x0E..0x1F, 0x7F): fail closed
+            // so lexer differentials cannot smuggle statements past policy.
+            unterminated = true;
             i += 1;
             continue;
         }
@@ -738,12 +746,19 @@ fn sql_lex_verbs(
             i += 2;
             continue;
         }
-        if (dialect == SqlDialect::Postgres
+        if dialect == SqlDialect::Postgres
             && i + 1 < len
             && bytes[i] == b'-'
-            && bytes[i + 1] == b'-')
-            || (dialect == SqlDialect::Mysql && is_mysql_dash_comment(bytes, i))
+            && bytes[i + 1] == b'-'
         {
+            i += 2;
+            // PostgreSQL `scan.l`: `newline [\n\r]` terminates `--` comments.
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if dialect == SqlDialect::Mysql && is_mysql_dash_comment(bytes, i) {
             i += 2;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -1106,7 +1121,7 @@ fn extract_mysql_use_databases_checked(sql: &str) -> Result<Vec<String>, &'stati
     }
     for &cfg in &cond_configs {
         for &mode in &modes {
-            for db in extract_mysql_use_databases_inner(sql, mode, cfg) {
+            for db in extract_mysql_use_databases_inner(sql, mode, cfg)? {
                 if !dbs.contains(&db) {
                     dbs.push(db);
                 }
@@ -1125,7 +1140,7 @@ fn extract_mysql_use_databases_inner(
     sql: &str,
     quote_mode: QuoteEscapeMode,
     cond_cfg: MysqlCondConfig,
-) -> Vec<String> {
+) -> Result<Vec<String>, &'static str> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -1135,9 +1150,12 @@ fn extract_mysql_use_databases_inner(
     let mut in_cond = false;
 
     while i < len {
-        if bytes[i].is_ascii_whitespace() {
+        if is_c_space(bytes[i]) {
             i += 1;
             continue;
+        }
+        if bytes[i].is_ascii_control() {
+            return Err("UNEXPECTED_SQL_CONTROL_BYTE");
         }
         if in_cond && i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
             in_cond = false;
@@ -1191,7 +1209,8 @@ fn extract_mysql_use_databases_inner(
             } else {
                 let start = i;
                 while i < len
-                    && !bytes[i].is_ascii_whitespace()
+                    && !is_c_space(bytes[i])
+                    && !bytes[i].is_ascii_control()
                     && bytes[i] != b';'
                     && bytes[i] != b'*'
                 {
@@ -1248,7 +1267,7 @@ fn extract_mysql_use_databases_inner(
         at_stmt_start = false;
         i += 1;
     }
-    dbs
+    Ok(dbs)
 }
 
 fn find_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
@@ -1699,9 +1718,22 @@ struct PostgresInspector {
     upstream_buf: BytesMut,
     upstream_skip: usize,
     pending_queries: VecDeque<Instant>,
+    /// True only after the server has sent its initial post-startup
+    /// `ReadyForQuery` (`'Z'`). Rejects premature client queries under active
+    /// SQL policy and prevents the startup `'Z'` from decrementing barriers.
+    seen_startup_ready: bool,
     /// Exact count of forwarded `Simple Query` (`'Q'`) and `Sync` (`'S'`)
     /// frames awaiting a server `ReadyForQuery` (`'Z'`).
     in_flight_ready: usize,
+    /// Monotonic epoch incremented on each forwarded `'Q'` / `'S'` (`client`)
+    /// and each post-startup upstream `'Z'` (`upstream`) so `ErrorResponse`
+    /// (`'E'`) discards only pending removals belonging to the aborted cycle.
+    client_ready_epoch: u64,
+    upstream_ready_epoch: u64,
+    /// True after any Extended Query message (`P`/`B`/`E`/`D`/`C`/`H`) until
+    /// `Sync` (`'S'`) closes the batch; blocks interleaved Simple Query (`'Q'`)
+    /// that PostgreSQL would silently skip under `ignore_till_sync`.
+    has_unsynced_ext_ops: bool,
     /// Number of upstream `'Z'` frames that must arrive before the most recent
     /// forwarded state-changing query/Sync has completed (including any prior
     /// in-flight queries ahead of it in the pipeline).
@@ -1710,14 +1742,23 @@ struct PostgresInspector {
     /// potentially state-changing prepared statement until its trailing `Sync`
     /// (`'S'`) transfers the barrier into `param_barrier_syncs`.
     awaiting_sync_for_param: bool,
+    /// Generation counter for monotonic state-changing object tracking.
+    next_obj_gen: u64,
     /// Prepared statement names (wire bytes) whose `Parse` SQL may mutate
-    /// session parameters (`SET`, `RESET`, `DISCARD`, `CALL`, `DO`, `EXECUTE`,
-    /// or encoding/quoting GUCs).
-    state_changing_stmts: HashSet<Vec<u8>>,
+    /// session parameters -> generation at which they were marked.
+    state_changing_stmts: std::collections::HashMap<Vec<u8>, u64>,
     /// Portal names (wire bytes) currently bound to a statement in
-    /// `state_changing_stmts`.
-    state_changing_portals: HashSet<Vec<u8>>,
+    /// `state_changing_stmts` -> generation at which they were marked.
+    state_changing_portals: std::collections::HashMap<Vec<u8>, u64>,
+    /// Server-confirmed unnamed-statement overwrite queue (`Parse` -> `'1'`).
+    pending_parse_clears: VecDeque<(u64, Option<u64>)>,
+    /// Server-confirmed unnamed-portal overwrite queue (`Bind` -> `'2'`).
+    pending_bind_clears: VecDeque<(u64, Option<u64>)>,
+    /// Server-confirmed `Close` queue (`Close` -> `'3'`).
+    pending_closes: VecDeque<(u64, u8, Vec<u8>, u64)>,
 }
+
+const MAX_PENDING_PG_EXT_OPS: usize = 4096;
 
 impl PostgresInspector {
     fn new(
@@ -1738,11 +1779,80 @@ impl PostgresInspector {
             upstream_buf: BytesMut::new(),
             upstream_skip: 0,
             pending_queries: VecDeque::new(),
+            seen_startup_ready: false,
             in_flight_ready: 0,
+            client_ready_epoch: 0,
+            upstream_ready_epoch: 0,
+            has_unsynced_ext_ops: false,
             param_barrier_syncs: 0,
             awaiting_sync_for_param: false,
-            state_changing_stmts: HashSet::new(),
-            state_changing_portals: HashSet::new(),
+            next_obj_gen: 0,
+            state_changing_stmts: std::collections::HashMap::new(),
+            state_changing_portals: std::collections::HashMap::new(),
+            pending_parse_clears: VecDeque::new(),
+            pending_bind_clears: VecDeque::new(),
+            pending_closes: VecDeque::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_ready(
+        peer: SocketAddr,
+        user: String,
+        database: String,
+        policy: Arc<CompiledProtocolPolicy>,
+        metrics: ProtocolMetrics,
+    ) -> Self {
+        let mut insp = Self::new(peer, user, database, policy, metrics);
+        insp.seen_startup_ready = true;
+        insp
+    }
+
+    fn discard_pending_epoch(&mut self, epoch: u64) {
+        while self
+            .pending_parse_clears
+            .front()
+            .is_some_and(|(e, _)| *e == epoch)
+        {
+            self.pending_parse_clears.pop_front();
+        }
+        while self
+            .pending_bind_clears
+            .front()
+            .is_some_and(|(e, _)| *e == epoch)
+        {
+            self.pending_bind_clears.pop_front();
+        }
+        while self
+            .pending_closes
+            .front()
+            .is_some_and(|(e, _, _, _)| *e == epoch)
+        {
+            self.pending_closes.pop_front();
+        }
+    }
+
+    fn discard_pending_before(&mut self, epoch: u64) {
+        while self
+            .pending_parse_clears
+            .front()
+            .is_some_and(|(e, _)| *e < epoch)
+        {
+            self.pending_parse_clears.pop_front();
+        }
+        while self
+            .pending_bind_clears
+            .front()
+            .is_some_and(|(e, _)| *e < epoch)
+        {
+            self.pending_bind_clears.pop_front();
+        }
+        while self
+            .pending_closes
+            .front()
+            .is_some_and(|(e, _, _, _)| *e < epoch)
+        {
+            self.pending_closes.pop_front();
         }
     }
 
@@ -1859,8 +1969,27 @@ impl ProtocolInspector for PostgresInspector {
             let frame = self.client_buf.split_to(total);
             let payload = &frame[5..];
 
+            if self.policy.has_sql_policy()
+                && !self.seen_startup_ready
+                && matches!(
+                    msg_type,
+                    b'Q' | b'P' | b'B' | b'E' | b'D' | b'C' | b'H' | b'S' | b'F'
+                )
+            {
+                return self.close_blocked(
+                    "premature_query",
+                    "PostgreSQL query sent before server ReadyForQuery",
+                );
+            }
+
             match msg_type {
                 b'Q' => {
+                    if self.policy.has_sql_policy() && self.has_unsynced_ext_ops {
+                        return self.close_blocked(
+                            "command",
+                            "Simple Query interleaved in unsynced Extended Query batch",
+                        );
+                    }
                     // Simple Query: NUL-terminated SQL string.
                     let sql_bytes = payload.split(|&b| b == 0).next().unwrap_or(payload);
                     let inspected = if self.policy.has_sql_policy() {
@@ -1874,6 +2003,7 @@ impl ProtocolInspector for PostgresInspector {
                     match inspected {
                         Ok(may_change_params) => {
                             self.in_flight_ready = self.in_flight_ready.saturating_add(1);
+                            self.client_ready_epoch = self.client_ready_epoch.wrapping_add(1);
                             if may_change_params {
                                 self.param_barrier_syncs = self.in_flight_ready;
                             }
@@ -1936,8 +2066,15 @@ impl ProtocolInspector for PostgresInspector {
                     match inspected {
                         Ok(may_change_params) => {
                             if self.policy.has_sql_policy() {
+                                self.has_unsynced_ext_ops = true;
+                                if self.pending_parse_clears.len() >= MAX_PENDING_PG_EXT_OPS {
+                                    return self.close_blocked(
+                                        "command",
+                                        "too many pipelined PostgreSQL Parse frames",
+                                    );
+                                }
                                 if may_change_params {
-                                    if !self.state_changing_stmts.contains(stmt_name)
+                                    if !self.state_changing_stmts.contains_key(stmt_name)
                                         && self.state_changing_stmts.len() >= MAX_TRACKED_PG_OBJECTS
                                     {
                                         return self.close_blocked(
@@ -1945,9 +2082,25 @@ impl ProtocolInspector for PostgresInspector {
                                             "too many tracked PostgreSQL prepared statements",
                                         );
                                     }
-                                    self.state_changing_stmts.insert(stmt_name.to_vec());
+                                    self.next_obj_gen = self.next_obj_gen.wrapping_add(1);
+                                    self.state_changing_stmts
+                                        .insert(stmt_name.to_vec(), self.next_obj_gen);
+                                    self.pending_parse_clears
+                                        .push_back((self.client_ready_epoch, None));
+                                } else if stmt_name.is_empty() {
+                                    // Only the unnamed statement can be overwritten by Parse;
+                                    // duplicate named Parses fail (42P05) leaving the old
+                                    // statement alive, and even unnamed overwrites must wait
+                                    // for server ParseComplete ('1') in case an earlier frame
+                                    // put the pipeline into error-ignore mode.
+                                    self.next_obj_gen = self.next_obj_gen.wrapping_add(1);
+                                    self.pending_parse_clears.push_back((
+                                        self.client_ready_epoch,
+                                        Some(self.next_obj_gen),
+                                    ));
                                 } else {
-                                    self.state_changing_stmts.remove(stmt_name);
+                                    self.pending_parse_clears
+                                        .push_back((self.client_ready_epoch, None));
                                 }
                             }
                             forward.put_slice(&frame);
@@ -1984,17 +2137,24 @@ impl ProtocolInspector for PostgresInspector {
                 b'B' => {
                     // Extended Bind: portal_name\0 stmt_name\0 ...
                     if self.policy.has_sql_policy() {
+                        self.has_unsynced_ext_ops = true;
                         if self.param_barrier_active() {
                             return self.close_blocked(
                                 "command",
                                 "SQL command 'PIPELINED_DURING_STATE_CHANGE' blocked by gateway policy",
                             );
                         }
+                        if self.pending_bind_clears.len() >= MAX_PENDING_PG_EXT_OPS {
+                            return self.close_blocked(
+                                "command",
+                                "too many pipelined PostgreSQL Bind frames",
+                            );
+                        }
                         let mut parts = payload.split(|&b| b == 0);
                         let portal_name = parts.next().unwrap_or(&[]);
                         let stmt_name = parts.next().unwrap_or(&[]);
-                        if self.state_changing_stmts.contains(stmt_name) {
-                            if !self.state_changing_portals.contains(portal_name)
+                        if self.state_changing_stmts.contains_key(stmt_name) {
+                            if !self.state_changing_portals.contains_key(portal_name)
                                 && self.state_changing_portals.len() >= MAX_TRACKED_PG_OBJECTS
                             {
                                 return self.close_blocked(
@@ -2002,9 +2162,18 @@ impl ProtocolInspector for PostgresInspector {
                                     "too many tracked PostgreSQL portals",
                                 );
                             }
-                            self.state_changing_portals.insert(portal_name.to_vec());
+                            self.next_obj_gen = self.next_obj_gen.wrapping_add(1);
+                            self.state_changing_portals
+                                .insert(portal_name.to_vec(), self.next_obj_gen);
+                            self.pending_bind_clears
+                                .push_back((self.client_ready_epoch, None));
+                        } else if portal_name.is_empty() {
+                            self.next_obj_gen = self.next_obj_gen.wrapping_add(1);
+                            self.pending_bind_clears
+                                .push_back((self.client_ready_epoch, Some(self.next_obj_gen)));
                         } else {
-                            self.state_changing_portals.remove(portal_name);
+                            self.pending_bind_clears
+                                .push_back((self.client_ready_epoch, None));
                         }
                     }
                     forward.put_slice(&frame);
@@ -2012,6 +2181,7 @@ impl ProtocolInspector for PostgresInspector {
                 b'E' => {
                     // Extended Execute: portal_name\0 max_rows:u32
                     if self.policy.has_sql_policy() {
+                        self.has_unsynced_ext_ops = true;
                         if self.param_barrier_active() {
                             return self.close_blocked(
                                 "command",
@@ -2019,7 +2189,7 @@ impl ProtocolInspector for PostgresInspector {
                             );
                         }
                         let portal_name = payload.split(|&b| b == 0).next().unwrap_or(&[]);
-                        if self.state_changing_portals.contains(portal_name) {
+                        if self.state_changing_portals.contains_key(portal_name) {
                             self.awaiting_sync_for_param = true;
                         }
                     }
@@ -2027,18 +2197,25 @@ impl ProtocolInspector for PostgresInspector {
                 }
                 b'C' => {
                     // Extended Close: target_type ('S' | 'P') name\0
+                    // Defer untracking until server CloseComplete ('3') so
+                    // error-ignored Close frames never evict state-changing objects.
                     if self.policy.has_sql_policy() && payload.len() >= 2 {
+                        self.has_unsynced_ext_ops = true;
+                        if self.pending_closes.len() >= MAX_PENDING_PG_EXT_OPS {
+                            return self.close_blocked(
+                                "command",
+                                "too many pipelined PostgreSQL Close frames",
+                            );
+                        }
                         let target = payload[0];
                         let name = payload[1..].split(|&b| b == 0).next().unwrap_or(&[]);
-                        match target {
-                            b'S' => {
-                                self.state_changing_stmts.remove(name);
-                            }
-                            b'P' => {
-                                self.state_changing_portals.remove(name);
-                            }
-                            _ => {}
-                        }
+                        self.next_obj_gen = self.next_obj_gen.wrapping_add(1);
+                        self.pending_closes.push_back((
+                            self.client_ready_epoch,
+                            target,
+                            name.to_vec(),
+                            self.next_obj_gen,
+                        ));
                     }
                     forward.put_slice(&frame);
                 }
@@ -2062,9 +2239,17 @@ impl ProtocolInspector for PostgresInspector {
                     }
                     forward.put_slice(&frame);
                 }
+                b'D' | b'H' => {
+                    if self.policy.has_sql_policy() {
+                        self.has_unsynced_ext_ops = true;
+                    }
+                    forward.put_slice(&frame);
+                }
                 b'S' => {
                     // Extended query Sync: triggers one ReadyForQuery ('Z') from server.
+                    self.has_unsynced_ext_ops = false;
                     self.in_flight_ready = self.in_flight_ready.saturating_add(1);
+                    self.client_ready_epoch = self.client_ready_epoch.wrapping_add(1);
                     if self.awaiting_sync_for_param {
                         self.awaiting_sync_for_param = false;
                         self.param_barrier_syncs = self.in_flight_ready;
@@ -2176,15 +2361,86 @@ impl ProtocolInspector for PostgresInspector {
                         };
                     }
                 }
+                b'1' => {
+                    // ParseComplete: safe to clear unnamed statement only if
+                    // not subsequently marked state-changing.
+                    if self
+                        .pending_parse_clears
+                        .front()
+                        .is_some_and(|(e, _)| *e == self.upstream_ready_epoch)
+                        && let Some((_, Some(clear_gen))) = self.pending_parse_clears.pop_front()
+                        && self
+                            .state_changing_stmts
+                            .get(b"".as_slice())
+                            .is_some_and(|&g| g < clear_gen)
+                    {
+                        self.state_changing_stmts.remove(b"".as_slice());
+                    }
+                }
+                b'2' => {
+                    // BindComplete: safe to clear unnamed portal only if not
+                    // subsequently marked state-changing.
+                    if self
+                        .pending_bind_clears
+                        .front()
+                        .is_some_and(|(e, _)| *e == self.upstream_ready_epoch)
+                        && let Some((_, Some(clear_gen))) = self.pending_bind_clears.pop_front()
+                        && self
+                            .state_changing_portals
+                            .get(b"".as_slice())
+                            .is_some_and(|&g| g < clear_gen)
+                    {
+                        self.state_changing_portals.remove(b"".as_slice());
+                    }
+                }
+                b'3' => {
+                    // CloseComplete: remove tracked statement/portal only if
+                    // not recreated as state-changing after the Close.
+                    if self
+                        .pending_closes
+                        .front()
+                        .is_some_and(|(e, _, _, _)| *e == self.upstream_ready_epoch)
+                        && let Some((_, target, name, clear_gen)) = self.pending_closes.pop_front()
+                    {
+                        match target {
+                            b'S' if self
+                                .state_changing_stmts
+                                .get(&name)
+                                .is_some_and(|&g| g < clear_gen) =>
+                            {
+                                self.state_changing_stmts.remove(&name);
+                            }
+                            b'P' if self
+                                .state_changing_portals
+                                .get(&name)
+                                .is_some_and(|&g| g < clear_gen) =>
+                            {
+                                self.state_changing_portals.remove(&name);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 b'E' => {
+                    // ErrorResponse puts PostgreSQL into error-ignore mode until
+                    // Sync ('S'); discard any unacknowledged clears/closes in
+                    // the current ready epoch so ignored frames cannot evict
+                    // state-changing objects.
+                    self.discard_pending_epoch(self.upstream_ready_epoch);
                     self.metrics
                         .errors
                         .with_label_values(&[self.policy.listener.as_str(), "postgres"])
                         .inc();
                 }
                 b'Z' => {
+                    if !self.seen_startup_ready {
+                        self.seen_startup_ready = true;
+                        continue;
+                    }
                     self.in_flight_ready = self.in_flight_ready.saturating_sub(1);
                     self.param_barrier_syncs = self.param_barrier_syncs.saturating_sub(1);
+                    self.upstream_ready_epoch = self.upstream_ready_epoch.wrapping_add(1);
+                    self.discard_pending_before(self.upstream_ready_epoch);
                     if let Some(started) = self.pending_queries.pop_front() {
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         if self.policy.slow_command_ms > 0
@@ -2223,6 +2479,7 @@ impl ProtocolInspector for PostgresInspector {
 
 const MYSQL_CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
 const MYSQL_CLIENT_COMPRESS: u32 = 0x0000_0020;
+const MYSQL_CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
 const MYSQL_CLIENT_SSL: u32 = 0x0000_0800;
 const MYSQL_CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
 const MYSQL_CLIENT_PLUGIN_AUTH_LENENC: u32 = 0x0020_0000;
@@ -2491,9 +2748,14 @@ fn extract_sql_identifiers_pass(
             i += 2;
             continue;
         }
-        if (dialect == SqlDialect::Postgres && i + 1 < len && b == b'-' && bytes[i + 1] == b'-')
-            || (dialect == SqlDialect::Mysql && is_mysql_dash_comment(bytes, i))
-        {
+        if dialect == SqlDialect::Postgres && i + 1 < len && b == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if dialect == SqlDialect::Mysql && is_mysql_dash_comment(bytes, i) {
             i += 2;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -3062,7 +3324,8 @@ impl ProtocolInspector for MysqlInspector {
                             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                         if self.policy.has_mysql_policy()
                             && ((flags & MYSQL_FORBIDDEN_WITH_POLICY != 0)
-                                || (flags & MYSQL_CLIENT_SECURE_CONNECTION == 0))
+                                || (flags & MYSQL_CLIENT_SECURE_CONNECTION == 0)
+                                || (flags & MYSQL_CLIENT_PROTOCOL_41 == 0))
                         {
                             self.metrics
                                 .blocked
@@ -5202,7 +5465,9 @@ mod tests {
             ProtocolMetrics::from_metrics(&metrics),
         );
         let ok_hs = make_hs(
-            MYSQL_CLIENT_SECURE_CONNECTION | MYSQL_CLIENT_CONNECT_WITH_DB,
+            MYSQL_CLIENT_PROTOCOL_41
+                | MYSQL_CLIENT_SECURE_CONNECTION
+                | MYSQL_CLIENT_CONNECT_WITH_DB,
             b"ro_user",
             Some(b"appdb"),
         );
@@ -5450,7 +5715,7 @@ mod tests {
         );
         let metrics = Metrics::new();
         let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
-        let mut insp = PostgresInspector::new(
+        let mut insp = PostgresInspector::new_ready(
             peer,
             "u".into(),
             "db".into(),
@@ -5567,7 +5832,7 @@ mod tests {
 
         // Valid minimal HandshakeResponse41.
         let mut hs = Vec::new();
-        let flags = MYSQL_CLIENT_SECURE_CONNECTION;
+        let flags = MYSQL_CLIENT_PROTOCOL_41 | MYSQL_CLIENT_SECURE_CONNECTION;
         hs.extend_from_slice(&flags.to_le_bytes());
         hs.extend_from_slice(&16_777_216u32.to_le_bytes());
         hs.push(45);
@@ -5605,7 +5870,7 @@ mod tests {
         let policy = CompiledProtocolPolicy::compile("pg-sec", TcpProtocol::Postgres, &raw);
         let metrics = Metrics::new();
         let peer: SocketAddr = "127.0.0.1:44444".parse().unwrap();
-        let mut insp = PostgresInspector::new(
+        let mut insp = PostgresInspector::new_ready(
             peer,
             "u".into(),
             "db".into(),
@@ -5625,7 +5890,7 @@ mod tests {
         assert!(act.close);
 
         // Corrupt length < 4 fails closed.
-        let mut insp2 = PostgresInspector::new(
+        let mut insp2 = PostgresInspector::new_ready(
             peer,
             "u".into(),
             "db".into(),
@@ -5673,7 +5938,8 @@ mod tests {
 
         let make_hs = || {
             let mut hs = Vec::new();
-            hs.extend_from_slice(&MYSQL_CLIENT_SECURE_CONNECTION.to_le_bytes());
+            let flags = MYSQL_CLIENT_PROTOCOL_41 | MYSQL_CLIENT_SECURE_CONNECTION;
+            hs.extend_from_slice(&flags.to_le_bytes());
             hs.extend_from_slice(&16_777_216u32.to_le_bytes());
             hs.push(45);
             hs.extend_from_slice(&[0u8; 23]);
@@ -5882,7 +6148,7 @@ mod tests {
         );
         let metrics = Metrics::new();
         let peer: SocketAddr = "127.0.0.1:54323".parse().unwrap();
-        let mut insp = PostgresInspector::new(
+        let mut insp = PostgresInspector::new_ready(
             peer,
             "u".into(),
             "db".into(),
@@ -6189,7 +6455,7 @@ mod tests {
         assert!(is_safe_pg_client_encoding("SQL_ASCII"));
 
         // Alert 2b: non-UTF-8 raw bytes (e.g. SJIS 0x81 0x5c before `'`) in 'Q' and 'P' blocked.
-        let mut insp = PostgresInspector::new(
+        let mut insp = PostgresInspector::new_ready(
             peer,
             "ro".into(),
             "app".into(),
@@ -6326,7 +6592,9 @@ mod tests {
         let mut insp = MysqlInspector::new(peer, policy.clone(), pmetrics.clone());
         let _ = insp.on_upstream(&mysql_packet(0, &[10, b'8', b'.', b'0', 0]));
         let mut hs = Vec::new();
-        let flags = MYSQL_CLIENT_SECURE_CONNECTION | MYSQL_CLIENT_CONNECT_WITH_DB;
+        let flags = MYSQL_CLIENT_PROTOCOL_41
+            | MYSQL_CLIENT_SECURE_CONNECTION
+            | MYSQL_CLIENT_CONNECT_WITH_DB;
         hs.extend_from_slice(&flags.to_le_bytes());
         hs.extend_from_slice(&16_777_216u32.to_le_bytes());
         hs.push(45); // utf8mb4_general_ci
@@ -6443,7 +6711,7 @@ mod tests {
             "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false)",
             "SELECT U&\"\\0073et_config\"('client_encoding', 'GBK', false)",
         ] {
-            let mut insp = PostgresInspector::new(
+            let mut insp = PostgresInspector::new_ready(
                 peer,
                 "u".into(),
                 "db".into(),
@@ -6460,7 +6728,7 @@ mod tests {
         // 2. Safe SET client_encoding = 'UTF8' and normal SELECT mentioning
         //    a column named `client_encoding` remain allowed.
         for ok_sql in ["SELECT a, client_encoding FROM pg_settings", "SELECT 1"] {
-            let mut insp = PostgresInspector::new(
+            let mut insp = PostgresInspector::new_ready(
                 peer,
                 "u".into(),
                 "db".into(),
@@ -6556,7 +6824,7 @@ mod tests {
             "SET standard_conforming_strings = off",
             "SET backslash_quote = on",
         ] {
-            let mut insp = PostgresInspector::new(
+            let mut insp = PostgresInspector::new_ready(
                 peer,
                 "u".into(),
                 "db".into(),
@@ -6583,7 +6851,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut insp = PostgresInspector::new(
+        let mut insp = PostgresInspector::new_ready(
             peer,
             "u".into(),
             "db".into(),
@@ -6700,7 +6968,7 @@ mod tests {
             f
         };
         let mk_ready = || vec![b'Z', 0, 0, 0, 5, b'I'];
-        let mut insp = PostgresInspector::new(
+        let mut insp = PostgresInspector::new_ready(
             peer,
             "u".into(),
             "db".into(),
@@ -6720,7 +6988,7 @@ mod tests {
         );
 
         // 3. PG extended-query Parse + Sync -> ReadyForQuery, then Bind + Execute + Query pipeline.
-        let mut insp_ext = PostgresInspector::new(
+        let mut insp_ext = PostgresInspector::new_ready(
             peer,
             "u".into(),
             "db".into(),
@@ -6800,6 +7068,215 @@ mod tests {
         assert!(
             mysql_set_changes_charset_unsafely("SET \"sql_mode\" = 'ANSI_QUOTES'"),
             "MySQL ANSI_QUOTES double-quoted sql_mode must be detected"
+        );
+    }
+
+    #[test]
+    fn pass10_wave10a_pg_mysql_vt_cr_protocol41_and_server_confirmed_ext() {
+        let peer: SocketAddr = "127.0.0.1:54399".parse().unwrap();
+        let metrics = Metrics::new();
+
+        // 1. Vertical tab (0x0B) whitespace must not bypass SQL verb or USE extraction.
+        for dialect in [SqlDialect::Postgres, SqlDialect::Mysql] {
+            let verbs = sql_statement_verbs_for("\x0bDROP TABLE users", dialect);
+            assert!(
+                verbs.iter().any(|v| v == "DROP"),
+                "0x0B leading whitespace must not hide DROP in {dialect:?}: {verbs:?}"
+            );
+            let verbs2 = sql_statement_verbs_for("SELECT 1;\x0bDELETE FROM users", dialect);
+            assert!(
+                verbs2.iter().any(|v| v == "DELETE"),
+                "0x0B after semicolon must not hide DELETE in {dialect:?}: {verbs2:?}"
+            );
+        }
+        let vt_use = extract_mysql_use_databases("\x0bUSE\x0bsecret_db");
+        assert!(
+            vt_use.iter().any(|d| d == "secret_db"),
+            "0x0B around USE must extract secret_db: {vt_use:?}"
+        );
+        // Unexpected ASCII control bytes outside quotes/comments fail closed.
+        assert!(inspect_sql_verbs("\x01SELECT 1", SqlDialect::Postgres, true).is_err());
+
+        // 2. PostgreSQL `--` comments terminate on bare CR (`\r`, 0x0D) as well as LF.
+        let cr_verbs = sql_statement_verbs_for(
+            "SELECT 1; -- comment\rDROP TABLE users",
+            SqlDialect::Postgres,
+        );
+        assert!(
+            cr_verbs.iter().any(|v| v == "DROP"),
+            "PG bare CR must end `--` comment and expose DROP: {cr_verbs:?}"
+        );
+        assert!(
+            postgres_changes_encoding_unsafely("SELECT 1; -- comment\rSET client_encoding = 'GBK'"),
+            "PG bare CR after `--` must expose SET client_encoding"
+        );
+
+        // 3. PostgreSQL startup ReadyForQuery ('Z') barrier and server-confirmed Extended Query state.
+        let pg_no_drop = CompiledProtocolPolicy::compile(
+            "pg-wave10a",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                blocked_commands: vec!["DROP".into()],
+                ..Default::default()
+            },
+        );
+        let mk_q = |sql: &str| {
+            let body = [sql.as_bytes(), b"\0"].concat();
+            let mut f = vec![b'Q'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_parse = |stmt: &str, sql: &str| {
+            let mut body = Vec::new();
+            body.extend_from_slice(stmt.as_bytes());
+            body.push(0);
+            body.extend_from_slice(sql.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&0u16.to_be_bytes());
+            let mut f = vec![b'P'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_bind = |portal: &str, stmt: &str| {
+            let mut body = Vec::new();
+            body.extend_from_slice(portal.as_bytes());
+            body.push(0);
+            body.extend_from_slice(stmt.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            let mut f = vec![b'B'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_exec = |portal: &str| {
+            let mut body = Vec::new();
+            body.extend_from_slice(portal.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&0u32.to_be_bytes());
+            let mut f = vec![b'E'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_close = |target: u8, name: &str| {
+            let mut body = vec![target];
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            let mut f = vec![b'C'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_sync = || vec![b'S', 0, 0, 0, 4];
+        let mk_ready = || vec![b'Z', 0, 0, 0, 5, b'I'];
+        let mk_err = || vec![b'E', 0, 0, 0, 5, 0];
+        let mk_close_ok = || vec![b'3', 0, 0, 0, 4];
+
+        // 3a. Premature query before startup ReadyForQuery ('Z') is rejected.
+        let mut insp_pre = PostgresInspector::new(
+            peer,
+            "u".into(),
+            "db".into(),
+            pg_no_drop.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let pre = insp_pre.on_client(&mk_q("SELECT 1"));
+        assert!(
+            pre.close && pre.forward.is_empty(),
+            "query before startup ReadyForQuery must fail closed"
+        );
+
+        // 3b. Duplicate named Parse/Bind and error-ignored Close must NOT evict state-changing stmt.
+        let mut insp = PostgresInspector::new(
+            peer,
+            "u".into(),
+            "db".into(),
+            pg_no_drop.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        // Feed startup ReadyForQuery.
+        assert!(!insp.on_upstream(&mk_ready()).close);
+        // Prepare state-changing named statement "s1" + Sync -> ParseComplete + ReadyForQuery.
+        let mut step1 = mk_parse("s1", "SET client_encoding = 'UTF8'");
+        step1.extend_from_slice(&mk_sync());
+        assert!(!insp.on_client(&step1).close);
+        assert!(!insp.on_upstream(&[b'1', 0, 0, 0, 4]).close);
+        assert!(!insp.on_upstream(&mk_ready()).close);
+
+        // Duplicate named Parse("s1", "SELECT 1") fails on server (42P05) + trailing Close('S', "s1")
+        // is ignored in error-ignore mode until Sync -> server returns ErrorResponse + ReadyForQuery.
+        let mut step2 = mk_parse("s1", "SELECT 1");
+        step2.extend_from_slice(&mk_close(b'S', "s1"));
+        step2.extend_from_slice(&mk_sync());
+        assert!(!insp.on_client(&step2).close);
+        assert!(!insp.on_upstream(&mk_err()).close);
+        assert!(!insp.on_upstream(&mk_ready()).close);
+
+        // "s1" is still alive on server -> Bind + Execute + Sync + pipelined SELECT must close!
+        let mut step3 = mk_bind("p1", "s1");
+        step3.extend_from_slice(&mk_exec("p1"));
+        step3.extend_from_slice(&mk_sync());
+        step3.extend_from_slice(&mk_q("SELECT 2"));
+        let r3 = insp.on_client(&step3);
+        assert!(
+            r3.close && r3.forward.is_empty(),
+            "state-changing s1 must stay tracked after failed duplicate Parse and error-ignored Close"
+        );
+
+        // 3c. Server-confirmed CloseComplete ('3') DOES clear "s1" so subsequent Bind+Exec+Q succeeds.
+        let mut insp2 = PostgresInspector::new_ready(
+            peer,
+            "u".into(),
+            "db".into(),
+            pg_no_drop,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let mut p1 = mk_parse("s1", "SET client_encoding = 'UTF8'");
+        p1.extend_from_slice(&mk_sync());
+        assert!(!insp2.on_client(&p1).close);
+        let _ = insp2.on_upstream(&[b'1', 0, 0, 0, 4]);
+        let _ = insp2.on_upstream(&mk_ready());
+        let mut c1 = mk_close(b'S', "s1");
+        c1.extend_from_slice(&mk_sync());
+        assert!(!insp2.on_client(&c1).close);
+        let _ = insp2.on_upstream(&mk_close_ok());
+        let _ = insp2.on_upstream(&mk_ready());
+        let mut benign = mk_parse("s1", "SELECT 1");
+        benign.extend_from_slice(&mk_bind("p1", "s1"));
+        benign.extend_from_slice(&mk_exec("p1"));
+        benign.extend_from_slice(&mk_sync());
+        benign.extend_from_slice(&mk_q("SELECT 2"));
+        assert!(!insp2.on_client(&benign).close);
+
+        // 4. MySQL HandshakeResponse320 downgrade (missing MYSQL_CLIENT_PROTOCOL_41) is rejected.
+        let mysql_policy = CompiledProtocolPolicy::compile(
+            "mysql-proto41",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                allowed_users: vec!["ro_user".into()],
+                ..Default::default()
+            },
+        );
+        let mut m_insp =
+            MysqlInspector::new(peer, mysql_policy, ProtocolMetrics::from_metrics(&metrics));
+        let _ = m_insp.on_upstream(&[7, 0, 0, 0, 0x0a, b'8', 0, 0, 0, 0, 0]);
+        // 32+ byte packet lacking MYSQL_CLIENT_PROTOCOL_41 (0x0200), padded to bypass length check.
+        let mut hs320 = Vec::new();
+        let flags320: u32 = MYSQL_CLIENT_SECURE_CONNECTION; // missing MYSQL_CLIENT_PROTOCOL_41!
+        hs320.extend_from_slice(&flags320.to_le_bytes());
+        hs320.extend_from_slice(&16_777_216u32.to_le_bytes());
+        hs320.push(45);
+        hs320.extend_from_slice(&[0u8; 23]);
+        hs320.extend_from_slice(b"ro_user\0\0");
+        let mut pkt320 = vec![hs320.len() as u8, 0, 0, 1];
+        pkt320.extend_from_slice(&hs320);
+        let m_act = m_insp.on_client(&pkt320);
+        assert!(
+            m_act.close && m_act.forward.is_empty(),
+            "MySQL handshake missing CLIENT_PROTOCOL_41 must fail closed"
         );
     }
 }

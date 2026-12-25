@@ -947,6 +947,22 @@ async fn request_bodies_are_validated_against_schemas() {
     let text = details["details"].to_string();
     assert!(text.contains("/qty") && text.contains("admin"), "{text}");
     assert_eq!(post("/api/orders", "not json").await.unwrap().status(), 400);
+    // Empty POST (no Content-Length / Content-Length: 0, no Content-Type)
+    // must still enforce `[sites.schemas]`.
+    assert_eq!(
+        gw.http
+            .post(format!("{}/api/orders", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.1")
+            .header("user-agent", "Mozilla/5.0")
+            .header("accept", "*/*")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400,
+        "empty POST must not bypass [sites.schemas]"
+    );
     // Spellings an application may route to the same handler do not get
     // around the schema.
     for path in [

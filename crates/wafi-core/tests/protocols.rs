@@ -307,7 +307,7 @@ fn mysql_packet(seq: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 fn mysql_handshake_response(user: &str, db: &str) -> Vec<u8> {
-    let flags: u32 = 0x0000_0008 | 0x0000_8000; // CONNECT_WITH_DB | SECURE_CONNECTION
+    let flags: u32 = 0x0000_0008 | 0x0000_0200 | 0x0000_8000; // CONNECT_WITH_DB | PROTOCOL_41 | SECURE_CONNECTION
     let mut payload = Vec::new();
     payload.extend_from_slice(&flags.to_le_bytes());
     payload.extend_from_slice(&16_777_216u32.to_le_bytes());

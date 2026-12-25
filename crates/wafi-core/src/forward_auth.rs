@@ -39,6 +39,20 @@ pub fn strip_identity(auth: &ForwardAuth, headers: &mut HeaderMap) {
     }
 }
 
+/// Build the canonical `X-Forwarded-Uri` matching the normalized path WaFi
+/// evaluates and forwards upstream (including `%XX` decoding, `\\` -> `/`,
+/// dot-segment resolution, `;` matrix-param stripping, and safe re-encoding),
+/// so external `forward_auth` services cannot disagree with WaFi on path
+/// boundaries.
+pub(crate) fn canonical_forwarded_uri(uri: &Uri) -> String {
+    let norm =
+        crate::sites::encode_uri_path_bytes(&crate::security::policy::normalize_path(uri.path()));
+    match uri.query() {
+        Some(q) => format!("{norm}?{q}"),
+        None => norm,
+    }
+}
+
 /// Ask the service about a request.
 pub async fn check(
     app: &App,
@@ -60,10 +74,10 @@ pub async fn check(
         HeaderName::from_static("x-forwarded-method"),
         HeaderValue::from_str(method.as_str())?,
     );
-    let uri = uri.path_and_query().map_or("/", |p| p.as_str());
+    let forwarded_uri = canonical_forwarded_uri(uri);
     headers.insert(
         HeaderName::from_static("x-forwarded-uri"),
-        HeaderValue::from_str(uri)?,
+        HeaderValue::from_str(&forwarded_uri)?,
     );
     let response = app
         .proxy_client
@@ -102,4 +116,27 @@ pub async fn check(
         body.extend_from_slice(&chunk);
     }
     Ok(Decision::Deny(out.body(Body::from(body))?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_forwarded_uri_eliminates_path_differentials() {
+        for (raw, expected) in [
+            ("/admin", "/admin"),
+            ("/admin?tab=users", "/admin?tab=users"),
+            ("/public/../admin?x=1", "/admin?x=1"),
+            ("/public/..;/admin", "/admin"),
+            ("/admin;jsessionid=abc", "/admin"),
+            ("/%61dmin", "/admin"),
+            ("/api//v1/./items", "/api/v1/items"),
+            ("/files/my%20doc.pdf", "/files/my%20doc.pdf"),
+            ("/files/a%3Fb?k=v", "/files/a%3Fb?k=v"),
+        ] {
+            let uri: Uri = raw.parse().unwrap();
+            assert_eq!(canonical_forwarded_uri(&uri), expected, "for {raw}");
+        }
+    }
 }
