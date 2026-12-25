@@ -400,3 +400,216 @@ connections and 3–5× ahead of Caddy.
     portable against portable and best against best. When a reference
     beats yours without special instructions, find out why before
     changing anything.
+14. Disassemble the hot async state machine (`objdump` / `perf annotate`)
+    to check stack-frame size, stack probes, and code size. Async Rust
+    unions every unboxed cold `.await` (TLS connect, streaming body,
+    retries, WAF, auth) into every hot keep-alive request's future and
+    stack frame.
+
+---
+
+## 17. Second round: replacing `hyper` with `wafi-http` and overtaking nginx
+
+After Lesson 15, the remaining structural ceiling was `hyper` + `axum`:
+separate per-stream Tokio tasks on HTTP/2, channel/lock handoffs between
+connection and handler, and opaque header/body types that left ~59
+allocations per proxied request on a pinned loopback benchmark.
+
+We replaced `hyper` (HTTP/1.1 client/server, HTTP/2 server/client, router,
+body) with our own `wafi-http` crate: inline same-task request handling,
+per-thread upstream keep-alive pools, unzeroed pooled read/write buffers,
+SIMD-accelerated (with portable fallback) framing/token scanning, and a
+single-task multiplexed HTTP/2 engine.
+
+That immediately put WaFi ahead of nginx 1.24 on HTTP/2 and new TLS
+handshakes, yet on **plain HTTP/1.1 `/1k`** (`wrk -t4 -c128`, 2 pinned proxy
+cores, 2 backend cores, 4 load cores), baseline `wafi-http` (`f347b7d`)
+still sat at **39.6k req/s vs nginx's 52.0k req/s** (76% of nginx) —
+despite nginx using zero special SIMD instructions. Following Rule 13, we
+profiled until we knew every microsecond of that gap.
+
+### Measurement discipline (pinned 3-way local rig)
+
+All numbers below were measured on the same Linux x86_64 host with strict
+CPU pinning (`taskset`):
+
+* **Cores 6–7:** `bench_backend` (fixed 1 KB / 16 KB HTTP/1.1 origin)
+* **Cores 2–3:** proxy under test (`WAFI_WORKERS=2`, `per_core_runtime = true`
+  vs `nginx 1.24.0` with `worker_processes 2; worker_cpu_affinity 00000100 00001000; reuseport`)
+* **Cores 0, 1, 4, 5:** load generator (`wrk` / `h2load`)
+* **Symbols without bias:** `Cargo.toml` sets `strip = true` in release;
+  profiling builds used `CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=true`
+  in a separate target directory so the measured release binary stayed identical.
+
+## 18. Lesson: eliminate per-request work before touching SIMD (39.6k → 43.3k, 59.4 → 14.6 allocs/req)
+
+**Finding it.** `perf` + `bpftrace` on `f347b7d` at 39.6k req/s showed
+**37.8% user-space CPU (`18.1 µs/req`)**, **59.4 mimalloc allocations per
+request**, and heavy time in vDSO `clock_gettime`, `http::Extensions`
+hashing, `HeaderMap` rebuilding, `DashMap` emptiness probes, and `String`
+clones for `host`, `peer_ip`, `request_id`, and `PoolKey`.
+
+**Fixes (Batch 1 & Batch 2):**
+
+1. **Short-slice inline path before SIMD (`wafi-http/src/simd.rs`).**
+   HTTP header names are typically 4–16 bytes (`Host`, `Date`, `Connection`).
+   Dispatching through an indirect function pointer + AVX2 lane setup cost
+   more than scanning `< 16` bytes directly inline. Keeping the short-slice
+   portable fast path inline and reserving SIMD for `>= 16` bytes improved
+   both portable and AVX2 paths.
+2. **Known-header O(1) lookup and single-pass hop-by-hop stripping
+   (`wafi-http/src/headers.rs`, `h1/client.rs`).**
+   `KnownHeader::to_header_name()` maps common headers straight to static
+   `HeaderName` constants without hashing or byte validation;
+   `to_header_map_stripped()` omits RFC 9110 §7.6.1 hop-by-hop headers and
+   `Connection`-nominated headers during construction instead of inserting
+   and removing them afterward (`send_proxied`).
+3. **Reusable per-connection header scratch & `Copy` `PoolKey`
+   (`wafi-http/src/h1/client.rs`, `h1/server.rs`).**
+   Each pooled `UpstreamConn` keeps its own `ParsedHeaders` Vec across
+   requests; `PoolKey` uses `Copy` IDs instead of cloning `(String, u16)` on
+   every checkout; Slowloris `header_deadline` is armed lazily only when a
+   read returns `Incomplete` (not on complete keep-alive requests).
+4. **Coarse monotonic clock (`CLOCK_MONOTONIC_COARSE`) & atomic fast paths
+   (`wafi-core/src/security/state.rs`, `security/mod.rs`, `balance.rs`).**
+   Coarse epoch reads cut vDSO `clock_gettime` below 0.5%; atomic counters
+   short-circuit empty bans, throttles, under-attack flags, and ASN flags
+   without touching `DashMap` shards; `InFlight::maybe` skips atomic
+   inc/dec when the balancer does not track concurrency.
+5. **Zero-`Extensions` direct pipeline & in-place upstream header prep
+   (`wafi-core/src/edge.rs`, `lib.rs`, `guard.rs`, `sites.rs`, `site_proxy.rs`).**
+   `peer_ip` (`HeaderValue`) is formatted once per connection; `Site`,
+   `Policy`, and `RequestContext` pass directly by argument instead of
+   allocating an `http::Extensions` map on every request; `request_id` is
+   generated lazily only when logging/auditing/header-rules need it;
+   `Logged` boxes its disabled-by-default `RequestRecord`; and
+   `prepare_upstream_headers_in_place` mutates the request's `HeaderMap` in
+   place instead of allocating a second `HeaderMap` (verified by an
+   equivalence unit test against the builder).
+
+**Result.** Plain H1 `/1k` rose **39.6k → 43.3k req/s (+9.4%)**, `/16k`
+rose **33.5k → 36.2k req/s (+8.0%, within 3% of nginx)**, user-space CPU
+dropped **18.1 → 14.5 µs/req**, and heap allocations fell **75%
+(`59.4 → 14.6` allocs/req)**.
+
+## 19. Lesson: the `HeaderMap` resize cascade (14.6 → 5.78 allocs/req, 0 reallocs)
+
+**Finding it.** We printed a size histogram of every `mi_malloc_aligned`
+and `mi_realloc_aligned` call over 2 seconds (`N = 30,750` requests):
+
+```text
+malloc[4]:   2*N   malloc[8]:   2*N   malloc[16]:  2*N   malloc[32]:  2*N   (HeaderMap indices!)
+malloc[104]: 1*N   malloc[208]: 1*N   realloc[208]: 1*N  realloc[312]: 2*N  realloc[624]: 2*N  (entries!)
+```
+
+**Cause.** **11 of the remaining 14.6 allocations per request** were two
+`HeaderMap` resize cascades: `to_header_map` and `to_header_map_stripped`
+called `HeaderMap::with_capacity(self.headers.len())` (often 1–2 headers).
+When `prepare_upstream_headers_in_place` added 4 `X-Forwarded-*` headers
+and `security_headers` added response headers, `http::HeaderMap` grew its
+index table (`4 → 8 → 16 → 32`) and reallocated + rehashed its entry array
+(`104 → 208 → 312 → 624`) **twice per request**.
+
+Meanwhile, `perf` showed another `0.62%` CPU inside `parse_hdr` +
+`StandardHeader::from_bytes` + `hash_elem_using::<HdrName>` caused by
+`req.headers_mut().remove(PRINCIPAL_HEADER)` passing `&str` instead of a
+`const HeaderName::from_static(...)`.
+
+**Fix.**
+
+* Pre-size request `HeaderMap` to `len + 6` (min 12) and response
+  `HeaderMap` to `len + 4` (min 12) in `wafi-http/src/headers.rs`.
+* Replace `&str` removals with `const HeaderName::from_static(...)` in
+  `wafi-core/src/guard.rs`.
+
+**Result.** **`mi_realloc` dropped to literally zero calls**, total heap
+allocations fell to **5.78 allocs/req (-90.3% from `f347b7d`)**, and
+`try_grow` / `parse_hdr` vanished from the profile.
+
+## 20. Lesson: disassemble the async future — 49 KB stack frames and global `watch` lock (43.3k → 49.2k `/1k`, 40.5k `/16k`)
+
+**Finding it.** Even after cutting allocations 75%, `perf report` on Batch
+1+2 still showed `__memmove_avx_unaligned_erms` at `3.16%` and the top five
+async closure symbols at `6.43%` (~10% of total CPU combined!). Running
+`perf annotate` and `objdump -d` on the hot closures exposed a classic
+Rust `async fn` trap:
+
+| Function (`poll` state machine) | Stack frame (Batch 1+2) | Stack probes (`0x1000`) | Code size | Why |
+|---|---:|---:|---:|---|
+| `h1::server::serve` | **19,704 B** | **5** | ~32 KB | Embedded `Fut` twice across `match stream_pump` arms |
+| `sites::dispatch_direct` | **9,464 B** | **2** | ~18 KB | Embedded both `site_proxy` and unboxed cold cache/filter/handler closure |
+| `site_proxy::handle_inner` | **9,240 B** | **2** | **62 KB** | Unboxed files, gRPC, WebSocket, retries, body buffering, WAF, tracing |
+| `guard::guarded_inner` | **8,264 B** | **2** | **44 KB** | Unboxed rules, auth, API spec, challenge, WAF — despite **never yielding** on the hot path |
+| `h1::client::send_inner` | (inlined) | — | — | Unboxed `UpstreamConn::connect` (DNS + TCP + rustls handshake) + 2× `send_on_conn` + streaming write |
+
+Every keep-alive request pushed **~49 KB of stack frames** (larger than the
+32 KB L1 data cache!) with **11 stack-probe loops**, copying multi-KB
+future enums via `__memmove_avx_unaligned_erms` on every poll.
+
+In addition, `h1::server::read_request_head` created and dropped a fresh
+`drain.changed()` future inside `tokio::select!` on every keep-alive
+request — registering and unlinking a waiter on Tokio's global `watch`
+`Notify` mutex **43,000 times per second** across cores.
+
+**Fixes (Batch 3 & Batch 3b):**
+
+1. **Pin `drain_watch.wait_for(|&d| d)` once per connection** outside the
+   keep-alive loop in `wafi-http/src/h1/server.rs` (zero per-request mutex
+   or waker churn; instant graceful drain preserved).
+2. **Synchronous `try_guard_fast` in `wafi-core/src/guard.rs`.**
+   Runs every applicable read-only security check synchronously (zero async
+   state machine, zero `ctx.host` / `ctx.site` / `request_id` `String`
+   allocations), falling back with zero side effects to
+   `#[cold] #[inline(never)] Box::pin(guarded_direct_slow(...))` whenever
+   any rule, ban, throttle, auth, CORS preflight, API spec, or WAF path
+   applies.
+3. **Lean `site_proxy::handle_fast` + `sites::dispatch_fast`.**
+   Copies the request host into a 256-byte stack buffer (dropped before the
+   sole `.await`), mutates headers in place, and forwards directly with
+   only `(app, site, upstream, in_flight, first_byte, request)` crossing
+   `.await`. Cold features (`forward_auth`, custom `SiteHandler`, cache,
+   WASM filters, retries, bodies, files, gRPC, WebSockets, origin auth,
+   upstream TLS/auth, tracing, cookie LB) box to `#[cold] #[inline(never)]`
+   helpers.
+4. **Box cold transport paths in `wafi-http`.**
+   `drive_streaming_handler` (`h1/server.rs`), `dial_and_send` and
+   `write_streaming_body` (`h1/client.rs`) are `#[cold] #[inline(never)]`
+   and invoked via `Box::pin(...)`, keeping DNS/TCP/rustls connect and
+   streaming-body loops off the keep-alive hot path.
+
+### Final 3-way benchmark scoreboard (pinned 2 proxy cores, 4 load cores, 2 backend cores)
+
+| Workload | WaFi `f347b7d` (Before) | **WaFi Optimized (Batch 1–3b)** | Gain vs `f347b7d` | Nginx 1.24.0 | **WaFi vs Nginx** |
+|---|---:|---:|---:|---:|---:|
+| **Plain H1 `/1k`** (`wrk -t4 -c128`) | 39,602 req/s | **49,237 req/s** (peak 49,686) | **+24.3%** | 51,952 req/s | **94.8%** |
+| **Plain H1 `/16k`** (`wrk -t4 -c128`) | 33,426 req/s | **40,547 req/s** (peak 41,127) | **+21.3%** | 37,609 req/s | **1.08× (+7.8%)** |
+| **HTTPS H1 `/1k`** (TLS 1.3, `wrk -t4 -c64`) | 32,851 req/s | **41,153 req/s** (p99 3.78 ms) | **+25.3%** | 36,381 req/s | **1.13× (+13.1%)** |
+| **HTTPS H1 `/16k`** (TLS 1.3, `wrk -t4 -c64`) | 25,929 req/s | **30,339 req/s** (p99 4.77 ms) | **+17.0%** | 20,022 req/s | **1.52× (+51.5%)** |
+| **HTTPS H2 `/1k` m10** (`h2load -c32 -m10`) | 49,653 req/s | **63,089 req/s** (peak 64,032) | **+27.1%** | 42,123 req/s | **1.50× (+49.8%)** |
+| **HTTPS H2 `/1k` m50** (`h2load -c32 -m50`) | 47,265 req/s | **61,586 req/s** (peak 62,205) | **+30.3%** | 27,889 req/s | **2.21× (+120.8%)** |
+| **HTTPS H2 `/16k` m50** (`h2load -c32 -m50`) | 25,366 req/s | **29,157 req/s** (steady) | **+14.9%** | 14,692 req/s | **1.98× (+98.5%)** |
+| **New TLS 1.3/s** (P-256, `Conn: close`) | 4,702 req/s | **4,941 req/s** (peak 4,984) | **+5.1%** | 3,008 req/s | **1.64× (+64.3%)** |
+| **WAF CRS Block** (SQLi 403, `wrk -c64`) | 8,224 req/s | **8,508 req/s** | **+3.5%** | — | — |
+| **WAF CRS Clean Pass** (`/1k` 200, `wrk -c64`) | 10,798 req/s | **11,266 req/s** | **+4.3%** | — | — |
+| **User-space CPU** (Plain H1 `/1k`, `perf`) | 18.1 µs/req | **11.0 µs/req** (**72.6% kernel**) | **-39.3%** | — | — |
+| **Heap allocations** (Plain H1 `/1k`, `bpftrace`) | 59.4 allocs/req | **5.78 allocs/req** (**0 reallocs**) | **-90.3%** | — | — |
+
+WaFi now **beats nginx 1.24.0 on 7 of 8 proxying workloads** (+8% on Plain
+H1 `/16k`, +13% to +52% on HTTPS H1, +50% to +121% on HTTPS HTTP/2, +64%
+on new TLS 1.3 handshakes/sec) and sits at **94.8% of nginx on Plain H1
+`/1k`** while keeping every security gate, zero `unsafe` in `wafi-core`,
+and a portable SIMD fallback.
+
+## 21. What is left now (and when to stop)
+
+At 49.2k req/s on loopback, **72.6% of CPU is the Linux kernel** (TCP
+stack + `nftables` conntrack), leaving only **11.0 µs/req in user space**
+and **5.78 heap allocations/req** (1 KB response body `Bytes`, `Date`
+header, `Host` header, `Uri`, and two `HeaderMap` backing tables). Closing
+the last ~5% on Plain H1 `/1k` against nginx's C arena pool would require
+bypassing the `http::HeaderMap` / `http::Uri` crate types entirely with a
+custom raw-slice wire proxy. That is a steep complexity trade-off for a 5%
+loopback delta when real HTTPS and HTTP/2 workloads are already **1.13× to
+2.21× faster than nginx**. Stop polishing the HTTP/1.1 micro-hot-path here
+and invest the next round in architectural resilience (slow-upstream
+isolation, L4 TCP/DB/SSH proxying, and production operational hardening).

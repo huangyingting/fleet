@@ -61,6 +61,19 @@ impl Balancer {
         }
     }
 
+    /// Whether this balancer uses cookie stickiness (and therefore needs to
+    /// inspect the client's `Cookie` header after proxying).
+    #[inline]
+    pub fn is_cookie(&self) -> bool {
+        self.policy == LbPolicy::Cookie
+    }
+
+    /// Whether this balancer depends on per-upstream in-flight request counts.
+    #[inline]
+    pub fn tracks_in_flight(&self, upstreams: usize) -> bool {
+        self.policy == LbPolicy::LeastConn && upstreams > 1
+    }
+
     /// The first upstream to try: identical to `order(upstreams, pick).into_iter().next()`,
     /// without allocating intermediate `Vec`s on the common paths.
     pub fn first(&self, upstreams: &[Arc<Upstream>], pick: Option<&Pick>) -> Option<Arc<Upstream>> {
@@ -468,18 +481,33 @@ fn hash(key: &[u8], upstream: &[u8]) -> u64 {
 }
 
 /// A request in flight to an upstream (`least_conn`), until dropped.
-pub struct InFlight(Arc<Upstream>);
+pub struct InFlight(Option<Arc<Upstream>>);
 
 impl InFlight {
     pub fn new(upstream: &Arc<Upstream>) -> Self {
         upstream.active.fetch_add(1, Ordering::Relaxed);
-        Self(upstream.clone())
+        Self(Some(upstream.clone()))
+    }
+
+    /// Track in-flight counts only when the balancer uses `least_conn`,
+    /// avoiding cross-core atomic RMW traffic on the shared `Upstream` cache
+    /// line for round-robin / single-upstream routes.
+    #[inline]
+    pub fn maybe(upstream: &Arc<Upstream>, track: bool) -> Self {
+        if track {
+            Self::new(upstream)
+        } else {
+            Self(None)
+        }
     }
 }
 
 impl Drop for InFlight {
+    #[inline]
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        if let Some(u) = &self.0 {
+            u.active.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 

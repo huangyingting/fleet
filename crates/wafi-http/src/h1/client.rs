@@ -33,7 +33,7 @@ use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
 use crate::h1::parse::{
     BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseStatus, parse_response_head,
 };
-use crate::headers::{KnownHeader, ParsedHeaders};
+use crate::headers::ParsedHeaders;
 use crate::simd::is_valid_header_value;
 
 /// How long an idle upstream connection is kept in the per-thread pool.
@@ -45,6 +45,7 @@ const MAX_IDLE: usize = 1024;
 const INLINE_BODY_CAP: usize = 64 * 1024;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ORIGIN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for dialing HTTP/1.1 upstreams (plain TCP or TLS).
 /// Each instance gets a unique `id` so reloaded `upstream_tls` certificates
@@ -94,6 +95,7 @@ impl ClientConfig {
 /// An upstream's parsed base origin: scheme, host, port, authority, and path prefix.
 #[derive(Clone, Debug)]
 pub struct Origin {
+    id: u64,
     pub https: bool,
     pub host: String,
     pub port: u16,
@@ -117,6 +119,7 @@ impl Origin {
         }
         let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
         Some(Self {
+            id: NEXT_ORIGIN_ID.fetch_add(1, Ordering::Relaxed),
             https,
             host,
             port,
@@ -249,11 +252,12 @@ impl AsyncWrite for UpstreamStream {
 }
 
 /// One upstream HTTP/1.1 connection carrying its own warm unzeroed read and
-/// write buffers.
+/// write buffers and reusable parsed header slots.
 struct UpstreamConn {
     io: UpstreamStream,
     read_buf: ConnBuf,
     write_buf: PooledBuf,
+    parsed_headers: ParsedHeaders,
 }
 
 impl UpstreamConn {
@@ -294,23 +298,23 @@ impl UpstreamConn {
             io,
             read_buf: ConnBuf::new_large(),
             write_buf: PooledBuf::new(),
+            parsed_headers: ParsedHeaders::with_capacity(24),
         })
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PoolKey {
     client_id: u64,
-    https: bool,
-    authority: Authority,
+    origin_id: u64,
 }
 
 impl PoolKey {
+    #[inline]
     fn new(client_id: u64, origin: &Origin) -> Self {
         Self {
             client_id,
-            https: origin.https,
-            authority: origin.authority.clone(),
+            origin_id: origin.id,
         }
     }
 }
@@ -620,6 +624,35 @@ where
     B: HttpBody<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    send_inner(client, origin, req, false).await
+}
+
+/// Like [`send`], but omits RFC 9110 §7.6.1 hop-by-hop response headers (and
+/// headers nominated by `Connection`) while constructing the response
+/// `HeaderMap`, avoiding a second post-parse `strip_hop_by_hop` pass on proxy
+/// responses.
+pub async fn send_proxied<B>(
+    client: &ClientConfig,
+    origin: &Origin,
+    req: Request<B>,
+) -> Result<Response<ResponseBody>, Error>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    send_inner(client, origin, req, true).await
+}
+
+async fn send_inner<B>(
+    client: &ClientConfig,
+    origin: &Origin,
+    req: Request<B>,
+    strip_hop_by_hop: bool,
+) -> Result<Response<ResponseBody>, Error>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let (parts, mut body) = req.into_parts();
     // Determine if the body is known-empty or can be taken inline without
     // losing replayability on a stale keep-alive connection.
@@ -680,6 +713,7 @@ where
             },
             client.limits,
             is_head,
+            strip_hop_by_hop,
         )
         .await
         {
@@ -695,7 +729,38 @@ where
         }
     }
 
-    // 2. Dial a fresh connection.
+    // 2. Cold path: dial a fresh connection (boxed so TCP/DNS/TLS connect and
+    //    duplicate `send_on_conn` state stay off every keep-alive stack frame).
+    Box::pin(dial_and_send(
+        client,
+        origin,
+        pool_key,
+        parts,
+        replay_body,
+        body,
+        is_head,
+        strip_hop_by_hop,
+    ))
+    .await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn dial_and_send<B>(
+    client: &ClientConfig,
+    origin: &Origin,
+    pool_key: PoolKey,
+    parts: http::request::Parts,
+    replay_body: Option<Bytes>,
+    mut body: B,
+    is_head: bool,
+    strip_hop_by_hop: bool,
+) -> Result<Response<ResponseBody>, Error>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let mut conn = UpstreamConn::connect(client, origin).await?;
     let resp = send_on_conn(
         &mut conn,
@@ -709,10 +774,89 @@ where
         },
         client.limits,
         is_head,
+        strip_hop_by_hop,
     )
     .await
     .map_err(|e| Error::Failed(e.into_boxed()))?;
     Ok(finish_response(conn, pool_key, resp))
+}
+
+#[cold]
+#[inline(never)]
+async fn write_streaming_body<B>(
+    conn: &mut UpstreamConn,
+    stream: &mut B,
+    streaming_len: Option<u64>,
+) -> Result<(), SendConnError>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    conn.io
+        .write_all(&conn.write_buf)
+        .await
+        .map_err(SendConnError::Retryable)?;
+    let use_chunked = streaming_len.is_none();
+    let mut written: u64 = 0;
+    while let Some(frame) = stream.frame().await {
+        let frame = frame.map_err(|e| SendConnError::Fatal(e.into()))?;
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            if let Some(expected) = streaming_len {
+                written = written.saturating_add(data.len() as u64);
+                if written > expected {
+                    return Err(SendConnError::Fatal(
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "request body exceeded declared Content-Length",
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            if use_chunked {
+                conn.write_buf.clear();
+                use std::io::Write;
+                let _ = write!(&mut conn.write_buf, "{:x}\r\n", data.len());
+                conn.io
+                    .write_all(&conn.write_buf)
+                    .await
+                    .map_err(|e| SendConnError::Fatal(e.into()))?;
+                conn.io
+                    .write_all(&data)
+                    .await
+                    .map_err(|e| SendConnError::Fatal(e.into()))?;
+                conn.io
+                    .write_all(b"\r\n")
+                    .await
+                    .map_err(|e| SendConnError::Fatal(e.into()))?;
+            } else {
+                conn.io
+                    .write_all(&data)
+                    .await
+                    .map_err(|e| SendConnError::Fatal(e.into()))?;
+            }
+        }
+    }
+    if let Some(expected) = streaming_len
+        && written != expected
+    {
+        return Err(SendConnError::Fatal(
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "request body ended before declared Content-Length",
+            )
+            .into(),
+        ));
+    }
+    if use_chunked {
+        conn.io
+            .write_all(b"0\r\n\r\n")
+            .await
+            .map_err(|e| SendConnError::Fatal(e.into()))?;
+    }
+    Ok(())
 }
 
 struct ParsedUpstreamResponse {
@@ -736,6 +880,7 @@ impl SendConnError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_on_conn<B>(
     conn: &mut UpstreamConn,
     origin: &Origin,
@@ -744,6 +889,7 @@ async fn send_on_conn<B>(
     mut streaming_body: Option<&mut B>,
     limits: Limits,
     is_head: bool,
+    strip_hop_by_hop: bool,
 ) -> Result<ParsedUpstreamResponse, SendConnError>
 where
     B: HttpBody<Data = Bytes> + Unpin,
@@ -790,80 +936,20 @@ where
                 .map_err(SendConnError::Retryable)?;
         }
     } else if let Some(stream) = streaming_body.as_mut() {
-        conn.io
-            .write_all(&conn.write_buf)
-            .await
-            .map_err(SendConnError::Retryable)?;
-        let use_chunked = streaming_len.is_none();
-        let mut written: u64 = 0;
-        while let Some(frame) = stream.frame().await {
-            let frame = frame.map_err(|e| SendConnError::Fatal(e.into()))?;
-            if let Ok(data) = frame.into_data()
-                && !data.is_empty()
-            {
-                if let Some(expected) = streaming_len {
-                    written = written.saturating_add(data.len() as u64);
-                    if written > expected {
-                        return Err(SendConnError::Fatal(
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "request body exceeded declared Content-Length",
-                            )
-                            .into(),
-                        ));
-                    }
-                }
-                if use_chunked {
-                    conn.write_buf.clear();
-                    use std::io::Write;
-                    let _ = write!(&mut conn.write_buf, "{:x}\r\n", data.len());
-                    conn.io
-                        .write_all(&conn.write_buf)
-                        .await
-                        .map_err(|e| SendConnError::Fatal(e.into()))?;
-                    conn.io
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| SendConnError::Fatal(e.into()))?;
-                    conn.io
-                        .write_all(b"\r\n")
-                        .await
-                        .map_err(|e| SendConnError::Fatal(e.into()))?;
-                } else {
-                    conn.io
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| SendConnError::Fatal(e.into()))?;
-                }
-            }
-        }
-        if let Some(expected) = streaming_len
-            && written != expected
-        {
-            return Err(SendConnError::Fatal(
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "request body ended before declared Content-Length",
-                )
-                .into(),
-            ));
-        }
-        if use_chunked {
-            conn.io
-                .write_all(b"0\r\n\r\n")
-                .await
-                .map_err(|e| SendConnError::Fatal(e.into()))?;
-        }
+        Box::pin(write_streaming_body(conn, stream, streaming_len)).await?;
     }
 
     // Read response head, skipping any `1xx` interim responses (except `101`,
     // which is rejected on ordinary non-upgrade requests).
-    let mut parsed_headers = ParsedHeaders::with_capacity(24);
     let mut first_read = true;
     loop {
         if !conn.read_buf.is_empty() {
-            match parse_response_head(conn.read_buf.filled(), is_head, &mut parsed_headers, limits)
-            {
+            match parse_response_head(
+                conn.read_buf.filled(),
+                is_head,
+                &mut conn.parsed_headers,
+                limits,
+            ) {
                 Ok(ParseStatus::Complete(head)) => {
                     if (100..200).contains(&head.status) && head.status != 101 {
                         // Discard 100 Continue / 103 Early Hints and read the final response.
@@ -881,9 +967,13 @@ where
                     }
                     let status = StatusCode::from_u16(head.status)
                         .map_err(|e| SendConnError::Fatal(e.into()))?;
-                    let header_map = parsed_headers
-                        .to_header_map(conn.read_buf.filled())
-                        .map_err(|e| SendConnError::Fatal(e.into()))?;
+                    let header_map = if strip_hop_by_hop {
+                        conn.parsed_headers
+                            .to_header_map_stripped(conn.read_buf.filled())
+                    } else {
+                        conn.parsed_headers.to_header_map(conn.read_buf.filled())
+                    }
+                    .map_err(|e| SendConnError::Fatal(e.into()))?;
                     conn.read_buf.consume(head.head_len);
                     return Ok(ParsedUpstreamResponse {
                         status,
@@ -1003,7 +1093,6 @@ fn write_request_head(
     let mut has_host = false;
     let mut saw_cl = false;
     for (name, val) in &parts.headers {
-        let nb = name.as_str().as_bytes();
         let vb = val.as_bytes();
         if !is_valid_header_value(vb) {
             return Err(io::Error::new(
@@ -1012,21 +1101,18 @@ fn write_request_head(
             )
             .into());
         }
-        let known = KnownHeader::from_bytes(nb);
-        match known {
-            KnownHeader::Host => has_host = true,
-            KnownHeader::ContentLength => {
-                // Always emit our authoritative framing below so wire length
-                // matches the exact body bytes written (anti-smuggling).
-                saw_cl = true;
-                continue;
-            }
-            KnownHeader::TransferEncoding => {
-                // We control wire Transfer-Encoding ourselves to prevent CL+TE smuggling!
-                continue;
-            }
-            _ => {}
+        if *name == header::HOST {
+            has_host = true;
+        } else if *name == header::CONTENT_LENGTH {
+            // Always emit our authoritative framing below so wire length
+            // matches the exact body bytes written (anti-smuggling).
+            saw_cl = true;
+            continue;
+        } else if *name == header::TRANSFER_ENCODING {
+            // We control wire Transfer-Encoding ourselves to prevent CL+TE smuggling!
+            continue;
         }
+        let nb = name.as_str().as_bytes();
         out.extend_from_slice(nb);
         out.extend_from_slice(b": ");
         out.extend_from_slice(vb);

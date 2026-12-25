@@ -224,7 +224,7 @@ pub async fn serve<S, H, F, Fut, ResBody>(
     mut io: S,
     mut read_buf: ConnBuf,
     cfg: ServerConfig,
-    mut drain: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
     hooks: H,
     mut handler: F,
 ) -> io::Result<()>
@@ -240,6 +240,11 @@ where
     let mut parsed_headers = ParsedHeaders::with_capacity(32);
     let mut requests_served: u64 = 0;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
+    // Register a single waiter on the shared `watch` channel for the lifetime
+    // of this connection instead of linking/unlinking on every keep-alive read.
+    let mut drain_watch = drain.clone();
+    let drain_wait = drain_watch.wait_for(|&draining| draining);
+    tokio::pin!(drain_wait);
 
     loop {
         // Check if graceful drain was triggered before starting the next request.
@@ -255,7 +260,7 @@ where
             &mut parsed_headers,
             cfg,
             requests_served,
-            &mut drain,
+            drain_wait.as_mut(),
             &mut drain_deadline,
         )
         .await?
@@ -407,13 +412,21 @@ where
         requests_served += 1;
         hooks.on_request_start();
 
-        // 4. Execute handler (inline fast path for Empty/Full; concurrent
-        //    same-task pump for Streaming).
+        // 4. Execute handler (inline fast path for Empty/Full; boxed
+        //    concurrent same-task pump for Streaming so `serve` does not embed
+        //    two copies of `Fut` + streaming state on every GET stack frame).
         let (response, body_clean) = match stream_pump {
             None => (handler(req).await, true),
             Some((tx, notify, mode)) => {
-                drive_streaming_handler(&mut io, &mut read_buf, tx, notify, mode, handler(req))
-                    .await
+                Box::pin(drive_streaming_handler(
+                    &mut io,
+                    &mut read_buf,
+                    tx,
+                    notify,
+                    mode,
+                    handler(req),
+                ))
+                .await
             }
         };
 
@@ -495,15 +508,20 @@ enum ReadHeadOutcome {
     ProtocolError(StatusCode),
 }
 
-async fn read_request_head<S: AsyncRead + Unpin>(
+#[allow(clippy::too_many_arguments)]
+async fn read_request_head<S, DW, R>(
     io: &mut S,
     read_buf: &mut ConnBuf,
     parsed_headers: &mut ParsedHeaders,
     cfg: ServerConfig,
     requests_served: u64,
-    drain: &mut watch::Receiver<bool>,
+    mut drain_wait: Pin<&mut DW>,
     drain_deadline: &mut Option<tokio::time::Instant>,
-) -> io::Result<ReadHeadOutcome> {
+) -> io::Result<ReadHeadOutcome>
+where
+    S: AsyncRead + Unpin,
+    DW: Future<Output = Result<R, watch::error::RecvError>>,
+{
     let mut header_deadline: Option<tokio::time::Instant> = None;
     let idle_deadline: Option<tokio::time::Instant> = cfg
         .idle_timeout
@@ -583,9 +601,11 @@ async fn read_request_head<S: AsyncRead + Unpin>(
                             Err(_) => return Ok(ReadHeadOutcome::Closed),
                         }
                     }
-                    changed = drain.changed() => {
-                        if changed.is_ok() && *drain.borrow() {
+                    draining = drain_wait.as_mut() => {
+                        if draining.is_ok() {
                             *drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
+                        } else {
+                            return Ok(ReadHeadOutcome::Closed);
                         }
                         continue;
                     }
@@ -596,9 +616,11 @@ async fn read_request_head<S: AsyncRead + Unpin>(
                 tokio::select! {
                     biased;
                     res = read_buf.read_more(io, 4096) => res,
-                    changed = drain.changed() => {
-                        if changed.is_ok() && *drain.borrow() {
+                    draining = drain_wait.as_mut() => {
+                        if draining.is_ok() {
                             *drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
+                        } else {
+                            return Ok(ReadHeadOutcome::Closed);
                         }
                         continue;
                     }
@@ -612,9 +634,8 @@ async fn read_request_head<S: AsyncRead + Unpin>(
                 return Ok(ReadHeadOutcome::Closed);
             }
             Ok(_) => {
-                if header_deadline.is_none() {
-                    header_deadline = Some(tokio::time::Instant::now() + cfg.header_read_timeout);
-                }
+                // Loop back and parse; `ParseStatus::Incomplete` arms
+                // `header_deadline` if the request head is only partial.
             }
             Err(e) => {
                 // BrokenPipe / ConnectionReset / Closed by sweeper.
@@ -640,6 +661,8 @@ enum PumpMode {
 
 /// Concurrently run `handler_fut` and pump the client's request body from `io`
 /// into `tx` on the SAME task (zero `tokio::spawn`). Returns `(response, body_clean)`.
+#[cold]
+#[inline(never)]
 async fn drive_streaming_handler<S, Fut, ResBody>(
     io: &mut S,
     read_buf: &mut ConnBuf,
@@ -910,33 +933,27 @@ where
     let bodyless_status = (100..200).contains(&code) || code == 204 || code == 304;
     let bodyless = is_head_req || bodyless_status;
 
-    // Inspect handler headers for Date, Content-Length, and Connection: close.
-    let mut has_date = false;
+    // Inspect handler headers for Date, Content-Length, and Connection: close
+    // via direct HeaderMap lookups (avoiding a full header-table walk).
+    let has_date = parts.headers.contains_key(http::header::DATE);
+    if parts.headers.contains_key(http::header::CONNECTION) {
+        for val in parts.headers.get_all(http::header::CONNECTION) {
+            if val
+                .as_bytes()
+                .split(|&b| b == b',')
+                .any(|t| trim_ows(t).eq_ignore_ascii_case(b"close"))
+            {
+                *keep_alive = false;
+                break;
+            }
+        }
+    }
     let mut header_cl: Option<u64> = None;
-    for (name, val) in &parts.headers {
-        let nb = name.as_str().as_bytes();
-        match KnownHeader::from_bytes(nb) {
-            KnownHeader::Connection => {
-                if val
-                    .as_bytes()
-                    .split(|&b| b == b',')
-                    .any(|t| trim_ows(t).eq_ignore_ascii_case(b"close"))
-                {
-                    *keep_alive = false;
-                }
-            }
-            KnownHeader::ContentLength => {
-                if let Ok(s) = std::str::from_utf8(val.as_bytes())
-                    && let Ok(n) = s.trim().parse::<u64>()
-                {
-                    header_cl = Some(n);
-                }
-            }
-            _ => {
-                if nb.eq_ignore_ascii_case(b"date") {
-                    has_date = true;
-                }
-            }
+    for val in parts.headers.get_all(http::header::CONTENT_LENGTH) {
+        if let Ok(s) = std::str::from_utf8(val.as_bytes())
+            && let Ok(n) = s.trim().parse::<u64>()
+        {
+            header_cl = Some(n);
         }
     }
 
@@ -1030,29 +1047,27 @@ where
     let omit_cl_header = (100..200).contains(&code) || code == 204;
     let mut emitted_cl = false;
     for (name, val) in &parts.headers {
-        let nb = name.as_str().as_bytes();
         let vb = val.as_bytes();
         if !is_valid_header_value(vb) {
             continue;
         }
-        match KnownHeader::from_bytes(nb) {
-            KnownHeader::TransferEncoding => continue,
-            KnownHeader::Connection => continue,
-            KnownHeader::ContentLength => {
-                if omit_cl_header || use_chunked {
-                    continue;
-                }
-                if !bodyless && final_exact_len.is_some() {
-                    // Emit authoritative single Content-Length below.
-                    continue;
-                }
-                if emitted_cl {
-                    continue;
-                }
-                emitted_cl = true;
-            }
-            _ => {}
+        if *name == http::header::TRANSFER_ENCODING || *name == http::header::CONNECTION {
+            continue;
         }
+        if *name == http::header::CONTENT_LENGTH {
+            if omit_cl_header || use_chunked {
+                continue;
+            }
+            if !bodyless && final_exact_len.is_some() {
+                // Emit authoritative single Content-Length below.
+                continue;
+            }
+            if emitted_cl {
+                continue;
+            }
+            emitted_cl = true;
+        }
+        let nb = name.as_str().as_bytes();
         write_buf.extend_from_slice(nb);
         write_buf.extend_from_slice(b": ");
         write_buf.extend_from_slice(vb);

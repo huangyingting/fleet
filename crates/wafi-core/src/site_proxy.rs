@@ -34,6 +34,7 @@ pub(crate) const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 /// Client-supplied forwarding headers are replaced, never trusted.
+#[cfg(test)]
 const FORWARDING: &[&str] = &[
     "forwarded",
     "x-forwarded-for",
@@ -91,6 +92,68 @@ fn connection_lists(headers: &HeaderMap, name: &str) -> bool {
         .any(|t| t.trim().eq_ignore_ascii_case(name))
 }
 
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+#[inline]
+fn is_hop_by_hop(n: &str) -> bool {
+    match n.as_bytes().first().copied() {
+        Some(b'c') => n == "connection",
+        Some(b'k') => n == "keep-alive",
+        Some(b'p') => matches!(
+            n,
+            "proxy-authenticate" | "proxy-authorization" | "proxy-connection"
+        ),
+        Some(b't') => matches!(n, "te" | "trailer" | "transfer-encoding"),
+        Some(b'u') => n == "upgrade",
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_forwarding(n: &str) -> bool {
+    match n.as_bytes().first().copied() {
+        Some(b'x') => matches!(
+            n,
+            "x-forwarded-for"
+                | "x-forwarded-proto"
+                | "x-forwarded-host"
+                | "x-forwarded-prefix"
+                | "x-real-ip"
+                | "x-forwarded-port"
+                | "x-forwarded-scheme"
+                | "x-forwarded-ssl"
+                | "x-forwarded-server"
+                | "x-url-scheme"
+                | "x-original-url"
+                | "x-rewrite-url"
+                | "x-forwarded-client-cert"
+                | "x-ssl-client-cert"
+                | "x-client-cert"
+        ),
+        Some(b'c') => matches!(n, "client-cert" | "client-cert-chain"),
+        Some(b'f') => matches!(n, "forwarded" | "front-end-https"),
+        Some(b's') => n == "ssl-client-cert",
+        _ => false,
+    }
+}
+
+#[inline]
+fn has_connection_extras(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::CONNECTION)
+        && headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| {
+                let t = t.trim();
+                !t.is_empty() && !HOP_BY_HOP.iter().any(|h| t.eq_ignore_ascii_case(h))
+            })
+}
+
 /// Request headers for the upstream: hop-by-hop and spoofable forwarding
 /// headers removed, `X-Forwarded-*` set from what the gateway observed.
 pub(crate) fn upstream_headers(
@@ -100,26 +163,24 @@ pub(crate) fn upstream_headers(
     host: &str,
     keep_upgrade: bool,
 ) -> HeaderMap {
-    // Only scan `Connection` per header when it names something beyond the
-    // fixed hop-by-hop set (e.g. not plain `Connection: keep-alive`).
-    let has_connection_extras = incoming.contains_key(header::CONNECTION)
-        && incoming
-            .get_all(header::CONNECTION)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|t| {
-                let t = t.trim();
-                !t.is_empty() && !HOP_BY_HOP.iter().any(|h| t.eq_ignore_ascii_case(h))
-            });
+    upstream_headers_with(app.config.tls.is_some(), incoming, client, host, keep_upgrade)
+}
+
+fn upstream_headers_with(
+    tls: bool,
+    incoming: &HeaderMap,
+    client: IpAddr,
+    host: &str,
+    keep_upgrade: bool,
+) -> HeaderMap {
+    let extras = has_connection_extras(incoming);
     let mut out = HeaderMap::with_capacity(incoming.len() + 4);
     for (name, value) in incoming {
         let n = name.as_str();
         let upgrade_header = keep_upgrade && (n == "upgrade" || n == "connection");
         if (!upgrade_header
-            && (HOP_BY_HOP.contains(&n)
-                || (has_connection_extras && connection_lists(incoming, n))))
-            || FORWARDING.contains(&n)
+            && (is_hop_by_hop(n) || (extras && connection_lists(incoming, n))))
+            || is_forwarding(n)
         {
             continue;
         }
@@ -147,22 +208,133 @@ pub(crate) fn upstream_headers(
         cursor.position() as usize
     };
     if let Ok(v) = HeaderValue::from_bytes(&ip[..len]) {
-        out.insert(HeaderName::from_static("x-forwarded-for"), v.clone());
-        out.insert(HeaderName::from_static("x-real-ip"), v);
+        out.insert(X_FORWARDED_FOR, v.clone());
+        out.insert(X_REAL_IP, v);
     }
-    let proto = if app.config.tls.is_some() {
-        "https"
-    } else {
-        "http"
-    };
-    out.insert(
-        HeaderName::from_static("x-forwarded-proto"),
-        HeaderValue::from_static(proto),
-    );
+    let proto = if tls { "https" } else { "http" };
+    out.insert(X_FORWARDED_PROTO, HeaderValue::from_static(proto));
     if let Some(v) = host_value {
-        out.insert(HeaderName::from_static("x-forwarded-host"), v);
+        out.insert(X_FORWARDED_HOST, v);
     }
     out
+}
+
+/// Mutate the client's `HeaderMap` in place for upstream forwarding when the
+/// original client headers are no longer needed (the common non-cookie,
+/// non-response-inspection proxy path). Produces the exact same headers as
+/// [`upstream_headers`] with zero second-`HeaderMap` allocation, zero header
+/// cloning, and zero IP/Host formatting on cached values.
+#[allow(clippy::too_many_arguments)]
+fn prepare_upstream_headers_in_place(
+    app: &App,
+    site: &Site,
+    headers: &mut HeaderMap,
+    client: IpAddr,
+    peer: SocketAddr,
+    peer_ip: Option<&HeaderValue>,
+    host: &str,
+) {
+    prepare_upstream_headers_in_place_with(
+        app.config.tls.is_some(),
+        site.host_header.as_ref(),
+        headers,
+        client,
+        peer,
+        peer_ip,
+        host,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_upstream_headers_in_place_with(
+    tls: bool,
+    site_host: Option<&HeaderValue>,
+    headers: &mut HeaderMap,
+    client: IpAddr,
+    peer: SocketAddr,
+    peer_ip: Option<&HeaderValue>,
+    host: &str,
+) {
+    if has_connection_extras(headers) {
+        *headers = upstream_headers_with(tls, headers, client, host, false);
+        return;
+    }
+    // Collect hop-by-hop and spoofable forwarding keys onto the stack; on an
+    // ordinary request this finds 0 or 1 key (`connection`) and never allocates.
+    let mut to_remove: [Option<HeaderName>; 16] = [const { None }; 16];
+    let mut remove_len = 0usize;
+    let mut overflow: Vec<HeaderName> = Vec::new();
+    for name in headers.keys() {
+        let n = name.as_str();
+        if is_hop_by_hop(n) || is_forwarding(n) {
+            if remove_len < to_remove.len() {
+                to_remove[remove_len] = Some(name.clone());
+                remove_len += 1;
+            } else {
+                overflow.push(name.clone());
+            }
+        }
+    }
+    for name in to_remove[..remove_len].iter().flatten() {
+        headers.remove(name);
+    }
+    for name in &overflow {
+        headers.remove(name);
+    }
+
+    let (host_matches, existing_exact_host) = match headers.get(header::HOST) {
+        Some(v) => {
+            let matches = v
+                .to_str()
+                .ok()
+                .is_some_and(|raw| strip_host_port(raw).eq_ignore_ascii_case(host));
+            let exact = (v.as_bytes() == host.as_bytes()).then(|| v.clone());
+            (matches, exact)
+        }
+        None => (false, None),
+    };
+    let host_value = if let Some(h) = site_host
+        && h.as_bytes() == host.as_bytes()
+    {
+        Some(h.clone())
+    } else if let Some(exact) = existing_exact_host {
+        Some(exact)
+    } else if let Some(pip) = peer_ip
+        && pip.as_bytes() == host.as_bytes()
+    {
+        Some(pip.clone())
+    } else {
+        HeaderValue::from_str(host).ok()
+    };
+    if !host_matches
+        && let Some(v) = &host_value
+    {
+        headers.insert(header::HOST, v.clone());
+    }
+
+    if let Some(pip) = peer_ip
+        && client == peer.ip().to_canonical()
+    {
+        headers.insert(X_FORWARDED_FOR, pip.clone());
+        headers.insert(X_REAL_IP, pip.clone());
+    } else {
+        let mut ip = [0u8; 64];
+        let len = {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(&mut ip[..]);
+            let _ = write!(cursor, "{client}");
+            cursor.position() as usize
+        };
+        if let Ok(v) = HeaderValue::from_bytes(&ip[..len]) {
+            headers.insert(X_FORWARDED_FOR, v.clone());
+            headers.insert(X_REAL_IP, v);
+        }
+    }
+    let proto = if tls { "https" } else { "http" };
+    headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static(proto));
+    if let Some(v) = host_value {
+        headers.insert(X_FORWARDED_HOST, v);
+    }
 }
 
 /// The upstream's response headers without hop-by-hop ones (including headers
@@ -404,26 +576,46 @@ where
 }
 
 struct Logged {
-    app: Arc<App>,
-    record: RequestRecord,
-    site: Arc<Site>,
-    started: Instant,
+    record: Option<Box<(RequestRecord, Instant)>>,
 }
 
 impl Logged {
-    fn finish(mut self, status: u16, upstream: Option<&str>, outcome: &str) {
-        let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        self.app
-            .metrics
-            .site_requests
-            .with_label_values(&[self.site.name.as_str(), code.as_str()])
-            .inc();
-        if self.app.reqlog.enabled() {
-            self.record.status = status;
-            self.record.node = upstream.map(str::to_string);
-            self.record.outcome = outcome.to_string();
-            self.record.duration_ms = self.started.elapsed().as_millis() as u64;
-            self.app.reqlog.record(self.record);
+    #[inline]
+    fn disabled() -> Self {
+        Self { record: None }
+    }
+
+    #[inline]
+    fn enabled(record: RequestRecord) -> Self {
+        Self {
+            record: Some(Box::new((record, Instant::now()))),
+        }
+    }
+
+    #[inline]
+    fn set_waf(&mut self, tag: String) {
+        if let Some(inner) = &mut self.record {
+            inner.0.waf = Some(tag);
+        }
+    }
+
+    #[inline]
+    fn set_attempts(&mut self, attempts: u32) {
+        if let Some(inner) = &mut self.record {
+            inner.0.attempts = attempts;
+        }
+    }
+
+    #[inline]
+    fn finish(self, app: &App, site: &Site, status: u16, upstream: Option<&str>, outcome: &str) {
+        site.inc_request_status(status, &app.metrics.site_requests);
+        if let Some(inner) = self.record {
+            let (mut record, started) = *inner;
+            record.status = status;
+            record.node = upstream.map(str::to_string);
+            record.outcome = outcome.to_string();
+            record.duration_ms = started.elapsed().as_millis() as u64;
+            app.reqlog.record(record);
         }
     }
 }
@@ -448,7 +640,7 @@ async fn grpc(
         headers: req.headers(),
     };
     let Some(upstream) = route.first_for(&pick) else {
-        log.finish(200, None, "rejected:no_upstream");
+        log.finish(app, site, 200, None, "rejected:no_upstream");
         return error(code::UNAVAILABLE, "no upstream");
     };
     let path_and_query = req
@@ -464,7 +656,7 @@ async fn grpc(
     let req = Request::from_parts(parts, body);
     let url = format!("{}{}", upstream.base, target);
     if !add_credentials(app, site, route, ("POST", &url), &mut headers).await {
-        log.finish(200, None, "upstream_auth_unavailable");
+        log.finish(app, site, 200, None, "upstream_auth_unavailable");
         return error(code::UNAVAILABLE, "upstream credentials unavailable");
     }
     sign_origin(site, &mut headers, "POST", &url);
@@ -474,7 +666,7 @@ async fn grpc(
         None => match crate::grpc::shared_client() {
             Ok(client) => client,
             Err(e) => {
-                log.finish(200, None, "upstream_error");
+                log.finish(app, site, 200, None, "upstream_error");
                 return error(code::INTERNAL, &format!("{e:#}"));
             }
         },
@@ -518,6 +710,8 @@ async fn grpc(
                 credentials.answered(&url, status, response.headers());
             }
             log.finish(
+                app,
+                site,
                 response.status().as_u16(),
                 Some(&upstream.base),
                 "completed",
@@ -536,7 +730,7 @@ async fn grpc(
                 upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
             }
             tracing::warn!(site = %site.name, upstream = %upstream.base, %message, "gRPC call failed");
-            log.finish(200, Some(&upstream.base), "upstream_error");
+            log.finish(app, site, 200, Some(&upstream.base), "upstream_error");
             error(status, &message)
         }
     }
@@ -559,9 +753,8 @@ pub async fn forward_auth(
         return None;
     }
     let ctx = crate::guard::context(app, peer, req);
-    let log = Logged {
-        app: app.clone(),
-        record: RequestRecord {
+    let log = if app.reqlog.enabled() {
+        Logged::enabled(RequestRecord {
             ts: wafi_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
@@ -569,9 +762,9 @@ pub async fn forward_auth(
             endpoint: format!("{host}{}", crate::guard::truncate_str(&path, 200)),
             client_ip: ctx.ip.to_string(),
             ..Default::default()
-        },
-        site: site.clone(),
-        started: Instant::now(),
+        })
+    } else {
+        Logged::disabled()
     };
     let grpc = crate::grpc::is_grpc(req.headers());
     let request = (req.method(), req.uri(), req.headers());
@@ -581,7 +774,7 @@ pub async fn forward_auth(
             None
         }
         Ok(Decision::Deny(response)) => {
-            log.finish(response.status().as_u16(), None, "forward_auth_denied");
+            log.finish(app, site, response.status().as_u16(), None, "forward_auth_denied");
             if grpc {
                 // A login redirect means the same to a gRPC client as a 401.
                 let code = match response.status() {
@@ -597,7 +790,7 @@ pub async fn forward_auth(
         }
         Err(e) => {
             tracing::warn!(site = %site.name, error = %format!("{e:#}"), "forward_auth failed");
-            log.finish(503, None, "forward_auth_unavailable");
+            log.finish(app, site, 503, None, "forward_auth_unavailable");
             if grpc {
                 return Some(crate::grpc::error(
                     crate::grpc::code::UNAVAILABLE,
@@ -619,20 +812,266 @@ pub async fn handle(
     host: String,
     mut req: Request,
 ) -> Response {
-    let ctx = crate::guard::take_context(&app, peer, &mut req);
+    let mut ctx = crate::guard::take_context(&app, peer, &mut req);
+    ctx.host = host;
+    handle_inner(app, site, peer, None, ctx, None, req).await
+}
+
+pub(crate) async fn handle_direct(
+    app: Arc<App>,
+    site: Arc<Site>,
+    peer: SocketAddr,
+    peer_ip: Option<HeaderValue>,
+    ctx: RequestContext,
+    policy: Arc<crate::security::policy::Policy>,
+    req: Request,
+) -> Response {
+    handle_inner(app, site, peer, peer_ip, ctx, Some(policy), req).await
+}
+
+/// Lean reverse-proxy fast path for the common bodyless, single-attempt,
+/// non-WAF HTTP forward case. Keeps the async future and stack frame tiny by
+/// boxing `handle_inner` for cold features (bodies, retries, files, gRPC,
+/// WebSockets, origin auth, custom request header rules, upstream TLS/auth,
+/// tracing, cookie LB).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_fast(
+    app: Arc<App>,
+    site: Arc<Site>,
+    peer: SocketAddr,
+    peer_ip: Option<HeaderValue>,
+    ip: IpAddr,
+    policy: Arc<crate::security::policy::Policy>,
+    req: Request,
+) -> Response {
+    enum Prepared {
+        Ready {
+            upstream: Arc<crate::sites::Upstream>,
+            in_flight: crate::balance::InFlight,
+            first_byte: Duration,
+            request: http::Request<Body>,
+        },
+        Immediate(Response),
+        Slow(Request),
+    }
+
+    let prepared = {
+        let can_fast = policy.sites.is_empty()
+            && !site.forward_client_cert
+            && site.origin_auth.is_none()
+            && site.rules.headers.request.is_empty()
+            && app.tracer.is_none()
+            && req.extensions().get::<crate::trace::TraceContext>().is_none()
+            && !is_websocket(&req)
+            && !crate::guard::declares_body(req.headers(), req.body());
+        if !can_fast {
+            Prepared::Slow(req)
+        } else {
+            let Some(route) = site.route(req.uri().path()) else {
+                site.inc_request_status(404, &app.metrics.site_requests);
+                return status(StatusCode::NOT_FOUND, "not found");
+            };
+            let single_attempt = route.retries.on.is_empty()
+                || route.retries.tries.unwrap_or(route.upstreams.len()).max(1) <= 1;
+            if route.files.is_some()
+                || route.auth.is_some()
+                || route.tls.is_some()
+                || !route.headers.request.is_empty()
+                || route.balancer.is_cookie()
+                || !single_attempt
+            {
+                Prepared::Slow(req)
+            } else {
+                let pick = crate::balance::Pick {
+                    ip,
+                    headers: req.headers(),
+                };
+                match route.first_for(&pick) {
+                    None => {
+                        site.inc_request_status(502, &app.metrics.site_requests);
+                        Prepared::Immediate(status(StatusCode::BAD_GATEWAY, "upstream unavailable"))
+                    }
+                    Some(upstream) => match upstream.origin.as_ref() {
+                        None => {
+                            site.inc_request_status(502, &app.metrics.site_requests);
+                            Prepared::Immediate(status(StatusCode::BAD_GATEWAY, "bad upstream URL"))
+                        }
+                        Some(origin) => {
+                            // Copy host onto a small stack buffer (DNS names <= 253 B)
+                            // so `req.into_parts()` can mutate `parts.headers` in place
+                            // without heap-allocating `ctx.host`.
+                            let mut host_buf = [0u8; 256];
+                            let mut host_owned: Option<String> = None;
+                            let host_len = match crate::sites::request_host_cow(&req) {
+                                Some(cow) if cow.len() <= host_buf.len() => {
+                                    let len = cow.len();
+                                    host_buf[..len].copy_from_slice(cow.as_bytes());
+                                    len
+                                }
+                                Some(cow) => {
+                                    host_owned = Some(cow.into_owned());
+                                    0
+                                }
+                                None => 0,
+                            };
+                            let host = match host_owned.as_deref() {
+                                Some(s) => s,
+                                None => std::str::from_utf8(&host_buf[..host_len]).unwrap_or(""),
+                            };
+                            let (mut parts, _body) = req.into_parts();
+                            prepare_upstream_headers_in_place(
+                                &app,
+                                &site,
+                                &mut parts.headers,
+                                ip,
+                                peer,
+                                peer_ip.as_ref(),
+                                host,
+                            );
+                            let path_and_query =
+                                parts.uri.path_and_query().map_or("/", |p| p.as_str());
+                            let (target, stripped) = route.upstream_target(path_and_query);
+                            forwarded_prefix(&mut parts.headers, stripped);
+                            match origin_form(origin, &target, &parts.uri) {
+                                None => {
+                                    site.inc_request_status(502, &app.metrics.site_requests);
+                                    Prepared::Immediate(status(
+                                        StatusCode::BAD_GATEWAY,
+                                        "bad upstream URL",
+                                    ))
+                                }
+                                Some(uri) => {
+                                    let mut request = http::Request::new(Body::empty());
+                                    *request.method_mut() = parts.method;
+                                    *request.uri_mut() = uri;
+                                    *request.headers_mut() = parts.headers;
+                                    let track_in_flight =
+                                        route.balancer.tracks_in_flight(route.upstreams.len());
+                                    let in_flight = crate::balance::InFlight::maybe(
+                                        &upstream,
+                                        track_in_flight,
+                                    );
+                                    let first_byte = route
+                                        .first_byte
+                                        .unwrap_or(app.config.timeouts.first_byte());
+                                    Prepared::Ready {
+                                        upstream,
+                                        in_flight,
+                                        first_byte,
+                                        request,
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+    let (upstream, in_flight, first_byte, request) = match prepared {
+        Prepared::Ready {
+            upstream,
+            in_flight,
+            first_byte,
+            request,
+        } => (upstream, in_flight, first_byte, request),
+        Prepared::Immediate(response) => return response,
+        Prepared::Slow(req) => {
+            return Box::pin(handle_slow_from_fast(
+                app, site, peer, peer_ip, ip, policy, req,
+            ))
+            .await;
+        }
+    };
+
+    let Some(origin) = upstream.origin.as_ref() else {
+        site.inc_request_status(502, &app.metrics.site_requests);
+        return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
+    };
+    match timeout(
+        first_byte,
+        crate::upstream_pool::send_raw_proxied(&app.upstream, origin, request),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
+            upstream.reset();
+            let code = resp.status();
+            let (response_parts, response_body) = resp.into_parts();
+            let out_body = match response_body {
+                crate::upstream_pool::ResponseBody::Complete(Some(bytes)) if !bytes.is_empty() => {
+                    drop(in_flight);
+                    Body::from(bytes)
+                }
+                crate::upstream_pool::ResponseBody::Complete(_) => {
+                    drop(in_flight);
+                    Body::empty()
+                }
+                crate::upstream_pool::ResponseBody::Streaming(stream) => Body::new(Held {
+                    inner: *stream,
+                    _held: in_flight,
+                }),
+            };
+            site.inc_request_status(code.as_u16(), &app.metrics.site_requests);
+            let mut out = Response::new(out_body);
+            *out.status_mut() = code;
+            *out.headers_mut() = response_parts.headers;
+            out
+        }
+        Ok(Err(e)) => {
+            upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+            tracing::warn!(site = %site.name, upstream = %upstream.base, error = %e, "upstream request failed");
+            site.inc_request_status(502, &app.metrics.site_requests);
+            status(StatusCode::BAD_GATEWAY, "upstream unavailable")
+        }
+        Err(_) => {
+            upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+            site.inc_request_status(504, &app.metrics.site_requests);
+            status(StatusCode::GATEWAY_TIMEOUT, "upstream timed out")
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn handle_slow_from_fast(
+    app: Arc<App>,
+    site: Arc<Site>,
+    peer: SocketAddr,
+    peer_ip: Option<HeaderValue>,
+    ip: IpAddr,
+    policy: Arc<crate::security::policy::Policy>,
+    req: Request,
+) -> Response {
+    let ctx = crate::guard::context_for_fast(&app, peer, ip, &site, &req);
+    handle_inner(app, site, peer, peer_ip, ctx, Some(policy), req).await
+}
+
+async fn handle_inner(
+    app: Arc<App>,
+    site: Arc<Site>,
+    peer: SocketAddr,
+    peer_ip: Option<HeaderValue>,
+    mut ctx: RequestContext,
+    policy: Option<Arc<crate::security::policy::Policy>>,
+    mut req: Request,
+) -> Response {
     let ip = ctx.ip;
     // The path and query borrowed, not copied (a `Uri` clone shares its
     // bytes).
     let uri = req.uri().clone();
     let path = uri.path();
     // The record is built only when a request log is kept.
-    let record = if app.reqlog.enabled() {
-        RequestRecord {
+    let mut log = if app.reqlog.enabled() {
+        crate::guard::ensure_request_id(&mut ctx);
+        Logged::enabled(RequestRecord {
             ts: wafi_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
             trace_id: ctx.trace_id.clone(),
-            endpoint: format!("{host}{}", crate::guard::truncate_str(path, 200)),
+            endpoint: format!("{}{}", ctx.host, crate::guard::truncate_str(path, 200)),
             client_ip: ip.to_string(),
             key_id: req
                 .extensions()
@@ -644,18 +1083,12 @@ pub async fn handle(
                 .and_then(|v| v.to_str().ok())
                 .map(|s| crate::guard::truncate(s, 200)),
             ..Default::default()
-        }
+        })
     } else {
-        RequestRecord::default()
-    };
-    let log = Logged {
-        app: app.clone(),
-        record,
-        site: site.clone(),
-        started: Instant::now(),
+        Logged::disabled()
     };
     let Some(route) = site.route(path) else {
-        log.finish(404, None, "no_route");
+        log.finish(&app, &site, 404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
     let waf = app.waf();
@@ -671,27 +1104,28 @@ pub async fn handle(
             .is_some()
             && let (Some(waf), true) = (&waf, mode != WafMode::Off)
         {
+            crate::guard::ensure_request_id(&mut ctx);
             let (parts, body) = req.into_parts();
             if let Some((tag, denial)) =
                 Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
             {
-                let mut log = log;
-                log.record.waf = Some(tag);
-                log.finish(denial.status, None, "rejected:waf");
+                log.set_waf(tag);
+                log.finish(&app, &site, denial.status, None, "rejected:waf");
                 return crate::guard::denial_response(&denial, None);
             }
             req = Request::from_parts(parts, body);
         }
-        return Box::pin(serve_files(files, &route.prefix, req, log)).await;
+        return Box::pin(serve_files(&app, &site, files, &route.prefix, req, log)).await;
     }
     if crate::grpc::is_grpc(req.headers()) {
         if !site.grpc {
-            log.finish(200, None, "rejected:grpc_not_enabled");
+            log.finish(&app, &site, 200, None, "rejected:grpc_not_enabled");
             return crate::grpc::error(
                 crate::grpc::code::UNIMPLEMENTED,
                 "gRPC is not enabled for this site",
             );
         }
+        crate::guard::ensure_request_id(&mut ctx);
         if req
             .extensions_mut()
             .remove::<crate::guard::WafBodyPending>()
@@ -702,9 +1136,8 @@ pub async fn handle(
             if let Some((tag, denial)) =
                 Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
             {
-                let mut log = log;
-                log.record.waf = Some(tag);
-                log.finish(denial.status, None, "rejected:waf");
+                log.set_waf(tag);
+                log.finish(&app, &site, denial.status, None, "rejected:waf");
                 return crate::grpc::error(
                     crate::grpc::code::PERMISSION_DENIED,
                     "request blocked by security policy",
@@ -712,18 +1145,24 @@ pub async fn handle(
             }
             req = Request::from_parts(parts, body);
         }
+        let host = ctx.host.clone();
         return Box::pin(grpc(&app, &site, route, ip, &host, &ctx, req, log)).await;
     }
-    let policy = app.security.policy.load_full();
-    let inspection = policy.sites.get(&site.name).cloned();
+    let policy = policy.unwrap_or_else(|| app.security.policy.load_full());
+    let inspection = if policy.sites.is_empty() {
+        None
+    } else {
+        policy.sites.get(&site.name).cloned()
+    };
     if is_websocket(&req) {
+        crate::guard::ensure_request_id(&mut ctx);
         // RFC 6455 / RFC 9110 §7.8: WebSocket GET upgrades must not carry a
         // request body. Rejecting non-empty bodies prevents smuggling and
         // closes the deferred WAF Phase 2 (`WafBodyPending`) bypass.
         if crate::guard::declares_body(req.headers(), req.body())
             || req.headers().contains_key(header::TRANSFER_ENCODING)
         {
-            log.finish(400, None, "rejected:upgrade_with_body");
+            log.finish(&app, &site, 400, None, "rejected:upgrade_with_body");
             return status(
                 StatusCode::BAD_REQUEST,
                 "websocket upgrade request must not carry a body",
@@ -739,9 +1178,8 @@ pub async fn handle(
             if let Some((tag, denial)) =
                 Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
             {
-                let mut log = log;
-                log.record.waf = Some(tag);
-                log.finish(denial.status, None, "rejected:waf");
+                log.set_waf(tag);
+                log.finish(&app, &site, denial.status, None, "rejected:waf");
                 return crate::guard::denial_response(&denial, None);
             }
             req = Request::from_parts(parts, body);
@@ -753,9 +1191,10 @@ pub async fn handle(
             let mode = site.waf_mode(waf.as_ref().map(|w| w.mode));
             MessageInspection { rules, waf, mode }
         });
+        let host = ctx.host.clone();
         return Box::pin(websocket(
             app,
-            &site,
+            site.clone(),
             route,
             &ctx,
             peer,
@@ -776,34 +1215,46 @@ pub async fn handle(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|len| len > site.max_body_bytes) {
-        log.finish(413, None, "rejected:body_too_large");
+        log.finish(&app, &site, 413, None, "rejected:body_too_large");
         return status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     }
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::guard::declares_body(req.headers(), req.body());
-    let content_type = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let schema = inspection
-        .as_ref()
-        .and_then(|i| i.schema_for(req.method().as_str(), path));
-    let antivirus = inspection
-        .as_ref()
-        .filter(|i| {
-            i.scan_uploads && crate::security::antivirus::scannable(content_type.as_deref())
-        })
-        .and(policy.antivirus.as_ref());
-    // The operation of the site's API description, when it has a body
-    // schema.
-    let api_operation = req
-        .extensions()
-        .get::<crate::api::ApiOperation>()
-        .filter(|o| o.0.body.is_some())
-        .cloned();
-    let (parts, body) = req.into_parts();
+    let api_operation = if has_body {
+        req.extensions()
+            .get::<crate::api::ApiOperation>()
+            .filter(|o| o.0.body.is_some())
+            .cloned()
+    } else {
+        None
+    };
+    let content_type = if has_body && (inspection.is_some() || api_operation.is_some()) {
+        req.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let schema = if has_body {
+        inspection
+            .as_ref()
+            .and_then(|i| i.schema_for(req.method().as_str(), path))
+    } else {
+        None
+    };
+    let antivirus = if has_body {
+        inspection
+            .as_ref()
+            .filter(|i| {
+                i.scan_uploads && crate::security::antivirus::scannable(content_type.as_deref())
+            })
+            .and(policy.antivirus.as_ref())
+    } else {
+        None
+    };
+    let (mut parts, body) = req.into_parts();
     let mut body = Some(body);
 
     // Bodies are buffered when something must inspect them (and so can be
@@ -816,6 +1267,7 @@ pub async fn handle(
             || antivirus.is_some()
             || api_operation.is_some())
     {
+        crate::guard::ensure_request_id(&mut ctx);
         let limited =
             http_body_util::Limited::new(body.take().expect("unread"), site.max_body_bytes);
         let read = timeout(
@@ -826,11 +1278,11 @@ pub async fn handle(
         let bytes = match read {
             Ok(Ok(collected)) => collected.to_bytes(),
             Ok(Err(_)) => {
-                log.finish(413, None, "rejected:body_too_large");
+                log.finish(&app, &site, 413, None, "rejected:body_too_large");
                 return status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             }
             Err(_) => {
-                log.finish(408, None, "rejected:body_timeout");
+                log.finish(&app, &site, 408, None, "rejected:body_timeout");
                 return status(
                     StatusCode::REQUEST_TIMEOUT,
                     "request body was not received in time",
@@ -854,7 +1306,13 @@ pub async fn handle(
                 app.security
                     .refused(event.detail(e.message()), ip, false)
                     .await;
-                log.finish(e.status().as_u16(), None, "rejected:content_coding");
+                log.finish(
+                    &app,
+                    &site,
+                    e.status().as_u16(),
+                    None,
+                    "rejected:content_coding",
+                );
                 return (
                     e.status(),
                     [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -867,9 +1325,8 @@ pub async fn handle(
             && let Some((tag, denial)) =
                 Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, &inspected)).await
         {
-            let mut log = log;
-            log.record.waf = Some(tag);
-            log.finish(denial.status, None, "rejected:waf");
+            log.set_waf(tag);
+            log.finish(&app, &site, denial.status, None, "rejected:waf");
             return crate::guard::denial_response(&denial, None);
         }
         if let Some(schema) = schema
@@ -889,7 +1346,7 @@ pub async fn handle(
                 schema.file.display(),
                 errors.join("; ")
             )));
-            log.finish(400, None, "rejected:schema");
+            log.finish(&app, &site, 400, None, "rejected:schema");
             return (
                 StatusCode::BAD_REQUEST,
                 wafi_http::router::Json(serde_json::json!({
@@ -922,7 +1379,7 @@ pub async fn handle(
                     app.security
                         .refused(event.detail(format!("{signature} in {part}")), ip, true)
                         .await;
-                    log.finish(403, None, "rejected:malware");
+                    log.finish(&app, &site, 403, None, "rejected:malware");
                     return status(StatusCode::FORBIDDEN, "upload rejected: malware detected");
                 }
                 Err(e) if av.fail_open => {
@@ -930,7 +1387,7 @@ pub async fn handle(
                 }
                 Err(e) => {
                     tracing::error!(error = %format!("{e:#}"), "upload refused: antivirus unavailable");
-                    log.finish(503, None, "rejected:antivirus_unavailable");
+                    log.finish(&app, &site, 503, None, "rejected:antivirus_unavailable");
                     return status(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "uploads cannot be scanned right now; try again later",
@@ -950,17 +1407,20 @@ pub async fn handle(
             .extensions
             .get::<crate::guard::WafBodyPending>()
             .is_some()
-        && let Some((tag, denial)) =
-            Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
     {
-        // The edge guard inspected only the head, and no body was read
-        // here: the body phase (where CRS checks arguments) still runs.
-        let mut log = log;
-        log.record.waf = Some(tag);
-        log.finish(denial.status, None, "rejected:waf");
-        return crate::guard::denial_response(&denial, None);
+        crate::guard::ensure_request_id(&mut ctx);
+        if let Some((tag, denial)) =
+            Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
+        {
+            // The edge guard inspected only the head, and no body was read
+            // here: the body phase (where CRS checks arguments) still runs.
+            log.set_waf(tag);
+            log.finish(&app, &site, denial.status, None, "rejected:waf");
+            return crate::guard::denial_response(&denial, None);
+        }
     }
     if let Some(violation) = api_violation {
+        crate::guard::ensure_request_id(&mut ctx);
         let block = site
             .api
             .as_ref()
@@ -978,7 +1438,7 @@ pub async fn handle(
             .refused(event.detail(violation.reason.clone()), ip, false)
             .await;
         if block {
-            log.finish(violation.status, None, "rejected:api");
+            log.finish(&app, &site, violation.status, None, "rejected:api");
             return (
                 StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
                 wafi_http::router::Json(serde_json::json!({
@@ -996,29 +1456,10 @@ pub async fn handle(
         _ => None,
     };
 
-    let mut headers = upstream_headers(&app, &parts.headers, ip, &host, false);
-    let inspect_responses = waf.is_some()
-        && mode != WafMode::Off
-        && inspection.as_ref().is_some_and(|i| i.inspect_responses);
-    if inspect_responses {
-        // Compressed responses cannot be inspected.
-        headers.insert(
-            header::ACCEPT_ENCODING,
-            HeaderValue::from_static("identity"),
-        );
-    }
-    let path_and_query = uri.path_and_query().map_or("/", |p| p.as_str());
-    let (target, stripped) = route.upstream_target(path_and_query);
-    forwarded_prefix(&mut headers, stripped);
-    prepare(&app, &site, route, &ctx, &host, &parts, &mut headers);
-    // Upstreams with `upstream_tls` go through their own client; the rest
-    // through this thread's connections (`upstream_pool`).
+    // Pick upstream(s) BEFORE mutating `parts.headers` in place so LB policies
+    // (cookie, header, ip_hash) always see the client's original headers.
     let tls = route.tls.as_ref().map(|t| t.current());
     let open = Duration::from_millis(app.config.circuit.open_ms);
-    let pick = crate::balance::Pick {
-        ip,
-        headers: &parts.headers,
-    };
     let retries = &route.retries;
     let tries = retries.tries.unwrap_or(route.upstreams.len()).max(1);
     // Sent again after reaching an upstream: idempotent requests only,
@@ -1043,20 +1484,61 @@ pub async fn handle(
         One(Arc<crate::sites::Upstream>),
         Many(Vec<Arc<crate::sites::Upstream>>),
     }
-    let upstreams = if !may_retry || route.upstreams.len() <= 1 {
-        let Some(upstream) = route.first_for(&pick) else {
-            log.finish(502, None, "upstream_error");
-            return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
+    let upstreams = {
+        let pick = crate::balance::Pick {
+            ip,
+            headers: &parts.headers,
         };
-        Upstreams::One(upstream)
-    } else {
-        let list = route.order_for(&pick);
-        if list.is_empty() {
-            log.finish(502, None, "upstream_error");
-            return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
+        if !may_retry || route.upstreams.len() <= 1 {
+            let Some(upstream) = route.first_for(&pick) else {
+                log.finish(&app, &site, 502, None, "upstream_error");
+                return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
+            };
+            Upstreams::One(upstream)
+        } else {
+            let list = route.order_for(&pick);
+            if list.is_empty() {
+                log.finish(&app, &site, 502, None, "upstream_error");
+                return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
+            }
+            Upstreams::Many(list)
         }
-        Upstreams::Many(list)
     };
+
+    let inspect_responses = waf.is_some()
+        && mode != WafMode::Off
+        && inspection.as_ref().is_some_and(|i| i.inspect_responses);
+    let keep_original_headers = inspect_responses || route.balancer.is_cookie();
+    let mut headers = if keep_original_headers {
+        upstream_headers(&app, &parts.headers, ip, &ctx.host, false)
+    } else {
+        prepare_upstream_headers_in_place(
+            &app,
+            &site,
+            &mut parts.headers,
+            ip,
+            peer,
+            peer_ip.as_ref(),
+            &ctx.host,
+        );
+        std::mem::take(&mut parts.headers)
+    };
+    if inspect_responses {
+        // Compressed responses cannot be inspected.
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
+    let path_and_query = uri.path_and_query().map_or("/", |p| p.as_str());
+    let (target, stripped) = route.upstream_target(path_and_query);
+    forwarded_prefix(&mut headers, stripped);
+    if !site.rules.headers.request.is_empty() || !route.headers.request.is_empty() {
+        crate::guard::ensure_request_id(&mut ctx);
+    }
+    prepare(&app, &site, route, &ctx, &ctx.host, &parts, &mut headers);
+
+    let track_in_flight = route.balancer.tracks_in_flight(route.upstreams.len());
     let first_byte = route.first_byte.unwrap_or(app.config.timeouts.first_byte());
     let trace = parts
         .extensions
@@ -1110,7 +1592,7 @@ pub async fn handle(
                 ))
                 .await
             {
-                log.finish(503, None, "upstream_auth_unavailable");
+                log.finish(&app, &site, 503, None, "upstream_auth_unavailable");
                 return status(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "upstream credentials unavailable",
@@ -1123,13 +1605,13 @@ pub async fn handle(
                 &url,
                 &mut headers,
             );
-            let in_flight = crate::balance::InFlight::new(upstream);
+            let in_flight = crate::balance::InFlight::maybe(upstream, track_in_flight);
             let Some(origin) = upstream.origin.as_ref() else {
-                log.finish(502, Some(&upstream.base), "upstream_error");
+                log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
                 return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
             };
             let Some(uri) = origin_form(origin, &target, &parts.uri) else {
-                log.finish(502, Some(&upstream.base), "upstream_error");
+                log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
                 return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
             };
             sign_origin(
@@ -1148,7 +1630,7 @@ pub async fn handle(
             };
             let sent = timeout(
                 first_byte,
-                crate::upstream_pool::send_raw(connector, origin, request),
+                crate::upstream_pool::send_raw_proxied(connector, origin, request),
             )
             .await;
             if let Some((tracer, span)) = span {
@@ -1184,15 +1666,19 @@ pub async fn handle(
                 upstream.reset();
                 let code = resp.status();
                 let (response_parts, response_body) = resp.into_parts();
-                let mut headers = response_parts.headers;
-                strip_hop_by_hop(&mut headers);
-                let response_type = headers
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok());
+                // Hop-by-hop and Connection-nominated response headers were
+                // already omitted during `send_raw_proxied` parsing.
+                let headers = response_parts.headers;
                 let out_body = match (&waf, &inspection) {
                     (Some(waf), Some(insp))
-                        if inspect_responses && insp.inspects(response_type) =>
+                        if inspect_responses
+                            && insp.inspects(
+                                headers
+                                    .get(header::CONTENT_TYPE)
+                                    .and_then(|v| v.to_str().ok()),
+                            ) =>
                     {
+                        crate::guard::ensure_request_id(&mut ctx);
                         let head = RequestHead {
                             method: parts.method.as_str(),
                             uri: path_and_query,
@@ -1220,6 +1706,8 @@ pub async fn handle(
                             }),
                             Err(denial) => {
                                 log.finish(
+                                    &app,
+                                    &site,
                                     denial.status,
                                     Some(&upstream.base),
                                     "rejected:waf_response",
@@ -1252,16 +1740,16 @@ pub async fn handle(
                         }),
                     },
                 };
-                let mut record = log;
-                record.record.attempts = attempt as u32;
-                record.finish(code.as_u16(), Some(&upstream.base), "completed");
+                log.set_attempts(attempt as u32);
+                log.finish(&app, &site, code.as_u16(), Some(&upstream.base), "completed");
                 let mut out = Response::new(out_body);
                 *out.status_mut() = code;
                 *out.headers_mut() = headers;
-                if let Some(cookie) =
-                    route
-                        .balancer
-                        .set_cookie(upstream, &parts.headers, app.config.tls.is_some())
+                if route.balancer.is_cookie()
+                    && let Some(cookie) =
+                        route
+                            .balancer
+                            .set_cookie(upstream, &parts.headers, app.config.tls.is_some())
                 {
                     out.headers_mut().append(header::SET_COOKIE, cookie);
                 }
@@ -1287,12 +1775,12 @@ pub async fn handle(
                     retried("timeout");
                     continue;
                 }
-                log.finish(504, Some(&upstream.base), "upstream_timeout");
+                log.finish(&app, &site, 504, Some(&upstream.base), "upstream_timeout");
                 return status(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
             }
         }
     }
-    log.finish(502, None, "upstream_error");
+    log.finish(&app, &site, 502, None, "upstream_error");
     status(StatusCode::BAD_GATEWAY, "upstream unavailable")
 }
 
@@ -1301,6 +1789,8 @@ pub async fn handle(
 /// off the path (a route for /static/ with root /srv/static serves
 /// /static/app.js from /srv/static/app.js).
 async fn serve_files(
+    app: &App,
+    site: &Site,
     files: &crate::sites::Files,
     prefix: &str,
     req: Request,
@@ -1311,7 +1801,7 @@ async fn serve_files(
         *req.method(),
         http::Method::GET | http::Method::HEAD
     ) {
-        log.finish(405, None, "rejected:method");
+        log.finish(app, site, 405, None, "rejected:method");
         let mut response = status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         response.headers_mut().insert(
             header::ALLOW,
@@ -1338,7 +1828,7 @@ async fn serve_files(
         match target.parse() {
             Ok(uri) => parts.uri = uri,
             Err(_) => {
-                log.finish(400, None, "rejected:path");
+                log.finish(app, site, 400, None, "rejected:path");
                 return status(StatusCode::BAD_REQUEST, "bad path");
             }
         }
@@ -1351,7 +1841,7 @@ async fn serve_files(
         Ok(response) => response,
         Err(never) => match never {},
     };
-    log.finish(response.status().as_u16(), None, "file");
+    log.finish(app, site, response.status().as_u16(), None, "file");
     response
 }
 
@@ -1479,7 +1969,7 @@ async fn inspect_response(
 #[allow(clippy::too_many_arguments)]
 async fn websocket(
     app: Arc<App>,
-    site: &Site,
+    site: Arc<Site>,
     route: &ProxyRoute,
     ctx: &RequestContext,
     peer: SocketAddr,
@@ -1497,11 +1987,17 @@ async fn websocket(
         headers: req.headers(),
     };
     let Some(upstream) = route.first_for(&pick) else {
-        log.finish(502, None, "upstream_error");
+        log.finish(&app, &site, 502, None, "upstream_error");
         return status(StatusCode::BAD_GATEWAY, "no upstream");
     };
     let Some(origin) = upstream.origin.as_ref() else {
-        log.finish(502, Some(&upstream.base), "websocket_unsupported_upstream");
+        log.finish(
+            &app,
+            &site,
+            502,
+            Some(&upstream.base),
+            "websocket_unsupported_upstream",
+        );
         return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
     };
     let tls = route.tls.as_ref().map(|t| t.current());
@@ -1513,14 +2009,26 @@ async fn websocket(
         .extensions_mut()
         .remove::<wafi_http::h1::server::OnUpgrade>()
     else {
-        log.finish(426, Some(&upstream.base), "websocket_upgrade_unavailable");
+        log.finish(
+            &app,
+            &site,
+            426,
+            Some(&upstream.base),
+            "websocket_upgrade_unavailable",
+        );
         return status(
             StatusCode::UPGRADE_REQUIRED,
             "upgrade not supported on this transport",
         );
     };
     let Some(ws_key) = extract_websocket_key(req.headers()).map(str::to_owned) else {
-        log.finish(400, Some(&upstream.base), "invalid_websocket_key");
+        log.finish(
+            &app,
+            &site,
+            400,
+            Some(&upstream.base),
+            "invalid_websocket_key",
+        );
         return status(StatusCode::BAD_REQUEST, "invalid WebSocket upgrade key");
     };
     let expected_accept =
@@ -1532,7 +2040,7 @@ async fn websocket(
         .to_string();
     let (target, stripped) = route.upstream_target(&path_and_query);
     let Some(uri) = origin_form(origin, &target, req.uri()) else {
-        log.finish(502, Some(&upstream.base), "upstream_error");
+        log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
         return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
     };
     // Strip all client hop-by-hop and Connection-nominated headers, then emit
@@ -1560,18 +2068,24 @@ async fn websocket(
     }
     forwarded_prefix(&mut headers, stripped);
     let (parts, body) = req.into_parts();
-    prepare(&app, site, route, ctx, &host, &parts, &mut headers);
+    prepare(&app, &site, route, ctx, &host, &parts, &mut headers);
     let req = Request::from_parts(parts, body);
     let url = format!("{}{}", upstream.base, target);
-    if !add_credentials(&app, site, route, ("GET", &url), &mut headers).await {
-        log.finish(503, Some(&upstream.base), "upstream_auth_unavailable");
+    if !add_credentials(&app, &site, route, ("GET", &url), &mut headers).await {
+        log.finish(
+            &app,
+            &site,
+            503,
+            Some(&upstream.base),
+            "upstream_auth_unavailable",
+        );
         return status(
             StatusCode::SERVICE_UNAVAILABLE,
             "upstream credentials unavailable",
         );
     }
     let target_str = uri.path_and_query().map_or("/", |p| p.as_str());
-    sign_origin(site, &mut headers, "GET", target_str);
+    sign_origin(&site, &mut headers, "GET", target_str);
 
     let upgrade_result = match timeout(
         app.config.timeouts.first_byte(),
@@ -1584,7 +2098,7 @@ async fn websocket(
             if e.is_connect() {
                 upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
             }
-            log.finish(502, Some(&upstream.base), "upstream_error");
+            log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
             return status(
                 StatusCode::BAD_GATEWAY,
                 "upstream did not answer the upgrade",
@@ -1592,7 +2106,7 @@ async fn websocket(
         }
         Err(_) => {
             upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
-            log.finish(502, Some(&upstream.base), "upstream_error");
+            log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
             return status(
                 StatusCode::BAD_GATEWAY,
                 "upstream did not answer the upgrade",
@@ -1642,6 +2156,8 @@ async fn websocket(
                         Ok(body) => body,
                         Err(denial) => {
                             log.finish(
+                                &app,
+                                &site,
                                 denial.status,
                                 Some(&upstream.base),
                                 "rejected:waf_response",
@@ -1656,7 +2172,13 @@ async fn websocket(
                 }
                 _ => stream_body,
             };
-            log.finish(code.as_u16(), Some(&upstream.base), "completed");
+            log.finish(
+                &app,
+                &site,
+                code.as_u16(),
+                Some(&upstream.base),
+                "completed",
+            );
             let mut out = Response::new(out_body);
             *out.status_mut() = code;
             *out.headers_mut() = resp_headers;
@@ -1680,7 +2202,13 @@ async fn websocket(
         || upstream_headers.contains_key(header::TRANSFER_ENCODING)
     {
         drop(upstream_io);
-        log.finish(502, Some(&upstream.base), "invalid_upgrade_response");
+        log.finish(
+            &app,
+            &site,
+            502,
+            Some(&upstream.base),
+            "invalid_upgrade_response",
+        );
         return status(
             StatusCode::BAD_GATEWAY,
             "upstream returned invalid WebSocket upgrade response",
@@ -1718,11 +2246,11 @@ async fn websocket(
                         "completed"
                     }
                 };
-                log.finish(101, Some(&base), outcome);
+                log.finish(&app, &site, 101, Some(&base), outcome);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "WebSocket upgrade failed");
-                log.finish(502, Some(&base), "upgrade_failed");
+                log.finish(&app, &site, 502, Some(&base), "upgrade_failed");
             }
         }
     });
@@ -1923,5 +2451,139 @@ mod tests {
         assert!(connection_lists(&h, "x-foo"));
         assert!(connection_lists(&h, "x-bar"));
         assert!(!connection_lists(&h, "x-baz"));
+    }
+
+    #[test]
+    fn fast_header_classifiers_match_canonical_lists() {
+        for &h in HOP_BY_HOP {
+            assert!(is_hop_by_hop(h), "missing hop-by-hop: {h}");
+        }
+        for &h in FORWARDING {
+            assert!(is_forwarding(h), "missing forwarding: {h}");
+        }
+        for normal in [
+            "host",
+            "user-agent",
+            "accept",
+            "content-type",
+            "content-length",
+            "cookie",
+            "authorization",
+            "x-request-id",
+            "cache-control",
+        ] {
+            assert!(!is_hop_by_hop(normal), "false positive hop-by-hop: {normal}");
+            assert!(
+                !is_forwarding(normal),
+                "false positive forwarding: {normal}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_place_upstream_headers_matches_builder() {
+        fn canonical_entries(h: &HeaderMap) -> Vec<(String, Vec<Vec<u8>>)> {
+            let mut out: Vec<(String, Vec<Vec<u8>>)> = h
+                .keys()
+                .map(|k| {
+                    let vals = h
+                        .get_all(k)
+                        .iter()
+                        .map(|v| v.as_bytes().to_vec())
+                        .collect();
+                    (k.as_str().to_string(), vals)
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+
+        let peer: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+        let peer_ip = HeaderValue::from_static("127.0.0.1");
+        let site_host = HeaderValue::from_static("example.com");
+
+        struct Case<'a> {
+            name: &'a str,
+            tls: bool,
+            client: IpAddr,
+            host: &'a str,
+            pairs: &'a [(&'a str, &'a str)],
+        }
+        let cases = [
+            Case {
+                name: "normal_get",
+                tls: false,
+                client: peer.ip(),
+                host: "example.com",
+                pairs: &[
+                    ("host", "example.com:8080"),
+                    ("user-agent", "wrk"),
+                    ("connection", "keep-alive"),
+                    ("accept", "*/*"),
+                ],
+            },
+            Case {
+                name: "host_mismatch_and_spoofed_forwarding",
+                tls: true,
+                client: peer.ip(),
+                host: "example.com",
+                pairs: &[
+                    ("host", "evil.example"),
+                    ("x-forwarded-for", "1.2.3.4"),
+                    ("x-real-ip", "5.6.7.8"),
+                    ("forwarded", "for=9.9.9.9"),
+                    ("client-cert", "fake"),
+                    ("x-original-url", "/admin"),
+                    ("x-custom", "keep-me"),
+                ],
+            },
+            Case {
+                name: "connection_nominated_extras",
+                tls: false,
+                client: peer.ip(),
+                host: "example.com",
+                pairs: &[
+                    ("host", "example.com"),
+                    ("connection", "keep-alive, x-secret-hop"),
+                    ("x-secret-hop", "must-strip"),
+                    ("x-keep", "ok"),
+                ],
+            },
+            Case {
+                name: "trusted_proxy_overridden_client_ip",
+                tls: true,
+                client: "203.0.113.9".parse().unwrap(),
+                host: "other.example",
+                pairs: &[("accept", "application/json")],
+            },
+        ];
+
+        for case in &cases {
+            let mut incoming = HeaderMap::new();
+            for &(k, v) in case.pairs {
+                incoming.append(
+                    HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            let expected =
+                upstream_headers_with(case.tls, &incoming, case.client, case.host, false);
+            let mut actual = incoming.clone();
+            prepare_upstream_headers_in_place_with(
+                case.tls,
+                Some(&site_host),
+                &mut actual,
+                case.client,
+                peer,
+                Some(&peer_ip),
+                case.host,
+            );
+            assert_eq!(
+                canonical_entries(&actual),
+                canonical_entries(&expected),
+                "mismatch in case {}",
+                case.name
+            );
+        }
     }
 }

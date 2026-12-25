@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -257,17 +257,29 @@ impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let activity = self.activity.activity.clone();
+        let this = &mut *self;
+        let activity = &this.activity.activity;
         // A connection closed by the watcher reads as ended: HTTP/1 and
         // HTTP/2 shut down, a spliced WebSocket stops.
         if activity.closed.load(Ordering::Acquire) {
             return Poll::Ready(Ok(()));
         }
-        activity.waker.register(cx.waker());
         let before = buf.filled().len();
-        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            activity.last_io.store(now_ms(), Ordering::Relaxed);
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        match &result {
+            Poll::Pending => {
+                activity.waker.register(cx.waker());
+                if activity.closed.load(Ordering::SeqCst) {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            Poll::Ready(_) if buf.filled().len() > before => {
+                let now = now_ms();
+                if activity.last_io.load(Ordering::Relaxed) != now {
+                    activity.last_io.store(now, Ordering::Relaxed);
+                }
+            }
+            _ => {}
         }
         result
     }
@@ -279,14 +291,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let activity = self.activity.activity.clone();
+        let this = &mut *self;
+        let activity = &this.activity.activity;
         if activity.closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        activity.waker.register(cx.waker());
-        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            activity.last_io.store(now_ms(), Ordering::Relaxed);
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        match &result {
+            Poll::Pending => {
+                activity.waker.register(cx.waker());
+                if activity.closed.load(Ordering::SeqCst) {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+            }
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                let now = now_ms();
+                if activity.last_io.load(Ordering::Relaxed) != now {
+                    activity.last_io.store(now, Ordering::Relaxed);
+                }
+            }
+            _ => {}
         }
         result
     }
@@ -301,14 +325,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let activity = self.activity.activity.clone();
+        let this = &mut *self;
+        let activity = &this.activity.activity;
         if activity.closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        activity.waker.register(cx.waker());
-        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            activity.last_io.store(now_ms(), Ordering::Relaxed);
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        match &result {
+            Poll::Pending => {
+                activity.waker.register(cx.waker());
+                if activity.closed.load(Ordering::SeqCst) {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+            }
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                let now = now_ms();
+                if activity.last_io.load(Ordering::Relaxed) != now {
+                    activity.last_io.store(now, Ordering::Relaxed);
+                }
+            }
+            _ => {}
         }
         result
     }
@@ -317,14 +353,35 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
     }
 }
 
-/// Milliseconds on a monotonic clock.
+/// Milliseconds on a monotonic clock. Uses `CLOCK_MONOTONIC_COARSE` on Linux
+/// (~3ns vDSO load, ~4ms resolution — more than enough for second-scale idle
+/// and stall timers).
+#[inline]
 fn now_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
-        + 1
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid out-pointer for `clock_gettime`.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts);
+        }
+        (ts.tv_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+            .saturating_add(1)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+            + 1
+    }
 }
 
 /// What one connection is doing, for the watcher.
@@ -369,7 +426,7 @@ impl Activity {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::SeqCst);
         self.waker.wake();
     }
 }
@@ -577,7 +634,11 @@ fn h2_server_config(edge: &Edge) -> wafi_http::h2::server::H2ServerConfig {
 fn h1_server_config(edge: &Edge) -> wafi_http::h1::server::ServerConfig {
     wafi_http::h1::server::ServerConfig {
         header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
-        idle_timeout: Some(Duration::from_millis(edge.idle_timeout_ms)),
+        // `Connections::sweep` already enforces idle timeouts >= 2s every 1s
+        // without arming a Tokio timer-wheel entry on every keep-alive request.
+        // Keep the per-read timer only for sub-2s timeouts (typically tests).
+        idle_timeout: (edge.idle_timeout_ms < 2000)
+            .then(|| Duration::from_millis(edge.idle_timeout_ms)),
         limits: wafi_http::h1::parse::Limits {
             max_header_bytes: edge.max_header_bytes.max(8192),
             max_headers: 100,
@@ -1333,6 +1394,22 @@ pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Pre-format and promote the canonical peer IP once per TCP connection so
+/// per-request `X-Forwarded-For` / `X-Real-IP` insertion clones a shared
+/// refcounted `HeaderValue` with zero formatting or heap allocation.
+fn peer_ip_header(peer: SocketAddr) -> Option<http::HeaderValue> {
+    let mut buf = [0u8; 64];
+    let len = {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(cursor, "{}", peer.ip().to_canonical());
+        cursor.position() as usize
+    };
+    let val = http::HeaderValue::from_bytes(&buf[..len]).ok()?;
+    let _promoted = val.clone();
+    Some(val)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_h1<S>(
     stream: GuardedStream<S>,
@@ -1348,9 +1425,11 @@ async fn serve_h1<S>(
     let hooks = EdgeH1Hooks {
         activity: stream.activity.activity.clone(),
     };
+    let peer_ip = peer_ip_header(peer);
     let _ = wafi_http::h1::server::serve(stream, read_buf, cfg, drain, hooks, move |req| {
         let public = public.clone();
         let tls = tls.clone();
+        let peer_ip = peer_ip.clone();
         async move {
             let (parts, body) = req.into_parts();
             let body = match body {
@@ -1360,16 +1439,18 @@ async fn serve_h1<S>(
                 stream => wafi_http::Body::new(stream),
             };
             let mut req = http::Request::from_parts(parts, body);
-            req.extensions_mut()
-                .insert(wafi_http::router::ConnectInfo(peer));
             if let Some(tls) = tls {
                 req.extensions_mut().insert(tls);
             }
             match &public {
                 crate::PublicService::Direct(gw) => {
-                    crate::serve_request(gw.clone(), peer, req).await
+                    crate::serve_request_direct(gw.clone(), peer, peer_ip, req).await
                 }
-                crate::PublicService::Router(router) => router.call(req).await,
+                crate::PublicService::Router(router) => {
+                    req.extensions_mut()
+                        .insert(wafi_http::router::ConnectInfo(peer));
+                    router.call(req).await
+                }
             }
         }
     })
@@ -1392,10 +1473,12 @@ async fn serve_h2<S>(
     let activity = stream.activity.activity.clone();
     let served = activity.clone();
     let hooks = EdgeH2Hooks { activity, flooded };
+    let peer_ip = peer_ip_header(peer);
     let _ = wafi_http::h2::server::serve(stream, prefix, cfg, drain, hooks, move |req| {
         let public = public.clone();
         let tls = tls.clone();
         let served = served.clone();
+        let peer_ip = peer_ip.clone();
         async move {
             let (parts, body) = req.into_parts();
             let body = if http_body::Body::is_end_stream(&body) {
@@ -1404,8 +1487,6 @@ async fn serve_h2<S>(
                 wafi_http::Body::new(body)
             };
             let mut req = http::Request::from_parts(parts, body);
-            req.extensions_mut()
-                .insert(wafi_http::router::ConnectInfo(peer));
             if let Some(tls) = tls {
                 req.extensions_mut().insert(tls);
             }
@@ -1415,9 +1496,13 @@ async fn serve_h2<S>(
             }
             match &public {
                 crate::PublicService::Direct(gw) => {
-                    crate::serve_request(gw.clone(), peer, req).await
+                    crate::serve_request_direct(gw.clone(), peer, peer_ip, req).await
                 }
-                crate::PublicService::Router(router) => router.call(req).await,
+                crate::PublicService::Router(router) => {
+                    req.extensions_mut()
+                        .insert(wafi_http::router::ConnectInfo(peer));
+                    router.call(req).await
+                }
             }
         }
     })

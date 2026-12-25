@@ -51,10 +51,13 @@ impl Upstream {
         self.active.load(Ordering::Relaxed)
     }
 
+    #[inline]
     pub fn healthy(&self) -> bool {
-        !self.down.load(Ordering::Relaxed)
-            && (self.epoch.elapsed().as_millis() as u64)
-                >= self.circuit_open_until.load(Ordering::Relaxed)
+        if self.down.load(Ordering::Relaxed) {
+            return false;
+        }
+        let until = self.circuit_open_until.load(Ordering::Relaxed);
+        until == 0 || (self.epoch.elapsed().as_millis() as u64) >= until
     }
 
     /// Set by health checks.
@@ -71,8 +74,11 @@ impl Upstream {
         self.circuit_open_until.store(until, Ordering::Relaxed);
     }
 
+    #[inline]
     pub fn reset(&self) {
-        self.circuit_open_until.store(0, Ordering::Relaxed);
+        if self.circuit_open_until.load(Ordering::Relaxed) != 0 {
+            self.circuit_open_until.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -159,9 +165,69 @@ impl ProxyRoute {
     }
 }
 
+/// Pre-resolved `site_requests` counters for common HTTP statuses, eliminating
+/// per-request `MetricVec::with_label_values` DashMap lookups on the hot path.
+pub(crate) struct SiteRequestCounters {
+    s200: wafi_common::metrics::IntCounter,
+    s204: wafi_common::metrics::IntCounter,
+    s301: wafi_common::metrics::IntCounter,
+    s302: wafi_common::metrics::IntCounter,
+    s304: wafi_common::metrics::IntCounter,
+    s400: wafi_common::metrics::IntCounter,
+    s403: wafi_common::metrics::IntCounter,
+    s404: wafi_common::metrics::IntCounter,
+    s500: wafi_common::metrics::IntCounter,
+    s502: wafi_common::metrics::IntCounter,
+    s503: wafi_common::metrics::IntCounter,
+    s504: wafi_common::metrics::IntCounter,
+}
+
+impl SiteRequestCounters {
+    fn new(vec: &wafi_common::metrics::IntCounterVec, site: &str) -> Self {
+        Self {
+            s200: vec.with_label_values(&[site, "200"]),
+            s204: vec.with_label_values(&[site, "204"]),
+            s301: vec.with_label_values(&[site, "301"]),
+            s302: vec.with_label_values(&[site, "302"]),
+            s304: vec.with_label_values(&[site, "304"]),
+            s400: vec.with_label_values(&[site, "400"]),
+            s403: vec.with_label_values(&[site, "403"]),
+            s404: vec.with_label_values(&[site, "404"]),
+            s500: vec.with_label_values(&[site, "500"]),
+            s502: vec.with_label_values(&[site, "502"]),
+            s503: vec.with_label_values(&[site, "503"]),
+            s504: vec.with_label_values(&[site, "504"]),
+        }
+    }
+
+    #[inline]
+    fn get(&self, status: u16) -> Option<&wafi_common::metrics::IntCounter> {
+        Some(match status {
+            200 => &self.s200,
+            204 => &self.s204,
+            301 => &self.s301,
+            302 => &self.s302,
+            304 => &self.s304,
+            400 => &self.s400,
+            403 => &self.s403,
+            404 => &self.s404,
+            500 => &self.s500,
+            502 => &self.s502,
+            503 => &self.s503,
+            504 => &self.s504,
+            _ => return None,
+        })
+    }
+}
+
 pub struct Site {
     /// Name for logs and metrics: the first host, or "default".
     pub name: String,
+    /// Pre-promoted `HeaderValue` for `name` when `name` is an explicit host,
+    /// avoiding per-request `HeaderValue::from_str` + `promotable_even_clone`.
+    pub(crate) host_header: Option<http::HeaderValue>,
+    /// Pre-resolved `site_requests` counters for common status codes.
+    pub(crate) request_counters: Option<SiteRequestCounters>,
     pub kind: SiteKind,
     /// None: the global WAF mode.
     pub waf: Option<WafMode>,
@@ -185,6 +251,24 @@ pub struct Site {
 }
 
 impl Site {
+    #[inline]
+    pub(crate) fn inc_request_status(
+        &self,
+        status: u16,
+        fallback: &wafi_common::metrics::IntCounterVec,
+    ) {
+        if let Some(counters) = &self.request_counters
+            && let Some(c) = counters.get(status)
+        {
+            c.inc();
+            return;
+        }
+        let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        fallback
+            .with_label_values(&[self.name.as_str(), code.as_str()])
+            .inc();
+    }
+
     pub fn waf_mode(&self, global: Option<WafMode>) -> WafMode {
         self.waf.or(global).unwrap_or(WafMode::Off)
     }
@@ -345,9 +429,20 @@ impl Sites {
                 .map(|o| crate::origin::OriginAuth::new(o).map(Arc::new))
                 .transpose()
                 .map_err(|e| e.context(format!("site {name}: origin_auth")))?;
+            let host_header = site
+                .hosts
+                .first()
+                .and_then(|h| http::HeaderValue::from_str(h).ok())
+                .inspect(|v| {
+                    // Promote once so per-request clones never hit `promotable_even_clone`.
+                    let _promoted = v.clone();
+                });
+            let request_counters = metrics.map(|m| SiteRequestCounters::new(&m.site_requests, &name));
             let runtime = Arc::new(Site {
                 origin_auth,
                 name,
+                host_header,
+                request_counters,
                 kind: if site.kind.0.is_empty() {
                     SiteKind::new(product.default_kind)
                 } else {
@@ -393,9 +488,16 @@ impl Sites {
     }
 
     pub fn find(&self, host: Option<&str>) -> Option<Arc<Site>> {
+        self.find_ref(host).cloned()
+    }
+
+    #[inline]
+    pub fn find_ref(&self, host: Option<&str>) -> Option<&Arc<Site>> {
+        if self.by_host.is_empty() {
+            return self.default.as_ref();
+        }
         host.and_then(|h| self.by_host.get(h))
             .or(self.default.as_ref())
-            .cloned()
     }
 }
 
@@ -535,25 +637,183 @@ pub async fn dispatch(
     response
 }
 
-/// Host of a request (HTTP/2 authority or Host header), lower case, no port.
-pub fn request_host<B>(req: &Request<B>) -> Option<String> {
+/// Fast-path direct dispatch for requests that already passed
+/// [`crate::guard::try_guard_fast`]: keeps the async state machine minimal by
+/// boxing `forward_auth`, custom `SiteHandler`, cache, and WASM filter paths.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_fast(
+    gw: Arc<Gateway>,
+    peer: std::net::SocketAddr,
+    peer_ip: Option<http::HeaderValue>,
+    site: Arc<Site>,
+    ip: std::net::IpAddr,
+    policy: Arc<crate::security::policy::Policy>,
+    req: wafi_http::router::Request,
+) -> Response {
+    let web = site.kind.is_web();
+    if (web && site.forward_auth.is_some())
+        || site.cache.is_some()
+        || gw.handler(&site).is_some()
+        || !gw.filters(&site).is_empty()
+    {
+        let ctx = crate::guard::context_for_fast(&gw.app, peer, ip, &site, &req);
+        return Box::pin(dispatch_direct(
+            gw,
+            peer,
+            peer_ip,
+            Some(site),
+            ctx,
+            policy,
+            req,
+        ))
+        .await;
+    }
+    let compress = web && site.compress;
+    let mut response =
+        crate::site_proxy::handle_fast(gw.app.clone(), site, peer, peer_ip, ip, policy, req).await;
+    if compress {
+        response.extensions_mut().insert(Compress);
+    }
+    response
+}
+
+/// Direct-pipeline dispatch bypassing `req.extensions()` lookups for
+/// `Arc<Site>` and `RequestContext` on the pure reverse-proxy fast path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_direct(
+    gw: Arc<Gateway>,
+    peer: std::net::SocketAddr,
+    peer_ip: Option<http::HeaderValue>,
+    site: Option<Arc<Site>>,
+    mut ctx: crate::security::RequestContext,
+    policy: Arc<crate::security::policy::Policy>,
+    mut req: wafi_http::router::Request,
+) -> Response {
+    let app = &gw.app;
+    let Some(site) = site else {
+        if crate::grpc::is_grpc(req.headers()) {
+            return crate::grpc::refusal(StatusCode::MISDIRECTED_REQUEST, "unknown host");
+        }
+        return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
+    };
+    let web = site.kind.is_web();
+    if web && site.forward_auth.is_some() {
+        crate::guard::ensure_request_id(&mut ctx);
+        let host = ctx.host.clone();
+        req.extensions_mut().insert(ctx.clone());
+        if let Some(response) = Box::pin(crate::site_proxy::forward_auth(
+            app, &site, peer, &host, &mut req,
+        ))
+        .await
+        {
+            return response;
+        }
+    }
+    let handler = gw.handler(&site).cloned();
+    let filters = gw.filters(&site);
+    if handler.is_none() && site.cache.is_none() && filters.is_empty() {
+        let mut response = crate::site_proxy::handle_direct(
+            gw.app.clone(),
+            site.clone(),
+            peer,
+            peer_ip,
+            ctx,
+            policy,
+            req,
+        )
+        .await;
+        if web && site.compress {
+            response.extensions_mut().insert(Compress);
+        }
+        return response;
+    }
+    Box::pin(dispatch_cold(gw, peer, site, ctx, handler, req)).await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_cold(
+    gw: Arc<Gateway>,
+    peer: std::net::SocketAddr,
+    site: Arc<Site>,
+    mut ctx: crate::security::RequestContext,
+    handler: Option<Arc<dyn crate::ext::SiteHandler>>,
+    mut req: wafi_http::router::Request,
+) -> Response {
+    let web = site.kind.is_web();
+    let filters = gw.filters(&site);
+    // Cold/optional path (custom SiteHandler, cache, or WASM filters): populate
+    // ConnectInfo + request_id + extensions identically to the Router path.
+    crate::guard::ensure_request_id(&mut ctx);
+    let host = ctx.host.clone();
+    req.extensions_mut()
+        .insert(wafi_http::router::ConnectInfo(peer));
+    req.extensions_mut().insert(site.clone());
+    req.extensions_mut().insert(ctx);
+    let app = gw.app.clone();
+    let serve = {
+        let (app, site) = (app.clone(), site.clone());
+        move |req: wafi_http::router::Request| async move {
+            match (handler, site.cache.clone()) {
+                (Some(handler), _) => handler.handle(site, req).await,
+                (None, Some(cache)) => {
+                    let authenticated = site.forward_auth.is_some()
+                        || req.extensions().get::<crate::ext::Principal>().is_some();
+                    Box::pin(cache.serve(req, authenticated, |req| {
+                        crate::site_proxy::handle(app, site.clone(), peer, host, req)
+                    }))
+                    .await
+                }
+                (None, None) => crate::site_proxy::handle(app, site, peer, host, req).await,
+            }
+        }
+    };
+    let mut response = if filters.is_empty() {
+        serve(req).await
+    } else {
+        Box::pin(crate::filters::run(&app, &site, filters, peer, req, serve)).await
+    };
+    if web && site.compress {
+        response.extensions_mut().insert(Compress);
+    }
+    response
+}
+
+/// Host of a request (HTTP/2 authority or Host header), lower case, no port,
+/// borrowing directly from the request without allocation when already clean.
+#[inline]
+pub fn request_host_cow<B>(req: &Request<B>) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
     let raw = req.uri().host().or_else(|| {
         req.headers()
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
     })?;
-    // Without the port; an IPv6 literal keeps its brackets.
     if raw.starts_with('[') {
         return Some(match raw.find(']') {
-            Some(end) => raw[..=end].to_ascii_lowercase(),
-            None => format!("{}]", raw.to_ascii_lowercase()),
+            Some(end) => {
+                let slice = &raw[..=end];
+                if slice.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(slice.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(slice)
+                }
+            }
+            None => Cow::Owned(format!("{}]", raw.to_ascii_lowercase())),
         });
     }
-    Some(
-        raw.rsplit_once(':')
-            .map_or(raw, |(h, _)| h)
-            .to_ascii_lowercase(),
-    )
+    let host = raw.rsplit_once(':').map_or(raw, |(h, _)| h);
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Cow::Owned(host.to_ascii_lowercase()))
+    } else {
+        Some(Cow::Borrowed(host))
+    }
+}
+
+/// Host of a request (HTTP/2 authority or Host header), lower case, no port.
+pub fn request_host<B>(req: &Request<B>) -> Option<String> {
+    request_host_cow(req).map(std::borrow::Cow::into_owned)
 }
 
 #[cfg(test)]

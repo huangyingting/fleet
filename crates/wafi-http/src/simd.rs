@@ -38,6 +38,11 @@ type ScanFn = fn(&[u8]) -> Option<usize>;
 
 #[inline]
 pub fn find_ctl_or_crlf(buf: &[u8]) -> Option<usize> {
+    // Most HTTP header values are < 16 bytes; avoid indirect SIMD dispatch +
+    // inner AVX2->SSE2->portable tail hops for short slices.
+    if buf.len() < 16 {
+        return find_ctl_portable(buf);
+    }
     static FN: OnceLock<ScanFn> = OnceLock::new();
     let f = *FN.get_or_init(|| match wafi_common::simd::level() {
         #[cfg(target_arch = "x86_64")]

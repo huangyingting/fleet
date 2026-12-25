@@ -38,6 +38,24 @@ fn given_request_id(req: &Request) -> String {
         .map_or_else(request_id, |id| id.0.to_string())
 }
 
+/// Lazily fetch an explicit `RequestId` extension without generating a random
+/// ID on the fast path; callers populate via [`ensure_request_id`] before any
+/// audit event, log record, rule expansion, or downstream handler reads it.
+#[inline]
+fn given_request_id_lazy(req: &Request) -> String {
+    req.extensions()
+        .get::<crate::rules::RequestId>()
+        .map_or_else(String::new, |id| id.0.to_string())
+}
+
+/// Materialise a request ID on `ctx` if it was deferred on the direct path.
+#[inline]
+pub(crate) fn ensure_request_id(ctx: &mut RequestContext) {
+    if ctx.request_id.is_empty() {
+        ctx.request_id = request_id();
+    }
+}
+
 fn trace_id(req: &Request) -> Option<String> {
     req.extensions()
         .get::<crate::trace::TraceContext>()
@@ -368,32 +386,295 @@ pub async fn edge_guard(
     guarded(gw, peer, req, |req| next.run(req)).await
 }
 
+struct GuardPass {
+    req: Request,
+    site: Option<Arc<crate::sites::Site>>,
+    ctx: RequestContext,
+    policy: Arc<crate::security::policy::Policy>,
+    api: Option<Arc<crate::api::SiteApi>>,
+}
+
 /// [`edge_guard`] with the rest of the pipeline as a plain function: the
 /// public router calls it with the dispatcher directly, without a
 /// middleware layer (a boxed future and a service clone per request).
 pub(crate) async fn guarded<F, Fut>(
     gw: Arc<Gateway>,
     peer: SocketAddr,
-    mut req: Request,
+    req: Request,
     next: F,
 ) -> Response
 where
     F: FnOnce(Request) -> Fut,
     Fut: std::future::Future<Output = Response>,
 {
-    let started = Instant::now();
+    let pass = match guarded_inner(&gw, peer, req, false).await {
+        Ok(pass) => pass,
+        Err(response) => return response,
+    };
+    let GuardPass {
+        mut req,
+        site,
+        ctx,
+        policy,
+        api,
+    } = pass;
+    let ip = ctx.ip;
+    if let Some(site) = site {
+        req.extensions_mut().insert(site);
+    }
+    req.extensions_mut().insert(ctx);
+    let discover = api.filter(|a| a.config.discover);
+    let observe = !policy.behavior.is_empty();
+    if discover.is_none() && !observe {
+        return next(req).await;
+    }
+    let method = req.method().clone();
+    let path = normalize_path(req.uri().path());
+    let seen = discover.as_ref().map(|_| {
+        let query = req.uri().query().unwrap_or("").to_string();
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (query, content_type)
+    });
+    let response = next(req).await;
+    record_post_response(&gw.app, ip, &discover, &seen, observe, &method, &path, response.status().as_u16());
+    response
+}
+
+const X_WAFI_PRINCIPAL: http::header::HeaderName =
+    http::header::HeaderName::from_static(PRINCIPAL_HEADER);
+const X_WAFI_PRINCIPAL_NAME: http::header::HeaderName =
+    http::header::HeaderName::from_static(PRINCIPAL_NAME_HEADER);
+
+enum FastGuard {
+    Pass {
+        req: Request,
+        site: Arc<crate::sites::Site>,
+        ip: IpAddr,
+        policy: Arc<crate::security::policy::Policy>,
+    },
+    Slow(Request),
+}
+
+/// Build a [`RequestContext`] lazily when a request that passed
+/// [`try_guard_fast`] later falls back to a slow/cold handler path.
+pub(crate) fn context_for_fast(
+    app: &App,
+    peer: SocketAddr,
+    ip: IpAddr,
+    site: &crate::sites::Site,
+    req: &Request,
+) -> RequestContext {
+    RequestContext {
+        request_id: given_request_id_lazy(req),
+        ip,
+        geo: Default::default(),
+        host: crate::sites::request_host(req).unwrap_or_default(),
+        site: Some(site.name.clone()),
+        skip_waf: false,
+        ja4: if app.config.tls.is_some() {
+            app.security.ja4.get(&peer)
+        } else {
+            None
+        },
+        h2: None,
+        trace_id: trace_id(req),
+    }
+}
+
+/// Pure synchronous guard fast path: runs every applicable security check
+/// without creating an async state machine or allocating `RequestContext`
+/// strings (`host`, `site`, `request_id`). Returns `FastGuard::Slow(req)`
+/// with zero side effects whenever any cold feature or refusal path applies.
+fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> FastGuard {
+    let app = &gw.app;
+    if app.reqlog.enabled()
+        || app.security.state.has_under_attack()
+        || crate::grpc::is_grpc(req.headers())
+        || req.uri().path() == challenge::PATH
+    {
+        return FastGuard::Slow(req);
+    }
+    let policy = app.security.policy.load_full();
+    if policy.checks_clients
+        || policy.uses_h2
+        || policy.uses_geo()
+        || !policy.rules.is_empty()
+        || policy.intel.is_some()
+        || !policy.behavior.is_empty()
+        || !app.security.patches.load().rules.is_empty()
+    {
+        return FastGuard::Slow(req);
+    }
+    if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
+        return FastGuard::Slow(req);
+    }
+    let Some(site) = app
+        .sites
+        .find_ref(crate::sites::request_host_cow(&req).as_deref())
+        .cloned()
+    else {
+        return FastGuard::Slow(req);
+    };
+    if site.client_certs.is_some()
+        || site.api.is_some()
+        || gw.handler(&site).is_some()
+        || gw.authenticator().is_some_and(|auth| auth.covers(&site))
+        || (site.rules.cors.is_some() && crate::rules::is_preflight(&req))
+    {
+        return FastGuard::Slow(req);
+    }
+    let waf = app.waf();
+    if waf.is_some() && site.waf_mode(waf.as_ref().map(|w| w.mode)) != WafMode::Off {
+        return FastGuard::Slow(req);
+    }
+    if !app.security.client_ip.origin_ok(req.headers()) {
+        return FastGuard::Slow(req);
+    }
+    let ip = client_ip(app, peer, req.headers());
+    if app.security.ban_decision(ip).is_some()
+        || app
+            .security
+            .enforce_with_policy(ip, None, req.headers(), &policy)
+            .is_some()
+        || app.ip_limiter.check_scaled(ip, 1.0).is_err()
+    {
+        return FastGuard::Slow(req);
+    }
+
+    // All read-only checks passed: commit counters & sanitize headers.
+    app.security.requests.add(1);
+    req.headers_mut().remove(X_WAFI_PRINCIPAL);
+    req.headers_mut().remove(X_WAFI_PRINCIPAL_NAME);
+    if let Some(host) = req.uri().host() {
+        let authority = match req.uri().port_u16() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        if let Ok(value) = HeaderValue::from_str(&authority) {
+            req.headers_mut().insert(header::HOST, value);
+        }
+    }
+    FastGuard::Pass {
+        req,
+        site,
+        ip,
+        policy,
+    }
+}
+
+/// Direct-pipeline version of [`guarded`]: runs the synchronous fast guard
+/// without boxing or building an async state machine on the hot path, and
+/// boxes the full guard/policy/WAF path only when a cold feature applies.
+pub(crate) async fn guarded_direct(
+    gw: Arc<Gateway>,
+    peer: SocketAddr,
+    peer_ip: Option<HeaderValue>,
+    req: Request,
+) -> Response {
+    match try_guard_fast(&gw, peer, req) {
+        FastGuard::Pass {
+            req,
+            site,
+            ip,
+            policy,
+        } => crate::sites::dispatch_fast(gw, peer, peer_ip, site, ip, policy, req).await,
+        FastGuard::Slow(req) => Box::pin(guarded_direct_slow(gw, peer, peer_ip, req)).await,
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn guarded_direct_slow(
+    gw: Arc<Gateway>,
+    peer: SocketAddr,
+    peer_ip: Option<HeaderValue>,
+    req: Request,
+) -> Response {
+    let pass = match guarded_inner(&gw, peer, req, true).await {
+        Ok(pass) => pass,
+        Err(response) => return response,
+    };
+    let GuardPass {
+        req,
+        site,
+        ctx,
+        policy,
+        api,
+    } = pass;
+    let discover = api.filter(|a| a.config.discover);
+    let observe = !policy.behavior.is_empty();
+    if discover.is_none() && !observe {
+        return crate::sites::dispatch_direct(gw, peer, peer_ip, site, ctx, policy, req).await;
+    }
+    let ip = ctx.ip;
+    let method = req.method().clone();
+    let path = normalize_path(req.uri().path());
+    let seen = discover.as_ref().map(|_| {
+        let query = req.uri().query().unwrap_or("").to_string();
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (query, content_type)
+    });
     let app = gw.app.clone();
+    let response = crate::sites::dispatch_direct(gw, peer, peer_ip, site, ctx, policy, req).await;
+    record_post_response(&app, ip, &discover, &seen, observe, &method, &path, response.status().as_u16());
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_post_response(
+    app: &App,
+    ip: IpAddr,
+    discover: &Option<Arc<crate::api::SiteApi>>,
+    seen: &Option<(String, Option<String>)>,
+    observe: bool,
+    method: &http::Method,
+    path: &str,
+    status: u16,
+) {
+    if let (Some(api), Some((query, content_type))) = (discover, seen) {
+        api.inventory.record(
+            api.config.max_endpoints,
+            method.as_str(),
+            path,
+            query,
+            content_type.as_deref(),
+            status,
+        );
+    }
+    if observe && app.security.observes(method.as_str(), path, status) {
+        let security = app.security.clone();
+        let method = method.clone();
+        let path = path.to_string();
+        tokio::spawn(async move { security.observe(ip, method.as_str(), &path, status).await });
+    }
+}
+
+async fn guarded_inner(
+    gw: &Arc<Gateway>,
+    peer: SocketAddr,
+    mut req: Request,
+    lazy_id: bool,
+) -> Result<GuardPass, Response> {
+    let app = &gw.app;
     app.security.requests.add(1);
     let grpc = crate::grpc::is_grpc(req.headers());
     // Only the gateway names the caller to upstreams.
-    req.headers_mut().remove(PRINCIPAL_HEADER);
-    req.headers_mut().remove(PRINCIPAL_NAME_HEADER);
+    req.headers_mut().remove(X_WAFI_PRINCIPAL);
+    req.headers_mut().remove(X_WAFI_PRINCIPAL_NAME);
     // Routing, the WAF, the policy and the upstream must all see the same
     // host: one Host header (RFC 9112 §3.2), and for absolute-form targets
     // and HTTP/2 the target's authority, which takes precedence over Host
     // (RFC 9112 §3.2.2).
     if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
-        return (StatusCode::BAD_REQUEST, "more than one Host header").into_response();
+        return Err((StatusCode::BAD_REQUEST, "more than one Host header").into_response());
     }
     if let Some(host) = req.uri().host() {
         // Without any userinfo the authority may carry.
@@ -405,15 +686,22 @@ where
             req.headers_mut().insert(header::HOST, value);
         }
     }
-    let ip = client_ip(&app, peer, req.headers());
-    let host = crate::sites::request_host(&req);
-    let site = app.sites.find(host.as_deref());
+    let ip = client_ip(app, peer, req.headers());
+    let host_cow = crate::sites::request_host_cow(&req);
+    let site = app.sites.find_ref(host_cow.as_deref()).cloned();
+    let host = host_cow.map(std::borrow::Cow::into_owned);
     // Refusals in the site's format (JSON for an API, text for web sites).
     let handler = site.as_ref().and_then(|s| gw.handler(s)).cloned();
     let handler = handler.as_deref();
+    let started = (app.reqlog.enabled() || handler.is_some()).then(Instant::now);
     let policy = app.security.policy.load_full();
+    let request_id = if lazy_id && !app.reqlog.enabled() {
+        given_request_id_lazy(&req)
+    } else {
+        given_request_id(&req)
+    };
     let mut ctx = RequestContext {
-        request_id: given_request_id(&req),
+        request_id,
         ip,
         geo: if policy.uses_geo() {
             policy.geo.lookup(ip)
@@ -423,7 +711,11 @@ where
         host: host.unwrap_or_default(),
         site: site.as_ref().map(|s| s.name.clone()),
         skip_waf: false,
-        ja4: app.security.ja4.get(&peer),
+        ja4: if app.config.tls.is_some() {
+            app.security.ja4.get(&peer)
+        } else {
+            None
+        },
         h2: None,
         trace_id: trace_id(&req),
     };
@@ -465,6 +757,7 @@ where
             .count
             == 1
     {
+        ensure_request_id(&mut ctx);
         let event = SecurityEvent::new(
             &ctx,
             req.method().as_str(),
@@ -490,6 +783,7 @@ where
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
         if !wafi_common::util::bearer_matches(presented, &intel.token) {
+            ensure_request_id(&mut ctx);
             // Guessing the token counts toward a ban.
             let event = SecurityEvent::new(
                 &ctx,
@@ -507,7 +801,7 @@ where
                     true,
                 )
                 .await;
-            return (StatusCode::UNAUTHORIZED, "a bearer token is required").into_response();
+            return Err((StatusCode::UNAUTHORIZED, "a bearer token is required").into_response());
         }
         let list = app.security.intel(intel.min_score, intel.include_bans);
         let body = format!(
@@ -515,19 +809,20 @@ where
             list.len(),
             list.join("\n")
         );
-        return (
+        return Err((
             [
                 (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-store"),
             ],
             body,
         )
-            .into_response();
+            .into_response());
     }
 
     let origin_ok = app.security.client_ip.origin_ok(req.headers());
     if req.uri().path() == challenge::PATH && origin_ok && app.security.state.banned(ip).is_none() {
-        return Box::pin(solve_challenge(&app, &ctx, req)).await;
+        ensure_request_id(&mut ctx);
+        return Err(Box::pin(solve_challenge(app, &ctx, req)).await);
     }
 
     let mut notes = Notes::new();
@@ -564,29 +859,28 @@ where
                 retry_after: None,
             })
         };
-    drop(policy);
-    for (rule, action, source) in notes {
-        let event = SecurityEvent::new(
-            &ctx,
-            req.method().as_str(),
-            req.uri(),
-            req.headers(),
-            action,
-            source,
-            0,
-        );
-        app.security.audit.record(event.rule(rule));
+    if !notes.is_empty() {
+        ensure_request_id(&mut ctx);
+        for (rule, action, source) in notes {
+            let event = SecurityEvent::new(
+                &ctx,
+                req.method().as_str(),
+                req.uri(),
+                req.headers(),
+                action,
+                source,
+                0,
+            );
+            app.security.audit.record(event.rule(rule));
+        }
     }
 
     // Enforcement past the rules (allow rules exempt): throttles, flagged
     // networks, the under-attack mode, the reputation ladder.
     if let Decision::Pass { skip_waf: false } = decision
-        && let Some(enforced) = app.security.enforce(&crate::security::Client {
-            ip,
-            asn: ctx.geo.asn,
-            headers: req.headers(),
-            browser: crate::security::is_browser_navigation(req.headers()),
-        })
+        && let Some(enforced) = app
+            .security
+            .enforce_with_policy(ip, ctx.geo.asn, req.headers(), &policy)
     {
         decision = enforced;
     }
@@ -594,8 +888,10 @@ where
         ctx.skip_waf = skip_waf;
         // Allow-listed sources are exempt from the per-IP budget too; under
         // attack the budget shrinks.
-        let factor = if app.security.state.under_attack().is_some() {
-            app.security.policy.load().under_attack.budget_factor
+        let factor = if app.security.state.has_under_attack()
+            && app.security.state.under_attack().is_some()
+        {
+            policy.under_attack.budget_factor
         } else {
             1.0
         };
@@ -632,8 +928,9 @@ where
             )),
         };
         if let Some((status, reason, message)) = refusal {
+            ensure_request_id(&mut ctx);
             let response = refused(
-                &gw,
+                gw,
                 handler,
                 &ctx,
                 &req,
@@ -643,7 +940,7 @@ where
                 None,
                 started,
             );
-            return as_grpc(grpc, response, message);
+            return Err(as_grpc(grpc, response, message));
         }
     }
 
@@ -653,14 +950,15 @@ where
         (&decision, site.as_ref().and_then(|s| s.rules.cors.as_ref()))
         && crate::rules::is_preflight(&req)
     {
-        return cors.preflight(req.headers());
+        return Err(cors.preflight(req.headers()));
     }
 
     // gRPC only where the site takes it (refused clearly, not by the WAF
     // over its content type).
     if grpc && matches!(decision, Decision::Pass { .. }) && site.as_ref().is_some_and(|s| !s.grpc) {
+        ensure_request_id(&mut ctx);
         let _ = refused(
-            &gw,
+            gw,
             handler,
             &ctx,
             &req,
@@ -670,10 +968,10 @@ where
             None,
             started,
         );
-        return crate::grpc::error(
+        return Err(crate::grpc::error(
             crate::grpc::code::UNIMPLEMENTED,
             "gRPC is not enabled for this site",
-        );
+        ));
     }
 
     // Authentication, before the WAF: requests without valid credentials
@@ -683,6 +981,7 @@ where
             .is_some_and(|s| auth.covers(s) || handler.is_some_and(|h| h.requires_auth()))
     });
     if let (Decision::Pass { .. }, Some(site), Some(auth)) = (&decision, &site, auth) {
+        ensure_request_id(&mut ctx);
         let required = handler.is_some_and(|h| {
             h.requires_auth() && {
                 let normalized = normalize_path(req.uri().path());
@@ -715,7 +1014,7 @@ where
                 };
                 let response = render_error(handler, &error);
                 let response = refused(
-                    &gw,
+                    gw,
                     handler,
                     &ctx,
                     &req,
@@ -725,7 +1024,7 @@ where
                     None,
                     started,
                 );
-                return as_grpc(grpc, response, denial.message);
+                return Err(as_grpc(grpc, response, denial.message));
             }
         }
     }
@@ -747,6 +1046,7 @@ where
                     .insert(crate::api::ApiOperation(operation));
             }
             Err(violation) => {
+                ensure_request_id(&mut ctx);
                 let block = api
                     .as_ref()
                     .is_some_and(|a| a.config.enforce == crate::api::ApiEnforce::Block);
@@ -769,7 +1069,7 @@ where
                         "detail": violation.reason,
                     }));
                     let response = refused(
-                        &gw,
+                        gw,
                         handler,
                         &ctx,
                         &req,
@@ -779,7 +1079,7 @@ where
                         None,
                         started,
                     );
-                    return as_grpc(grpc, response, "request not in the API description");
+                    return Err(as_grpc(grpc, response, "request not in the API description"));
                 }
             }
         }
@@ -815,8 +1115,9 @@ where
             waf.check_body(&head, b"")
         };
         if let Some(verdict) = verdict {
+            ensure_request_id(&mut ctx);
             let (tag, denial) = Box::pin(waf_verdict(
-                &app,
+                app,
                 &ctx,
                 mode,
                 &verdict,
@@ -839,10 +1140,12 @@ where
 
     let (denial, waf_tag) = match (decision, waf_denial) {
         (Decision::Challenge { rule }, _) => {
-            let response = challenge_response(&app, &ctx, &req, &rule, handler);
-            return as_grpc(grpc, response, "request blocked by security policy");
+            ensure_request_id(&mut ctx);
+            let response = challenge_response(app, &ctx, &req, &rule, handler);
+            return Err(as_grpc(grpc, response, "request blocked by security policy"));
         }
         (Decision::Deny(denial), _) => {
+            ensure_request_id(&mut ctx);
             let event = SecurityEvent::new(
                 &ctx,
                 req.method().as_str(),
@@ -862,48 +1165,16 @@ where
         }
         (Decision::Pass { .. }, Some((tag, denial))) => (denial, Some(tag)),
         (Decision::Pass { .. }, None) => {
-            if let Some(site) = site {
-                req.extensions_mut().insert(site);
-            }
-            req.extensions_mut().insert(ctx);
-            let discover = api.filter(|a| a.config.discover);
-            let observe = !app.security.policy.load().behavior.is_empty();
-            if discover.is_none() && !observe {
-                return next(req).await;
-            }
-            // API discovery and behaviour detectors look at the response.
-            let method = req.method().clone();
-            let path = normalize_path(req.uri().path());
-            let seen = discover.as_ref().map(|_| {
-                let query = req.uri().query().unwrap_or("").to_string();
-                let content_type = req
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                (query, content_type)
+            return Ok(GuardPass {
+                req,
+                site,
+                ctx,
+                policy,
+                api,
             });
-            let response = next(req).await;
-            let status = response.status().as_u16();
-            if let (Some(api), Some((query, content_type))) = (&discover, &seen) {
-                api.inventory.record(
-                    api.config.max_endpoints,
-                    method.as_str(),
-                    &path,
-                    query,
-                    content_type.as_deref(),
-                    status,
-                );
-            }
-            if observe && app.security.observes(method.as_str(), &path, status) {
-                let security = app.security.clone();
-                tokio::spawn(
-                    async move { security.observe(ip, method.as_str(), &path, status).await },
-                );
-            }
-            return response;
         }
     };
+    ensure_request_id(&mut ctx);
     let reason = match (denial.source, denial.action) {
         ("waf", _) => "waf",
         ("ip_rate", _) => "ip_rate_limit",
@@ -918,7 +1189,7 @@ where
     };
     let response = denial_response(&denial, handler);
     let response = refused(
-        &gw,
+        gw,
         handler,
         &ctx,
         &req,
@@ -928,7 +1199,7 @@ where
         waf_tag,
         started,
     );
-    as_grpc(grpc, response, denial_error(&denial).message)
+    Err(as_grpc(grpc, response, denial_error(&denial).message))
 }
 
 /// A refusal of a gRPC call in gRPC's form (HTTP 200, the status in
@@ -952,7 +1223,7 @@ fn refused(
     reason: &str,
     security: Option<String>,
     waf: Option<String>,
-    started: Instant,
+    started: Option<Instant>,
 ) -> Response {
     let app = &gw.app;
     app.metrics.rejected.with_label_values(&[reason]).inc();
@@ -972,7 +1243,7 @@ fn refused(
         status: response.status().as_u16(),
         outcome: format!("rejected:{reason}"),
         security,
-        duration_ms: started.elapsed().as_millis() as u64,
+        duration_ms: started.map_or(0, |s| s.elapsed().as_millis() as u64),
         ..Default::default()
     };
     if let Some(handler) = handler {

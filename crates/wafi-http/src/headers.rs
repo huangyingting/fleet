@@ -215,6 +215,40 @@ impl KnownHeader {
                 | Self::Upgrade
         )
     }
+
+    /// Pre-built `http::HeaderName` for known headers, avoiding redundant
+    /// `HeaderName::from_bytes` lowercasing/parsing on the hot path.
+    #[inline]
+    pub fn to_header_name(self) -> Option<http::header::HeaderName> {
+        use http::header::{self, HeaderName};
+        Some(match self {
+            Self::Host => header::HOST,
+            Self::ContentLength => header::CONTENT_LENGTH,
+            Self::TransferEncoding => header::TRANSFER_ENCODING,
+            Self::Connection => header::CONNECTION,
+            Self::KeepAlive => HeaderName::from_static("keep-alive"),
+            Self::Upgrade => header::UPGRADE,
+            Self::Te => header::TE,
+            Self::Trailer => header::TRAILER,
+            Self::ProxyConnection => HeaderName::from_static("proxy-connection"),
+            Self::ProxyAuthenticate => header::PROXY_AUTHENTICATE,
+            Self::ProxyAuthorization => header::PROXY_AUTHORIZATION,
+            Self::Expect => header::EXPECT,
+            Self::ContentType => header::CONTENT_TYPE,
+            Self::AcceptEncoding => header::ACCEPT_ENCODING,
+            Self::UserAgent => header::USER_AGENT,
+            Self::Cookie => header::COOKIE,
+            Self::SetCookie => header::SET_COOKIE,
+            Self::Authorization => header::AUTHORIZATION,
+            Self::XForwardedFor => HeaderName::from_static("x-forwarded-for"),
+            Self::XForwardedHost => HeaderName::from_static("x-forwarded-host"),
+            Self::XForwardedProto => HeaderName::from_static("x-forwarded-proto"),
+            Self::XRealIp => HeaderName::from_static("x-real-ip"),
+            Self::Forwarded => header::FORWARDED,
+            Self::Date => header::DATE,
+            Self::Other => return None,
+        })
+    }
 }
 
 /// One parsed header represented as offsets into the connection's read buffer.
@@ -323,14 +357,78 @@ impl ParsedHeaders {
     /// Convert parsed wire headers into an `http::HeaderMap` (used at the
     /// adapter boundary for `axum`/WAF layers that still expect `HeaderMap`).
     pub fn to_header_map(&self, buf: &[u8]) -> Result<http::HeaderMap, http::Error> {
-        let mut map = http::HeaderMap::with_capacity(self.headers.len());
+        // Pre-size past the 16-slot threshold so downstream `X-Forwarded-*`
+        // insertions never trigger the `HeaderMap` 4->8->16->32 resize cascade.
+        let mut map = http::HeaderMap::with_capacity(self.headers.len().saturating_add(6).max(12));
         for h in &self.headers {
-            let name = http::header::HeaderName::from_bytes(h.name(buf))?;
+            let name = match h.known.to_header_name() {
+                Some(n) => n,
+                None => http::header::HeaderName::from_bytes(h.name(buf))?,
+            };
             let val = http::header::HeaderValue::from_bytes(h.value(buf))?;
             map.append(name, val);
         }
         Ok(map)
     }
+
+    /// Convert parsed wire headers into an `http::HeaderMap`, omitting RFC 9110
+    /// §7.6.1 hop-by-hop headers and any header nominated by `Connection` in a
+    /// single pass (no post-insert `strip_hop_by_hop` hash probes).
+    pub fn to_header_map_stripped(&self, buf: &[u8]) -> Result<http::HeaderMap, http::Error> {
+        // Check O(1) whether `Connection` nominated any non-hop-by-hop headers.
+        let has_connection_extras = self.first[KnownHeader::Connection as usize] != u16::MAX
+            && self.iter_known(KnownHeader::Connection).any(|conn| {
+                conn.value(buf).split(|&b| b == b',').any(|tok| {
+                    let tok = trim_ows(tok);
+                    !tok.is_empty() && !KnownHeader::from_bytes(tok).is_hop_by_hop()
+                })
+            });
+
+        // Leave headroom for gateway response security headers without resizing.
+        let mut map = http::HeaderMap::with_capacity(self.headers.len().saturating_add(4).max(12));
+        for h in &self.headers {
+            if h.known.is_hop_by_hop() {
+                continue;
+            }
+            if has_connection_extras {
+                let raw_name = h.name(buf);
+                let nominated = self.iter_known(KnownHeader::Connection).any(|conn| {
+                    conn.value(buf)
+                        .split(|&b| b == b',')
+                        .any(|tok| trim_ows(tok).eq_ignore_ascii_case(raw_name))
+                });
+                if nominated {
+                    continue;
+                }
+            }
+            let name = match h.known.to_header_name() {
+                Some(n) => n,
+                None => http::header::HeaderName::from_bytes(h.name(buf))?,
+            };
+            let val = http::header::HeaderValue::from_bytes(h.value(buf))?;
+            map.append(name, val);
+        }
+        Ok(map)
+    }
+}
+
+#[inline]
+fn trim_ows(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\t' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b == b' ' || b == b'\t' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 /// Returns true if `name` is forbidden in HTTP trailer sections per RFC 9110 §6.5.1

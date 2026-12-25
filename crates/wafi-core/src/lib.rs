@@ -217,9 +217,16 @@ pub async fn serve_request(
     peer: std::net::SocketAddr,
     req: wafi_http::router::Request,
 ) -> wafi_http::router::Response {
-    let next = gw.clone();
-    let mut response =
-        guard::guarded(gw, peer, req, move |req| sites::dispatch(next, peer, req)).await;
+    serve_request_direct(gw, peer, None, req).await
+}
+
+pub(crate) async fn serve_request_direct(
+    gw: Arc<Gateway>,
+    peer: std::net::SocketAddr,
+    peer_ip: Option<http::HeaderValue>,
+    req: wafi_http::router::Request,
+) -> wafi_http::router::Response {
+    let mut response = guard::guarded_direct(gw, peer, peer_ip, req).await;
     security_headers(response.headers_mut());
     response
 }

@@ -25,6 +25,16 @@ pub async fn send_raw(
     wafi_http::h1::client::send(connector, origin, req).await
 }
 
+/// Like [`send_raw`], but strips hop-by-hop response headers while building
+/// the upstream response `HeaderMap`.
+pub async fn send_raw_proxied(
+    connector: &Connector,
+    origin: &Origin,
+    req: Request<Body>,
+) -> Result<Response<ResponseBody>, Error> {
+    wafi_http::h1::client::send_proxied(connector, origin, req).await
+}
+
 /// Sends `req` (origin-form target) to `origin`, converting the response into
 /// an `wafi_http::Body`.
 pub async fn send(

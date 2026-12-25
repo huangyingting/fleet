@@ -1387,33 +1387,70 @@ impl Security {
     /// client's per-second budget, a flagged network, the under-attack
     /// mode, the client's step on the reputation ladder.
     pub fn enforce(&self, client: &Client<'_>) -> Option<Decision> {
-        let ip = client.ip;
+        let policy = self.policy.load();
+        self.enforce_inner(
+            client.ip,
+            client.asn,
+            client.headers,
+            Some(client.browser),
+            &policy,
+        )
+    }
+
+    /// Hot-path variant of [`enforce`](Self::enforce) that reuses an already
+    /// loaded [`Policy`] and defers `is_browser_navigation` header lookups
+    /// until dynamic enforcement is actually active.
+    pub fn enforce_with_policy(
+        &self,
+        ip: IpAddr,
+        asn: Option<u32>,
+        headers: &HeaderMap,
+        policy: &Policy,
+    ) -> Option<Decision> {
+        self.enforce_inner(ip, asn, headers, None, policy)
+    }
+
+    fn enforce_inner(
+        &self,
+        ip: IpAddr,
+        asn: Option<u32>,
+        headers: &HeaderMap,
+        browser: Option<bool>,
+        policy: &Policy,
+    ) -> Option<Decision> {
+        let has_throttles = self.state.has_throttles();
+        let has_asn = asn.is_some() && self.state.has_asn_flags();
+        let has_ua = self.state.has_under_attack();
+        if !has_throttles && !has_asn && !has_ua && policy.reputation.is_none() {
+            return None;
+        }
         if self.client_ip.is_trusted(ip) {
             return None;
         }
         let key = ipset::client_key(ip);
-        if let Some(throttle) = self.state.throttled(ip) {
+        if has_throttles && let Some(throttle) = self.state.throttled(ip) {
             let hit = self.state.hit_local(&format!("thr|{key}"), 1);
             if hit.count > u64::from(throttle.requests_per_second) {
                 return Some(self.limited("throttle", throttle.reason, hit.retry_after));
             }
         }
+        let is_browser = || browser.unwrap_or_else(|| is_browser_navigation(headers));
         let cleared = || {
-            challenge::cookie_value(client.headers).is_some_and(|cookie| {
-                let ua = client
-                    .headers
+            challenge::cookie_value(headers).is_some_and(|cookie| {
+                let ua = headers
                     .get(http::header::USER_AGENT)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
                 self.challenger.cleared(cookie, ip, ua, state::now())
             })
         };
-        if let Some(asn) = client.asn
+        if has_asn
+            && let Some(asn) = asn
             && let Some(flag) = self.state.asn_flag(asn)
         {
             let challenge = flag.action == state::FlagAction::Challenge;
             if !(challenge && cleared()) {
-                if challenge && client.browser {
+                if challenge && is_browser() {
                     return Some(self.challenged("asn"));
                 }
                 let hit = self.state.hit_local(&format!("asn|{key}"), 60);
@@ -1422,9 +1459,8 @@ impl Security {
                 }
             }
         }
-        let policy = self.policy.load();
-        if self.state.under_attack().is_some() && !cleared() {
-            if client.browser {
+        if has_ua && self.state.under_attack().is_some() && !cleared() {
+            if is_browser() {
                 return Some(self.challenged("under_attack"));
             }
             let hit = self.state.hit_local(&format!("ua|{key}"), 60);
@@ -1456,7 +1492,7 @@ impl Security {
         };
         match step.action {
             reputation::StepAction::Challenge if cleared() => None,
-            reputation::StepAction::Challenge if client.browser => {
+            reputation::StepAction::Challenge if is_browser() => {
                 Some(self.challenged("reputation"))
             }
             reputation::StepAction::Challenge | reputation::StepAction::RateLimit => {
