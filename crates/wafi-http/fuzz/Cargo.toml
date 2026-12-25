@@ -1,0 +1,82 @@
+[package]
+name = "wafi-http-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wafi-http = { path = ".." }
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt", "io-util", "sync", "time", "macros"] }
+
+[[bin]]
+name = "fuzz_h1_request"
+path = "fuzz_targets/fuzz_h1_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h1_response"
+path = "fuzz_targets/fuzz_h1_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h1_chunked"
+path = "fuzz_targets/fuzz_h1_chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hpack"
+path = "fuzz_targets/fuzz_hpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h2_frame"
+path = "fuzz_targets/fuzz_h2_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h2_server"
+path = "fuzz_targets/fuzz_h2_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h2_client"
+path = "fuzz_targets/fuzz_h2_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_router_sse_simd"
+path = "fuzz_targets/fuzz_router_sse_simd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h1_server"
+path = "fuzz_targets/fuzz_h1_server.rs"
+test = false
+doc = false
+bench = false

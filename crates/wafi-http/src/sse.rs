@@ -69,7 +69,11 @@ impl Event {
         if let Some(comment) = &self.comment {
             for line in split_lines(comment) {
                 out.push_str(": ");
-                out.push_str(line);
+                for ch in line.chars() {
+                    if ch != '\0' {
+                        out.push(ch);
+                    }
+                }
                 out.push('\n');
             }
         }
@@ -255,5 +259,27 @@ where
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_strips_nul_and_cr_from_control_and_comment_fields() {
+        let encoded = Event::default()
+            .comment("hello\0world\r\nsecond\0line")
+            .event("ev\0\r\ninjected")
+            .id("id\0\r\ninjected")
+            .data("a\r\nb\rc")
+            .encode();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(!text.contains('\r'));
+        assert!(!text.contains('\0'));
+        assert_eq!(
+            text,
+            ": helloworld\n: secondline\nevent: evinjected\nid: idinjected\ndata: a\ndata: b\ndata: c\n\n"
+        );
     }
 }

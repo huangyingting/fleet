@@ -140,13 +140,18 @@ pub fn find_ctl_portable(buf: &[u8]) -> Option<usize> {
 }
 
 #[inline]
-pub fn is_valid_h2_name_portable(buf: &[u8]) -> bool {
+fn is_valid_h2_name_bytes(buf: &[u8]) -> bool {
     for &b in buf {
         if !H2_HEADER_NAME_LUT[b as usize] {
             return false;
         }
     }
     true
+}
+
+#[inline]
+pub fn is_valid_h2_name_portable(buf: &[u8]) -> bool {
+    !buf.is_empty() && is_valid_h2_name_bytes(buf)
 }
 
 #[inline]
@@ -407,13 +412,13 @@ unsafe fn is_valid_h2_name_sse2_inner(buf: &[u8]) -> bool {
         let fast_ok = _mm_or_si128(is_lower, is_dash);
         if _mm_movemask_epi8(fast_ok) != 0xFFFF {
             // Rare byte (digit, _, other tchar, or invalid): verify exact LUT.
-            if !is_valid_h2_name_portable(&buf[i..i + 16]) {
+            if !is_valid_h2_name_bytes(&buf[i..i + 16]) {
                 return false;
             }
         }
         i += 16;
     }
-    is_valid_h2_name_portable(&buf[i..])
+    is_valid_h2_name_bytes(&buf[i..])
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -439,7 +444,7 @@ unsafe fn is_valid_h2_name_avx2_inner(buf: &[u8]) -> bool {
             let is_dash = _mm256_cmpeq_epi8(v, vdash);
             let fast_ok = _mm256_or_si256(is_lower, is_dash);
             if _mm256_movemask_epi8(fast_ok) as u32 != u32::MAX
-                && !is_valid_h2_name_portable(&buf[i..i + 32])
+                && !is_valid_h2_name_bytes(&buf[i..i + 32])
             {
                 return false;
             }
@@ -449,7 +454,7 @@ unsafe fn is_valid_h2_name_avx2_inner(buf: &[u8]) -> bool {
     if i + 16 <= len {
         return unsafe { is_valid_h2_name_sse2_inner(&buf[i..]) };
     }
-    is_valid_h2_name_portable(&buf[i..])
+    is_valid_h2_name_bytes(&buf[i..])
 }
 
 // ---------------------------------------------------------------------------
@@ -530,12 +535,12 @@ unsafe fn is_valid_h2_name_neon_inner(buf: &[u8]) -> bool {
         let v = unsafe { vld1q_u8(ptr.add(i)) };
         let sub = vsubq_u8(v, va);
         let fast_ok = vorrq_u8(vcleq_u8(sub, v25), vceqq_u8(v, vdash));
-        if vminvq_u8(fast_ok) == 0 && !is_valid_h2_name_portable(&buf[i..i + 16]) {
+        if vminvq_u8(fast_ok) == 0 && !is_valid_h2_name_bytes(&buf[i..i + 16]) {
             return false;
         }
         i += 16;
     }
-    is_valid_h2_name_portable(&buf[i..])
+    is_valid_h2_name_bytes(&buf[i..])
 }
 
 #[cfg(test)]
@@ -604,6 +609,7 @@ mod tests {
     #[test]
     fn h2_header_name_validation_matches_lut_for_all_bytes_and_lengths() {
         assert!(!is_valid_h2_header_name(b""));
+        assert!(!is_valid_h2_name_portable(b""));
         for b in 0u8..=255 {
             let expected = H2_HEADER_NAME_LUT[b as usize];
             for len in [1, 8, 16, 17, 32, 33, 64, 65] {
