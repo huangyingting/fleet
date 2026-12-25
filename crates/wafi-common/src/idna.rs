@@ -20,6 +20,11 @@ pub mod punycode {
     const DAMP: u32 = 700;
     const INITIAL_BIAS: u32 = 72;
     const INITIAL_N: u32 = 128;
+    /// The longest Punycode decoded (bytes) and the longest label encoded
+    /// (characters), as the `idna` crate has them: time grows with the
+    /// square of the length, and DNS labels are 63 bytes at most.
+    const MAX_DECODE: usize = 2000;
+    const MAX_ENCODE: usize = 1000;
 
     fn adapt(mut delta: u32, points: u32, first: bool) -> u32 {
         // (Divisions by constants, which compile to multiplications.)
@@ -30,8 +35,20 @@ pub mod punycode {
             delta /= BASE - T_MIN;
             k += BASE;
         }
-        k + (BASE - T_MIN + 1) * delta / (delta + SKEW)
+        k + u32::from(ADAPTED[delta as usize])
     }
+
+    /// The last step of [`adapt`] for each `delta` it can have then (at
+    /// most 455): `36 · delta / (delta + 38)`, without a division.
+    static ADAPTED: [u8; ((BASE - T_MIN) * T_MAX / 2 + 1) as usize] = {
+        let mut table = [0; ((BASE - T_MIN) * T_MAX / 2 + 1) as usize];
+        let mut delta = 0;
+        while delta < table.len() as u32 {
+            table[delta as usize] = ((BASE - T_MIN + 1) * delta / (delta + SKEW)) as u8;
+            delta += 1;
+        }
+        table
+    };
 
     fn threshold(k: u32, bias: u32) -> u32 {
         if k <= bias {
@@ -46,17 +63,38 @@ pub mod punycode {
     /// The Unicode label of a Punycode one (without `xn--`); digits are
     /// read in either case.
     pub fn decode(input: &str) -> Option<String> {
-        let (mut output, digits): (Vec<char>, &str) = match input.rfind('-') {
-            Some(i) => {
-                let mut output = Vec::with_capacity(input.len());
-                output.extend(input[..i].chars());
-                (output, &input[i + 1..])
-            }
-            None => (Vec::with_capacity(input.len()), input),
-        };
-        if !output.iter().all(char::is_ascii) || !digits.is_ascii() {
+        let mut output = String::with_capacity(input.len() * 2);
+        decode_into(input, &mut output)?;
+        Some(output)
+    }
+
+    /// [`decode`], into `output` (emptied first).
+    pub(super) fn decode_into(input: &str, output: &mut String) -> Option<()> {
+        output.clear();
+        if input.len() > MAX_DECODE {
             return None;
         }
+        let (basic, digits) = match input.rfind('-') {
+            Some(i) => (&input[..i], &input[i + 1..]),
+            None => ("", input),
+        };
+        if !basic.is_ascii() || !digits.is_ascii() {
+            return None;
+        }
+        // The code points, inserted where they go: at most one per byte of
+        // the input, on the stack for labels as DNS has them.
+        let mut stack = ['\0'; 64];
+        let mut heap = Vec::new();
+        let chars: &mut [char] = if input.len() <= stack.len() {
+            &mut stack
+        } else {
+            heap.resize(input.len(), '\0');
+            &mut heap
+        };
+        for (slot, c) in chars.iter_mut().zip(basic.chars()) {
+            *slot = c;
+        }
+        let mut count = basic.len();
         let (mut n, mut i, mut bias) = (INITIAL_N, 0u32, INITIAL_BIAS);
         let mut digits = digits.bytes().peekable();
         while digits.peek().is_some() {
@@ -78,15 +116,19 @@ pub mod punycode {
                 w = w.checked_mul(BASE - t)?;
                 k += BASE;
             }
-            let len = output.len() as u32 + 1;
+            let len = count as u32 + 1;
             bias = adapt(i - old, len, old == 0);
             let (quotient, remainder) = div(i, len);
             n = n.checked_add(quotient)?;
             i = remainder;
-            output.insert(i as usize, char::from_u32(n)?);
+            let at = i as usize;
+            chars.copy_within(at..count, at + 1);
+            chars[at] = char::from_u32(n)?;
+            count += 1;
             i += 1;
         }
-        Some(output.into_iter().collect())
+        output.extend(&chars[..count]);
+        Some(())
     }
 
     /// The Punycode form of a label (without `xn--`).
@@ -98,6 +140,10 @@ pub mod punycode {
 
     /// [`encode`], appended to `output`.
     pub(super) fn encode_into(input: &str, output: &mut String) -> Option<()> {
+        // (Encoding takes time growing with the square of the length.)
+        if input.len() > MAX_ENCODE && input.chars().count() > MAX_ENCODE {
+            return None;
+        }
         // The code points, on the stack for labels of up to 64 (the longest
         // DNS allows is 63 bytes).
         let mut stack = [0u32; 64];
@@ -112,22 +158,49 @@ pub mod punycode {
             heap = input.chars().map(u32::from).collect();
             &heap
         };
-        let chars = || points.iter().copied();
         let start = output.len();
         output.extend(input.chars().filter(char::is_ascii));
         let basic = (output.len() - start) as u32;
-        let mut handled = basic;
         if basic > 0 {
             output.push('-');
         }
+        // No sum can overflow when the label is short enough (RFC 3492,
+        // section 6.4): its digits are then worked out without checks.
+        let unchecked = (total as u32 + 1).checked_mul(char::MAX as u32 - INITIAL_N);
+        if unchecked.is_some() && total < u32::MAX as usize {
+            deltas::<false>(points, basic, output)
+        } else {
+            deltas::<true>(points, basic, output)
+        }
+    }
+
+    /// The deltas of [`encode_into`] as digits, `CHECKED` for overflow (or
+    /// not, where it cannot happen).
+    fn deltas<const CHECKED: bool>(points: &[u32], basic: u32, output: &mut String) -> Option<()> {
+        let add = |a: u32, b: u32| {
+            if CHECKED {
+                a.checked_add(b)
+            } else {
+                Some(a + b)
+            }
+        };
+        let mul = |a: u32, b: u32| {
+            if CHECKED {
+                a.checked_mul(b)
+            } else {
+                Some(a * b)
+            }
+        };
+        let total = points.len();
+        let mut handled = basic;
         let (mut n, mut delta, mut bias) = (INITIAL_N, 0u32, INITIAL_BIAS);
         while (handled as usize) < total {
-            let m = chars().filter(|&c| c >= n).min()?;
-            delta = delta.checked_add((m - n).checked_mul(handled + 1)?)?;
+            let m = points.iter().copied().filter(|&c| c >= n).min()?;
+            delta = add(delta, mul(m - n, handled + 1)?)?;
             n = m;
-            for c in chars() {
+            for &c in points {
                 if c < n {
-                    delta = delta.checked_add(1)?;
+                    delta = add(delta, 1)?;
                 }
                 if c == n {
                     let mut q = delta;
@@ -138,17 +211,17 @@ pub mod punycode {
                             break;
                         }
                         let (quotient, remainder) = div(q - t, BASE - t);
-                        output.push(digit(t + remainder));
+                        output.push(digit(t + remainder) as char);
                         q = quotient;
                         k += BASE;
                     }
-                    output.push(digit(q));
+                    output.push(digit(q) as char);
                     bias = adapt(delta, handled + 1, handled == basic);
                     delta = 0;
                     handled += 1;
                 }
             }
-            delta += 1;
+            delta = add(delta, 1)?;
             n += 1;
         }
         Some(())
@@ -184,12 +257,12 @@ pub mod punycode {
         }
     }
 
-    fn digit(d: u32) -> char {
-        (if d < 26 {
+    fn digit(d: u32) -> u8 {
+        if d < 26 {
             b'a' + d as u8
         } else {
             b'0' + (d - 26) as u8
-        }) as char
+        }
     }
 }
 
@@ -222,60 +295,80 @@ pub type Error = &'static str;
 /// first error.
 pub fn to_unicode(domain: &str, options: Options) -> Result<Vec<String>, Error> {
     let (normalized, disallowed) = map(domain);
-    let labels = labels(&normalized, disallowed, options)?;
-    Ok(labels.into_iter().map(Cow::into_owned).collect())
+    let mut labels = Vec::new();
+    each_label(&normalized, disallowed, options, false, |label, _| {
+        labels.push(label.to_string())
+    })?;
+    Ok(labels)
 }
 
-/// [`to_unicode`]'s labels of a mapped and normalised name: as they are in
-/// it, or decoded from Punycode.
-fn labels(
+/// [`to_unicode`]'s checks of a mapped and normalised name, and each label
+/// in Unicode as it is in the name or decoded from Punycode, with that
+/// label of the name (`each(label, source)`, called before the checks are
+/// done: what it makes is to be dropped on an error). With `dns_lengths`
+/// (ToASCII's DNS lengths verified), an A-label too long for DNS is an
+/// error before it is decoded.
+fn each_label(
     normalized: &str,
     disallowed: bool,
     options: Options,
-) -> Result<Vec<Cow<'_, str>>, Error> {
+    dns_lengths: bool,
+    mut each: impl FnMut(&str, &str),
+) -> Result<(), Error> {
     let mut error = disallowed.then_some("P1");
-    let mut labels = Vec::with_capacity(normalized.bytes().filter(|&b| b == b'.').count() + 1);
     let mut rtl = false;
-    for label in normalized.split('.') {
-        let (label, decoded) = match strip_ace(label) {
-            Some(body) => {
-                if !label.is_ascii() {
-                    error.get_or_insert("P4");
-                    labels.push(Cow::Borrowed(label));
-                    continue;
-                }
-                match punycode::decode(body) {
-                    Some(u) if !u.is_empty() && !u.is_ascii() => (Cow::Owned(u), true),
-                    _ => {
-                        error.get_or_insert("P4");
-                        labels.push(Cow::Borrowed(label));
-                        continue;
-                    }
-                }
-            }
-            None => (Cow::Borrowed(label), false),
+    let mut decoded = String::new();
+    for source in normalized.split('.') {
+        // An A-label too long for DNS (its Punycode, made again, has at
+        // least all but one of its bytes) is refused before it is decoded.
+        if dns_lengths && source.len() > 64 && strip_ace(source).is_some() {
+            error.get_or_insert("A4_2");
+            continue;
+        }
+        let Some((label, was_punycode)) = unicode_label(source, &mut decoded) else {
+            error.get_or_insert("P4");
+            continue;
         };
-        match valid_label(&label, decoded, options) {
+        match valid_label(label, was_punycode, options) {
             Ok(right_to_left) => rtl |= right_to_left,
             Err(e) => {
                 error.get_or_insert(e);
             }
         }
-        labels.push(label);
+        each(label, source);
     }
     // (A label failing the checks above made an error already, before any
-    // the Bidi rule could make, so its direction is not needed.)
-    if options.check_bidi && rtl {
-        for label in &labels {
-            if !label.is_empty() && !bidi_rule(label) {
-                error.get_or_insert("B");
+    // the Bidi rule could make, so its direction is not needed; the labels
+    // are decoded again, as rarely as names are right-to-left.)
+    if options.check_bidi && rtl && error.is_none() {
+        for source in normalized.split('.') {
+            if let Some((label, _)) = unicode_label(source, &mut decoded)
+                && !label.is_empty()
+                && !bidi_rule(label)
+            {
+                error = Some("B");
+                break;
             }
         }
     }
     match error {
         Some(e) => Err(e),
-        None => Ok(labels),
+        None => Ok(()),
     }
+}
+
+/// A label of the mapped name in Unicode: as it is, or decoded from its
+/// Punycode into `buffer` (and whether it was); `None` where that fails
+/// (or gives nothing, or ASCII).
+fn unicode_label<'l>(source: &'l str, buffer: &'l mut String) -> Option<(&'l str, bool)> {
+    let Some(body) = strip_ace(source) else {
+        return Some((source, false));
+    };
+    if !source.is_ascii() {
+        return None;
+    }
+    punycode::decode_into(body, buffer)?;
+    (!buffer.is_empty() && !buffer.is_ascii()).then_some((buffer.as_str(), true))
 }
 
 /// Whether a label has a right-to-left character (Bidi R, AL or AN).
@@ -287,12 +380,16 @@ fn right_to_left(label: &str) -> bool {
 
 /// UTS #46 mapping (nontransitional) and NFC, and whether a code point
 /// was disallowed.
-fn map(domain: &str) -> (String, bool) {
-    let mut mapped = String::with_capacity(domain.len());
+fn map(domain: &str) -> (Cow<'_, str>, bool) {
+    let mut mapped = String::new();
     let mut disallowed = false;
-    // Characters that stay are copied a run at a time.
+    // Characters that stay are copied a run at a time (and a name that
+    // stays as it is, as most do, not at all).
     let mut run = 0;
     for (i, c) in domain.char_indices() {
+        if c.is_ascii() && unicode::ascii_simple(c as u8) == c as u8 || unicode::plain(c) {
+            continue;
+        }
         let replacement = match unicode::uts46(c) {
             Uts46::Valid | Uts46::Deviation => continue,
             Uts46::Disallowed => {
@@ -302,33 +399,49 @@ fn map(domain: &str) -> (String, bool) {
             Uts46::Ignored => "",
             Uts46::Mapped(at, len) => unicode::uts46_mapping(at, len),
         };
+        if mapped.capacity() == 0 {
+            mapped.reserve(domain.len() + 8);
+        }
         mapped.push_str(&domain[run..i]);
         mapped.push_str(replacement);
         run = i + c.len_utf8();
     }
+    if run == 0 {
+        return (unicode::nfc_cow(domain), disallowed);
+    }
     mapped.push_str(&domain[run..]);
-    (unicode::nfc_owned(mapped), disallowed)
+    (Cow::Owned(unicode::nfc_owned(mapped)), disallowed)
 }
 
 /// UTS #46 ToASCII (nontransitional).
 pub fn to_ascii(domain: &str, options: Options) -> Result<String, Error> {
     let (normalized, disallowed) = map(domain);
-    let labels = labels(&normalized, disallowed, options)?;
     // Each label in ASCII (Punycode where it is not), then their lengths.
     let mut ascii = String::with_capacity(normalized.len() + 8);
-    let mut label_lengths_fit = true;
-    for (i, label) in labels.iter().enumerate() {
-        if i > 0 {
+    let (mut label_lengths_fit, mut encoded) = (true, true);
+    each_label(
+        &normalized,
+        disallowed,
+        options,
+        options.verify_dns_length,
+        |label, source| {
+            let start = ascii.len();
+            if label.is_ascii() {
+                ascii.push_str(label);
+            } else if let Some(a_label) = given_a_label(source) {
+                ascii.push_str(a_label);
+            } else {
+                ascii.push_str("xn--");
+                encoded &= punycode::encode_into(label, &mut ascii).is_some();
+            }
+            label_lengths_fit &= (1..=63).contains(&(ascii.len() - start));
+            // (A full stop after each, the last one's taken off below.)
             ascii.push('.');
-        }
-        let start = ascii.len();
-        if label.is_ascii() {
-            ascii.push_str(label);
-        } else {
-            ascii.push_str("xn--");
-            punycode::encode_into(label, &mut ascii).ok_or("A3")?;
-        }
-        label_lengths_fit &= (1..=63).contains(&(ascii.len() - start));
+        },
+    )?;
+    ascii.pop();
+    if !encoded {
+        return Err("A3");
     }
     if options.verify_dns_length {
         // (A final empty label, a root label, is an empty label too.)
@@ -342,27 +455,29 @@ pub fn to_ascii(domain: &str, options: Options) -> Result<String, Error> {
     Ok(ascii)
 }
 
-/// Whether [`to_ascii`]'s last steps (DNS lengths verified) succeed on
-/// [`to_unicode`]'s labels, without keeping what they make.
-fn ascii_lengths_fit(labels: &[Cow<str>]) -> bool {
-    let mut encoded = String::new();
-    let mut length = 0;
-    for label in labels {
-        let len = if label.is_ascii() {
-            label.len()
-        } else {
-            encoded.clear();
-            if punycode::encode_into(label, &mut encoded).is_none() {
-                return false;
-            }
-            4 + encoded.len()
-        };
-        if !(1..=63).contains(&len) {
-            return false;
-        }
-        length += len + 1;
+/// A label's length in ASCII, as [`to_ascii`] makes it (`None` where its
+/// Punycode overflows); `encoded` is room for the Punycode.
+fn ascii_length(label: &str, source: &str, encoded: &mut String) -> Option<usize> {
+    if label.is_ascii() {
+        Some(label.len())
+    } else if let Some(a_label) = given_a_label(source) {
+        Some(a_label.len())
+    } else {
+        encoded.clear();
+        punycode::encode_into(label, encoded)?;
+        Some(4 + encoded.len())
     }
-    (1..=253).contains(&length.saturating_sub(1))
+}
+
+/// A label of the mapped name that [`labels`] decoded from Punycode, if
+/// encoding what it decoded to gives it back, as is so but for one form
+/// (shown in the tests): a Punycode part starting with the delimiter and
+/// no other (no basic code points, yet a delimiter). Its Punycode need
+/// not be made again then.
+fn given_a_label(source: &str) -> Option<&str> {
+    let body = strip_ace(source)?;
+    let lone_delimiter = body.starts_with('-') && !body[1..].contains('-');
+    (!lone_delimiter).then_some(source)
 }
 
 /// The label after `xn--` (in any case), if it has the prefix.
@@ -395,7 +510,7 @@ fn valid_label(label: &str, decoded: bool, options: Options) -> Result<bool, Err
         last = Some(c);
         if c.is_ascii() {
             std3 &= matches!(c, 'a'..='z' | '0'..='9' | '-');
-        } else {
+        } else if !unicode::plain(c) {
             joiner |= matches!(c, '\u{200C}' | '\u{200D}');
             rtl |= matches!(unicode::bidi(c), Bidi::R | Bidi::AL | Bidi::AN);
         }
@@ -596,6 +711,7 @@ fn valid_nfc_u_label(label: &str) -> bool {
         .chars()
         .enumerate()
         .all(|(i, c)| match unicode::idna2008(c) {
+            _ if unicode::plain(c) => true,
             Idna::Pvalid => true,
             Idna::Disallowed => false,
             rule => {
@@ -713,29 +829,48 @@ pub fn idn_hostname(s: &str) -> bool {
     {
         return valid;
     }
-    let dots = ['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'];
-    if s.is_empty() || s.split(dots).any(str::is_empty) {
-        return false;
-    }
-    // ToASCII's checks (to_ascii), on to_unicode's labels.
-    let (mapped, disallowed) = map(s);
-    let Ok(labels) = labels(&mapped, disallowed, Options::default()) else {
-        return false;
-    };
-    if !ascii_lengths_fit(&labels) {
-        return false;
-    }
-    // A-labels must be canonical Punycode too.
-    for label in mapped.split('.') {
-        if let Some(body) = strip_ace(label)
-            && a_label(body).is_none()
-        {
+    // No empty label, between any of the four full stops.
+    let mut empty = true;
+    for c in s.chars() {
+        let dot = matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
+        if dot && empty {
             return false;
         }
+        empty = dot;
     }
-    // (The labels are in NFC: those of the mapped name are, decoded ones
-    // were held to it.)
-    labels.iter().all(|l| l.is_ascii() || valid_nfc_u_label(l))
+    if empty {
+        return false;
+    }
+    // ToASCII's checks (to_ascii), on to_unicode's labels; A-labels must
+    // be canonical Punycode too (`given_a_label`: the decoded label, valid
+    // and in NFC, encodes back to it); the labels must be valid U-labels
+    // (they are in NFC: those of the mapped name are, decoded ones were
+    // held to it).
+    let (mapped, disallowed) = map(s);
+    // A label of more than 64 characters cannot fit DNS's 63 bytes in
+    // ASCII (Punycode has a byte for each character but at most a dropped
+    // delimiter): refused before Punycode is decoded or made.
+    if mapped
+        .split('.')
+        .any(|label| label.len() > 64 && label.chars().count() > 64)
+    {
+        return false;
+    }
+    let (mut valid, mut length, mut encoded) = (true, 0, String::new());
+    let checked = each_label(
+        &mapped,
+        disallowed,
+        Options::default(),
+        true,
+        |label, source| {
+            let fits = ascii_length(label, source, &mut encoded).filter(|n| (1..=63).contains(n));
+            length += fits.unwrap_or(0) + 1;
+            valid &= fits.is_some()
+                && (strip_ace(source).is_none() || given_a_label(source).is_some())
+                && (label.is_ascii() || valid_nfc_u_label(label));
+        },
+    );
+    checked.is_ok() && valid && (1..=253).contains(&(length - 1))
 }
 
 /// [`idn_hostname`] of an ASCII name, without allocating: each label
@@ -761,7 +896,12 @@ fn ascii_idn_hostname(s: &str) -> Option<bool> {
             }
             std3 &= matches!(m, b'a'..=b'z' | b'0'..=b'9' | b'-');
         }
-        if bytes.len() >= 4 && head.eq_ignore_ascii_case(b"xn--") {
+        let a_label = bytes.len() >= 4 && head.eq_ignore_ascii_case(b"xn--");
+        // A4_2 (an A-label may lose a lone delimiter when encoded again).
+        if bytes.len() > 64 || bytes.len() > 63 && !a_label {
+            return Some(false);
+        }
+        if a_label {
             return None;
         }
         // V2, V3, V6, U1 (valid_label), A4_2 (to_ascii).
@@ -781,6 +921,77 @@ fn ascii_idn_hostname(s: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Labels far beyond DNS's lengths are refused in linear time, not
+    /// decoded or encoded in quadratic time (a request body can hold them).
+    #[test]
+    fn long_labels_cost_little() {
+        // (Quadratic work took seconds on such names; linear work takes
+        // about a millisecond, more without optimisations.)
+        let bound = std::time::Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 10 });
+        let label = "\u{e9}".repeat(100_000);
+        let puny = punycode::encode(&label[..1000]).unwrap();
+        let options = Options {
+            verify_dns_length: false,
+            ..Options::default()
+        };
+        for host in [
+            format!("xn--{}.example", "abc-".repeat(50_000)),
+            format!("xn--{puny}{}.example", "a".repeat(200_000)),
+            format!("{label}.example"),
+            format!("{}.example", "\u{e9}\u{4e00}a".repeat(35_000)),
+        ] {
+            let timed = |f: &dyn Fn()| {
+                let started = std::time::Instant::now();
+                f();
+                let took = started.elapsed();
+                assert!(took < bound, "{took:?}");
+            };
+            timed(&|| assert!(!idn_hostname(&host)));
+            timed(&|| assert!(to_ascii(&host, Options::default()).is_err()));
+            timed(&|| drop(to_ascii(&host, options)));
+            timed(&|| drop(to_unicode(&host, options)));
+        }
+        assert!(punycode::decode(&"a".repeat(2001)).is_none());
+        assert!(punycode::encode(&"\u{e9}".repeat(1001)).is_none());
+    }
+
+    /// Punycode is canonical: what decodes encodes back to itself, but for
+    /// a leading delimiter with no basic code points before it (see
+    /// `given_a_label`), checked on bodies of random digits.
+    #[test]
+    fn decoded_punycode_encodes_back() {
+        let digits = b"abcdefghijklmnopqrstuvwxyz0123456789-";
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut checked = 0;
+        for _ in 0..400_000 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let n = 1 + next() % 10;
+            let body: String = (0..n)
+                .map(|_| digits[(next() % 37) as usize] as char)
+                .collect();
+            let Some(u) = punycode::decode(&body) else {
+                continue;
+            };
+            if u.is_empty() || u.is_ascii() {
+                continue;
+            }
+            let source = format!("xn--{body}");
+            let again = punycode::encode(&u).map(|e| format!("xn--{e}"));
+            assert_eq!(
+                given_a_label(&source).is_some(),
+                again.as_deref() == Some(source.as_str()),
+                "{body}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 100_000, "{checked}");
+    }
 
     #[test]
     fn small_divisions_are_exact() {

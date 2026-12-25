@@ -234,6 +234,40 @@ const _: () = {
     }
 };
 
+/// The pages (planes 0 and 1) all of whose code points are UTS #46 valid,
+/// IDNA2008 PVALID, Bidi L and stable under NFC: Han, Hangul syllables and
+/// the like, which host names pass over without looking each one up.
+static PLAIN_PAGES: [bool; PAGES] = {
+    let mut plain = [false; PAGES];
+    let mut page = 0;
+    while page < PAGES {
+        let (first, last) = ((page as u32) << 8, ((page as u32) << 8) | 0xFF);
+        // Each table's first range ending in the page or after it: it must
+        // cover the whole page (for Bidi, or start after it: L where the
+        // table has nothing).
+        let (lo, hi, value) = data::UTS46[UTS46.pages[page] as usize];
+        let uts46 = lo <= first && hi >= last && matches!(value, Uts46::Valid);
+        let (lo, hi, value) = data::IDNA2008[IDNA2008.pages[page] as usize];
+        let idna = lo <= first && hi >= last && matches!(value, Idna::Pvalid);
+        let bidi = match BIDI.pages[page] as usize {
+            i if i == data::BIDI.len() => true,
+            i => {
+                let (lo, hi, value) = data::BIDI[i];
+                lo > last || (lo <= first && hi >= last && matches!(value, Bidi::L))
+            }
+        };
+        plain[page] = uts46 && idna && bidi && NFC_PAGES[page] == 0;
+        page += 1;
+    }
+    plain
+};
+
+/// Whether `c` is on a page of [`PLAIN_PAGES`]: valid in host names as it
+/// is (UTS #46, IDNA2008), left-to-right, stable under NFC.
+pub(crate) fn plain(c: char) -> bool {
+    PLAIN_PAGES.get(c as usize >> 8) == Some(&true)
+}
+
 /// [`ASCII_SIMPLE`]'s mapping of an ASCII byte (0 for none).
 pub(crate) fn ascii_simple(b: u8) -> u8 {
     ASCII_SIMPLE.get(b as usize).copied().unwrap_or(0)
@@ -434,7 +468,36 @@ fn may_decompose(c: u32) -> bool {
 }
 
 static DECOMPOSITIONS: Points<{ data::DECOMPOSITIONS.len() }> = Points::new(&data::DECOMPOSITIONS);
-static COMPOSITIONS: Points<{ data::COMPOSITIONS.len() }> = Points::new(&data::COMPOSITIONS);
+/// The primary composites by their two characters, in an open-addressed
+/// hash table built at compile time (about half full): one or two probes
+/// a lookup, as composing text looks up every starter and mark pair.
+static COMPOSITIONS: [(u64, u32); COMPOSITION_SLOTS] = {
+    let mut table = [(0u64, 0u32); COMPOSITION_SLOTS];
+    assert!(data::COMPOSITIONS.len() * 2 <= COMPOSITION_SLOTS);
+    let mut i = 0;
+    while i < data::COMPOSITIONS.len() {
+        let (a, b, composite) = data::COMPOSITIONS[i];
+        let key = composition_key(a, b);
+        let mut slot = composition_slot(key);
+        while table[slot].0 != 0 {
+            slot = (slot + 1) % COMPOSITION_SLOTS;
+        }
+        table[slot] = (key, composite);
+        i += 1;
+    }
+    table
+};
+
+const COMPOSITION_SLOTS: usize = 2048;
+
+/// Never 0 (the empty slot): every first character is above U+0000.
+const fn composition_key(a: u32, b: u32) -> u64 {
+    (a as u64) << 32 | b as u64
+}
+
+const fn composition_slot(key: u64) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - COMPOSITION_SLOTS.trailing_zeros())) as usize
+}
 
 /// `c`'s full canonical decomposition, appended to `out` with each
 /// character's combining class.
@@ -482,9 +545,14 @@ fn compose(a: char, b: char) -> Option<char> {
     if !composes_second(b) {
         return None;
     }
-    match COMPOSITIONS.at_or_after(a, b) {
-        Some(&(x, y, composite)) if (x, y) == (a, b) => char::from_u32(composite),
-        _ => None,
+    let key = composition_key(a, b);
+    let mut slot = composition_slot(key);
+    loop {
+        match COMPOSITIONS[slot] {
+            (k, composite) if k == key => return char::from_u32(composite),
+            (0, _) => return None,
+            _ => slot = (slot + 1) % COMPOSITION_SLOTS,
+        }
     }
 }
 
@@ -714,6 +782,14 @@ pub fn nfc(s: &str) -> String {
     }
 }
 
+/// [`nfc`], borrowing `s` when it is in NFC already.
+pub(crate) fn nfc_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    match next_unstable(s, 0) {
+        None => std::borrow::Cow::Borrowed(s),
+        Some(first) => std::borrow::Cow::Owned(normalize(s, first)),
+    }
+}
+
 /// [`nfc`] of a string of one's own, which comes back as it is when it is
 /// in NFC already.
 pub(crate) fn nfc_owned(s: String) -> String {
@@ -771,6 +847,21 @@ fn normalize_segment(s: &str, out: &mut String, chars: &mut Vec<(char, u8)>) {
         let t = t.map_or(0, |t| t - T_BASE);
         let syllable = S_BASE + ((l - L_BASE) * V_COUNT + (v - V_BASE)) * T_COUNT + t;
         out.push(char::from_u32(syllable).expect("a Hangul syllable"));
+        return;
+    }
+    // A starter and one mark, neither decomposing (é written as e and an
+    // acute, as most combining text is): at most one composition.
+    let mut pair = s.chars();
+    if let (Some(a), Some(b), None) = (pair.next(), pair.next(), pair.next())
+        && !may_decompose(a as u32)
+        && !may_decompose(b as u32)
+        && combining_class(a) == 0
+        && combining_class(b) != 0
+    {
+        match compose(a, b) {
+            Some(composite) => out.push(composite),
+            None => out.push_str(s),
+        }
         return;
     }
     chars.clear();
@@ -903,6 +994,12 @@ mod tests {
             assert_eq!(ID_START.contains(c), whole_set(&data::ID_START, cp));
             assert_eq!(ID_CONTINUE.contains(c), whole_set(&data::ID_CONTINUE, cp));
             assert_eq!(NFC_NOT.contains(c), whole_set(&data::NFC_NOT, cp));
+            if plain(c) {
+                assert_eq!(uts46(c), Uts46::Valid);
+                assert_eq!(idna2008(c), Idna::Pvalid);
+                assert_eq!(bidi(c), Bidi::L);
+                assert!(!unstable(c));
+            }
             let class = whole(&data::COMBINING_CLASS, cp).unwrap_or(0);
             assert_eq!(combining_class(c), class);
             assert_eq!(unstable(c), class != 0 || whole_set(&data::NFC_NOT, cp));
