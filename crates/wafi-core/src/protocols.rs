@@ -404,10 +404,6 @@ pub fn sql_statement_verbs(sql: &str) -> Vec<String> {
 ///   `\` is present), double-quoted `"..."`, MySQL backtick `` `...` ``, and
 ///   PostgreSQL `$tag$...$tag$` dollar-quoted literals (respecting `$` inside
 ///   unquoted identifiers like `a$$`).
-pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
-    sql_lex_verbs_multi(sql, dialect).0
-}
-
 #[inline]
 fn has_mysql_conditional_comment(bytes: &[u8]) -> bool {
     bytes
@@ -415,60 +411,201 @@ fn has_mysql_conditional_comment(bytes: &[u8]) -> bool {
         .any(|w| w == b"/*!" || w == b"/*M" || w == b"/*m")
 }
 
+/// Monotonic version thresholds for MySQL (`/*!VER ... */`) and MariaDB
+/// (`/*M!VER ... */`) conditional comments. `None` skips all comments of that
+/// dialect; `Some(max)` expands comments with version `<= max` (unversioned
+/// comments have version `0`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MysqlCondConfig {
+    mysql_max: Option<u32>,
+    mariadb_max: Option<u32>,
+}
+
+const MAX_MYSQL_COND_COMBINATIONS: usize = 16;
+
+/// Parse a MySQL/MariaDB conditional comment opener at `bytes[i..]` into
+/// `(is_mariadb, version, body_start)`. Returns `Err` if a conditional comment
+/// uses an ambiguous non-standard digit length (1..=4 or >= 7 digits).
+#[inline]
+fn parse_mysql_cond_opener(bytes: &[u8], i: usize) -> Result<Option<(bool, u32, usize)>, &'static str> {
+    if i + 2 >= bytes.len() || bytes[i] != b'/' || bytes[i + 1] != b'*' {
+        return Ok(None);
+    }
+    let (is_mariadb, dig_start) = if bytes[i + 2] == b'!' {
+        (false, i + 3)
+    } else if i + 3 < bytes.len()
+        && matches!(bytes[i + 2], b'M' | b'm')
+        && bytes[i + 3] == b'!'
+    {
+        (true, i + 4)
+    } else {
+        return Ok(None);
+    };
+    let mut j = dig_start;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    let dig_len = j - dig_start;
+    let ver = match dig_len {
+        0 => 0u32,
+        5 | 6 => {
+            let mut v = 0u32;
+            for &b in &bytes[dig_start..j] {
+                v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+            }
+            v
+        }
+        // 1..=4 or >= 7 digits behave inconsistently across MySQL/MariaDB versions.
+        _ => return Err("MALFORMED_CONDITIONAL_COMMENT"),
+    };
+    Ok(Some((is_mariadb, ver, j)))
+}
+
+/// Enumerate every distinct monotonic `(mysql_max, mariadb_max)` execution
+/// threshold combination possible for the conditional comments in `sql`.
+/// Rejects queries with malformed version digits or > 16 distinct combinations.
+fn collect_mysql_cond_configs(sql: &str) -> Result<Vec<MysqlCondConfig>, &'static str> {
+    let bytes = sql.as_bytes();
+    if !has_mysql_conditional_comment(bytes) {
+        return Ok(vec![MysqlCondConfig {
+            mysql_max: None,
+            mariadb_max: None,
+        }]);
+    }
+    let mut mysql_vers: Vec<u32> = Vec::new();
+    let mut mariadb_vers: Vec<u32> = Vec::new();
+    let mut saw_mysql = false;
+    let mut saw_mariadb = false;
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'/'
+            && bytes[i + 1] == b'*'
+            && let Some((is_mariadb, ver, next_i)) = parse_mysql_cond_opener(bytes, i)?
+        {
+            if is_mariadb {
+                saw_mariadb = true;
+                if !mariadb_vers.contains(&ver) {
+                    mariadb_vers.push(ver);
+                }
+            } else {
+                saw_mysql = true;
+                if !mysql_vers.contains(&ver) {
+                    mysql_vers.push(ver);
+                }
+            }
+            i = next_i;
+            continue;
+        }
+        i += 1;
+    }
+    mysql_vers.sort_unstable();
+    mariadb_vers.sort_unstable();
+
+    let mut mysql_opts: Vec<Option<u32>> = vec![None];
+    if saw_mysql {
+        if !mysql_vers.contains(&0) {
+            mysql_opts.push(Some(0));
+        }
+        mysql_opts.extend(mysql_vers.into_iter().map(Some));
+    }
+    let mut mariadb_opts: Vec<Option<u32>> = vec![None];
+    if saw_mariadb {
+        if !mariadb_vers.contains(&0) {
+            mariadb_opts.push(Some(0));
+        }
+        mariadb_opts.extend(mariadb_vers.into_iter().map(Some));
+    }
+    if mysql_opts.len().saturating_mul(mariadb_opts.len()) > MAX_MYSQL_COND_COMBINATIONS {
+        return Err("EXCESSIVE_CONDITIONAL_COMMENTS");
+    }
+    let mut configs = Vec::with_capacity(mysql_opts.len() * mariadb_opts.len());
+    for &m in &mysql_opts {
+        for &mb in &mariadb_opts {
+            configs.push(MysqlCondConfig {
+                mysql_max: m,
+                mariadb_max: mb,
+            });
+        }
+    }
+    Ok(configs)
+}
+
 /// Run SQL lexing across every ambiguous server-mode interpretation:
 /// - Both backslash-escape modes when `\` appears (MySQL `NO_BACKSLASH_ESCAPES`
 ///   and PostgreSQL `standard_conforming_strings=off`).
-/// - Both expanded and skipped MySQL/MariaDB conditional comments (`/*!...*/`,
-///   `/*M!...*/`) when present, so a quote inside an unexecuted high-version
-///   comment (`/*!99999 ' */ DROP TABLE users -- '`) cannot swallow following SQL.
-fn sql_lex_verbs_multi(sql: &str, dialect: SqlDialect) -> (Vec<String>, bool) {
+/// - Every monotonic `(mysql_version, mariadb_version)` conditional-comment
+///   threshold combination so mixed-version payloads like
+///   `/*!99999 ' */ /*!50000 DROP TABLE users */ /*!99999 ' */` are caught.
+fn sql_lex_verbs_multi(sql: &str, dialect: SqlDialect) -> Result<(Vec<String>, bool), &'static str> {
     let primary_bs = dialect == SqlDialect::Mysql;
     let has_bs = sql.as_bytes().contains(&b'\\');
-    let has_cond = dialect == SqlDialect::Mysql && has_mysql_conditional_comment(sql.as_bytes());
-
-    let (mut verbs, mut primary_unterminated) = sql_lex_verbs(sql, dialect, primary_bs, true);
-
-    let mut merge = |bs: bool, expand_cond: bool, check_unterminated: bool| {
-        let (alt_verbs, alt_unterm) = sql_lex_verbs(sql, dialect, bs, expand_cond);
-        if check_unterminated && alt_unterm {
-            primary_unterminated = true;
-        }
-        for v in alt_verbs {
-            if !verbs.contains(&v) {
-                verbs.push(v);
-            }
-        }
+    let cond_configs = if dialect == SqlDialect::Mysql {
+        collect_mysql_cond_configs(sql)?
+    } else {
+        vec![MysqlCondConfig {
+            mysql_max: None,
+            mariadb_max: None,
+        }]
     };
 
-    if has_cond {
-        // Also lex treating `/*!...*/` / `/*M!...*/` as ordinary skipped comments.
-        merge(primary_bs, false, true);
-    }
-    if has_bs {
-        // Do not propagate `unterminated` from the alternate backslash mode so
-        // legitimate escaped literals (e.g., MySQL `'O\'Brien'` or Postgres
-        // `'C:\'`) stay accepted while any breakout verb is still captured.
-        merge(!primary_bs, true, false);
-        if has_cond {
-            merge(!primary_bs, false, false);
+    let mut verbs = Vec::new();
+    let mut primary_unterminated = false;
+
+    for &cfg in &cond_configs {
+        let (v, unterm) = sql_lex_verbs(sql, dialect, primary_bs, cfg);
+        if unterm {
+            primary_unterminated = true;
+        }
+        for verb in v {
+            if !verbs.contains(&verb) {
+                verbs.push(verb);
+            }
+        }
+        if has_bs {
+            // Do not propagate `unterminated` from the alternate backslash mode so
+            // legitimate escaped literals (e.g., MySQL `'O\'Brien'` or Postgres
+            // `'C:\'`) stay accepted while any breakout verb is still captured.
+            let (alt_v, _) = sql_lex_verbs(sql, dialect, !primary_bs, cfg);
+            for verb in alt_v {
+                if !verbs.contains(&verb) {
+                    verbs.push(verb);
+                }
+            }
         }
     }
 
-    (verbs, primary_unterminated)
+    Ok((verbs, primary_unterminated))
+}
+
+pub fn sql_statement_verbs_for(sql: &str, dialect: SqlDialect) -> Vec<String> {
+    sql_lex_verbs_multi(sql, dialect)
+        .map(|(verbs, _)| verbs)
+        .unwrap_or_default()
 }
 
 /// Inspect SQL verbs for policy enforcement, failing closed on unterminated
-/// string/dollar-quote/comment literals when `strict_unterminated` is set.
+/// string/dollar-quote/comment literals and malformed/excessive conditional
+/// comments when `strict` is set.
 fn inspect_sql_verbs(
     sql: &str,
     dialect: SqlDialect,
-    strict_unterminated: bool,
+    strict: bool,
 ) -> Result<Vec<String>, &'static str> {
-    let (verbs, unterminated) = sql_lex_verbs_multi(sql, dialect);
-    if strict_unterminated && unterminated {
-        return Err("UNTERMINATED_SQL_LITERAL");
+    match sql_lex_verbs_multi(sql, dialect) {
+        Ok((verbs, unterminated)) => {
+            if strict && unterminated {
+                return Err("UNTERMINATED_SQL_LITERAL");
+            }
+            Ok(verbs)
+        }
+        Err(reason) => {
+            if strict {
+                Err(reason)
+            } else {
+                Ok(Vec::new())
+            }
+        }
     }
-    Ok(verbs)
 }
 
 #[inline]
@@ -482,32 +619,23 @@ fn is_mysql_dash_comment(bytes: &[u8], i: usize) -> bool {
 }
 
 #[inline]
-fn mysql_conditional_comment_skip(bytes: &[u8], i: usize) -> Option<usize> {
-    // MySQL `/*!50000 ... */` and MariaDB `/*M!100301 ... */` executable comments.
-    if i + 2 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-        let mut j = if bytes[i + 2] == b'!' {
-            i + 3
-        } else if i + 3 < bytes.len()
-            && matches!(bytes[i + 2], b'M' | b'm')
-            && bytes[i + 3] == b'!'
-        {
-            i + 4
-        } else {
-            return None;
-        };
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        return Some(j);
-    }
-    None
+fn mysql_conditional_comment_skip(bytes: &[u8], i: usize, cfg: MysqlCondConfig) -> Option<usize> {
+    let Ok(Some((is_mariadb, ver, next_i))) = parse_mysql_cond_opener(bytes, i) else {
+        return None;
+    };
+    let expand = if is_mariadb {
+        cfg.mariadb_max.is_some_and(|max| ver <= max)
+    } else {
+        cfg.mysql_max.is_some_and(|max| ver <= max)
+    };
+    expand.then_some(next_i)
 }
 
 fn sql_lex_verbs(
     sql: &str,
     dialect: SqlDialect,
     backslash_escapes_default: bool,
-    expand_mysql_cond_comments: bool,
+    cond_cfg: MysqlCondConfig,
 ) -> (Vec<String>, bool) {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -517,13 +645,14 @@ fn sql_lex_verbs(
     let mut unterminated = false;
     // When a statement begins with WITH / EXPLAIN / PREPARE, also inspect
     // clause-starting keywords (after `(`, `)`, `AS`, `EXPLAIN`, `ANALYZE`,
-    // `VERBOSE`, or PostgreSQL 14+ CTE `SEARCH ... SET <ident>` / `CYCLE ...
-    // USING <ident>`) so writable CTEs / EXPLAIN ANALYZE / PREPARE cannot
-    // smuggle mutating DML/DDL past read-only or blocked-command policies.
+    // `VERBOSE`) and track top-level CTE exits (`in_with` + `paren_depth == 0`)
+    // so writable CTEs, SEARCH/CYCLE clauses, EXPLAIN ANALYZE, and PREPARE
+    // cannot smuggle mutating DML/DDL past read-only or blocked-command policies.
     let mut inspect_nested = false;
     let mut nested_clause_ready = false;
-    let mut cte_tail_kw: Option<&'static str> = None;
-    let mut cte_consume_ident = false;
+    let mut in_with = false;
+    let mut paren_depth = 0usize;
+    let mut with_awaiting_main_query = false;
     let mut in_select_or_with = false;
     let mut check_start_target = false;
     let mut in_mysql_cond_comment = false;
@@ -556,8 +685,7 @@ fn sql_lex_verbs(
         }
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             if dialect == SqlDialect::Mysql
-                && expand_mysql_cond_comments
-                && let Some(next_i) = mysql_conditional_comment_skip(bytes, i)
+                && let Some(next_i) = mysql_conditional_comment_skip(bytes, i, cond_cfg)
             {
                 i = next_i;
                 in_mysql_cond_comment = true;
@@ -586,11 +714,24 @@ fn sql_lex_verbs(
             want_verb = true;
             inspect_nested = false;
             nested_clause_ready = false;
-            cte_tail_kw = None;
-            cte_consume_ident = false;
+            in_with = false;
+            paren_depth = 0;
+            with_awaiting_main_query = false;
             in_select_or_with = false;
             check_start_target = false;
             i += 1;
+            continue;
+        }
+        // PostgreSQL Unicode delimited identifiers (`U&"..."`) and Unicode
+        // string literals (`U&'...'`): skip the `U&` prefix so the quote
+        // scanner consumes the entire literal/identifier as a single token.
+        if dialect == SqlDialect::Postgres
+            && matches!(bytes[i], b'U' | b'u')
+            && i + 2 < len
+            && bytes[i + 1] == b'&'
+            && matches!(bytes[i + 2], b'"' | b'\'')
+        {
+            i += 2;
             continue;
         }
         // Single-quoted string literal.
@@ -640,12 +781,7 @@ fn sql_lex_verbs(
         // Double-quoted identifier / string.
         if bytes[i] == b'"' {
             want_verb = false;
-            if cte_consume_ident {
-                cte_consume_ident = false;
-                nested_clause_ready = true;
-            } else {
-                nested_clause_ready = false;
-            }
+            nested_clause_ready = false;
             check_start_target = false;
             i += 1;
             let mut closed = false;
@@ -725,6 +861,14 @@ fn sql_lex_verbs(
         }
 
         if bytes[i] == b'(' || bytes[i] == b')' {
+            if bytes[i] == b'(' {
+                paren_depth = paren_depth.saturating_add(1);
+            } else {
+                paren_depth = paren_depth.saturating_sub(1);
+                if in_with && paren_depth == 0 {
+                    with_awaiting_main_query = true;
+                }
+            }
             if inspect_nested {
                 nested_clause_ready = true;
             }
@@ -757,7 +901,9 @@ fn sql_lex_verbs(
                     inspect_nested = true;
                     nested_clause_ready = word == "EXPLAIN";
                 }
-                in_select_or_with = matches!(word.as_str(), "SELECT" | "WITH" | "EXPLAIN" | "PREPARE");
+                in_with = word == "WITH";
+                in_select_or_with =
+                    matches!(word.as_str(), "SELECT" | "WITH" | "EXPLAIN" | "PREPARE");
                 check_start_target = word == "START";
                 verbs.push(word);
                 want_verb = false;
@@ -774,24 +920,45 @@ fn sql_lex_verbs(
                     verbs.push("INTO".to_string());
                 }
                 if inspect_nested {
-                    if cte_consume_ident {
-                        cte_consume_ident = false;
-                        nested_clause_ready = true;
-                    } else if nested_clause_ready && is_sql_mutating(&word) {
-                        verbs.push(word);
-                        nested_clause_ready = false;
-                        cte_tail_kw = None;
-                    } else if let Some(tail) = cte_tail_kw {
-                        if word == tail {
-                            cte_tail_kw = None;
-                            cte_consume_ident = true;
+                    // After closing a top-level CTE body (`paren_depth == 0`),
+                    // any CTE SEARCH/CYCLE clauses precede the main statement.
+                    // Because `SELECT`/`TABLE` are reserved keywords in
+                    // PostgreSQL while DML verbs (`DELETE`/`UPDATE`/`INSERT`/
+                    // `MERGE`) are never syntax keywords inside SEARCH/CYCLE,
+                    // scanning until `SELECT`/`TABLE` catches every mutating
+                    // outer statement regardless of column names (`SET`) or
+                    // Unicode identifiers (`U&"..." UESCAPE '...'`).
+                    if in_with && with_awaiting_main_query && paren_depth == 0 {
+                        if matches!(word.as_str(), "SELECT" | "TABLE") {
+                            with_awaiting_main_query = false;
+                            nested_clause_ready = false;
+                            continue;
                         }
-                        nested_clause_ready = false;
-                    } else if nested_clause_ready && word == "SEARCH" {
-                        cte_tail_kw = Some("SET");
-                        nested_clause_ready = false;
-                    } else if nested_clause_ready && word == "CYCLE" {
-                        cte_tail_kw = Some("USING");
+                        if matches!(
+                            word.as_str(),
+                            "INSERT"
+                                | "UPDATE"
+                                | "DELETE"
+                                | "MERGE"
+                                | "DROP"
+                                | "ALTER"
+                                | "TRUNCATE"
+                                | "CREATE"
+                                | "GRANT"
+                                | "REVOKE"
+                                | "COPY"
+                                | "CALL"
+                                | "DO"
+                                | "EXECUTE"
+                        ) {
+                            verbs.push(word);
+                            with_awaiting_main_query = false;
+                            nested_clause_ready = false;
+                            continue;
+                        }
+                    }
+                    if nested_clause_ready && is_sql_mutating(&word) {
+                        verbs.push(word);
                         nested_clause_ready = false;
                     } else {
                         nested_clause_ready = matches!(
@@ -816,36 +983,39 @@ fn sql_lex_verbs(
 
 /// Extract target database names referenced by any `USE <db>` statement inside
 /// a MySQL `COM_QUERY` payload so `allowed_databases` cannot be bypassed via
-/// SQL `USE`. Checks both default backslash-escape and `NO_BACKSLASH_ESCAPES`
-/// modes when `\` appears, and both expanded and skipped conditional-comment
-/// interpretations when `/*!...*/` or `/*M!...*/` appears.
-fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
+/// SQL `USE`. Evaluates both backslash-escape modes when `\` appears and every
+/// monotonic `(mysql_version, mariadb_version)` conditional-comment threshold,
+/// failing closed on malformed or excessive conditional comments.
+fn extract_mysql_use_databases_checked(sql: &str) -> Result<Vec<String>, &'static str> {
     let has_bs = sql.as_bytes().contains(&b'\\');
-    let has_cond = has_mysql_conditional_comment(sql.as_bytes());
-    let mut dbs = extract_mysql_use_databases_inner(sql, true, true);
-    let mut merge = |bs: bool, expand_cond: bool| {
-        for db in extract_mysql_use_databases_inner(sql, bs, expand_cond) {
+    let cond_configs = collect_mysql_cond_configs(sql)?;
+    let mut dbs = Vec::new();
+    for &cfg in &cond_configs {
+        for db in extract_mysql_use_databases_inner(sql, true, cfg) {
             if !dbs.contains(&db) {
                 dbs.push(db);
             }
         }
-    };
-    if has_cond {
-        merge(true, false);
-    }
-    if has_bs {
-        merge(false, true);
-        if has_cond {
-            merge(false, false);
+        if has_bs {
+            for db in extract_mysql_use_databases_inner(sql, false, cfg) {
+                if !dbs.contains(&db) {
+                    dbs.push(db);
+                }
+            }
         }
     }
-    dbs
+    Ok(dbs)
+}
+
+#[cfg(test)]
+fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
+    extract_mysql_use_databases_checked(sql).unwrap_or_default()
 }
 
 fn extract_mysql_use_databases_inner(
     sql: &str,
     backslash_escapes: bool,
-    expand_cond_comments: bool,
+    cond_cfg: MysqlCondConfig,
 ) -> Vec<String> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -872,9 +1042,7 @@ fn extract_mysql_use_databases_inner(
             continue;
         }
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            if expand_cond_comments
-                && let Some(next_i) = mysql_conditional_comment_skip(bytes, i)
-            {
+            if let Some(next_i) = mysql_conditional_comment_skip(bytes, i, cond_cfg) {
                 i = next_i;
                 in_cond = true;
                 continue;
@@ -997,6 +1165,91 @@ const PG_SSL_REQUEST_CODE: u32 = 80_877_103;
 const PG_GSSENC_REQUEST_CODE: u32 = 80_877_104;
 const PG_CANCEL_REQUEST_CODE: u32 = 80_877_102;
 const PG_PROTOCOL_V3: u32 = 196_608; // 3.0
+
+/// Replicate PostgreSQL's `pg_split_opts()` (`src/backend/utils/init/postinit.c`):
+/// split an `options` StartupMessage value on unescaped ASCII whitespace while
+/// unescaping backslash-escaped characters (`\x` -> `x`).
+fn pg_split_opts(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let mut tok = Vec::new();
+        while i < len && !bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b'\\' {
+                i += 1;
+                if i < len {
+                    tok.push(bytes[i]);
+                    i += 1;
+                }
+            } else {
+                tok.push(bytes[i]);
+                i += 1;
+            }
+        }
+        tokens.push(String::from_utf8_lossy(&tok).into_owned());
+    }
+    tokens
+}
+
+fn is_blocked_pg_startup_guc(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "standard_conforming_strings"
+            | "backslash_quote"
+            | "default_transaction_read_only"
+            | "transaction_read_only"
+            | "session_authorization"
+            | "role"
+            | "search_path"
+            | "session_preload_libraries"
+            | "local_preload_libraries"
+    )
+}
+
+/// Inspect a PostgreSQL StartupMessage `options` parameter after running
+/// PostgreSQL's exact `pg_split_opts()` backslash-unescaping tokenizer.
+///
+/// Blocks `-c name=value`, `-cname=value`, `--name=value`, and `-W`/`-d`
+/// style combinations targeting security-sensitive GUCs, and also fails
+/// closed if any unparsed `-c` / `--` flag leaves an ambiguous GUC name.
+fn pg_options_contains_blocked_guc(val: &str) -> bool {
+    let tokens = pg_split_opts(val);
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        let assignment = if tok == "-c" {
+            i += 1;
+            tokens.get(i).map(|s| s.as_str())
+        } else if let Some(rest) = tok.strip_prefix("-c") {
+            Some(rest)
+        } else {
+            tok.strip_prefix("--")
+        };
+        if let Some(assign) = assignment {
+            let guc_name = assign
+                .split_once('=')
+                .map(|(k, _)| k)
+                .unwrap_or(assign)
+                .trim()
+                .to_ascii_lowercase();
+            // PostgreSQL normalizes `-` to `_` in `--guc-name=val` CLI options.
+            let guc_norm = guc_name.replace('-', "_");
+            if is_blocked_pg_startup_guc(&guc_norm) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
 
 /// Build a valid PostgreSQL v3 `ErrorResponse` (`'E'`) wire message.
 pub fn pg_error_response(severity: &str, sqlstate: &str, message: &str) -> Bytes {
@@ -1189,23 +1442,10 @@ where
                 database = val.into_owned();
             } else if policy.has_sql_policy() {
                 let key_l = key.to_ascii_lowercase();
-                if matches!(
-                    key_l.as_str(),
-                    "standard_conforming_strings"
-                        | "backslash_quote"
-                        | "default_transaction_read_only"
-                        | "session_replication_role"
-                ) {
+                if is_blocked_pg_startup_guc(&key_l) {
                     blocked_startup_param = Some(key_l);
-                } else if key_l == "options" {
-                    let val_l = val.to_ascii_lowercase();
-                    if val_l.contains("standard_conforming_strings")
-                        || val_l.contains("backslash_quote")
-                        || val_l.contains("default_transaction_read_only")
-                        || val_l.contains("session_replication_role")
-                    {
-                        blocked_startup_param = Some("options".into());
-                    }
+                } else if key_l == "options" && pg_options_contains_blocked_guc(&val) {
+                    blocked_startup_param = Some("options".into());
                 }
             }
         }
@@ -2361,34 +2601,59 @@ impl ProtocolInspector for MysqlInspector {
                         // COM_QUERY (0x03) or COM_STMT_PREPARE (0x16)
                         0x03 | 0x16 => {
                             let sql = String::from_utf8_lossy(&payload[1..]);
-                            if !self.policy.allowed_databases.is_empty()
-                                && let Some(denied_db) = extract_mysql_use_databases(&sql)
-                                    .into_iter()
-                                    .find(|db| !self.policy.database_allowed(db))
-                            {
-                                self.metrics
-                                    .blocked
-                                    .with_label_values(&[
-                                        self.policy.listener.as_str(),
-                                        "mysql",
-                                        "database",
-                                    ])
-                                    .inc();
-                                tracing::warn!(
-                                    listener = %self.policy.listener,
-                                    protocol = "mysql",
-                                    peer = %self.peer,
-                                    user = %self.user,
-                                    database = %denied_db,
-                                    "blocked MySQL USE database by gateway policy"
-                                );
-                                reply.put_slice(&mysql_err_packet(
-                                    seq_id.wrapping_add(1),
-                                    1044,
-                                    b"42000",
-                                    "Database access denied by gateway policy",
-                                ));
-                                continue;
+                            if !self.policy.allowed_databases.is_empty() {
+                                match extract_mysql_use_databases_checked(&sql) {
+                                    Ok(dbs) => {
+                                        if let Some(denied_db) = dbs
+                                            .into_iter()
+                                            .find(|db| !self.policy.database_allowed(db))
+                                        {
+                                            self.metrics
+                                                .blocked
+                                                .with_label_values(&[
+                                                    self.policy.listener.as_str(),
+                                                    "mysql",
+                                                    "database",
+                                                ])
+                                                .inc();
+                                            tracing::warn!(
+                                                listener = %self.policy.listener,
+                                                protocol = "mysql",
+                                                peer = %self.peer,
+                                                user = %self.user,
+                                                database = %denied_db,
+                                                "blocked MySQL USE database by gateway policy"
+                                            );
+                                            reply.put_slice(&mysql_err_packet(
+                                                seq_id.wrapping_add(1),
+                                                1044,
+                                                b"42000",
+                                                "Database access denied by gateway policy",
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        self.metrics
+                                            .blocked
+                                            .with_label_values(&[
+                                                self.policy.listener.as_str(),
+                                                "mysql",
+                                                "database",
+                                            ])
+                                            .inc();
+                                        let msg = format!(
+                                            "SQL query '{reason}' blocked by gateway policy"
+                                        );
+                                        reply.put_slice(&mysql_err_packet(
+                                            seq_id.wrapping_add(1),
+                                            1044,
+                                            b"42000",
+                                            &msg,
+                                        ));
+                                        continue;
+                                    }
+                                }
                             }
                             let verbs = match inspect_sql_verbs(
                                 &sql,
@@ -4682,5 +4947,195 @@ mod tests {
             mysql_outfile.iter().any(|v| policy.sql_verb_blocked(v)),
             "got {mysql_outfile:?}"
         );
+    }
+
+    #[test]
+    fn pass3_alert1_mysql_mixed_version_conditional_comments_swept_and_malformed_blocked() {
+        let policy = CompiledProtocolPolicy::compile(
+            "mysql-ro",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                allowed_databases: vec!["app".into()],
+                ..Default::default()
+            },
+        );
+
+        // Mixed-version string-quote smuggling: high version (`99999`) is NOT
+        // executed by MySQL 8.x while `50000` IS executed.
+        let quote_smuggle = "SELECT /*!99999 ' */ /*!50000 ; DROP TABLE users -- */ /*!99999 ' */";
+        let verbs = inspect_sql_verbs(quote_smuggle, SqlDialect::Mysql, true)
+            .expect("valid version thresholds");
+        assert!(
+            verbs.iter().any(|v| v == "DROP"),
+            "mixed-version quote smuggling must expose DROP; got {verbs:?}"
+        );
+
+        // Mixed-version statement-prefix smuggling: `/*!99999 SELECT */` is skipped
+        // on real MySQL 8.x while `/*!50000 DROP TABLE users */` executes as statement 1.
+        let prefix_smuggle = "/*!99999 SELECT */ /*!50000 DROP TABLE users */";
+        let verbs2 = inspect_sql_verbs(prefix_smuggle, SqlDialect::Mysql, true)
+            .expect("valid version thresholds");
+        assert!(
+            verbs2.iter().any(|v| v == "DROP"),
+            "mixed-version prefix smuggling must expose DROP; got {verbs2:?}"
+        );
+
+        // MariaDB `/*M!` mixed-version and cross-engine `/*!` + `/*M!` interaction.
+        let maria_smuggle =
+            "/*M!999999 ' */ /*M!100000 ; DELETE FROM users -- */ /*M!999999 ' */";
+        let verbs3 = inspect_sql_verbs(maria_smuggle, SqlDialect::Mysql, true)
+            .expect("valid mariadb thresholds");
+        assert!(
+            verbs3.iter().any(|v| v == "DELETE"),
+            "mixed-version MariaDB smuggling must expose DELETE; got {verbs3:?}"
+        );
+        let cross_smuggle =
+            "/*!99999 ' */ /*M!100000 ; DELETE FROM users -- */ /*!99999 ' */";
+        let verbs4 = inspect_sql_verbs(cross_smuggle, SqlDialect::Mysql, true)
+            .expect("valid cross-engine thresholds");
+        assert!(
+            verbs4.iter().any(|v| v == "DELETE"),
+            "cross-engine MySQL/MariaDB smuggling must expose DELETE; got {verbs4:?}"
+        );
+
+        // Mixed-version `USE` smuggling across allowed_databases.
+        let use_smuggle = "/*!99999 SELECT ' */ /*!50000 USE secret; */ /*!99999 ' */";
+        let dbs = extract_mysql_use_databases_checked(use_smuggle)
+            .expect("valid version thresholds");
+        assert!(
+            dbs.iter().any(|d| d.eq_ignore_ascii_case("secret")),
+            "mixed-version USE smuggling must expose `secret`; got {dbs:?}"
+        );
+
+        // Malformed 4-digit or 7-digit version tags fail closed (`Err`).
+        assert!(inspect_sql_verbs("/*!5000 DROP TABLE users */", SqlDialect::Mysql, true).is_err());
+        assert!(inspect_sql_verbs("/*!1234567 DROP TABLE users */", SqlDialect::Mysql, true).is_err());
+        assert!(extract_mysql_use_databases_checked("/*!5000 USE secret */").is_err());
+
+        // Benign versioned hints still pass cleanly under read_only!
+        let benign = inspect_sql_verbs(
+            "SELECT /*!40001 SQL_NO_CACHE */ /*!50000 id */ FROM users",
+            SqlDialect::Mysql,
+            true,
+        )
+        .unwrap();
+        assert!(
+            benign.iter().all(|v| !policy.sql_verb_blocked(v)),
+            "benign MySQL hints must remain allowed; got {benign:?}"
+        );
+    }
+
+    #[test]
+    fn pass3_alert2_postgres_cte_search_cycle_set_column_and_unicode_ident_blocked() {
+        // Unreserved keyword `set` used as a column name in SEARCH BY list.
+        let set_col = sql_statement_verbs_for(
+            "WITH RECURSIVE t(a, set) AS (SELECT 1, 2) SEARCH DEPTH FIRST BY a, set SET ord DELETE FROM users",
+            SqlDialect::Postgres,
+        );
+        assert!(
+            set_col.contains(&"DELETE".to_string()),
+            "SEARCH BY `set` column must not mask outer DELETE; got {set_col:?}"
+        );
+
+        // Unicode delimited identifier `U&"..." UESCAPE '!'` inside SEARCH / CYCLE.
+        let unicode_ident = sql_statement_verbs_for(
+            "WITH RECURSIVE t(n) AS (SELECT 1) SEARCH BREADTH FIRST BY n SET U&\"ord\" UESCAPE '!' UPDATE users SET admin=true",
+            SqlDialect::Postgres,
+        );
+        assert!(
+            unicode_ident.contains(&"UPDATE".to_string()),
+            "U&\"...\" UESCAPE must not mask outer UPDATE; got {unicode_ident:?}"
+        );
+
+        // Quoted identifier containing embedded whitespace or escaped quote in CYCLE USING.
+        let cycle_unicode = sql_statement_verbs_for(
+            "WITH RECURSIVE t(n) AS (SELECT 1) CYCLE n SET U&\"c\" TO 'Y' DEFAULT 'N' USING U&\"p\" INSERT INTO audit VALUES (1)",
+            SqlDialect::Postgres,
+        );
+        assert!(
+            cycle_unicode.contains(&"INSERT".to_string()),
+            "CYCLE with U&\"...\" must not mask outer INSERT; got {cycle_unicode:?}"
+        );
+
+        // Benign recursive CTE with SEARCH + SELECT remains read-only.
+        let policy = CompiledProtocolPolicy::compile(
+            "pg-ro",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let benign = sql_statement_verbs_for(
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<5) SEARCH DEPTH FIRST BY n SET ord SELECT * FROM t",
+            SqlDialect::Postgres,
+        );
+        assert!(
+            benign.iter().all(|v| !policy.sql_verb_blocked(v)),
+            "benign CTE SEARCH + SELECT must pass read_only; got {benign:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pass3_alert3_postgres_startup_options_backslash_escape_blocked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let policy = CompiledProtocolPolicy::compile(
+            "pg-ro-opts",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let metrics = Metrics::new();
+        let pmetrics = ProtocolMetrics::from_metrics(&metrics);
+        let peer: SocketAddr = "127.0.0.1:54324".parse().unwrap();
+
+        // Backslash-escaped GUC names that PostgreSQL's `pg_split_opts()` unescapes.
+        for opts in [
+            r"-c default\_transaction\_read\_only=off",
+            r"-c def\ault_transaction_read_only=off",
+            r"--standard\_conforming\_strings=off",
+            r"-c\ standard_conforming_strings=off",
+            r"--default-transaction-read-only=off",
+            r"-c ro\le=superuser",
+        ] {
+            let mut body = Vec::new();
+            body.extend_from_slice(&196_608u32.to_be_bytes());
+            for (pk, pv) in [("user", "ro"), ("database", "app"), ("options", opts)] {
+                body.extend_from_slice(pk.as_bytes());
+                body.push(0);
+                body.extend_from_slice(pv.as_bytes());
+                body.push(0);
+            }
+            body.push(0);
+            let mut startup = ((4 + body.len()) as u32).to_be_bytes().to_vec();
+            startup.extend_from_slice(&body);
+
+            let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+            client_end.write_all(&startup).await.unwrap();
+            let outcome = pre_connect_postgres(
+                &mut server_end,
+                peer,
+                policy.clone(),
+                pmetrics.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, PreConnectOutcome::Blocked("protocol_blocked")),
+                "backslash-escaped StartupMessage options `{opts}` must be blocked"
+            );
+            let mut resp = [0u8; 256];
+            let n = client_end.read(&mut resp).await.unwrap();
+            assert!(n > 0 && resp[0] == b'E');
+        }
+
+        // Benign StartupMessage options still pass.
+        assert!(!pg_options_contains_blocked_guc("-c statement_timeout=5000"));
+        assert!(!pg_options_contains_blocked_guc("-c application_name=bi\\ tool"));
     }
 }

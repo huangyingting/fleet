@@ -188,7 +188,13 @@ fn is_forwarding(n: &str) -> bool {
 fn is_protected_from_connection_list(n: &str) -> bool {
     matches!(
         n,
-        "host" | "content-length" | "content-type" | "content-encoding" | "content-range"
+        "host"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "content-range"
+            | "x-wafi-principal"
+            | "x-wafi-principal-name"
     )
 }
 
@@ -2254,11 +2260,11 @@ async fn serve_files(
     }
     let (mut parts, body) = req.into_parts();
     if prefix != "/" {
-        let rest = parts
-            .uri
-            .path()
-            .strip_prefix(prefix.trim_end_matches('/'))
-            .unwrap_or("/");
+        let normalized = crate::sites::encode_uri_path_bytes(
+            &crate::security::policy::normalize_path(parts.uri.path()),
+        );
+        let p = prefix.trim_end_matches('/');
+        let rest = normalized.strip_prefix(p).unwrap_or("/");
         let rest = if rest.starts_with('/') {
             rest.to_string()
         } else {
@@ -3158,5 +3164,51 @@ mod tests {
         assert!(has_connection_upgrade(&ws_headers));
         assert_eq!(ws_headers.get(header::UPGRADE).unwrap(), "websocket");
         assert!(!has_connection_extras(&ws_headers));
+
+        // 4. Pass 3 Alert 4: `Connection: X-WaFi-Principal, X-WaFi-Principal-Name`
+        // cannot strip authenticated identity headers even if called directly.
+        let mut principal_headers = HeaderMap::new();
+        principal_headers.insert(header::HOST, HeaderValue::from_static("example.com"));
+        principal_headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("X-WaFi-Principal, X-WaFi-Principal-Name"),
+        );
+        principal_headers.insert(
+            HeaderName::from_static("x-wafi-principal"),
+            HeaderValue::from_static("user-123"),
+        );
+        principal_headers.insert(
+            HeaderName::from_static("x-wafi-principal-name"),
+            HeaderValue::from_static("Alice"),
+        );
+        let principal_out =
+            upstream_headers_with(true, &principal_headers, peer.ip(), "example.com", false);
+        assert_eq!(
+            principal_out.get("x-wafi-principal").unwrap(),
+            "user-123"
+        );
+        assert_eq!(
+            principal_out.get("x-wafi-principal-name").unwrap(),
+            "Alice"
+        );
+
+        let mut principal_in_place = principal_headers.clone();
+        prepare_upstream_headers_in_place_with(
+            true,
+            Some(&site_host),
+            &mut principal_in_place,
+            peer.ip(),
+            peer,
+            Some(&peer_ip),
+            "example.com",
+        );
+        assert_eq!(
+            principal_in_place.get("x-wafi-principal").unwrap(),
+            "user-123"
+        );
+        assert_eq!(
+            principal_in_place.get("x-wafi-principal-name").unwrap(),
+            "Alice"
+        );
     }
 }

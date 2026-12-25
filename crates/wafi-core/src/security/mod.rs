@@ -154,18 +154,21 @@ impl ClientIp {
 
     /// The client address: the peer, or for trusted peers the right-most
     /// untrusted address in the client IP header (proxies append to it).
+    /// Walks strictly right-to-left so client-injected garbage on the left
+    /// (`X-Forwarded-For: invalid, 203.0.113.50`) never causes a fallback to
+    /// the trusted proxy's internal IP.
     pub fn resolve(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
         let peer_ip = peer.ip().to_canonical();
         if !self.trusted.contains(peer_ip) {
             return peer_ip;
         }
-        // Every proxy appends the address it saw; walk back past our own.
-        let mut chain: Vec<IpAddr> = Vec::new();
-        for value in headers.get_all(&self.header) {
+        let values: Vec<&http::HeaderValue> = headers.get_all(&self.header).iter().collect();
+        let mut last_valid: Option<IpAddr> = None;
+        'walk: for value in values.into_iter().rev() {
             let Ok(text) = value.to_str() else {
-                return peer_ip;
+                break 'walk;
             };
-            for entry in text.split(',') {
+            for entry in text.rsplit(',') {
                 let entry = entry.trim();
                 // Tolerate "ip:port" and "[v6]:port".
                 let ip = entry
@@ -173,18 +176,18 @@ impl ClientIp {
                     .ok()
                     .or_else(|| entry.parse::<SocketAddr>().ok().map(|s| s.ip()));
                 match ip {
-                    Some(ip) => chain.push(ip.to_canonical()),
-                    None => return peer_ip,
+                    Some(ip) => {
+                        let ip = ip.to_canonical();
+                        if !self.trusted.contains(ip) {
+                            return ip;
+                        }
+                        last_valid = Some(ip);
+                    }
+                    None => break 'walk,
                 }
             }
         }
-        chain
-            .iter()
-            .rev()
-            .find(|ip| !self.trusted.contains(**ip))
-            .or(chain.first())
-            .copied()
-            .unwrap_or(peer_ip)
+        last_valid.unwrap_or(peer_ip)
     }
 
     /// False when `require_header` is configured and the request lacks it.
@@ -1695,5 +1698,46 @@ mod tests {
         assert!(r.origin_ok(&headers(&[("x-azure-fdid", "fd-1")])));
         assert!(!r.origin_ok(&headers(&[("x-azure-fdid", "fd-2")])));
         assert!(!r.origin_ok(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn pass3_alert6_xff_walks_right_to_left_immune_to_attacker_left_poisoning() {
+        let r = resolver(&["10.0.0.0/8", "147.243.0.0/16"], "x-forwarded-for");
+        let proxy: SocketAddr = "10.1.2.3:5000".parse().unwrap();
+
+        // Attacker prepends garbage token before the real IP appended by the trusted proxy.
+        let poisoned = headers(&[(
+            "x-forwarded-for",
+            "garbage-not-an-ip, 198.51.100.42, 147.243.1.1",
+        )]);
+        assert_eq!(
+            r.resolve(proxy, &poisoned),
+            "198.51.100.42".parse::<IpAddr>().unwrap(),
+            "right-to-left walk must extract attacker IP without falling back to trusted peer"
+        );
+
+        // Attacker sends a separate header line with invalid UTF-8 / garbage before the proxy's header.
+        let mut multi = HeaderMap::new();
+        multi.append(
+            HeaderName::from_static("x-forwarded-for"),
+            http::HeaderValue::from_bytes(b"\xff\xfe, spoof").unwrap(),
+        );
+        multi.append(
+            HeaderName::from_static("x-forwarded-for"),
+            http::HeaderValue::from_static("203.0.113.55, 10.9.9.9"),
+        );
+        assert_eq!(
+            r.resolve(proxy, &multi),
+            "203.0.113.55".parse::<IpAddr>().unwrap()
+        );
+
+        // If every right-side entry is trusted and then an attacker's garbage appears
+        // directly to the left of the trusted hop, preserve the leftmost valid trusted IP
+        // rather than blindly collapsing to an empty state.
+        let only_trusted_right = headers(&[("x-forwarded-for", "not-an-ip, 147.243.1.1")]);
+        assert_eq!(
+            r.resolve(proxy, &only_trusted_right),
+            "147.243.1.1".parse::<IpAddr>().unwrap()
+        );
     }
 }

@@ -547,6 +547,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
 
     // All read-only checks passed: commit counters & sanitize headers.
     app.security.requests.add(1);
+    crate::site_proxy::strip_client_connection_headers(req.headers_mut());
     req.headers_mut().remove(X_WAFI_PRINCIPAL);
     req.headers_mut().remove(X_WAFI_PRINCIPAL_NAME);
     if let Some(host) = req.uri().host() {
@@ -666,6 +667,9 @@ async fn guarded_inner(
     let app = &gw.app;
     app.security.requests.add(1);
     let grpc = crate::grpc::is_grpc(req.headers());
+    // Strip client-nominated hop-by-hop Connection headers before authentication
+    // or filters can inject trusted identity headers (`X-WaFi-Principal*`, etc.).
+    crate::site_proxy::strip_client_connection_headers(req.headers_mut());
     // Only the gateway names the caller to upstreams.
     req.headers_mut().remove(X_WAFI_PRINCIPAL);
     req.headers_mut().remove(X_WAFI_PRINCIPAL_NAME);

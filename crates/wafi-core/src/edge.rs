@@ -598,17 +598,20 @@ where
             let handshake = async {
                 // Fingerprint the ClientHello before the TLS library reads it.
                 let fingerprint = match &ja4 {
-                    Some(registry) => match crate::security::ja4::peek(&stream).await {
+                    Some(registry) => match crate::security::ja4::peek_strict(&stream).await {
                         // A refused client gets no ServerHello (and costs no
                         // signature).
-                        Some(fp) if refuse_ja4(&fp, peer.ip().to_canonical()) => {
+                        Ok(Some(fp)) if refuse_ja4(&fp, peer.ip().to_canonical()) => {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "JA4 fingerprint refused",
                             ));
                         }
-                        Some(fp) => Some(registry.insert(peer, fp)),
-                        None => None,
+                        Ok(Some(fp)) => Some(registry.insert(peer, fp)),
+                        Ok(None) => None,
+                        Err(reason) => {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                        }
                     },
                     None => None,
                 };

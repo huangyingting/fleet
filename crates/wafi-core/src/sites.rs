@@ -390,22 +390,131 @@ pub struct ProxyRoute {
     pub headers: crate::rules::Headers,
 }
 
+#[inline]
+fn needs_route_normalization(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.contains(&b'%')
+        || b.contains(&b'\\')
+        || b.contains(&b';')
+        || b.windows(2).any(|w| w == b"//" || w == b"/.")
+}
+
+#[inline]
+fn has_path_ambiguity(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.contains(&b'\\')
+        || b.contains(&b';')
+        || b.windows(2).any(|w| w == b".." || w == b"//" || w == b"/.")
+    {
+        return true;
+    }
+    for w in b.windows(3) {
+        if w[0] == b'%' {
+            let hi = w[1].to_ascii_lowercase();
+            let lo = w[2].to_ascii_lowercase();
+            if matches!((hi, lo), (b'2', b'e' | b'f') | (b'5', b'c') | (b'3', b'b')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn route_matches_prefix(norm_path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return norm_path.starts_with('/');
+    }
+    if prefix.ends_with('/') {
+        norm_path.starts_with(prefix)
+    } else {
+        norm_path == prefix
+            || norm_path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// Re-encode any byte that is not valid raw inside an HTTP request-target path
+/// (e.g., spaces decoded from `%20` during normalization).
+pub(crate) fn encode_uri_path_bytes(path: &str) -> String {
+    let needs_encode = path.bytes().any(|b| {
+        b <= 0x20
+            || b >= 0x7f
+            || matches!(
+                b,
+                b'<' | b'>' | b'"' | b'#' | b'?' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
+            )
+    });
+    if !needs_encode {
+        return path.to_string();
+    }
+    let mut out = String::with_capacity(path.len() + 8);
+    for b in path.bytes() {
+        if b <= 0x20
+            || b >= 0x7f
+            || matches!(
+                b,
+                b'<' | b'>' | b'"' | b'#' | b'?' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
+            )
+        {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
 impl ProxyRoute {
     /// The path (and query) the upstream gets for `path_and_query`, and the
-    /// prefix taken off, if any.
+    /// prefix taken off, if any. Paths containing traversal or normalization
+    /// ambiguity (`..`, `..;`, `\\`, `%2e`, `%2f`, etc.) are normalized before
+    /// forwarding or prefix stripping so upstream resolution matches gateway
+    /// routing and policy enforcement.
     pub fn upstream_target<'a>(&self, path_and_query: &'a str) -> (Cow<'a, str>, Option<&str>) {
         let prefix = self.prefix.trim_end_matches('/');
-        match path_and_query.strip_prefix(prefix) {
-            Some(rest) if self.strip && !prefix.is_empty() => {
-                let rest = if rest.starts_with('/') {
-                    Cow::Borrowed(rest)
-                } else {
-                    // "/api" -> "/", "/api?x" -> "/?x"
-                    Cow::Owned(format!("/{rest}"))
-                };
-                (rest, Some(prefix))
+        let (raw_path, query) = match path_and_query.find('?') {
+            Some(q) => (&path_and_query[..q], Some(&path_and_query[q..])),
+            None => (path_and_query, None),
+        };
+        let raw_matches = !prefix.is_empty() && route_matches_prefix(raw_path, prefix);
+        let must_normalize = has_path_ambiguity(raw_path) || (self.strip && !prefix.is_empty() && !raw_matches);
+        if !must_normalize {
+            return match path_and_query.strip_prefix(prefix) {
+                Some(rest) if self.strip && !prefix.is_empty() => {
+                    let rest = if rest.starts_with('/') {
+                        Cow::Borrowed(rest)
+                    } else {
+                        // "/api" -> "/", "/api?x" -> "/?x"
+                        Cow::Owned(format!("/{rest}"))
+                    };
+                    (rest, Some(prefix))
+                }
+                _ => (Cow::Borrowed(path_and_query), None),
+            };
+        }
+        let norm = encode_uri_path_bytes(&crate::security::policy::normalize_path(raw_path));
+        if self.strip && !prefix.is_empty() && route_matches_prefix(&norm, prefix) {
+            let stripped = &norm[prefix.len()..];
+            let mut target = if stripped.starts_with('/') {
+                stripped.to_string()
+            } else {
+                format!("/{stripped}")
+            };
+            if let Some(q) = query {
+                target.push_str(q);
             }
-            _ => (Cow::Borrowed(path_and_query), None),
+            (Cow::Owned(target), Some(prefix))
+        } else {
+            let mut target = norm;
+            if let Some(q) = query {
+                target.push_str(q);
+            }
+            (Cow::Owned(target), None)
         }
     }
 
@@ -535,7 +644,14 @@ impl Site {
     }
 
     pub fn route(&self, path: &str) -> Option<&ProxyRoute> {
-        self.routes.iter().find(|r| path.starts_with(&r.prefix))
+        let norm: Cow<'_, str> = if needs_route_normalization(path) {
+            Cow::Owned(crate::security::policy::normalize_path(path))
+        } else {
+            Cow::Borrowed(path)
+        };
+        self.routes
+            .iter()
+            .find(|r| route_matches_prefix(&norm, &r.prefix))
     }
 }
 
@@ -1304,5 +1420,73 @@ mod tests {
         assert_eq!(u.consecutive_5xx(), 0);
         assert_eq!(u.consecutive_failures(), 1);
         assert!(!u.is_circuit_open());
+    }
+
+    #[test]
+    fn pass3_alert5_site_route_and_upstream_target_normalize_ambiguous_paths() {
+        let mut cfg = Config::default();
+        cfg.sites.push(SiteConfig {
+            hosts: vec!["app.example.com".into()],
+            kind: SiteKind::proxy(),
+            routes: vec![
+                SiteRoute {
+                    path: "/admin".into(),
+                    upstreams: vec!["http://admin".into()],
+                    strip_prefix: true,
+                    ..SiteRoute::default()
+                },
+                SiteRoute {
+                    path: "/".into(),
+                    upstreams: vec!["http://web".into()],
+                    ..SiteRoute::default()
+                },
+            ],
+            ..SiteConfig::default()
+        });
+        let sites = Sites::from_config(&cfg).unwrap();
+        let app = sites.find(Some("app.example.com")).unwrap();
+
+        // Encoded prefix, double slashes, dot-segments, and path-parameter traversal
+        // must route to `/admin`, NOT fall through to `/`.
+        for bypass in [
+            "/%61dmin/users",
+            "//admin/users",
+            "/public/../admin/users",
+            "/public/..;/admin/users",
+            "/admin",
+            "/admin/",
+        ] {
+            let r = app.route(bypass).expect("route");
+            assert_eq!(r.prefix, "/admin", "bypass path `{bypass}` must match /admin");
+        }
+
+        // Segment boundary: `/administrator` must NOT match `/admin`.
+        let other = app.route("/administrator").expect("route");
+        assert_eq!(other.prefix, "/");
+
+        // `upstream_target` normalizes traversal and percent-encoded segments before
+        // stripping prefix or joining to upstream base path.
+        let admin_route = app.route("/admin").unwrap();
+        assert_eq!(admin_route.upstream_target("/%61dmin/users?x=1").0, "/users?x=1");
+
+        // `/admin/../secret` normalizes to `/secret`, so it routes to `/` not `/admin`!
+        let r2 = app.route("/admin/../secret").unwrap();
+        assert_eq!(r2.prefix, "/");
+        assert_eq!(r2.upstream_target("/admin/../secret").0, "/secret");
+
+        let r3 = app.route("/admin/%2e%2e/secret").unwrap();
+        assert_eq!(r3.prefix, "/");
+        assert_eq!(r3.upstream_target("/admin/%2e%2e/secret").0, "/secret");
+
+        // Clean paths with benign percent-encoding keep exact encoding.
+        assert_eq!(
+            admin_route.upstream_target("/admin/hello%20world?q=1").0,
+            "/hello%20world?q=1"
+        );
+        // Encoded prefix + benign space keeps valid URI encoding after normalization.
+        assert_eq!(
+            admin_route.upstream_target("/%61dmin/hello%20world?q=1").0,
+            "/hello%20world?q=1"
+        );
     }
 }
