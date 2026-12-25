@@ -1,10 +1,11 @@
 //! A document's lines and their indentation, found with vector compares
 //! where the CPU has them as a baseline (SSE2 on x86-64, NEON on 64-bit
 //! Arm): 64 bytes at a time, each turned into bit masks of its line breaks
-//! and spaces. Elsewhere, or with `WAFI_SIMD=portable`, the lines are cut
-//! one by one as `str::split` does; both give the same lines.
+//! and spaces. Elsewhere, or with `WAFI_SIMD=portable` (see
+//! [`crate::simd`]), the lines are cut one by one as `str::split` does;
+//! both give the same lines.
 
-use std::sync::OnceLock;
+use crate::simd::{self, Level};
 
 /// Calls `line(start, end, indent)` for each line of `text`: where it
 /// starts and ends (before its `\n`, and a `\r` before that), and how many
@@ -17,14 +18,11 @@ pub(super) fn each(text: &str, line: impl FnMut(usize, usize, usize)) {
     }
 }
 
-/// Whether the vector kernel is used: where there is one, unless
-/// `WAFI_SIMD=portable` says otherwise (decided once).
+/// Whether the vector kernel is used: at any level [`crate::simd`] finds
+/// beyond the portable one (SSE2 is in all of x86-64's, NEON is Arm's), so
+/// `WAFI_SIMD=portable` turns it off.
 fn vectors() -> bool {
-    static VECTORS: OnceLock<bool> = OnceLock::new();
-    *VECTORS.get_or_init(|| {
-        cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
-            && std::env::var("WAFI_SIMD").map_or(true, |v| v != "portable")
-    })
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && simd::level() != Level::Portable
 }
 
 fn each_portable(text: &str, mut line: impl FnMut(usize, usize, usize)) {
