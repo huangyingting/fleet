@@ -48,7 +48,8 @@ pub struct InjectionModelConfig {
     #[serde(default = "eight")]
     pub max_batch: usize,
     /// How the model's weights are held: f16 (half the memory, verdicts as
-    /// f32's), f32, or int8 (faster with AVX-512 VNNI, verdicts differ).
+    /// f32's), f32, or the opt-in bf16 and int8 (faster on CPUs with AMX,
+    /// AVX-512 BF16 or VNNI, or Arm BF16 or I8MM; some verdicts differ).
     #[serde(default = "f16")]
     pub precision: String,
     /// Longest wait for a verdict (queueing included).

@@ -45,7 +45,9 @@ with API key, OAuth / OpenID Connect and Entra ID auth, and model routing). Rele
 `scripts/package-gateway.sh`. How its performance was measured and tuned
 against nginx and Caddy: [performance tuning](docs/performance-tuning.md).
 Which Azure VM sizes to run on, and the CPU instructions each gives WaFi:
-[choosing Azure VM sizes](docs/azure-vm-sizes.md).
+[choosing Azure VM sizes](docs/azure-vm-sizes.md). How the in-house code is
+proved correct, safe and fast (conformance suites, differential tests,
+fuzzing, quiet-VM benchmarks): [testing](docs/testing.md).
 
 Development:
 

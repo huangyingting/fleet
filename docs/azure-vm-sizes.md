@@ -1,11 +1,12 @@
 # Choosing Azure VM sizes
 
 WaFi picks CPU-specific code at start-up: AVX-512 or AVX2 on x86, NEON on
-Arm, plus special instructions where the CPU has them, such as SHA-NI and
-AVX-512 VNNI (AMX and bf16 support is in progress). Which Azure size the
+Arm, plus special instructions where the CPU has them, such as SHA-NI,
+AVX-512 VNNI and BF16, AMX, and Arm's BF16 and I8MM. Which Azure size the
 gateway runs on therefore decides which of these paths it gets. This page
-maps the Azure VM series to their CPUs and instruction sets, and recommends
-sizes for the gateway and the model nodes.
+maps the Azure VM series to their CPUs and instruction sets, gives the
+classifier's measured speed per CPU family, and recommends sizes for the
+gateway and the model nodes.
 
 ## Series share CPUs within a generation
 
@@ -79,9 +80,11 @@ prompt-injection classifier. It needs little memory.
    2 GB per vCPU, cheaper per core. The gateway rarely needs more.
 3. **Dpsv6 or Dpsv7 (Cobalt 100 or 200).** Arm is usually the best price per
    core. Both generations have BF16 and I8MM for the classifier.
-4. **Dsv6 or Dsv7 (Emerald or Granite Rapids).** Worth it when the
-   classifier dominates (heavy LLM traffic), if AMX makes it markedly
-   faster. The comparison is pending.
+4. **Dsv6 or Dsv7 (Emerald or Granite Rapids).** Worth considering when
+   the classifier dominates (heavy LLM traffic). AMX speeds up the default
+   precision on mid and long texts, and the opt-in `bf16` and `int8` most
+   of all (see the measurements below). A 4-vCPU Dsv6 has 2 cores, so
+   compare per core and per price, not per vCPU.
 
 Avoid:
 
@@ -107,9 +110,68 @@ yet:
 The classifier stays on the gateway's CPU. It is small enough that copying
 short texts to a GPU and back would cost more than the GPU saves.
 
-## Pending measurements
+## Classifier speed per CPU family
 
-When the bf16, int8 and AMX classifier work finishes, the measured speeds
-for every family above (1 and 4 threads, short and long texts) will be
-added here. Throughput per dollar will follow, from them and current Spot
-and pay-as-you-go prices.
+The prompt-injection classifier
+([LLM protection](gateway.md#llm-protection)) measured on 4-vCPU Spot VMs
+in japaneast, 2026-12-25:
+- **Texts:** short (15 tokens), mid (97) and long (512).
+- **Threads:** 1 and 4 per classification (`threads`).
+- **Method:** each configuration ran as a fresh process in each of three
+  interleaved rounds; the figures are medians in milliseconds per text.
+- **Kernels:** level, tiles and paths chosen by WaFi's own calibration at
+  start-up.
+
+`f16` is the gateway's default precision, `f32` the library's. `bf16` and
+`int8` are opt-in, because they change some verdicts (see
+[Precision](gateway.md#llm-protection)).
+
+| CPU (size) | Threads | f16 (default): short / mid / long | f32 | bf16 (opt-in) | int8 (opt-in) |
+| --- | --- | --- | --- | --- | --- |
+| Emerald Rapids 8573C (D4s_v6, 2 cores) | 1 | 23.9 / 84.9 / 460.0 | 44.3 / 123.1 / 642.6 | 8.2 / 36.5 / 277.5 | 10.8 / 53.0 / 354.4 |
+| | 4 | 12.1 / 52.1 / 270.2 | 18.1 / 60.5 / 328.0 | 6.4 / 26.5 / 156.1 | 8.4 / 34.6 / 202.4 |
+| Zen 4 EPYC 9V74 (D4as_v6) | 1 | 29.7 / 174.9 / 1045.5 | 28.6 / 189.5 / 1072.9 | 14.5 / 91.8 / 632.4 | 16.4 / 99.2 / 717.9 |
+| | 4 | 16.1 / 88.5 / 527.3 | 15.9 / 95.3 / 542.1 | 8.5 / 48.7 / 326.5 | 10.6 / 53.1 / 348.7 |
+| Zen 5 EPYC 9V45 (D4as_v7) | 1 | 15.0 / 72.9 / 430.2 | 16.8 / 74.3 / 436.9 | 8.6 / 41.9 / 270.5 | 9.0 / 45.5 / 319.0 |
+| | 4 | 7.5 / 36.8 / 221.3 | 9.3 / 39.1 / 221.6 | 4.8 / 21.9 / 141.2 | 5.6 / 23.6 / 153.1 |
+| Cobalt 100 (D4ps_v6) | 1 | 80.6 / 327.5 / 1854.1 | 78.7 / 372.9 / 2172.6 | 30.1 / 135.6 / 979.9 | 38.5 / 175.7 / 1159.9 |
+| | 4 | 22.6 / 89.6 / 490.5 | 22.6 / 100.1 / 577.6 | 9.9 / 39.2 / 262.3 | 12.0 / 49.4 / 311.2 |
+| Ampere Altra (D4ps_v5) | 1 | 92.1 / 449.3 / 2722.8 | 100.8 / 458.4 / 2730.4 | as f16 | as f16 |
+| | 4 | 26.4 / 124.4 / 732.4 | 29.7 / 126.4 / 740.8 | as f16 | as f16 |
+
+What each CPU uses:
+- **Instructions for `bf16` and `int8`:**
+
+  | CPU | `bf16` | `int8` |
+  | --- | --- | --- |
+  | Emerald Rapids | AMX | AMX |
+  | Zen 4 and Zen 5 | AVX-512 BF16 | AVX-512 VNNI |
+  | Cobalt 100 | BFMMLA | I8MM |
+
+  Altra has neither, so both run as `f16` there.
+- **bf16x3** runs automatically under the default `f16` where it measured
+  faster: long texts on Emerald Rapids (AMX) and on Cobalt (BFMMLA). It
+  splits each product into three bf16 products and keeps `f16`'s verdicts.
+  Zen 4 and Zen 5 have no AMX, so their default path is the plain `f16`
+  one.
+- **Ice Lake (Dv5, Dsv5):** not in this run. It has AVX-512 VNNI (opt-in
+  `int8`) but no BF16.
+
+Start-up, including the calibration that picks these paths (model load,
+`f16` weights):
+
+| CPU | Start-up |
+| --- | --- |
+| Emerald Rapids | 1.57 s |
+| Zen 4 | 0.90 s |
+| Zen 5 | 0.58 s |
+| Cobalt 100 | 1.05 s |
+| Altra | 1.05 s |
+
+The extra calibration for these paths made start-up slower on Arm (from
+0.42 s on Cobalt and 0.62 s on Altra) and on Emerald Rapids (from 1.42 s).
+Reducing it is in progress.
+
+Still to measure: Granite Rapids (Dsv7), Cobalt 200 (Dpsv7), Ice Lake on a
+quiet VM, and throughput per dollar from these figures and current Spot and
+pay-as-you-go prices.
