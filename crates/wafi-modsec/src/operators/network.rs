@@ -4,8 +4,11 @@
 //! are addresses, the same ones are not; a test holds the two together),
 //! by a direct reader: an IPv4 address in one pass, IPv6 groups with at
 //! most one `::` and a dotted quad in the last 32 bits. The networks are
-//! kept apart by family, each its bits and mask, so a match is one AND
-//! and one comparison per network, in chunks the compiler vectorises.
+//! kept apart by family as address ranges, merged and sorted, so a long
+//! list is a binary search, and a very long IPv4 one (a list file) an index
+//! on the top 16 bits and a search of the ranges under it. That beats a
+//! radix tree (nginx's `ngx_radix32tree_find`, a node a bit) and a
+//! path-compressed trie: ~/wafi-work/perf-io/ipbench.
 
 use super::traits::{Operator, OperatorResult};
 use crate::error::{Error, Result};
@@ -40,12 +43,121 @@ impl Network {
     }
 }
 
+/// An address as a number, for [`Ranges`].
+trait Address: Copy + Ord {
+    /// The next address, if there is one.
+    fn next(self) -> Option<Self>;
+}
+
+impl Address for u32 {
+    fn next(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+}
+
+impl Address for u128 {
+    fn next(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+}
+
+/// Address ranges `starts[i]..=ends[i]`, sorted, none overlapping or
+/// touching another (those are merged).
+struct Ranges<T> {
+    starts: Vec<T>,
+    ends: Vec<T>,
+}
+
+impl<T: Address> Ranges<T> {
+    fn new(mut ranges: Vec<(T, T)>) -> Self {
+        ranges.sort_unstable();
+        let (mut starts, mut ends): (Vec<T>, Vec<T>) = (Vec::new(), Vec::new());
+        for (start, end) in ranges {
+            match ends.last_mut() {
+                Some(last) if start <= *last || last.next() == Some(start) => {
+                    *last = end.max(*last);
+                }
+                _ => {
+                    starts.push(start);
+                    ends.push(end);
+                }
+            }
+        }
+        Self { starts, ends }
+    }
+
+    /// Whether a range of `starts[from..to]` holds `ip`.
+    #[inline(always)]
+    fn holds(&self, ip: T, from: usize, to: usize) -> bool {
+        let starts = &self.starts[from..to];
+        if starts.len() <= 8 {
+            // A short list read through, without a branch per range
+            return starts
+                .iter()
+                .zip(&self.ends[from..to])
+                .fold(false, |hit, (&start, &end)| {
+                    hit | (start <= ip && ip <= end)
+                });
+        }
+        // The last range starting at or before ip
+        let n = starts.partition_point(|&start| start <= ip);
+        n > 0 && self.ends[from + n - 1] >= ip
+    }
+
+    #[inline]
+    fn contains(&self, ip: T) -> bool {
+        self.holds(ip, 0, self.starts.len())
+    }
+}
+
+/// From how many IPv4 ranges on [`V4Ranges`] keeps its index (256 KiB).
+const INDEX_FROM: usize = 1024;
+
+/// The IPv4 ranges, and for a long list an index on the top 16 bits:
+/// `first[h]` is the first range that ends at or after `h << 16`, so the
+/// range holding an address of block `h`, if any, is one of
+/// `first[h]..=first[h + 1]`, a range or two for most blocks.
+struct V4Ranges {
+    ranges: Ranges<u32>,
+    first: Option<Box<[u32]>>,
+}
+
+impl V4Ranges {
+    fn new(ranges: Vec<(u32, u32)>) -> Self {
+        let ranges = Ranges::new(ranges);
+        let first = (ranges.starts.len() >= INDEX_FROM).then(|| {
+            let mut first = Vec::with_capacity(65537);
+            let mut i = 0;
+            for block in 0..=65536u64 {
+                while i < ranges.ends.len() && u64::from(ranges.ends[i]) < block << 16 {
+                    i += 1;
+                }
+                first.push(i as u32);
+            }
+            first.into_boxed_slice()
+        });
+        Self { ranges, first }
+    }
+
+    #[inline(always)]
+    fn contains(&self, ip: u32) -> bool {
+        match &self.first {
+            Some(first) => {
+                let block = (ip >> 16) as usize;
+                let to = (first[block + 1] as usize + 1).min(self.ranges.starts.len());
+                self.ranges.holds(ip, first[block] as usize, to)
+            }
+            None => self.ranges.contains(ip),
+        }
+    }
+}
+
 /// IP match operator (@ipMatch).
 pub struct IpMatchOperator {
-    /// IPv4 networks (IPv4-mapped IPv6 ones too): bits, mask.
-    v4: Vec<(u32, u32)>,
+    /// IPv4 networks (IPv4-mapped IPv6 ones too).
+    v4: V4Ranges,
     /// The other IPv6 networks.
-    v6: Vec<(u128, u128)>,
+    v6: Ranges<u128>,
     /// Whether the rule negates the operator (`!@ipMatch`), which decides
     /// what a value with a NUL byte gives (see [`Operator::execute`]).
     negated: bool,
@@ -93,13 +205,13 @@ impl IpMatchOperator {
         let (mut v4, mut v6) = (Vec::new(), Vec::new());
         for network in networks {
             match network {
-                Network::V4 { bits, mask } => v4.push((bits, mask)),
-                Network::V6 { bits, mask } => v6.push((bits, mask)),
+                Network::V4 { bits, mask } => v4.push((bits, bits | !mask)),
+                Network::V6 { bits, mask } => v6.push((bits, bits | !mask)),
             }
         }
         Self {
-            v4,
-            v6,
+            v4: V4Ranges::new(v4),
+            v6: Ranges::new(v6),
             negated: false,
         }
     }
@@ -155,28 +267,14 @@ impl IpMatchOperator {
         })
     }
 
-    /// Check if an IP is in any of the networks: a long list eight at a
-    /// time, without a branch inside the eight.
+    /// Check if an IP is in any of the networks.
     fn contains(&self, ip: &IpAddr) -> bool {
-        fn any<T: Copy + std::ops::BitAnd<Output = T> + PartialEq>(
-            networks: &[(T, T)],
-            ip: T,
-        ) -> bool {
-            if networks.len() <= 8 {
-                return networks.iter().any(|&(bits, mask)| ip & mask == bits);
-            }
-            networks.chunks(8).any(|chunk| {
-                chunk
-                    .iter()
-                    .fold(false, |hit, &(bits, mask)| hit | (ip & mask == bits))
-            })
-        }
         match (ip, ip.to_canonical()) {
-            (_, IpAddr::V4(v4)) if any(&self.v4, u32::from(v4)) => true,
+            (_, IpAddr::V4(v4)) if self.v4.contains(u32::from(v4)) => true,
             (IpAddr::V4(_), _) => false,
             // An IPv6 address, IPv4-mapped or not, is in the IPv6 networks
             // that cover it (`::/0`, `::/80` hold the mapped ones too).
-            (IpAddr::V6(v6), _) => any(&self.v6, u128::from(*v6)),
+            (IpAddr::V6(v6), _) => self.v6.contains(u128::from(*v6)),
         }
     }
 }
@@ -426,11 +524,90 @@ mod tests {
     }
 
     #[test]
-    fn long_lists_match_in_chunks() {
+    fn long_lists_match() {
         let list: Vec<String> = (0..37).map(|i| format!("10.{i}.0.0/16")).collect();
         let op = IpMatchOperator::new(&list.join(",")).unwrap();
         for i in 0..40 {
             assert_eq!(op.execute(&format!("10.{i}.1.2")).matched, i < 37, "{i}");
+        }
+    }
+
+    /// The ranges (read through, searched, indexed) hold what the networks
+    /// hold, one by one: random lists, addresses in, at the edges of and
+    /// just outside their networks, and random ones.
+    #[test]
+    fn ranges_hold_what_the_networks_hold() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for size in [1usize, 3, 8, 9, 20, 300, INDEX_FROM - 1, INDEX_FROM, 5000] {
+            let networks: Vec<Network> = (0..size)
+                .map(|i| {
+                    let r = next();
+                    if i % 4 == 3 {
+                        // IPv6, under a few /32s so that some overlap
+                        let prefix = (32 + r % 97) as u8;
+                        let addr = (u128::from(0x2001_0db8u32 + (r >> 40) as u32 % 4) << 96)
+                            | u128::from(next()) << 32;
+                        Network::new(IpAddr::V6(Ipv6Addr::from(addr)), prefix)
+                    } else {
+                        let prefix = [8u8, 12, 16, 20, 24, 24, 28, 31, 32, 0][(r % 10) as usize];
+                        // A rare /0 or /8 would cover everything
+                        let prefix = if size > 20 && prefix < 12 { 24 } else { prefix };
+                        Network::new(IpAddr::V4(Ipv4Addr::from((r >> 32) as u32)), prefix)
+                    }
+                })
+                .collect();
+            let op = IpMatchOperator::from_networks(networks.clone());
+            assert_eq!(
+                op.v4.first.is_some(),
+                op.v4.ranges.starts.len() >= INDEX_FROM
+            );
+            let naive = |ip: &IpAddr| {
+                networks.iter().any(|n| match (*n, ip.to_canonical(), ip) {
+                    (Network::V4 { bits, mask }, IpAddr::V4(v4), _) => u32::from(v4) & mask == bits,
+                    (Network::V6 { bits, mask }, _, IpAddr::V6(v6)) => {
+                        u128::from(*v6) & mask == bits
+                    }
+                    _ => false,
+                })
+            };
+            let mut probes: Vec<IpAddr> = Vec::new();
+            for n in &networks {
+                match *n {
+                    Network::V4 { bits, mask } => {
+                        for a in [
+                            bits,
+                            bits | !mask,
+                            bits.wrapping_sub(1),
+                            (bits | !mask).wrapping_add(1),
+                        ] {
+                            probes.push(IpAddr::V4(Ipv4Addr::from(a)));
+                        }
+                        probes.push(IpAddr::V6(Ipv4Addr::from(bits).to_ipv6_mapped()));
+                    }
+                    Network::V6 { bits, mask } => {
+                        for a in [
+                            bits,
+                            bits | !mask,
+                            bits.wrapping_sub(1),
+                            (bits | !mask).wrapping_add(1),
+                        ] {
+                            probes.push(IpAddr::V6(Ipv6Addr::from(a)));
+                        }
+                    }
+                }
+            }
+            for _ in 0..2000 {
+                probes.push(IpAddr::V4(Ipv4Addr::from(next() as u32)));
+            }
+            for ip in &probes {
+                assert_eq!(op.contains(ip), naive(ip), "{size} networks, {ip}");
+            }
         }
     }
 

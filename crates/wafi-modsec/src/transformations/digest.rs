@@ -67,30 +67,10 @@ fn md5_block(h: &mut [u32; 4], block: &[u8; 64]) {
                 let i = $r * 16 + j * 4;
                 let g = |i: usize| $g(i) % 16;
                 let s = $s;
-                a = b.wrapping_add(
-                    a.wrapping_add(k[i])
-                        .wrapping_add(m[g(i)])
-                        .wrapping_add(md5_f($r, b, c, d))
-                        .rotate_left(s[0]),
-                );
-                d = a.wrapping_add(
-                    d.wrapping_add(k[i + 1])
-                        .wrapping_add(m[g(i + 1)])
-                        .wrapping_add(md5_f($r, a, b, c))
-                        .rotate_left(s[1]),
-                );
-                c = d.wrapping_add(
-                    c.wrapping_add(k[i + 2])
-                        .wrapping_add(m[g(i + 2)])
-                        .wrapping_add(md5_f($r, d, a, b))
-                        .rotate_left(s[2]),
-                );
-                b = c.wrapping_add(
-                    b.wrapping_add(k[i + 3])
-                        .wrapping_add(m[g(i + 3)])
-                        .wrapping_add(md5_f($r, c, d, a))
-                        .rotate_left(s[3]),
-                );
+                a = md5_step($r, a, b, c, d, k[i], m[g(i)], s[0]);
+                d = md5_step($r, d, a, b, c, k[i + 1], m[g(i + 1)], s[1]);
+                c = md5_step($r, c, d, a, b, k[i + 2], m[g(i + 2)], s[2]);
+                b = md5_step($r, b, c, d, a, k[i + 3], m[g(i + 3)], s[3]);
             }
         };
     }
@@ -103,17 +83,32 @@ fn md5_block(h: &mut [u32; 4], block: &[u8; 64]) {
     }
 }
 
-/// Round `r`'s function of MD5.
+/// One step of round `r`: `b + ((a + f(b, c, d) + K + M) <<< s)`.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn md5_f(r: usize, b: u32, c: u32, d: u32) -> u32 {
-    match r {
+fn md5_step(r: usize, a: u32, b: u32, c: u32, d: u32, k: u32, m: u32, s: u32) -> u32 {
+    let f = match r {
         0 => d ^ (b & (c ^ d)),
-        // (b & d) | (c & !d): the two never overlap, so a sum, and the
-        // half without b waits for nothing.
-        1 => (c & !d).wrapping_add(b & d),
+        1 => {
+            // (b & d) | (c & !d): the two never overlap, so a sum, and the
+            // half without b is added to a while b is still being worked
+            // out. Added to the sum apart, around the message word: written
+            // as one term, LLVM folds the two halves back into the masked
+            // merge ((b ^ c) & d) ^ c, two operations longer on b's path
+            // (16 steps a block, ~10% of MD5's time; OpenSSL's
+            // md5-x86_64 adds them apart too).
+            let t = a.wrapping_add(k).wrapping_add(c & !d).wrapping_add(m);
+            return b.wrapping_add(t.wrapping_add(b & d).rotate_left(s));
+        }
         2 => b ^ c ^ d,
         _ => c ^ (b | !d),
-    }
+    };
+    b.wrapping_add(
+        a.wrapping_add(k)
+            .wrapping_add(m)
+            .wrapping_add(f)
+            .rotate_left(s),
+    )
 }
 
 /// The 20-byte SHA-1 digest.
