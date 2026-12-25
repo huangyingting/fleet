@@ -334,12 +334,12 @@ impl Reader {
 
     /// The data offset a record value past the nodes points at.
     fn data_offset(&self, value: usize) -> anyhow::Result<usize> {
-        let offset = value - self.node_count - 16;
-        ensure!(
-            offset < self.bytes.len() - self.data,
-            "MaxMind record points past the data"
-        );
-        Ok(offset)
+        // Values from node_count + 1 to node_count + 15 fall in the 16-byte
+        // separator between the tree and the data: not valid records.
+        let offset = value
+            .checked_sub(self.node_count + 16)
+            .filter(|&offset| offset < self.bytes.len() - self.data);
+        offset.ok_or_else(|| anyhow::anyhow!("MaxMind record points outside the data"))
     }
 
     /// The record of the network holding `ip`, if any.
