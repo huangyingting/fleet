@@ -470,14 +470,14 @@ struct EndWith {
     end: SpanEnd,
 }
 
-impl hyper::body::Body for EndWith {
+impl http_body::Body for EndWith {
     type Data = axum::body::Bytes;
     type Error = axum::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         if let std::task::Poll::Ready(None) = &polled {
             drop(self.end.0.take().map(|e| SpanEnd(Some(e))));
@@ -489,7 +489,7 @@ impl hyper::body::Body for EndWith {
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> hyper::body::SizeHint {
+    fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
     }
 }

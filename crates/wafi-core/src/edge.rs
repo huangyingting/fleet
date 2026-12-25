@@ -5,19 +5,19 @@
 //! nearly full), ones whose client stopped taking a response, and silent
 //! WebSockets.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, Weak};
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use dashmap::DashMap;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -241,224 +241,15 @@ pub struct GuardedStream<S> {
     _guard: ConnectionGuard,
     _ja4: Option<crate::security::ja4::Ja4Guard>,
     activity: Registration,
-    h2: H2Meter,
-    flooded: wafi_common::metrics::IntCounter,
 }
 
 impl<S: ConnInfo> GuardedStream<S> {
     fn alpn(&self) -> Option<&[u8]> {
         self.inner.alpn()
     }
-
-    fn disable_h2_meter(&mut self) {
-        self.h2.state = MeterState::Off;
-    }
 }
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-/// Control frames a client may send at once, and per second after that.
-const H2_CONTROL_BURST: f64 = 500.0;
-const H2_CONTROL_PER_SEC: f64 = 50.0;
-
-/// Watches an HTTP/2 client's frames for floods of frames that cost the
-/// server work but carry no request: PING and SETTINGS (each answered),
-/// PRIORITY, and empty DATA. (WINDOW_UPDATE is not counted: downloads
-/// legitimately send many.) Reads frame headers only; other protocols turn
-/// it off at the first bytes.
-struct H2Meter {
-    state: MeterState,
-    tokens: f64,
-    last: std::time::Instant,
-    fingerprint: H2Fingerprinting,
-}
-
-enum MeterState {
-    Preface(usize),
-    Header([u8; 9], usize),
-    /// Bytes left of a frame's payload, kept when the fingerprint wants it.
-    Payload(usize, bool),
-    Off,
-}
-
-/// The client's first SETTINGS frame and connection WINDOW_UPDATE, read
-/// as they pass (`SETTINGS|WINDOW_UPDATE`, as `1:65536;2:0;4:6291456|15663105`;
-/// `00` for a WINDOW_UPDATE not sent before the first request).
-#[derive(Default)]
-struct H2Fingerprinting {
-    settings: Option<String>,
-    window: Option<u32>,
-    /// The payload being read (kind, bytes).
-    payload: Option<(u8, Vec<u8>)>,
-    done: bool,
-    ready: Option<String>,
-}
-
-impl H2Fingerprinting {
-    fn frame(&mut self, kind: u8, flags: u8, stream: u32, len: usize) -> bool {
-        if self.done {
-            return false;
-        }
-        match kind {
-            // HEADERS: the first request; what was sent before it is all.
-            1 => {
-                self.finish();
-                false
-            }
-            4 if flags & 1 == 0 && self.settings.is_none() && len <= 120 => {
-                self.payload = Some((4, Vec::with_capacity(len)));
-                true
-            }
-            8 if stream == 0 && self.window.is_none() && len == 4 => {
-                self.payload = Some((8, Vec::with_capacity(4)));
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn bytes(&mut self, data: &[u8]) {
-        if let Some((_, buf)) = &mut self.payload {
-            buf.extend_from_slice(data);
-        }
-    }
-
-    fn end(&mut self) {
-        match self.payload.take() {
-            Some((4, buf)) => {
-                let settings: Vec<String> = buf
-                    .as_chunks::<6>()
-                    .0
-                    .iter()
-                    .map(|s| {
-                        format!(
-                            "{}:{}",
-                            u16::from_be_bytes([s[0], s[1]]),
-                            u32::from_be_bytes([s[2], s[3], s[4], s[5]])
-                        )
-                    })
-                    .collect();
-                self.settings = Some(settings.join(";"));
-            }
-            Some((8, buf)) if buf.len() == 4 => {
-                self.window =
-                    Some(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0x7fff_ffff);
-            }
-            _ => {}
-        }
-        if self.settings.is_some() && self.window.is_some() {
-            self.finish();
-        }
-    }
-
-    fn finish(&mut self) {
-        if self.done {
-            return;
-        }
-        self.done = true;
-        if let Some(settings) = self.settings.take() {
-            let window = self.window.map_or("00".to_string(), |w| w.to_string());
-            self.ready = Some(format!("{settings}|{window}"));
-        }
-    }
-}
-
-impl H2Meter {
-    fn new() -> Self {
-        Self {
-            state: MeterState::Preface(0),
-            tokens: H2_CONTROL_BURST,
-            last: std::time::Instant::now(),
-            fingerprint: H2Fingerprinting::default(),
-        }
-    }
-
-    /// Whether it still reads (an HTTP/2 connection).
-    fn active(&self) -> bool {
-        !matches!(self.state, MeterState::Off)
-    }
-
-    /// Feed received bytes; false when the client floods control frames.
-    fn feed(&mut self, mut data: &[u8]) -> bool {
-        while !data.is_empty() {
-            match &mut self.state {
-                MeterState::Off => return true,
-                MeterState::Preface(seen) => {
-                    let take = (H2_PREFACE.len() - *seen).min(data.len());
-                    if data[..take] != H2_PREFACE[*seen..*seen + take] {
-                        self.state = MeterState::Off;
-                        return true;
-                    }
-                    *seen += take;
-                    data = &data[take..];
-                    if *seen == H2_PREFACE.len() {
-                        self.state = MeterState::Header([0; 9], 0);
-                    }
-                }
-                MeterState::Header(header, have) => {
-                    let take = (9 - *have).min(data.len());
-                    header[*have..*have + take].copy_from_slice(&data[..take]);
-                    *have += take;
-                    data = &data[take..];
-                    if *have == 9 {
-                        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-                        let (kind, flags) = (header[3], header[4]);
-                        let stream =
-                            u32::from_be_bytes([header[5], header[6], header[7], header[8]])
-                                & 0x7fff_ffff;
-                        let control = match kind {
-                            // SETTINGS, PING: not acknowledgements.
-                            4 | 6 => flags & 1 == 0,
-                            // PRIORITY.
-                            2 => true,
-                            // Empty DATA that does not end the stream.
-                            0 => len == 0 && flags & 1 == 0,
-                            _ => false,
-                        };
-                        if control && !self.take() {
-                            return false;
-                        }
-                        let keep = self.fingerprint.frame(kind, flags, stream, len);
-                        self.state = if len > 0 {
-                            MeterState::Payload(len, keep)
-                        } else {
-                            if keep {
-                                self.fingerprint.end();
-                            }
-                            MeterState::Header([0; 9], 0)
-                        };
-                    }
-                }
-                MeterState::Payload(left, keep) => {
-                    let take = (*left).min(data.len());
-                    if *keep {
-                        self.fingerprint.bytes(&data[..take]);
-                    }
-                    *left -= take;
-                    data = &data[take..];
-                    if *left == 0 {
-                        if *keep {
-                            self.fingerprint.end();
-                        }
-                        self.state = MeterState::Header([0; 9], 0);
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    fn take(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        let refill = now.duration_since(self.last).as_secs_f64() * H2_CONTROL_PER_SEC;
-        self.last = now;
-        self.tokens = (self.tokens + refill).min(H2_CONTROL_BURST);
-        if self.tokens < 1.0 {
-            return false;
-        }
-        self.tokens -= 1.0;
-        true
-    }
-}
 
 impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
     fn poll_read(
@@ -477,19 +268,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
         if buf.filled().len() > before {
             activity.last_io.store(now_ms(), Ordering::Relaxed);
-            if self.h2.active() {
-                if !self.h2.feed(&buf.filled()[before..]) {
-                    // An HTTP/2 control-frame flood: drop what was read and
-                    // end the connection.
-                    buf.set_filled(before);
-                    self.flooded.inc();
-                    activity.close();
-                    return Poll::Ready(Ok(()));
-                }
-                if let Some(fingerprint) = self.h2.fingerprint.ready.take() {
-                    let _ = activity.h2_fingerprint.set(fingerprint.into());
-                }
-            }
         }
         result
     }
@@ -561,9 +339,9 @@ pub struct Activity {
     last_io: AtomicU64,
     /// Upgraded to a WebSocket: judged by traffic, not by requests.
     upgraded: AtomicBool,
-    /// Per HTTP/2 response: when it last handed data over without being
-    /// asked for more (0: not waiting on the client).
-    streams: Mutex<Vec<Weak<AtomicU64>>>,
+    /// Per HTTP/2 stream waiting on client flow control or socket write:
+    /// timestamp (ms) when the stall began.
+    h2_waiting: Mutex<HashMap<u32, u64>>,
     /// The same for the HTTP/1 response (one at a time).
     handed: AtomicU64,
     closed: AtomicBool,
@@ -582,7 +360,7 @@ impl Activity {
             idle_since: AtomicU64::new(now),
             last_io: AtomicU64::new(now),
             upgraded: AtomicBool::new(false),
-            streams: Mutex::new(Vec::new()),
+            h2_waiting: Mutex::new(HashMap::new()),
             handed: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             waker: futures_util::task::AtomicWaker::new(),
@@ -649,12 +427,11 @@ impl Connections {
             } else if stalled(a.handed.load(Ordering::Relaxed)) {
                 Some(1)
             } else {
-                let mut streams = a.streams.lock().unwrap();
-                streams.retain(|s| s.strong_count() > 0);
-                streams
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .any(|s| stalled(s.load(Ordering::Relaxed)))
+                a.h2_waiting
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|&since| stalled(since))
                     .then_some(1)
             };
             if let Some(reason) = reason {
@@ -690,83 +467,6 @@ impl Drop for Registration {
     }
 }
 
-/// A response body that reports to its connection's [`Activity`]: the
-/// request counts as in flight until it is dropped, and a body waiting on
-/// the client is noted for the sweep.
-pub(crate) struct Tracked {
-    inner: axum::body::Body,
-    activity: Arc<Activity>,
-    /// When data was last handed over without the next frame being asked
-    /// for (0: not waiting on the client): the connection's own slot for
-    /// HTTP/1, one per stream for HTTP/2.
-    handed: Option<Arc<AtomicU64>>,
-}
-
-impl Tracked {
-    /// Counts a request in flight on the connection.
-    fn start(activity: &Activity) {
-        activity.active.fetch_add(1, Ordering::AcqRel);
-        activity.requests.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Tracks a response's body (its request counted by [`Tracked::start`]).
-    fn new(activity: Arc<Activity>, inner: axum::body::Body, http1: bool) -> Self {
-        let handed = (!http1).then(|| {
-            let handed = Arc::new(AtomicU64::new(0));
-            activity
-                .streams
-                .lock()
-                .unwrap()
-                .push(Arc::downgrade(&handed));
-            handed
-        });
-        Self {
-            inner,
-            activity,
-            handed,
-        }
-    }
-
-    fn handed(&self) -> &AtomicU64 {
-        self.handed.as_deref().unwrap_or(&self.activity.handed)
-    }
-}
-
-impl hyper::body::Body for Tracked {
-    type Data = bytes::Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        let result = Pin::new(&mut self.inner).poll_frame(cx);
-        let waiting = matches!(&result, Poll::Ready(Some(Ok(_))));
-        self.handed()
-            .store(if waiting { now_ms() } else { 0 }, Ordering::Relaxed);
-        result
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-impl Drop for Tracked {
-    fn drop(&mut self) {
-        if self.handed.is_none() {
-            self.activity.handed.store(0, Ordering::Relaxed);
-        }
-        if self.activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.activity.idle_since.store(now_ms(), Ordering::Relaxed);
-        }
-    }
-}
-
 /// The HTTP/2 fingerprint of a request's connection (request extension).
 #[derive(Clone, Debug)]
 pub struct H2Fingerprint(pub Arc<str>);
@@ -788,8 +488,6 @@ pub struct EdgeAcceptor<A> {
     /// TLS client fingerprints refused before the handshake (`ja4_deny`,
     /// JA4 bans).
     refuse_ja4: RefuseJa4,
-    /// Connections closed for HTTP/2 control-frame floods.
-    flooded: wafi_common::metrics::IntCounter,
 }
 
 impl<A, S> Accept<TcpStream, S> for EdgeAcceptor<A>
@@ -811,7 +509,6 @@ where
         let connections = self.connections.clone();
         let refuse = self.refuse.clone();
         let refuse_ja4 = self.refuse_ja4.clone();
-        let flooded = self.flooded.clone();
         Box::pin(async move {
             let peer = stream.peer_addr()?;
             // A banned client gets nothing, not even a TLS handshake (an
@@ -858,8 +555,6 @@ where
                     _guard: guard,
                     _ja4: fingerprint,
                     activity: connections.register(peer),
-                    h2: H2Meter::new(),
-                    flooded,
                 },
                 service,
             ))
@@ -867,15 +562,16 @@ where
     }
 }
 
-fn h2_builder(edge: &Edge) -> hyper::server::conn::http2::Builder<TokioExecutor> {
-    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-    builder
-        .timer(TokioTimer::new())
-        .max_concurrent_streams(edge.http2_max_concurrent_streams)
-        .max_header_list_size(edge.max_header_bytes as u32)
-        .keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(20));
-    builder
+fn h2_server_config(edge: &Edge) -> wafi_http::h2::server::H2ServerConfig {
+    wafi_http::h2::server::H2ServerConfig {
+        max_concurrent_streams: edge.http2_max_concurrent_streams,
+        max_header_list_size: edge.max_header_bytes.max(8192),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_timeout: Duration::from_secs(20),
+        header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
+        drain_grace: DRAIN,
+        ..Default::default()
+    }
 }
 
 fn h1_server_config(edge: &Edge) -> wafi_http::h1::server::ServerConfig {
@@ -927,57 +623,45 @@ impl wafi_http::h1::server::ServerHooks for EdgeH1Hooks {
     }
 }
 
-/// Replays bytes already read during cleartext protocol sniffing before
-/// delegating reads to `inner` (used only for cleartext h2c prior-knowledge).
-struct PrefixedIo<S> {
-    prefix: Vec<u8>,
-    pos: usize,
-    inner: S,
+/// Hooks connecting `wafi_http::h2::server` directly to [`Activity`] and
+/// HTTP/2 flood metrics.
+struct EdgeH2Hooks {
+    activity: Arc<Activity>,
+    flooded: wafi_common::metrics::IntCounter,
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIo<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.pos < self.prefix.len() {
-            let take = (self.prefix.len() - self.pos).min(buf.remaining());
-            buf.put_slice(&self.prefix[self.pos..self.pos + take]);
-            self.pos += take;
-            return Poll::Ready(Ok(()));
+impl wafi_http::h2::server::H2ServerHooks for EdgeH2Hooks {
+    #[inline]
+    fn on_stream_start(&self) {
+        self.activity.active.fetch_add(1, Ordering::AcqRel);
+        self.activity.requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn on_stream_end(&self) {
+        if self.activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.activity.idle_since.store(now_ms(), Ordering::Relaxed);
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    #[inline]
+    fn on_stream_waiting(&self, stream_id: u32, waiting: bool) {
+        let mut map = self.activity.h2_waiting.lock().unwrap();
+        if waiting {
+            map.insert(stream_id, now_ms());
+        } else {
+            map.remove(&stream_id);
+        }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    #[inline]
+    fn on_h2_flood(&self) {
+        self.flooded.inc();
     }
 
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+    #[inline]
+    fn on_h2_fingerprint(&self, fingerprint: &str) {
+        let _ = self.activity.h2_fingerprint.set(Arc::from(fingerprint));
     }
 }
 
@@ -1406,7 +1090,7 @@ pub async fn serve_public(
         let security = app.security.clone();
         Arc::new(move |ja4, ip| security.refuse_ja4(ja4, ip))
     };
-    let h2 = h2_builder(&edge);
+    let h2 = h2_server_config(&edge);
     let h1 = h1_server_config(&edge);
     let listen = listener.local_addr()?;
     let flooded = app
@@ -1423,7 +1107,6 @@ pub async fn serve_public(
                 connections: app.connections.clone(),
                 refuse,
                 refuse_ja4,
-                flooded,
             }
         };
     }
@@ -1439,6 +1122,7 @@ pub async fn serve_public(
                 acceptor,
                 h1,
                 h2,
+                flooded,
                 header_timeout,
                 stop,
             )
@@ -1462,6 +1146,7 @@ pub async fn serve_public(
                 acceptor,
                 h1,
                 h2,
+                flooded,
                 header_timeout,
                 stop,
             )
@@ -1481,7 +1166,8 @@ async fn accept_loops<A>(
     listener: std::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
     h1: wafi_http::h1::server::ServerConfig,
-    h2: hyper::server::conn::http2::Builder<TokioExecutor>,
+    h2: wafi_http::h2::server::H2ServerConfig,
+    flooded: wafi_common::metrics::IntCounter,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
@@ -1507,6 +1193,7 @@ where
             acceptor,
             h1,
             h2,
+            flooded,
             header_timeout,
             stop,
         )
@@ -1516,10 +1203,11 @@ where
     let mut finished = Vec::with_capacity(cores);
     for i in 0..cores {
         let listener = listener.try_clone()?;
-        let (service, acceptor, h2, stop) = (
+        let (service, acceptor, h2, flooded, stop) = (
             service.clone(),
             acceptor.clone(),
             h2.clone(),
+            flooded.clone(),
             stop.clone(),
         );
         let (done, wait) = tokio::sync::oneshot::channel();
@@ -1540,6 +1228,7 @@ where
                                 acceptor,
                                 h1,
                                 h2,
+                                flooded,
                                 header_timeout,
                                 stop,
                             )
@@ -1627,70 +1316,54 @@ async fn serve_h1<S>(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_h2<S>(
-    io: S,
-    activity: Arc<Activity>,
+    stream: GuardedStream<S>,
+    prefix: &[u8],
+    flooded: wafi_common::metrics::IntCounter,
     peer: SocketAddr,
     tls: Option<Arc<TlsInfo>>,
     public: crate::PublicService,
-    h2: Arc<hyper::server::conn::http2::Builder<TokioExecutor>>,
-    header_timeout: Duration,
+    cfg: wafi_http::h2::server::H2ServerConfig,
     drain: tokio::sync::watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let activity = stream.activity.activity.clone();
     let served = activity.clone();
-    let service = tower::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-        req.extensions_mut()
-            .insert(axum::extract::ConnectInfo(peer));
-        if let Some(tls) = &tls {
-            req.extensions_mut().insert(tls.clone());
-        }
-        if let Some(fingerprint) = served.h2_fingerprint.get() {
-            req.extensions_mut()
-                .insert(H2Fingerprint(fingerprint.clone()));
-        }
-        Tracked::start(&served);
-        let response = match &public {
-            crate::PublicService::Router(router) => {
-                futures_util::future::Either::Left(tower::ServiceExt::oneshot(router.clone(), req))
-            }
-            crate::PublicService::Direct(gw) => futures_util::future::Either::Right(Box::pin(
-                futures_util::FutureExt::map(
-                    crate::serve_request(gw.clone(), peer, req.map(axum::body::Body::new)),
-                    Ok::<_, std::convert::Infallible>,
-                ),
-            )),
-        };
-        let activity = served.clone();
+    let hooks = EdgeH2Hooks { activity, flooded };
+    let _ = wafi_http::h2::server::serve(stream, prefix, cfg, drain, hooks, move |req| {
+        let public = public.clone();
+        let tls = tls.clone();
+        let served = served.clone();
         async move {
-            let response = response.await?;
-            let (parts, body) = response.into_parts();
-            let body = Tracked::new(activity, body, false);
-            Ok::<_, std::convert::Infallible>(axum::http::Response::from_parts(parts, body))
+            let (parts, body) = req.into_parts();
+            let body = if http_body::Body::is_end_stream(&body) {
+                axum::body::Body::empty()
+            } else {
+                axum::body::Body::new(body)
+            };
+            let mut req = axum::http::Request::from_parts(parts, body);
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            if let Some(tls) = tls {
+                req.extensions_mut().insert(tls);
+            }
+            if let Some(fingerprint) = served.h2_fingerprint.get() {
+                req.extensions_mut()
+                    .insert(H2Fingerprint(fingerprint.clone()));
+            }
+            match &public {
+                crate::PublicService::Direct(gw) => {
+                    crate::serve_request(gw.clone(), peer, req).await
+                }
+                crate::PublicService::Router(router) => {
+                    tower::ServiceExt::oneshot(router.clone(), req)
+                        .await
+                        .expect("axum Router is infallible")
+                }
+            }
         }
-    });
-    let service = hyper_util::service::TowerToHyperService::new(service);
-    let conn = h2.serve_connection(hyper_util::rt::TokioIo::new(io), service);
-    tokio::pin!(conn);
-    tokio::select! {
-        _ = conn.as_mut() => return,
-        _ = until_set(drain) => {}
-    }
-    tokio::select! {
-        _ = conn.as_mut() => return,
-        _ = tokio::time::sleep(DRAIN_GRACE) => {}
-    }
-    let first_request = async {
-        while activity.requests.load(Ordering::Acquire) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::select! {
-        _ = conn.as_mut() => return,
-        _ = tokio::time::timeout(header_timeout, first_request) => {}
-    }
-    conn.as_mut().graceful_shutdown();
-    let _ = conn.await;
+    })
+    .await;
 }
 
 /// Sniff cleartext or non-ALPN connections for HTTP/2 prior knowledge
@@ -1755,7 +1428,8 @@ async fn accept_loop<A>(
     listener: tokio::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
     h1: wafi_http::h1::server::ServerConfig,
-    h2: hyper::server::conn::http2::Builder<TokioExecutor>,
+    h2: wafi_http::h2::server::H2ServerConfig,
+    flooded: wafi_common::metrics::IntCounter,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
@@ -1764,7 +1438,6 @@ where
     A::Future: Send + 'static,
     A::Stream: AsyncRead + AsyncWrite + Unpin + Send + ConnInfo + 'static,
 {
-    let h2 = Arc::new(h2);
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
     let stopped = until_set(stop);
@@ -1783,7 +1456,8 @@ where
                         continue;
                     }
                 };
-                let (acceptor, public, h2) = (acceptor.clone(), public.clone(), h2.clone());
+                let (acceptor, public, h2, flooded) =
+                    (acceptor.clone(), public.clone(), h2.clone(), flooded.clone());
                 let mut drain = drain_rx.clone();
                 connections.spawn(async move {
                     let mut stream = match acceptor.accept(tcp, ()).await {
@@ -1793,11 +1467,9 @@ where
                             return;
                         }
                     };
-                    let activity = stream.activity.activity.clone();
                     let tls = stream.tls.clone().filter(|_| tls_details);
                     match stream.alpn() {
                         Some(b"http/1.1") => {
-                            stream.disable_h2_meter();
                             serve_h1(
                                 stream,
                                 wafi_http::buf::ConnBuf::new(),
@@ -1810,17 +1482,7 @@ where
                             .await;
                         }
                         Some(b"h2") => {
-                            serve_h2(
-                                stream,
-                                activity,
-                                peer,
-                                tls,
-                                public,
-                                h2,
-                                header_timeout,
-                                drain,
-                            )
-                            .await;
+                            serve_h2(stream, &[], flooded, peer, tls, public, h2, drain).await;
                         }
                         _ => {
                             let Some((is_h2, buf)) =
@@ -1829,24 +1491,18 @@ where
                                 return;
                             };
                             if is_h2 {
-                                let prefixed = PrefixedIo {
-                                    prefix: buf.filled().to_vec(),
-                                    pos: 0,
-                                    inner: stream,
-                                };
                                 serve_h2(
-                                    prefixed,
-                                    activity,
+                                    stream,
+                                    buf.filled(),
+                                    flooded,
                                     peer,
                                     tls,
                                     public,
                                     h2,
-                                    header_timeout,
                                     drain,
                                 )
                                 .await;
                             } else {
-                                stream.disable_h2_meter();
                                 serve_h1(stream, buf, peer, tls, public, h1, drain).await;
                             }
                         }
@@ -1879,23 +1535,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn frame(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
-        let len = payload.len() as u32;
-        let mut f = vec![
-            (len >> 16) as u8,
-            (len >> 8) as u8,
-            len as u8,
-            kind,
-            flags,
-            0,
-            0,
-            0,
-            1,
-        ];
-        f.extend_from_slice(payload);
-        f
-    }
 
     #[test]
     fn x25519_shares_are_taken_without_a_retry() {
@@ -1961,73 +1600,5 @@ mod tests {
                 Some(rustls::HandshakeKind::FullWithHelloRetryRequest)
             )
         );
-    }
-
-    #[test]
-    fn h2_fingerprints_are_read_as_they_pass() {
-        let on_stream = |kind: u8, flags: u8, stream: u32, payload: &[u8]| {
-            let len = payload.len() as u32;
-            let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags];
-            f.extend_from_slice(&stream.to_be_bytes());
-            f.extend_from_slice(payload);
-            f
-        };
-        let settings: Vec<u8> = [(1u16, 65536u32), (2, 0), (4, 6291456), (6, 262144)]
-            .iter()
-            .flat_map(|(id, v)| id.to_be_bytes().into_iter().chain(v.to_be_bytes()))
-            .collect();
-        let mut stream = H2_PREFACE.to_vec();
-        stream.extend(on_stream(4, 0, 0, &settings));
-        stream.extend(on_stream(8, 0, 0, &15663105u32.to_be_bytes()));
-        stream.extend(on_stream(1, 4, 1, b"headers"));
-        // Fed a few bytes at a time, as reads come.
-        let mut meter = H2Meter::new();
-        assert!(stream.chunks(5).all(|c| meter.feed(c)));
-        assert_eq!(
-            meter.fingerprint.ready.as_deref(),
-            Some("1:65536;2:0;4:6291456;6:262144|15663105")
-        );
-        // Without a connection WINDOW_UPDATE before the first request.
-        let mut stream = H2_PREFACE.to_vec();
-        stream.extend(on_stream(4, 0, 0, &settings[..12]));
-        stream.extend(on_stream(1, 4, 1, b"h"));
-        let mut meter = H2Meter::new();
-        assert!(meter.feed(&stream));
-        assert_eq!(meter.fingerprint.ready.as_deref(), Some("1:65536;2:0|00"));
-        // HTTP/1: none.
-        let mut meter = H2Meter::new();
-        assert!(meter.feed(b"GET / HTTP/1.1\r\n\r\n"));
-        assert!(!meter.active());
-        assert!(meter.fingerprint.ready.is_none());
-    }
-
-    #[test]
-    fn h2_control_floods_are_detected() {
-        // A PING flood trips the meter, however the bytes are split.
-        let mut stream = H2_PREFACE.to_vec();
-        for _ in 0..600 {
-            stream.extend(frame(6, 0, &[0; 8]));
-        }
-        let mut meter = H2Meter::new();
-        assert!(
-            !stream.chunks(7).all(|c| meter.feed(c)),
-            "PING flood not detected"
-        );
-
-        // Acknowledgements, WINDOW_UPDATEs and real data do not count.
-        let mut stream = H2_PREFACE.to_vec();
-        for _ in 0..5_000 {
-            stream.extend(frame(4, 1, &[]));
-            stream.extend(frame(8, 0, &[0, 0, 0x10, 0]));
-            stream.extend(frame(0, 0, &[b'x'; 100]));
-        }
-        let mut meter = H2Meter::new();
-        assert!(stream.chunks(1000).all(|c| meter.feed(c)));
-
-        // Not HTTP/2: the meter stands aside.
-        let mut meter = H2Meter::new();
-        assert!(meter.feed(b"GET / HTTP/1.1\r\n\r\n"));
-        assert!(matches!(meter.state, MeterState::Off));
-        assert!(meter.feed(&frame(6, 0, &[0; 8]).repeat(10_000)));
     }
 }

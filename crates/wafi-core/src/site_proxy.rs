@@ -332,9 +332,9 @@ struct Held<B, T> {
     _held: T,
 }
 
-impl<B, T> hyper::body::Body for Held<B, T>
+impl<B, T> http_body::Body for Held<B, T>
 where
-    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B: http_body::Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     T: Unpin,
 {
@@ -344,7 +344,7 @@ where
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
         std::pin::Pin::new(&mut self.inner)
             .poll_frame(cx)
             .map_err(axum::Error::new)
@@ -354,7 +354,7 @@ where
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> hyper::body::SizeHint {
+    fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
     }
 }

@@ -236,28 +236,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axum-server"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1df331683d982a0b9492b38127151e6453639cd34926eb9c07d4cd8c6d22bfc"
-dependencies = [
- "arc-swap",
- "bytes",
- "either",
- "fs-err",
- "http",
- "http-body",
- "hyper",
- "hyper-util",
- "pin-project-lite",
- "rustls",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls",
- "tower-service",
-]
-
-[[package]]
 name = "aya"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -898,16 +876,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "fs-err"
-version = "3.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8facec013726209d526295c247544b8a279dc184aaa6e483c7d3903c20ee1f0f"
-dependencies = [
- "autocfg",
- "tokio",
 ]
 
 [[package]]
@@ -3334,7 +3302,6 @@ dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "axum",
- "axum-server",
  "aya",
  "brotli",
  "brotli-decompressor",
@@ -3345,9 +3312,9 @@ dependencies = [
  "getrandom 0.3.4",
  "h3",
  "h3-quinn",
+ "http-body",
  "http-body-util",
  "hyper",
- "hyper-rustls",
  "hyper-util",
  "instant-acme",
  "ipnet",

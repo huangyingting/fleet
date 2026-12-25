@@ -18,11 +18,9 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use http_body::Frame;
 use http_body_util::BodyExt;
-use hyper::body::Frame;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use wafi_http::h2::client::{H2Client, H2ClientConfig};
 
 /// gRPC status codes the gateway answers with.
 pub mod code {
@@ -96,7 +94,7 @@ pub fn refusal(status: StatusCode, message: &str) -> Response {
     error(status_for(status), message)
 }
 
-pub type GrpcClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
+pub type GrpcClient = H2Client;
 
 /// The HTTP/2 client for upstreams without `upstream_tls`: h2c for
 /// `http://` (prior knowledge), TLS with ALPN for `https://` (the system's
@@ -118,19 +116,14 @@ pub fn shared_client() -> anyhow::Result<&'static GrpcClient> {
 
 /// An HTTP/2 client with its own TLS (`upstream_tls`); ALPN is set here.
 pub fn client_with(tls: rustls::ClientConfig) -> GrpcClient {
-    let mut http = HttpConnector::new();
-    http.enforce_http(false);
-    http.set_nodelay(true);
-    http.set_connect_timeout(Some(Duration::from_secs(5)));
-    let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_or_http()
-        .enable_http2()
-        .wrap_connector(http);
-    Client::builder(TokioExecutor::new())
-        .http2_only(true)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .build(connector)
+    H2Client::new(
+        tls,
+        H2ClientConfig {
+            connect_timeout: Duration::from_secs(5),
+            pool_idle_timeout: Duration::from_secs(90),
+            ..Default::default()
+        },
+    )
 }
 
 /// Send `req` to `url` (the upstream's base and the request's path) and
@@ -157,7 +150,7 @@ pub async fn forward(
         header_len: 0,
         oversized: oversized.clone(),
     });
-    let mut upstream = hyper::Request::builder()
+    let mut upstream = axum::http::Request::builder()
         .method(parts.method)
         .uri(url)
         .version(axum::http::Version::HTTP_2)
@@ -239,7 +232,7 @@ impl MessageLimit {
     }
 }
 
-impl hyper::body::Body for MessageLimit {
+impl http_body::Body for MessageLimit {
     type Data = Bytes;
     type Error = axum::Error;
 

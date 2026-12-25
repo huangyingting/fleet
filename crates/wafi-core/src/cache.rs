@@ -640,7 +640,7 @@ impl FillBody {
     /// The whole body went through: store it.
     /// Everything came: by the stream's end, or by the declared length.
     fn whole(&self) -> bool {
-        hyper::body::Body::is_end_stream(&self.inner) || self.expected == Some(self.size)
+        http_body::Body::is_end_stream(&self.inner) || self.expected == Some(self.size)
     }
 
     fn complete(&mut self) {
@@ -679,14 +679,14 @@ impl Drop for FillBody {
     }
 }
 
-impl hyper::body::Body for FillBody {
+impl http_body::Body for FillBody {
     type Data = Bytes;
     type Error = axum::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
         use std::task::Poll;
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         match &polled {
@@ -720,7 +720,7 @@ impl hyper::body::Body for FillBody {
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> hyper::body::SizeHint {
+    fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
     }
 }
