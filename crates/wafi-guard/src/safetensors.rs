@@ -4,10 +4,11 @@
 //! as strictly: the header's size, every tensor's type, its size against
 //! its shape, and ranges that lie in the file and cover it exactly once.
 //!
-//! Headers as writers emit them (plain names and fields, no escapes) are
-//! read by a small scanner straight into the entries; anything else, and
-//! any header that fails a check, goes through `serde_json`, whose reading
-//! and messages are the reference.
+//! The header is read by a small JSON reader straight into the entries; it
+//! refuses repeated keys (tensor names, fields, `__metadata__`'s: another
+//! reader could take another of them) and `__metadata__` that is not an
+//! object of text. A header it cannot read, or that fails a check, gets
+//! `serde_json`'s reading for the message (the reference's).
 
 use std::collections::HashMap;
 
@@ -57,13 +58,29 @@ impl<'a> Tensors<'a> {
             "safetensors header of {length} bytes does not fit"
         );
         let data = &file[8 + length..];
-        if let Some(entries) = scan::header(&file[8..8 + length])
-            && check(&entries, data).is_ok()
-        {
-            return Ok(Self { data, entries });
+        let header = &file[8..8 + length];
+        match scan::header(header) {
+            // (A check failing is said as the reference says it, below.)
+            scan::Header::Read(entries) if check(&entries, data).is_ok() => {
+                return Ok(Self { data, entries });
+            }
+            scan::Header::Read(_) | scan::Header::Other => {}
+            scan::Header::Refused(why) => {
+                // (A header that is not JSON at all is said to be so.)
+                serde_json::from_slice::<serde_json::Value>(header)
+                    .context("safetensors header is not JSON")?;
+                bail!("safetensors header: {why}")
+            }
         }
-        let header: serde_json::Value = serde_json::from_slice(&file[8..8 + length])
-            .context("safetensors header is not JSON")?;
+        // Only for the message: what the scanner did not take, the reference
+        // refuses too.
+        Self::reference(header, data).and_then(|_| bail!("safetensors header not understood"))
+    }
+
+    /// `serde_json`'s reading of the header, for its messages.
+    fn reference(header: &[u8], data: &[u8]) -> anyhow::Result<HashMap<String, Entry>> {
+        let header: serde_json::Value =
+            serde_json::from_slice(header).context("safetensors header is not JSON")?;
         let serde_json::Value::Object(fields) = header else {
             bail!("safetensors header is not an object");
         };
@@ -107,7 +124,7 @@ impl<'a> Tensors<'a> {
             );
         }
         check_ranges(&entries, data.len())?;
-        Ok(Self { data, entries })
+        Ok(entries)
     }
 
     pub fn tensor(&self, name: &str) -> Option<View<'_>> {
@@ -134,10 +151,13 @@ fn check_entry(
     end: usize,
     data: usize,
 ) -> anyhow::Result<()> {
+    // (Overflowing dimensions are refused even beside a zero one.)
     let elements = shape
         .iter()
+        .filter(|&&d| d != 0)
         .try_fold(1usize, |n, d| n.checked_mul(*d))
-        .with_context(|| format!("{name}: shape overflows"))?;
+        .with_context(|| format!("{name}: shape overflows"))?
+        * usize::from(!shape.contains(&0));
     ensure!(
         begin <= end && end <= data,
         "{name}: bytes {begin}..{end} are not in the file"
@@ -179,15 +199,34 @@ fn check(entries: &HashMap<String, Entry>, data: &[u8]) -> anyhow::Result<()> {
     check_ranges(entries, data.len())
 }
 
-/// The header as writers emit it: an object of tensors, each an object of
-/// `dtype` (a string), `shape` and `data_offsets` (arrays of integers), and
-/// `__metadata__` (an object of strings). `None` for anything else (escapes,
-/// other fields, repeated names, numbers that are not plain integers...),
-/// left to `serde_json`.
+/// The header read by a JSON reader that refuses what `serde_json` would
+/// let pass silently (repeated names: one would win; `__metadata__` that
+/// is not text by text). Headers it cannot read as safetensors headers
+/// (invalid JSON, fields of other types) are left to `serde_json`, whose
+/// messages are the reference.
 mod scan {
-    use std::collections::HashMap;
+    use std::borrow::Cow;
+    use std::collections::{HashMap, HashSet};
 
     use super::Entry;
+
+    pub(super) enum Header {
+        Read(HashMap<String, Entry>),
+        Refused(String),
+        /// Not read here: `serde_json` says why.
+        Other,
+    }
+
+    enum Stop {
+        Refused(String),
+        Other,
+    }
+
+    type Scan<T> = Result<T, Stop>;
+
+    fn other<T>() -> Scan<T> {
+        Err(Stop::Other)
+    }
 
     struct Scanner<'h> {
         bytes: &'h [u8],
@@ -209,24 +248,98 @@ mod scan {
             found
         }
 
-        /// A string without escapes or control characters.
-        fn string(&mut self) -> Option<&'h str> {
+        fn peek(&mut self) -> Option<u8> {
+            self.space();
+            self.bytes.get(self.at).copied()
+        }
+
+        /// A string, its escapes undone.
+        fn string(&mut self) -> Scan<Cow<'h, str>> {
             if !self.eat(b'"') {
-                return None;
+                return other();
             }
-            let rest = &self.bytes[self.at..];
-            let end = rest
+            let start = self.at;
+            let rest = &self.bytes[start..];
+            let Some(end) = rest
                 .iter()
-                .position(|&b| b == b'"' || b == b'\\' || b < 0x20)?;
-            if rest[end] != b'"' {
-                return None;
+                .position(|&b| b == b'"' || b == b'\\' || b < 0x20)
+            else {
+                return other();
+            };
+            if rest[end] == b'"' {
+                self.at += end + 1;
+                return std::str::from_utf8(&rest[..end])
+                    .map(Cow::Borrowed)
+                    .or_else(|_| other());
             }
-            self.at += end + 1;
-            std::str::from_utf8(&rest[..end]).ok()
+            // Escapes: copied out.
+            let mut out = Vec::with_capacity(end + 8);
+            loop {
+                match self.bytes.get(self.at) {
+                    None => return other(),
+                    Some(b'"') => {
+                        self.at += 1;
+                        return String::from_utf8(out).map(Cow::Owned).or_else(|_| other());
+                    }
+                    Some(&b) if b < 0x20 => return other(),
+                    Some(b'\\') => {
+                        let e = self.bytes.get(self.at + 1).copied();
+                        self.at += 2;
+                        let c = match e {
+                            Some(b'"') => '"',
+                            Some(b'\\') => '\\',
+                            Some(b'/') => '/',
+                            Some(b'b') => '\u{8}',
+                            Some(b'f') => '\u{c}',
+                            Some(b'n') => '\n',
+                            Some(b'r') => '\r',
+                            Some(b't') => '\t',
+                            Some(b'u') => {
+                                let high = self.hex4()?;
+                                let code = if (0xD800..0xDC00).contains(&high) {
+                                    if self.bytes.get(self.at..self.at + 2) != Some(b"\\u") {
+                                        return other();
+                                    }
+                                    self.at += 2;
+                                    let low = self.hex4()?;
+                                    if !(0xDC00..0xE000).contains(&low) {
+                                        return other();
+                                    }
+                                    0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+                                } else {
+                                    high
+                                };
+                                match char::from_u32(code) {
+                                    Some(c) => c,
+                                    None => return other(),
+                                }
+                            }
+                            _ => return other(),
+                        };
+                        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
+                    Some(&b) => {
+                        out.push(b);
+                        self.at += 1;
+                    }
+                }
+            }
+        }
+
+        fn hex4(&mut self) -> Scan<u32> {
+            let Some(digits) = self.bytes.get(self.at..self.at + 4) else {
+                return other();
+            };
+            if !digits.iter().all(u8::is_ascii_hexdigit) {
+                return other();
+            }
+            self.at += 4;
+            let digits = std::str::from_utf8(digits).expect("ASCII");
+            u32::from_str_radix(digits, 16).or_else(|_| other())
         }
 
         /// A non-negative integer as JSON writes it (no leading zeros).
-        fn integer(&mut self) -> Option<usize> {
+        fn integer(&mut self) -> Scan<usize> {
             self.space();
             let rest = &self.bytes[self.at..];
             let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
@@ -234,99 +347,188 @@ mod scan {
                 || (digits > 1 && rest[0] == b'0')
                 || matches!(rest.get(digits), Some(b'.' | b'e' | b'E'))
             {
-                return None;
+                return other();
             }
             let mut n: u64 = 0;
             for &d in &rest[..digits] {
-                n = n.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
+                let Some(next) = n
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add(u64::from(d - b'0')))
+                else {
+                    return other();
+                };
+                n = next;
             }
             self.at += digits;
-            usize::try_from(n).ok()
+            usize::try_from(n).or_else(|_| other())
         }
 
-        fn integers(&mut self) -> Option<Vec<usize>> {
+        fn integers(&mut self) -> Scan<Vec<usize>> {
             if !self.eat(b'[') {
-                return None;
+                return other();
             }
             let mut out = Vec::new();
             if self.eat(b']') {
-                return Some(out);
+                return Ok(out);
             }
             loop {
                 out.push(self.integer()?);
                 if self.eat(b']') {
-                    return Some(out);
+                    return Ok(out);
                 }
                 if !self.eat(b',') {
-                    return None;
+                    return other();
                 }
             }
         }
 
+        /// Any JSON value, passed over (a field the reader does not use).
+        fn skip(&mut self, depth: usize) -> Scan<()> {
+            if depth > 64 {
+                return other();
+            }
+            match self.peek() {
+                Some(b'"') => self.string().map(drop),
+                Some(b'{') => self.object(|s, _| s.skip(depth + 1)),
+                Some(b'[') => {
+                    self.at += 1;
+                    if self.eat(b']') {
+                        return Ok(());
+                    }
+                    loop {
+                        self.skip(depth + 1)?;
+                        if self.eat(b']') {
+                            return Ok(());
+                        }
+                        if !self.eat(b',') {
+                            return other();
+                        }
+                    }
+                }
+                Some(b't') => self.word(b"true"),
+                Some(b'f') => self.word(b"false"),
+                Some(b'n') => self.word(b"null"),
+                Some(b'-' | b'0'..=b'9') => {
+                    // A number as JSON writes it.
+                    let rest = &self.bytes[self.at..];
+                    let len = rest
+                        .iter()
+                        .take_while(|b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+                        .count();
+                    let number = std::str::from_utf8(&rest[..len]).expect("ASCII");
+                    if serde_json::from_str::<serde_json::Number>(number).is_err() {
+                        return other();
+                    }
+                    self.at += len;
+                    Ok(())
+                }
+                _ => other(),
+            }
+        }
+
+        fn word(&mut self, word: &[u8]) -> Scan<()> {
+            if self.bytes[self.at..].starts_with(word) {
+                self.at += word.len();
+                Ok(())
+            } else {
+                other()
+            }
+        }
+
         /// `{` then `key: value` pairs, each read by `entry`, then `}`.
-        fn object(
-            &mut self,
-            mut entry: impl FnMut(&mut Self, &'h str) -> Option<()>,
-        ) -> Option<()> {
+        fn object(&mut self, mut entry: impl FnMut(&mut Self, &str) -> Scan<()>) -> Scan<()> {
             if !self.eat(b'{') {
-                return None;
+                return other();
             }
             if self.eat(b'}') {
-                return Some(());
+                return Ok(());
             }
             loop {
                 let key = self.string()?;
                 if !self.eat(b':') {
-                    return None;
+                    return other();
                 }
-                entry(self, key)?;
+                entry(self, &key)?;
                 if self.eat(b'}') {
-                    return Some(());
+                    return Ok(());
                 }
                 if !self.eat(b',') {
-                    return None;
+                    return other();
                 }
             }
         }
     }
 
-    pub(super) fn header(bytes: &[u8]) -> Option<HashMap<String, Entry>> {
+    pub(super) fn header(bytes: &[u8]) -> Header {
         let mut s = Scanner { bytes, at: 0 };
         let mut entries = HashMap::new();
         let mut metadata = false;
-        s.object(|s, name| {
+        let read = s.object(|s, name| {
             if name == "__metadata__" {
                 if std::mem::replace(&mut metadata, true) {
-                    return None;
+                    return Err(Stop::Refused("__metadata__ is in the header twice".into()));
                 }
-                return s.object(|s, _| s.string().map(drop));
+                if s.peek() != Some(b'{') {
+                    return Err(Stop::Refused("__metadata__ is not an object".into()));
+                }
+                let mut keys = HashSet::new();
+                return s.object(|s, key| {
+                    if s.peek() != Some(b'"') {
+                        return Err(Stop::Refused(format!("__metadata__: {key:?} is not text")));
+                    }
+                    s.string()?;
+                    match keys.insert(key.to_string()) {
+                        true => Ok(()),
+                        false => Err(Stop::Refused(format!(
+                            "__metadata__: {key:?} is in it twice"
+                        ))),
+                    }
+                });
             }
             let (mut dtype, mut shape, mut offsets) = (None, None, None);
             s.object(|s, field| {
-                let fresh = match field {
-                    "dtype" => dtype.replace(s.string()?).is_none(),
-                    "shape" => shape.replace(s.integers()?).is_none(),
-                    "data_offsets" => offsets.replace(s.integers()?).is_none(),
-                    _ => false,
+                let repeated = match field {
+                    "dtype" => dtype.replace(s.string()?.into_owned()).is_some(),
+                    "shape" => shape.replace(s.integers()?).is_some(),
+                    "data_offsets" => offsets.replace(s.integers()?).is_some(),
+                    _ => s.skip(0).map(|()| false)?,
                 };
-                fresh.then_some(())
+                match repeated {
+                    false => Ok(()),
+                    true => Err(Stop::Refused(format!("{name:?}: {field} is in it twice"))),
+                }
             })?;
-            let [begin, end] = offsets?[..] else {
-                return None;
+            let (Some(dtype), Some(shape), Some(offsets)) = (dtype, shape, offsets) else {
+                return other();
+            };
+            let [begin, end] = offsets[..] else {
+                return other();
             };
             let entry = Entry {
-                dtype: dtype?.to_string(),
-                shape: shape?,
+                dtype,
+                shape,
                 begin,
                 end,
             };
-            entries
-                .insert(name.to_string(), entry)
-                .is_none()
-                .then_some(())
-        })?;
-        s.space();
-        (s.at == bytes.len()).then_some(entries)
+            match entries.insert(name.to_string(), entry) {
+                None => Ok(()),
+                Some(_) => Err(Stop::Refused(format!(
+                    "tensor {name:?} is in the header twice"
+                ))),
+            }
+        });
+        match read {
+            Ok(()) => {
+                s.space();
+                if s.at == bytes.len() {
+                    Header::Read(entries)
+                } else {
+                    Header::Other
+                }
+            }
+            Err(Stop::Refused(why)) => Header::Refused(why),
+            Err(Stop::Other) => Header::Other,
+        }
     }
 }
 
@@ -395,30 +597,46 @@ mod tests {
         }
         assert!(Tensors::parse(&[1, 2, 3]).is_err());
 
-        // The scanner reads writers' headers; others (escapes, other
-        // fields, spacing aside) are serde_json's, to the same tensors.
+        // The header's reader takes escapes, spacing and fields it does
+        // not use; it refuses repeated keys and metadata that is not text.
         let plain = r#"{"__metadata__":{"format":"pt"},"a":{"dtype":"F32","shape":[2,2],"data_offsets":[8,24]},"b":{"dtype":"F16","shape":[4],"data_offsets":[0,8]}}"#;
-        assert!(scan::header(plain.as_bytes()).is_some());
-        let spaced = " {\"a\" : {\"shape\": [2, 2], \"dtype\": \"F32\",\n \"data_offsets\": [8, 24]}, \"b\": {\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[0,8]}}\n";
-        assert!(scan::header(spaced.as_bytes()).is_some());
-        for other in [
-            r#"{"\u0061":{"dtype":"F32","shape":[2,2],"data_offsets":[8,24]},"b":{"dtype":"F16","shape":[4],"data_offsets":[0,8]}}"#,
-            r#"{"a":{"dtype":"F32","shape":[2,2],"data_offsets":[8,24],"x":null},"b":{"dtype":"F16","shape":[4],"data_offsets":[0,8]}}"#,
-            r#"{"__metadata__":{"n":1},"a":{"dtype":"F32","shape":[2,2],"data_offsets":[8,24]},"b":{"dtype":"F16","shape":[4],"data_offsets":[0,8]}}"#,
-        ] {
-            assert!(scan::header(other.as_bytes()).is_none(), "{other}");
-        }
+        let spaced = " {\"\\u0061\" : {\"shape\": [2, 2], \"dtype\": \"F32\",\n \"data_offsets\": [8, 24], \"x\": [null, {\"y\": -1.5e3}]}, \"b\": {\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[0,8]}}\n";
         for header in [plain, spaced] {
+            assert!(matches!(
+                scan::header(header.as_bytes()),
+                scan::Header::Read(_)
+            ));
             let file = file(header, &data);
             let t = Tensors::parse(&file).unwrap();
             assert_eq!(t.tensor("a").unwrap().data, &data[8..24]);
             assert_eq!(t.tensor("b").unwrap().shape, [4]);
         }
-        // A repeated name: serde_json's reading (the last one).
-        assert!(
-            scan::header(br#"{"a":{"dtype":"U8","shape":[24],"data_offsets":[0,24]},"a":{"dtype":"U8","shape":[24],"data_offsets":[0,24]}}"#)
-                .is_none()
-        );
+        let tensor = r#"{"dtype":"U8","shape":[24],"data_offsets":[0,24]}"#;
+        for (header, why) in [
+            (format!(r#"{{"a":{tensor},"\u0061":{tensor}}}"#), "twice"),
+            (
+                r#"{"a":{"dtype":"U8","dtype":"U8","shape":[24],"data_offsets":[0,24]}}"#
+                    .to_string(),
+                "twice",
+            ),
+            (
+                r#"{"__metadata__":{"f":"pt","f":"np"}}"#.to_string(),
+                "twice",
+            ),
+            (r#"{"__metadata__":{"n":1}}"#.to_string(), "not text"),
+            (r#"{"__metadata__":[]}"#.to_string(), "not an object"),
+            (
+                r#"{"a":{"dtype":"F32","shape":[0,4294967296,4294967296],"data_offsets":[0,0]}}"#
+                    .to_string(),
+                "overflows",
+            ),
+        ] {
+            let error = Tensors::parse(&file(&header, &data))
+                .err()
+                .expect(why)
+                .to_string();
+            assert!(error.contains(why), "{header}: {error}");
+        }
         let mut huge = u64::MAX.to_le_bytes().to_vec();
         huge.extend_from_slice(b"{}");
         assert!(

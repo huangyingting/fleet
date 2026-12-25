@@ -16,6 +16,20 @@
 //!
 //! Lines, keys and one-line quoted values are read where they lie in the
 //! text; only the values the document holds are copied out.
+//!
+//! Deliberately, where YAML 1.2 and libyaml (YAML 1.1, what `serde_yaml`
+//! read with) differ or allow what is not read here:
+//! - An anchor or a tag on an implicit mapping key (`&a k: v`) is refused
+//!   (cleanly: not supported), as are complex keys.
+//! - Only line feeds and carriage returns break lines: U+0085, U+2028 and
+//!   U+2029 are text (YAML 1.2); white space is spaces and tabs only, so
+//!   NBSP and other Unicode spaces are text too.
+//! - A top-level block scalar's indentation indicator counts from column
+//!   -1, its parent's indentation (YAML 1.2; libyaml counts from 0).
+//! - A stream without a document (only comments) reads as `null`.
+//! - As libyaml does, quoted scalars' continuation lines may be indented
+//!   less than YAML wants, and a `#` right after a quoted scalar or a
+//!   block scalar's header starts a comment.
 
 mod lines;
 
@@ -36,7 +50,20 @@ pub fn to_json(text: &str) -> anyhow::Result<Value> {
 }
 
 fn to_json_within(text: &str, max_nodes: usize) -> anyhow::Result<Value> {
-    let mut reader = Reader::new(text, max_nodes).map_err(anyhow::Error::msg)?;
+    // A carriage return alone is a line break too (YAML 1.2's b-char): as
+    // `\n` (and CR LF as one).
+    let text: Cow<str> = match text.as_bytes().iter().position(|&b| b == b'\r') {
+        Some(at)
+            if text.as_bytes()[at..]
+                .windows(2)
+                .any(|w| w[0] == b'\r' && w[1] != b'\n')
+                || text.ends_with('\r') =>
+        {
+            Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+        }
+        _ => Cow::Borrowed(text),
+    };
+    let mut reader = Reader::new(&text, max_nodes).map_err(anyhow::Error::msg)?;
     reader.document().map_err(anyhow::Error::msg)
 }
 
@@ -69,9 +96,39 @@ struct Reader<'a> {
     depth: usize,
 }
 
+/// YAML's white space is spaces and tabs only (other Unicode spaces, such
+/// as NBSP, are text): trimming as YAML trims.
+trait White {
+    fn trim_white(&self) -> &str;
+    fn trim_white_start(&self) -> &str;
+    fn trim_white_end(&self) -> &str;
+}
+
+impl White for str {
+    fn trim_white(&self) -> &str {
+        self.trim_matches([' ', '\t'])
+    }
+
+    fn trim_white_start(&self) -> &str {
+        self.trim_start_matches([' ', '\t'])
+    }
+
+    fn trim_white_end(&self) -> &str {
+        self.trim_end_matches([' ', '\t'])
+    }
+}
+
 fn is_blank(text: &str) -> bool {
-    let t = text.trim_start();
+    let t = text.trim_white_start();
     t.is_empty() || t.starts_with('#')
+}
+
+/// A document marker (`---` or `...`, then white space or nothing) at the
+/// start of a line.
+fn is_marker(line: &Line) -> bool {
+    line.indent == 0
+        && (line.text.starts_with("---") || line.text.starts_with("..."))
+        && matches!(line.text.as_bytes().get(3), None | Some(b' ' | b'\t'))
 }
 
 /// `? key`: an explicit key (emitters write long keys so).
@@ -96,31 +153,23 @@ fn before_comment(text: &str) -> &str {
 }
 
 fn only_comment(text: &str) -> bool {
-    before_comment(text).trim().is_empty()
+    before_comment(text).trim_white().is_empty()
 }
 
 impl<'a> Reader<'a> {
     fn new(text: &'a str, max_nodes: usize) -> Result<Self> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = Vec::with_capacity(text.len() / 32);
-        let mut tab = None;
         lines::each(text, |start, end, indent| {
-            let rest = &text[start + indent..end];
-            if tab.is_none()
-                && rest.starts_with('\t')
-                && !rest.trim().is_empty()
-                && !rest.trim().starts_with('#')
-            {
-                tab = Some(lines.len() + 1);
-            }
             lines.push(Line {
                 no: lines.len() + 1,
                 indent,
-                text: rest,
+                text: &text[start + indent..end],
             });
         });
-        if let Some(no) = tab {
-            return Err(format!("line {no}: tabs cannot indent YAML"));
+        // A final line break ends the last line; it does not start another.
+        if text.ends_with('\n') {
+            lines.pop();
         }
         Ok(Self {
             lines,
@@ -170,46 +219,74 @@ impl<'a> Reader<'a> {
 
     /// At a `---` or `...` line.
     fn at_marker(&self) -> bool {
-        self.lines.get(self.pos).is_some_and(|l| {
-            l.indent == 0
-                && (l.text == "---"
-                    || l.text.starts_with("--- ")
-                    || l.text == "..."
-                    || l.text.starts_with("... "))
-        })
+        self.lines.get(self.pos).is_some_and(is_marker)
+    }
+
+    /// The line at `pos` may start a node in block context: tabs cannot
+    /// indent YAML.
+    fn no_tab(&self) -> Result<()> {
+        match self.lines.get(self.pos) {
+            Some(l) if l.text.starts_with('\t') => self.error("tabs cannot indent YAML"),
+            _ => Ok(()),
+        }
     }
 
     fn document(&mut self) -> Result<Value> {
         self.skip_blank();
+        let mut directive = false;
         while self.pos < self.lines.len()
             && self.lines[self.pos].indent == 0
             && self.lines[self.pos].text.starts_with('%')
         {
-            if !self.lines[self.pos].text.starts_with("%YAML") {
+            // `%YAML 1.x`, once, perhaps with a comment.
+            let text = self.lines[self.pos].text;
+            let Some(version) = text.strip_prefix("%YAML") else {
                 return self.error("only the %YAML directive is understood");
+            };
+            let version = before_comment(version);
+            let number = version.trim_white();
+            let well_formed = version.starts_with([' ', '\t'])
+                && number.split_once('.').is_some_and(|(major, minor)| {
+                    [major, minor]
+                        .iter()
+                        .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                });
+            if directive || !well_formed {
+                return self.error("a %YAML directive must be one, `%YAML 1.2`");
             }
+            directive = true;
             self.pos += 1;
             self.skip_blank();
+        }
+        let start = self
+            .lines
+            .get(self.pos)
+            .filter(|l| is_marker(l) && l.text.starts_with("---"));
+        if directive && start.is_none() {
+            return self.error("a directive must be followed by a document (`---`)");
         }
         // Nothing but comments: null, as YAML has it.
         if self.pos >= self.lines.len() {
             return Ok(Value::Null);
         }
-        let value = match self.lines[self.pos].text {
-            t if self.lines[self.pos].indent == 0 && t.starts_with("--- ") => {
+        let value = match start.map(|l| l.text) {
+            Some(t) => {
                 self.pos += 1;
-                self.value_after(&t[4..], 0, None)?
+                if t.len() > 3 {
+                    self.value_after(t[3..].trim_white_start(), 0, None)?
+                } else {
+                    self.node(0)?
+                }
             }
-            t if self.lines[self.pos].indent == 0 && t == "---" => {
-                self.pos += 1;
-                self.node(0)?
-            }
-            _ => self.node(0)?,
+            None => self.node(0)?,
         };
         self.skip_blank();
         if self.pos < self.lines.len() {
             let l = &self.lines[self.pos];
-            if l.indent == 0 && (l.text == "..." || l.text.starts_with("... ")) {
+            if is_marker(l) && l.text.starts_with("...") {
+                if !only_comment(&l.text[3..]) {
+                    return self.error("text after the document's end (`...`)");
+                }
                 self.pos += 1;
                 self.skip_blank();
             }
@@ -235,6 +312,7 @@ impl<'a> Reader<'a> {
         {
             Ok(Value::Null)
         } else {
+            self.no_tab()?;
             let Line { indent, text, .. } = self.lines[self.pos];
             if is_seq_entry(text) {
                 self.sequence(indent)
@@ -272,11 +350,14 @@ impl<'a> Reader<'a> {
                 return self.error("bad indentation of a sequence entry");
             }
             let after_dash = &text[1..];
-            let rest = after_dash.trim_start();
+            let rest = after_dash.trim_white_start();
             let column = indent + 1 + (after_dash.len() - rest.len());
             let (anchor, tag, bare) = self.properties(rest)?;
             let consumed = rest.len() - bare.len();
             if !bare.is_empty() && (is_seq_entry(bare) || self.split_key(bare)?.is_some()) {
+                if text[..text.len() - bare.len()].contains('\t') {
+                    return self.error("tabs cannot indent YAML");
+                }
                 // A compact collection: `- name: x` or `- - x`, its entries
                 // lined up after the dash.
                 self.lines[self.pos] = Line {
@@ -315,6 +396,7 @@ impl<'a> Reader<'a> {
             if l_indent > indent {
                 return self.error("bad indentation of a mapping entry");
             }
+            self.no_tab()?;
             if is_seq_entry(text) {
                 break;
             }
@@ -337,7 +419,7 @@ impl<'a> Reader<'a> {
             };
             self.count(1)?;
             self.pos += 1;
-            slot.insert(self.value_after(after.trim_start(), indent + 1, Some(indent))?);
+            slot.insert(self.value_after(after.trim_white_start(), indent + 1, Some(indent))?);
         }
         Ok(Value::Object(entries))
     }
@@ -345,7 +427,7 @@ impl<'a> Reader<'a> {
     /// `? key` then `: value` at the same indentation. The key must be a
     /// scalar (JSON keys are text).
     fn explicit_entry(&mut self, text: &'a str, indent: usize) -> Result<(String, Value)> {
-        let rest = text[1..].trim_start();
+        let rest = text[1..].trim_white_start();
         if only_comment(rest)
             || rest.starts_with(['[', '{', '&', '*', '!'])
             || is_seq_entry(rest)
@@ -357,7 +439,7 @@ impl<'a> Reader<'a> {
         self.count(1)?;
         self.pos += 1;
         let key = if rest.starts_with(['"', '\'']) {
-            self.quoted_lines(rest)?
+            self.quoted_lines(rest, indent + 1)?
         } else if rest.starts_with(['|', '>']) {
             self.block_scalar(rest, indent + 1)?
         } else {
@@ -373,21 +455,21 @@ impl<'a> Reader<'a> {
             // entries lined up after the colon.
             Some((no, after))
                 if {
-                    let a = after.trim_start();
+                    let a = after.trim_white_start();
                     is_seq_entry(a) || self.split_key(a)?.is_some()
                 } =>
             {
-                let column = indent + 1 + (after.len() - after.trim_start().len());
+                let column = indent + 1 + (after.len() - after.trim_white_start().len());
                 self.lines[self.pos] = Line {
                     no,
                     indent: column,
-                    text: after.trim_start(),
+                    text: after.trim_white_start(),
                 };
                 self.node(column)?
             }
             Some((_, after)) => {
                 self.pos += 1;
-                self.value_after(after.trim_start(), indent + 1, Some(indent))?
+                self.value_after(after.trim_white_start(), indent + 1, Some(indent))?
             }
             None => Value::Null,
         };
@@ -400,7 +482,7 @@ impl<'a> Reader<'a> {
             let Some((key, end)) = quoted(text) else {
                 return Ok(None);
             };
-            let after = text[end..].trim_start();
+            let after = text[end..].trim_white_start();
             return Ok(after
                 .strip_prefix(':')
                 .filter(|a| a.is_empty() || a.starts_with([' ', '\t']))
@@ -416,9 +498,17 @@ impl<'a> Reader<'a> {
                 break;
             }
             if b == b':' && bytes.get(i + 1).is_none_or(|&n| n == b' ' || n == b'\t') {
-                let key = text[..i].trim_end();
+                let key = text[..i].trim_white_end();
                 if key.is_empty() {
                     return self.error("a mapping entry without a key");
+                }
+                // (`[`, `{`, `&`, `*`, `!`, `|`, `>`, `#` and quotes are
+                // taken above.)
+                if key.starts_with([']', '}', ',', '@', '`', '%']) {
+                    return self.error(format!(
+                        "a key cannot start with {:?} (quote it)",
+                        &key[..1]
+                    ));
                 }
                 return Ok(Some((Cow::Borrowed(key), &text[i + 1..])));
             }
@@ -431,18 +521,23 @@ impl<'a> Reader<'a> {
     fn properties<'t>(&self, text: &'t str) -> Result<(Option<String>, Option<String>, &'t str)> {
         let (mut anchor, mut tag, mut rest) = (None, None, text);
         loop {
-            let word_end = |s: &str| s.find([' ', '\t']).unwrap_or(s.len());
+            // (Neither tags nor anchor names hold white space or flow
+            // indicators.)
+            let word_end = |s: &str| {
+                s.find([' ', '\t', '\n', ',', '[', ']', '{', '}'])
+                    .unwrap_or(s.len())
+            };
             if anchor.is_none() && rest.starts_with('&') {
                 let end = word_end(rest);
                 if end == 1 {
                     return self.error("an anchor without a name");
                 }
                 anchor = Some(rest[1..end].to_string());
-                rest = rest[end..].trim_start();
+                rest = rest[end..].trim_white_start();
             } else if tag.is_none() && rest.starts_with('!') {
                 let end = word_end(rest);
                 tag = Some(rest[..end].to_string());
-                rest = rest[end..].trim_start();
+                rest = rest[end..].trim_white_start();
             } else {
                 return Ok((anchor, tag, rest));
             }
@@ -458,7 +553,7 @@ impl<'a> Reader<'a> {
     }
 
     fn alias(&mut self, text: &str) -> Result<Value> {
-        let name = text[1..].trim();
+        let name = text[1..].trim_white();
         let Some((value, nodes)) = self.anchors.get(name).cloned() else {
             return self.error(format!("an alias of an unknown anchor ({name})"));
         };
@@ -476,14 +571,20 @@ impl<'a> Reader<'a> {
         seq_indent: Option<usize>,
     ) -> Result<Value> {
         let (anchor, tag, rest) = self.properties(rest)?;
+        if is_seq_entry(rest) || is_explicit_key(rest) {
+            return self.error("a block collection cannot start on the line of its key");
+        }
+        if (anchor.is_some() || tag.is_some()) && self.split_key(rest)?.is_some() {
+            return self.error("anchors and tags on mapping keys are not supported");
+        }
         if rest.starts_with('*') {
             if anchor.is_some() || tag.is_some() {
                 return self.error("an alias cannot have an anchor or a tag");
             }
-            if before_comment(rest).trim().contains(' ') {
+            if before_comment(rest).trim_white().contains(' ') {
                 return self.error("text after an alias");
             }
-            return self.alias(before_comment(rest).trim());
+            return self.alias(before_comment(rest).trim_white());
         }
         let start = self.nodes;
         let value = if only_comment(rest) {
@@ -522,7 +623,7 @@ impl<'a> Reader<'a> {
             self.collection_tag(value, tag.as_deref())?
         } else if rest.starts_with(['"', '\'']) {
             self.count(1)?;
-            let text = self.quoted_lines(rest)?;
+            let text = self.quoted_lines(rest, min_indent)?;
             self.resolve(Scalar { text, plain: false }, tag.as_deref())?
         } else {
             self.count(1)?;
@@ -548,18 +649,30 @@ impl<'a> Reader<'a> {
     fn plain_lines(&mut self, first: &str, min_indent: usize) -> Result<String> {
         let first_no = self.lines[self.pos.saturating_sub(1).min(self.lines.len() - 1)].no;
         let mut text = plain_piece(first, first_no, true)?.to_string();
+        // A comment ends the value: no line may continue it after one.
+        let mut commented = before_comment(first).len() < first.len();
         let mut breaks = 0;
         let mut ahead = self.pos;
         while ahead < self.lines.len() {
             let l = &self.lines[ahead];
-            if l.text.trim().is_empty() {
+            if l.text.trim_white().is_empty() {
                 breaks += 1;
                 ahead += 1;
                 continue;
             }
-            let marker = l.indent == 0 && (l.text.starts_with("---") || l.text.starts_with("..."));
-            if l.indent < min_indent || marker || l.text.starts_with('#') {
+            if l.indent < min_indent || is_marker(l) {
                 break;
+            }
+            if l.text.trim_white_start().starts_with('#') {
+                commented = true;
+                ahead += 1;
+                continue;
+            }
+            if commented {
+                return Err(format!(
+                    "line {}: a plain value goes on after a comment",
+                    l.no
+                ));
             }
             let piece = plain_piece(l.text, l.no, false)?;
             if breaks == 0 {
@@ -568,6 +681,7 @@ impl<'a> Reader<'a> {
                 text.extend(std::iter::repeat_n('\n', breaks));
             }
             text.push_str(piece);
+            commented = before_comment(l.text).len() < l.text.len();
             breaks = 0;
             ahead += 1;
             self.pos = ahead;
@@ -575,8 +689,10 @@ impl<'a> Reader<'a> {
         Ok(text)
     }
 
-    /// A quoted scalar that may go on over the next lines.
-    fn quoted_lines(&mut self, first: &str) -> Result<String> {
+    /// A quoted scalar that may go on over the next lines (indented less
+    /// than `min_indent`, as YAML wants them, too, as libyaml reads them;
+    /// but not by tabs).
+    fn quoted_lines(&mut self, first: &str, min_indent: usize) -> Result<String> {
         let start_line = self.line_no().saturating_sub(1).max(1);
         let mut source = Cow::Borrowed(first);
         loop {
@@ -586,12 +702,18 @@ impl<'a> Reader<'a> {
                 }
                 return Ok(text);
             }
-            if self.pos >= self.lines.len() {
+            let Some(&line) = self.lines.get(self.pos) else {
                 return Err(format!("line {start_line}: a quoted value is never closed"));
+            };
+            if is_marker(&line) {
+                return self.error("a document marker inside a quoted value");
+            }
+            if line.indent < min_indent && line.text.starts_with('\t') {
+                return self.error("tabs cannot indent YAML");
             }
             let more = source.to_mut();
             more.push('\n');
-            more.push_str(self.lines[self.pos].text);
+            more.push_str(line.text);
             self.pos += 1;
         }
     }
@@ -603,13 +725,16 @@ impl<'a> Reader<'a> {
         while !flow_closed(&source) {
             if self.pos >= self.lines.len()
                 || self.lines[self.pos].indent < min_indent
-                    && !self.lines[self.pos].text.trim().is_empty()
+                    && !self.lines[self.pos].text.trim_white().is_empty()
                     && self.lines[self.pos].indent == 0
                     && min_indent > 0
             {
                 return Err(format!(
                     "line {start_line}: a flow collection is never closed"
                 ));
+            }
+            if is_marker(&self.lines[self.pos]) {
+                return self.error("a document marker inside a flow collection");
             }
             let more = source.to_mut();
             more.push('\n');
@@ -646,33 +771,59 @@ impl<'a> Reader<'a> {
             return self.error("text after a block scalar's header");
         }
         // The parent's indentation is one less than its content's minimum.
+        // Lines of spaces only are empty, unless they have more spaces than
+        // the content's indentation (those are content).
         let parent = min_indent as isize - 1;
         let content_indent = match indicator {
             Some(d) => (parent + d as isize).max(0) as usize,
             None => {
+                // The first line with more than spaces, if indented more
+                // than the parent; empty lines before it no more than it.
                 let mut ahead = self.pos;
-                while ahead < self.lines.len() && self.lines[ahead].text.trim().is_empty() {
+                let mut widest = 0;
+                while let Some(l) = self.lines.get(ahead).filter(|l| l.text.is_empty()) {
+                    widest = widest.max(l.indent);
                     ahead += 1;
                 }
                 match self.lines.get(ahead) {
-                    Some(l) if l.indent as isize > parent => l.indent,
+                    Some(l) if l.indent as isize > parent && !is_marker(l) => {
+                        if widest > l.indent {
+                            return self.error(
+                                "a blank line in a block scalar is indented more than its first line",
+                            );
+                        }
+                        l.indent
+                    }
                     _ => usize::MAX,
                 }
             }
         };
         let mut lines: Vec<Indented> = Vec::new();
-        while self.pos < self.lines.len() {
-            let l = &self.lines[self.pos];
-            if l.text.trim().is_empty() {
-                lines.push((0, ""));
+        while let Some(&l) = self.lines.get(self.pos) {
+            if is_marker(&l) {
+                break;
+            }
+            if l.text.is_empty() {
+                lines.push((l.indent.saturating_sub(content_indent), ""));
             } else if l.indent >= content_indent {
                 lines.push((l.indent - content_indent, l.text));
+            } else if l.text.trim_white().is_empty() {
+                // White space with a tab where the indentation is: an
+                // error inside the scalar, after its content the end.
+                if lines.iter().all(|line| is_empty_line(*line)) {
+                    return self.error("tabs cannot indent YAML");
+                }
+                break;
             } else {
                 break;
             }
             self.pos += 1;
         }
-        let trailing = lines.iter().rev().take_while(|l| l.1.is_empty()).count();
+        let trailing = lines
+            .iter()
+            .rev()
+            .take_while(|l| is_empty_line(**l))
+            .count();
         let content = &lines[..lines.len() - trailing];
         let mut text = if literal {
             let mut text = String::new();
@@ -715,6 +866,9 @@ impl<'a> Reader<'a> {
         let rest = &flow.source[flow.at..];
         let (anchor, tag, bare) = self.properties(rest).map_err(|e| flow.relabel(e))?;
         flow.at += rest.len() - bare.len();
+        if bare.len() < rest.len() {
+            flow.skip_space();
+        }
         let start = self.nodes;
         let value = match flow.peek() {
             Some('[') => {
@@ -751,12 +905,35 @@ impl<'a> Reader<'a> {
                 let mut entries = Map::new();
                 loop {
                     flow.skip_space();
-                    let key = match flow.peek() {
+                    match flow.peek() {
                         Some('}') => {
                             flow.at += 1;
                             break;
                         }
                         None => return flow.error("a flow mapping is never closed"),
+                        _ => {}
+                    }
+                    // `? key`: an explicit key.
+                    let explicit = flow.source[flow.at..].starts_with('?') && !flow.plain_starts();
+                    if explicit {
+                        flow.at += 1;
+                        flow.skip_space();
+                    }
+                    let rest = &flow.source[flow.at..];
+                    let (anchor, tag, bare) = self.properties(rest).map_err(|e| flow.relabel(e))?;
+                    if anchor.is_some() {
+                        return flow.error("anchors on mapping keys are not supported");
+                    }
+                    flow.at += rest.len() - bare.len();
+                    if bare.len() < rest.len() {
+                        flow.skip_space();
+                    }
+                    let key = match flow.peek() {
+                        // An empty key: text when tagged, else no text.
+                        Some(',' | '}' | ':') | None if tag.is_some() => String::new(),
+                        Some(',' | '}' | ':') | None => {
+                            return flow.error("a mapping key that is empty (not text)");
+                        }
                         Some('"' | '\'') => {
                             let Some((key, end)) = quoted(&flow.source[flow.at..]) else {
                                 return flow.error("a quoted key is never closed");
@@ -764,8 +941,13 @@ impl<'a> Reader<'a> {
                             flow.at += end;
                             key
                         }
-                        Some('[' | '{') => return flow.error("complex keys are not supported"),
-                        _ => flow.plain(true)?,
+                        Some('[' | '{' | '*') => {
+                            return flow.error("complex keys are not supported");
+                        }
+                        _ if !flow.plain_starts() => {
+                            return flow.error("a key cannot start with an indicator (quote it)");
+                        }
+                        _ => flow.plain()?,
                     };
                     if entries.contains_key(&key) {
                         return flow.error(format!("duplicate key {key:?}"));
@@ -798,7 +980,7 @@ impl<'a> Reader<'a> {
                 if anchor.is_some() || tag.is_some() {
                     return flow.error("an alias cannot have an anchor or a tag");
                 }
-                let name = flow.plain(false)?;
+                let name = flow.plain()?;
                 return self.alias(&name).map_err(|e| flow.relabel(e));
             }
             Some('"' | '\'') => {
@@ -810,8 +992,21 @@ impl<'a> Reader<'a> {
                 self.resolve(Scalar { text, plain: false }, tag.as_deref())
                     .map_err(|e| flow.relabel(e))?
             }
+            // An empty node, tagged: its tag says what it is.
+            Some(',' | ']' | '}') | None if tag.is_some() => {
+                self.count(1).map_err(|e| flow.relabel(e))?;
+                let empty = Scalar {
+                    text: String::new(),
+                    plain: true,
+                };
+                self.resolve(empty, tag.as_deref())
+                    .map_err(|e| flow.relabel(e))?
+            }
+            _ if !flow.plain_starts() => {
+                return flow.error("a value cannot start with an indicator (quote it)");
+            }
             _ => {
-                let text = flow.plain(false)?;
+                let text = flow.plain()?;
                 self.count(1).map_err(|e| flow.relabel(e))?;
                 self.resolve(Scalar { text, plain: true }, tag.as_deref())
                     .map_err(|e| flow.relabel(e))?
@@ -852,8 +1047,8 @@ impl<'a> Reader<'a> {
 /// One line of a plain scalar (line `no`), comment and spaces trimmed.
 /// Only its first line is held to how a value may start.
 fn plain_piece(line: &str, no: usize, first: bool) -> Result<&str> {
-    let text = before_comment(line).trim();
-    if first && text.starts_with([']', '}', ',', '@', '`']) {
+    let text = before_comment(line).trim_white();
+    if first && text.starts_with([']', '}', ',', '@', '`', '%']) {
         return Err(format!(
             "line {no}: a value cannot start with {:?}",
             &text[..1]
@@ -900,10 +1095,16 @@ fn core_value(text: &str) -> Option<Value> {
         Some(d) => (-1i64, d),
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
+    // (Digits only: `from_str_radix` would take a sign too.)
     let radix = |prefix: &str, radix: u32| {
         digits
             .strip_prefix(prefix)
-            .filter(|d| !d.is_empty() && sign == 1 && !text.starts_with('+'))
+            .filter(|d| {
+                !d.is_empty()
+                    && sign == 1
+                    && !text.starts_with('+')
+                    && d.chars().all(|c| c.is_digit(radix))
+            })
             .and_then(|d| i64::from_str_radix(d, radix).ok())
     };
     if let Some(n) = radix("0x", 16).or_else(|| radix("0o", 8)) {
@@ -952,8 +1153,12 @@ fn is_float(text: &str) -> bool {
 }
 
 /// A block scalar's line: the spaces it is indented by beyond the content,
-/// and its text (empty for a blank line).
+/// and its text (neither for an empty line).
 type Indented<'a> = (usize, &'a str);
+
+fn is_empty_line((spaces, text): Indented) -> bool {
+    spaces == 0 && text.is_empty()
+}
 
 fn push_indented(out: &mut String, (spaces, text): Indented) {
     out.extend(std::iter::repeat_n(' ', spaces));
@@ -966,7 +1171,7 @@ fn fold(lines: &[Indented]) -> String {
     let mut out = String::new();
     let (mut breaks, mut previous_more, mut first) = (0, false, true);
     for &line in lines {
-        if line.1.is_empty() {
+        if is_empty_line(line) {
             breaks += 1;
             continue;
         }
@@ -1056,13 +1261,17 @@ fn quoted(source: &str) -> Option<(String, usize)> {
             }
             b'\'' | b'"' => return Some((out, at + 1)),
             b'\\' => {
-                let mut chars = source[at + 1..].chars();
-                let e = chars.next()?;
+                let e = source[at + 1..].chars().next()?;
                 at += 1 + e.len_utf8();
+                // Exactly `n` hex digits (no sign, which `from_str_radix`
+                // would take).
                 let mut hex = |n: usize| {
-                    let digits: String = chars.by_ref().take(n).collect();
-                    at += digits.len();
-                    u32::from_str_radix(&digits, 16)
+                    let digits = source.get(at..at + n)?;
+                    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    at += n;
+                    u32::from_str_radix(digits, 16)
                         .ok()
                         .and_then(char::from_u32)
                 };
@@ -1087,12 +1296,18 @@ fn quoted(source: &str) -> Option<(String, usize)> {
                     'x' => out.push(hex(2)?),
                     'u' => out.push(hex(4)?),
                     'U' => out.push(hex(8)?),
-                    // An escaped line break joins the lines without a space.
-                    '\n' => {
+                    // An escaped line break joins the lines without a space;
+                    // empty lines after it are line breaks.
+                    '\n' => loop {
                         while matches!(bytes.get(at), Some(b' ' | b'\t')) {
                             at += 1;
                         }
-                    }
+                        if bytes.get(at) != Some(&b'\n') {
+                            break;
+                        }
+                        out.push('\n');
+                        at += 1;
+                    },
                     _ => return None,
                 }
                 kept = out.len();
@@ -1156,17 +1371,19 @@ impl Flow<'_> {
         }
     }
 
-    /// Whitespace, line breaks and comments.
+    /// White space, line breaks and comments (a `#` right after a token
+    /// starts none).
     fn skip_space(&mut self) {
-        let mut previous_space = true;
+        let mut previous_space =
+            self.at == 0 || matches!(self.source.as_bytes()[self.at - 1], b' ' | b'\t' | b'\n');
         while let Some(c) = self.peek() {
             if c == '#' && previous_space {
                 match self.source[self.at..].find('\n') {
                     Some(n) => self.at += n,
                     None => self.at = self.source.len(),
                 }
-            } else if c.is_whitespace() {
-                self.at += c.len_utf8();
+            } else if matches!(c, ' ' | '\t' | '\n') {
+                self.at += 1;
                 previous_space = true;
             } else {
                 return;
@@ -1174,30 +1391,55 @@ impl Flow<'_> {
         }
     }
 
+    /// Whether a plain scalar may start here: not with an indicator, nor
+    /// with `-`, `?` or `:` before white space, a flow indicator or the end.
+    fn plain_starts(&self) -> bool {
+        let rest = &self.source.as_bytes()[self.at..];
+        match rest.first() {
+            Some(b'-' | b'?' | b':') => !matches!(
+                rest.get(1),
+                None | Some(b' ' | b'\t' | b'\n' | b',' | b'[' | b']' | b'{' | b'}')
+            ),
+            Some(b'#' | b'|' | b'>' | b'%' | b'@' | b'`') => false,
+            _ => true,
+        }
+    }
+
     /// A plain scalar (or alias name, or key): up to a flow indicator, a
-    /// `: `, or a comment; line breaks inside fold into spaces.
-    fn plain(&mut self, key: bool) -> Result<String> {
+    /// `:` before white space, a flow indicator or the end, or a comment;
+    /// line breaks inside fold as YAML folds them (one a space, more
+    /// breaks), and spaces between words stay.
+    fn plain(&mut self) -> Result<String> {
         let start = self.at;
         let mut previous_space = false;
         while let Some(c) = self.peek() {
-            let after = self.source[self.at + c.len_utf8()..].chars().next();
-            let ends_value =
-                |n: Option<char>| n.is_none_or(|n| n.is_whitespace() || ",[]{}".contains(n));
-            if ",[]{}".contains(c)
-                || (c == ':' && (ends_value(after) || key && after.is_none_or(|n| n != ':')))
-                || (c == '#' && previous_space)
-            {
+            let after = self.source.as_bytes().get(self.at + c.len_utf8());
+            let ends_value = after.is_none_or(|n| {
+                matches!(n, b' ' | b'\t' | b'\n' | b',' | b'[' | b']' | b'{' | b'}')
+            });
+            if ",[]{}".contains(c) || (c == ':' && ends_value) || (c == '#' && previous_space) {
                 break;
             }
-            previous_space = c.is_whitespace();
+            previous_space = matches!(c, ' ' | '\t' | '\n');
             self.at += c.len_utf8();
         }
         let raw = &self.source[start..self.at];
-        let text = if raw.contains(char::is_whitespace) {
-            raw.split_whitespace().collect::<Vec<_>>().join(" ")
-        } else {
-            raw.to_string()
-        };
+        let mut lines = raw.split('\n').map(str::trim_white);
+        let mut text = lines.next().unwrap_or_default().to_string();
+        let mut breaks = 0;
+        for line in lines {
+            if line.is_empty() {
+                breaks += 1;
+                continue;
+            }
+            if breaks == 0 {
+                text.push(' ');
+            } else {
+                text.extend(std::iter::repeat_n('\n', breaks));
+            }
+            text.push_str(line);
+            breaks = 0;
+        }
         if text.is_empty() {
             return self.error("expected a value");
         }
@@ -1429,6 +1671,92 @@ components:
         // the key), each alias three more.
         assert!(to_json_within("a: &a [1, 2]\nb: [*a, *a]\n", 8).is_err());
         assert!(to_json_within("a: &a [1, 2]\nb: [*a, *a]\n", 20).is_ok());
+    }
+
+    /// Cases from YAML's test suite and differential tests (bugs since
+    /// fixed), each as YAML 1.2 reads it.
+    #[test]
+    fn white_space_and_line_breaks_as_yaml_has_them() {
+        // Block scalars: lines of spaces beyond the indentation are
+        // content; keep chomping adds no break past the text's end.
+        assert_eq!(yaml("k: |-\n  a\n    \n"), json!({"k": "a\n  "}));
+        assert_eq!(yaml("k: |\n  a\n   \n"), json!({"k": "a\n \n"}));
+        assert_eq!(yaml("k: |+\n  a\n\n"), json!({"k": "a\n\n"}));
+        assert_eq!(yaml("- |+\n  a\n\n"), json!(["a\n\n"]));
+        assert_eq!(yaml("|+\n  a\n\n"), json!("a\n\n"));
+        // An escaped line break, then an empty line: a line break.
+        assert_eq!(yaml("k: \"a\\\n\n b\""), json!({"k": "a\nb"}));
+        // Spaces between words in flow collections stay.
+        assert_eq!(yaml("k: [a  b]"), json!({"k": ["a  b"]}));
+        assert_eq!(yaml("k: {x: a  b}"), json!({"k": {"x": "a  b"}}));
+        // A carriage return alone breaks lines.
+        assert_eq!(yaml("# c\ra: 1\n"), json!({"a": 1}));
+        assert_eq!(yaml("a: 1\rb: 2\r"), json!({"a": 1, "b": 2}));
+        // Tabs after the indentation are content or separation.
+        assert_eq!(yaml("k: |\n  a\n  \tb\n"), json!({"k": "a\n\tb\n"}));
+        assert_eq!(yaml("k: a\n  \tb\n"), json!({"k": "a b"}));
+        assert!(error("a:\n\tb: 1\n").contains("tabs"));
+        // NBSP and other Unicode spaces are text.
+        assert_eq!(yaml("a: \u{a0}b\n"), json!({"a": "\u{a0}b"}));
+        assert_eq!(yaml("a: b\u{2003}\n"), json!({"a": "b\u{2003}"}));
+        assert_eq!(yaml("\u{a0}\n"), json!("\u{a0}"));
+        // `---<tab>` starts a document.
+        assert_eq!(yaml("---\tscalar\n"), json!("scalar"));
+    }
+
+    #[test]
+    fn flow_collections_as_yaml_has_them() {
+        // `:` is a value's indicator only before white space or the end.
+        assert_eq!(yaml("{http://foo.com}"), json!({"http://foo.com": null}));
+        assert_eq!(yaml("{? k: v}"), json!({"k": "v"}));
+        // Standard tags on empty nodes.
+        assert_eq!(yaml("{!!null : 1}"), json!({"": 1}));
+        assert_eq!(yaml("{!!bool }"), json!({"": null}));
+        assert_eq!(yaml("[!!str , a]"), json!(["", "a"]));
+        for (text, why) in [
+            ("[-]", "indicator"),
+            ("[a,#b]", "indicator"),
+            ("[a, b]#c", "after a flow collection"),
+            ("{\n? \n}", "empty"),
+            ("[\n---\n]", "marker"),
+        ] {
+            let e = error(text);
+            assert!(e.contains(why), "{text:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn invalid_documents_are_refused() {
+        for (text, why) in [
+            ("a: b # c\n  d\n", "after a comment"),
+            ("word1  # comment\nword2\n", "after a comment"),
+            ("] x: 1\n", "cannot start"),
+            (", y: 2\n", "cannot start"),
+            ("} log: 1\n", "cannot start"),
+            ("a: %x\n", "cannot start"),
+            ("key: - a\n", "on the line of its key"),
+            ("&anchor - entry\n", "on the line of its key"),
+            ("- \t- a\n", "tabs"),
+            ("---\nkey: value\n... invalid\n", "end"),
+            ("%YAML 1.2\n", "followed by a document"),
+            ("%YAML 1.2\n%YAML 1.2\n---\na: 1\n", "%YAML"),
+            ("%YAML 1.2 foo\n---\na: 1\n", "%YAML"),
+            ("---\n\"\n---\n\"\n", "marker"),
+            ("k: >\n \n  \n   \n invalid\n", "blank line"),
+            ("foo: |\n\t\nbar: 1\n", "tabs"),
+            // Hex escapes take hex digits only (`from_str_radix` would
+            // take a sign).
+            ("a: \"\\x+4\"\n", ""),
+            ("a: \"\\u+041\"\n", ""),
+            ("a: \"\\U+0000041\"\n", ""),
+        ] {
+            let e = error(text);
+            assert!(e.contains(why), "{text:?}: {e}");
+        }
+        assert_eq!(
+            yaml("a: 0x+1\nb: 0o-7\n"),
+            json!({"a": "0x+1", "b": "0o-7"})
+        );
     }
 
     #[test]

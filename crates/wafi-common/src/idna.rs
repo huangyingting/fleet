@@ -922,31 +922,47 @@ mod tests {
     /// decoded or encoded in quadratic time (a request body can hold them).
     #[test]
     fn long_labels_cost_little() {
-        // (Quadratic work took seconds on such names; linear work takes
-        // about a millisecond, more without optimisations.)
-        let bound = std::time::Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 10 });
-        let label = "\u{e9}".repeat(100_000);
-        let puny = punycode::encode(&label[..1000]).unwrap();
+        // Time grows with the length, not its square: names 16 times as
+        // long take not much more than 16 times as long, well under the
+        // 256 times of quadratic work (which took seconds on the longer
+        // ones; linear work takes about a millisecond: in an optimised
+        // build, well under a quarter of a second even on a busy machine),
+        // the shortest of three runs. (Big allocations' page faults make
+        // the ratio noisy.)
         let options = Options {
             verify_dns_length: false,
             ..Options::default()
         };
-        for host in [
-            format!("xn--{}.example", "abc-".repeat(50_000)),
-            format!("xn--{puny}{}.example", "a".repeat(200_000)),
-            format!("{label}.example"),
-            format!("{}.example", "\u{e9}\u{4e00}a".repeat(35_000)),
-        ] {
-            let timed = |f: &dyn Fn()| {
-                let started = std::time::Instant::now();
-                f();
-                let took = started.elapsed();
-                assert!(took < bound, "{took:?}");
-            };
-            timed(&|| assert!(!idn_hostname(&host)));
-            timed(&|| assert!(to_ascii(&host, Options::default()).is_err()));
-            timed(&|| drop(to_ascii(&host, options)));
-            timed(&|| drop(to_unicode(&host, options)));
+        let hosts = |n: usize| {
+            let label = "\u{e9}".repeat(n);
+            let puny = punycode::encode(&label[..1000]).unwrap();
+            [
+                format!("xn--{}.example", "abc-".repeat(n / 4)),
+                format!("xn--{puny}{}.example", "a".repeat(n)),
+                format!("{label}.example"),
+                format!("{}.example", "\u{e9}\u{4e00}a".repeat(n / 6)),
+            ]
+        };
+        let time = |host: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    assert!(!idn_hostname(host));
+                    assert!(to_ascii(host, Options::default()).is_err());
+                    drop(to_ascii(host, options));
+                    drop(to_unicode(host, options));
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        for (short, long) in hosts(12_500).iter().zip(hosts(200_000)) {
+            let (short, long) = (time(short), time(&long));
+            let slack = std::time::Duration::from_millis(1);
+            assert!(long < short * 80 + slack, "{short:?}, then {long:?}");
+            if !cfg!(debug_assertions) {
+                assert!(long < std::time::Duration::from_millis(250), "{long:?}");
+            }
         }
         assert!(punycode::decode(&"a".repeat(2001)).is_none());
         assert!(punycode::encode(&"\u{e9}".repeat(1001)).is_none());
