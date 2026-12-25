@@ -16,8 +16,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use axum::response::IntoResponse;
-use axum_server::accept::{Accept, DefaultAcceptor};
 use dashmap::DashMap;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::pem::PemObject;
@@ -27,6 +25,29 @@ use tokio::net::TcpStream;
 
 use crate::App;
 use crate::config::{Edge, Tls};
+
+/// Minimal stream acceptor abstraction replacing `axum-server`.
+pub trait Accept<I, S> {
+    type Stream;
+    type Service;
+    type Future: Future<Output = io::Result<(Self::Stream, Self::Service)>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future;
+}
+
+/// Identity acceptor for plain TCP connections.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultAcceptor;
+
+impl<I, S> Accept<I, S> for DefaultAcceptor {
+    type Stream = I;
+    type Service = S;
+    type Future = std::future::Ready<io::Result<(I, S)>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        std::future::ready(Ok((stream, service)))
+    }
+}
 
 /// The TLS side of a connection, for its requests.
 #[derive(Debug, Default)]
@@ -1007,45 +1028,89 @@ pub async fn serve_redirect(
     acme: Option<Arc<crate::acme::Acme>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    use axum::http::{StatusCode, header};
-    let redirect = move |req: axum::extract::Request| {
-        let acme = acme.clone();
-        async move {
-            if let (Some(acme), Some(token)) = (&acme, crate::acme::http01_token(req.uri().path()))
-                && let Some(answer) = acme.http01(token)
-            {
-                return ([(header::CONTENT_TYPE, "text/plain")], answer).into_response();
-            }
-            let host = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string());
-            let Some(host) = host.filter(|h| {
-                !h.is_empty()
-                    && h.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-            }) else {
-                return (StatusCode::BAD_REQUEST, "missing or invalid Host").into_response();
-            };
-            let port = if https_port == 443 {
-                String::new()
-            } else {
-                format!(":{https_port}")
-            };
-            let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
-            (
-                StatusCode::PERMANENT_REDIRECT,
-                [(header::LOCATION, format!("https://{host}{port}{path}"))],
-            )
-                .into_response()
-        }
-    };
+    use axum::http::{Response, StatusCode, header};
+    use bytes::Bytes;
+    use http_body_util::Full;
+
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tracing::info!(listen = %listener.local_addr()?, "redirecting HTTP to HTTPS");
-    axum::serve(listener, axum::Router::new().fallback(redirect))
-        .with_graceful_shutdown(stop)
-        .await?;
+    let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+    let mut conns = tokio::task::JoinSet::new();
+    let cfg = wafi_http::h1::server::ServerConfig::default();
+    tokio::pin!(stop);
+
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((tcp, _)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let _ = tcp.set_nodelay(true);
+                let acme = acme.clone();
+                let drain = drain_rx.clone();
+                conns.spawn(async move {
+                    let _ = wafi_http::h1::server::serve(
+                        tcp,
+                        wafi_http::buf::ConnBuf::new(),
+                        cfg,
+                        drain,
+                        wafi_http::h1::server::NoopHooks,
+                        move |req| {
+                            let acme = acme.clone();
+                            async move {
+                                if let (Some(acme), Some(token)) =
+                                    (&acme, crate::acme::http01_token(req.uri().path()))
+                                    && let Some(answer) = acme.http01(token)
+                                {
+                                    return Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/plain")
+                                        .body(Full::new(Bytes::from(answer)))
+                                        .unwrap();
+                                }
+                                let host = req
+                                    .headers()
+                                    .get(header::HOST)
+                                    .and_then(|h| h.to_str().ok())
+                                    .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string());
+                                let Some(host) = host.filter(|h| {
+                                    !h.is_empty()
+                                        && h.chars()
+                                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                                }) else {
+                                    return Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .body(Full::new(Bytes::from_static(b"missing or invalid Host")))
+                                        .unwrap();
+                                };
+                                let port = if https_port == 443 {
+                                    String::new()
+                                } else {
+                                    format!(":{https_port}")
+                                };
+                                let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+                                Response::builder()
+                                    .status(StatusCode::PERMANENT_REDIRECT)
+                                    .header(header::LOCATION, format!("https://{host}{port}{path}"))
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap()
+                            }
+                        },
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+    drop(listener);
+    let _ = drain_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
 }
 

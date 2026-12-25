@@ -79,6 +79,17 @@ fn status(code: StatusCode, text: &'static str) -> Response {
         .into_response()
 }
 
+/// Whether `name` (lowercase ASCII from `HeaderName::as_str()`) is nominated
+/// in any `Connection` header of `headers`.
+fn connection_lists(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case(name))
+}
+
 /// Request headers for the upstream: hop-by-hop and spoofable forwarding
 /// headers removed, `X-Forwarded-*` set from what the gateway observed.
 pub(crate) fn upstream_headers(
@@ -88,24 +99,25 @@ pub(crate) fn upstream_headers(
     host: &str,
     keep_upgrade: bool,
 ) -> HeaderMap {
-    // Headers the client named hop-by-hop (`Connection: x, y`); rarely any.
-    let connection_listed: Vec<String> = if incoming.contains_key(header::CONNECTION) {
-        incoming
+    // Only scan `Connection` per header when it names something beyond the
+    // fixed hop-by-hop set (e.g. not plain `Connection: keep-alive`).
+    let has_connection_extras = incoming.contains_key(header::CONNECTION)
+        && incoming
             .get_all(header::CONNECTION)
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
-            .map(|t| t.trim().to_ascii_lowercase())
-            .collect()
-    } else {
-        Vec::new()
-    };
+            .any(|t| {
+                let t = t.trim();
+                !t.is_empty() && !HOP_BY_HOP.iter().any(|h| t.eq_ignore_ascii_case(h))
+            });
     let mut out = HeaderMap::with_capacity(incoming.len() + 4);
     for (name, value) in incoming {
         let n = name.as_str();
         let upgrade_header = keep_upgrade && (n == "upgrade" || n == "connection");
         if (!upgrade_header
-            && (HOP_BY_HOP.contains(&n) || connection_listed.iter().any(|c| c == n)))
+            && (HOP_BY_HOP.contains(&n)
+                || (has_connection_extras && connection_lists(incoming, n))))
             || FORWARDING.contains(&n)
         {
             continue;
@@ -114,12 +126,13 @@ pub(crate) fn upstream_headers(
     }
     // HTTP/2 clients send :authority instead of Host; upstreams still get
     // the site's name, as HTTP/1.1 clients would send it.
+    let host_value = HeaderValue::from_str(host).ok();
     if !out.contains_key(header::HOST)
-        && let Ok(v) = HeaderValue::from_str(host)
+        && let Some(v) = &host_value
     {
-        out.insert(header::HOST, v);
+        out.insert(header::HOST, v.clone());
     }
-    // Formatted on the stack; each value is one copy.
+    // Formatted on the stack; refcounted `Bytes` shared across both headers.
     let mut ip = [0u8; 64];
     let len = {
         use std::io::Write;
@@ -128,10 +141,7 @@ pub(crate) fn upstream_headers(
         cursor.position() as usize
     };
     if let Ok(v) = HeaderValue::from_bytes(&ip[..len]) {
-        out.insert(
-            HeaderName::from_static("x-forwarded-for"),
-            HeaderValue::from_bytes(&ip[..len]).unwrap_or_else(|_| v.clone()),
-        );
+        out.insert(HeaderName::from_static("x-forwarded-for"), v.clone());
         out.insert(HeaderName::from_static("x-real-ip"), v);
     }
     let proto = if app.config.tls.is_some() {
@@ -143,7 +153,7 @@ pub(crate) fn upstream_headers(
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static(proto),
     );
-    if let Ok(v) = HeaderValue::from_str(host) {
+    if let Some(v) = host_value {
         out.insert(HeaderName::from_static("x-forwarded-host"), v);
     }
     out
@@ -393,7 +403,7 @@ async fn grpc(
         ip,
         headers: req.headers(),
     };
-    let Some(upstream) = route.order_for(&pick).into_iter().next() else {
+    let Some(upstream) = route.first_for(&pick) else {
         log.finish(200, None, "rejected:no_upstream");
         return error(code::UNAVAILABLE, "no upstream");
     };
@@ -885,9 +895,8 @@ pub async fn handle(
         ip,
         headers: &parts.headers,
     };
-    let upstreams = route.order_for(&pick);
     let retries = &route.retries;
-    let tries = retries.tries.unwrap_or(upstreams.len()).max(1);
+    let tries = retries.tries.unwrap_or(route.upstreams.len()).max(1);
     // Sent again after reaching an upstream: idempotent requests only,
     // unless allowed (nginx's proxy_next_upstream non_idempotent).
     let resend_allowed = retries.non_idempotent
@@ -901,6 +910,29 @@ pub async fn handle(
                 | axum::http::Method::TRACE
         );
     let retry_on = |on: crate::config::RetryOn| retries.on.contains(&on);
+    let may_retry = buffered.is_some()
+        && tries > 1
+        && !retries.on.is_empty()
+        && (resend_allowed || retry_on(crate::config::RetryOn::ConnectFailure));
+    let tries = if may_retry { tries } else { 1 };
+    enum Upstreams {
+        One(Arc<crate::sites::Upstream>),
+        Many(Vec<Arc<crate::sites::Upstream>>),
+    }
+    let upstreams = if !may_retry || route.upstreams.len() <= 1 {
+        let Some(upstream) = route.first_for(&pick) else {
+            log.finish(502, None, "upstream_error");
+            return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
+        };
+        Upstreams::One(upstream)
+    } else {
+        let list = route.order_for(&pick);
+        if list.is_empty() {
+            log.finish(502, None, "upstream_error");
+            return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
+        }
+        Upstreams::Many(list)
+    };
     let first_byte = route.first_byte.unwrap_or(app.config.timeouts.first_byte());
     let trace = parts
         .extensions
@@ -914,7 +946,10 @@ pub async fn handle(
     };
     let mut attempt = 0;
     'attempts: while attempt < tries {
-        let upstream = upstreams[attempt % upstreams.len()].clone();
+        let upstream = match &upstreams {
+            Upstreams::One(u) => u,
+            Upstreams::Many(list) => &list[attempt % list.len()],
+        };
         attempt += 1;
         // The full URL only where it is used.
         let url = if route.auth.is_some() || trace.is_some() || upstream.origin.is_none() {
@@ -964,7 +999,7 @@ pub async fn handle(
                 &url,
                 &mut headers,
             );
-            let in_flight = crate::balance::InFlight::new(&upstream);
+            let in_flight = crate::balance::InFlight::new(upstream);
             let Some(origin) = upstream.origin.as_ref() else {
                 log.finish(502, Some(&upstream.base), "upstream_error");
                 return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
@@ -1102,7 +1137,7 @@ pub async fn handle(
                 if let Some(cookie) =
                     route
                         .balancer
-                        .set_cookie(&upstream, &parts.headers, app.config.tls.is_some())
+                        .set_cookie(upstream, &parts.headers, app.config.tls.is_some())
                 {
                     out.headers_mut().append(header::SET_COOKIE, cookie);
                 }
@@ -1333,7 +1368,7 @@ async fn websocket(
         ip,
         headers: req.headers(),
     };
-    let Some(upstream) = route.order_for(&pick).into_iter().next() else {
+    let Some(upstream) = route.first_for(&pick) else {
         log.finish(502, None, "upstream_error");
         return status(StatusCode::BAD_GATEWAY, "no upstream");
     };
@@ -1680,4 +1715,21 @@ async fn audit_message(
     app.security
         .refused(event.detail(reason), ctx.ip, strike)
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_lists_matches_case_insensitively() {
+        let mut h = HeaderMap::new();
+        assert!(!connection_lists(&h, "x-foo"));
+        h.append(header::CONNECTION, "keep-alive, X-Foo".parse().unwrap());
+        h.append(header::CONNECTION, " , X-Bar ".parse().unwrap());
+        assert!(connection_lists(&h, "keep-alive"));
+        assert!(connection_lists(&h, "x-foo"));
+        assert!(connection_lists(&h, "x-bar"));
+        assert!(!connection_lists(&h, "x-baz"));
+    }
 }

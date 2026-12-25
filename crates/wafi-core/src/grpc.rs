@@ -39,13 +39,15 @@ pub mod code {
 
 /// A gRPC request (not gRPC-Web, which browsers speak over HTTP/1).
 pub fn is_grpc(headers: &HeaderMap) -> bool {
+    const PREFIX: &str = "application/grpc";
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|t| {
-            let t = t.trim().to_ascii_lowercase();
-            t == "application/grpc"
-                || (t.starts_with("application/grpc+") || t.starts_with("application/grpc;"))
+            let t = t.trim().as_bytes();
+            t.len() >= PREFIX.len()
+                && t[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+                && matches!(t.get(PREFIX.len()), None | Some(b'+') | Some(b';'))
         })
 }
 
@@ -151,7 +153,8 @@ pub async fn forward(
         inner: body,
         max: max_message,
         pending: 0,
-        header: Vec::with_capacity(5),
+        header: [0; 5],
+        header_len: 0,
         oversized: oversized.clone(),
     });
     let mut upstream = hyper::Request::builder()
@@ -195,7 +198,8 @@ struct MessageLimit {
     /// Bytes of the current message still to come.
     pending: usize,
     /// The next message's prefix, as far as it has come.
-    header: Vec<u8>,
+    header: [u8; 5],
+    header_len: usize,
     /// Set when a message was over the limit.
     oversized: Arc<AtomicBool>,
 }
@@ -209,17 +213,18 @@ impl MessageLimit {
                 data = &data[n..];
                 continue;
             }
-            let n = (5 - self.header.len()).min(data.len());
-            self.header.extend_from_slice(&data[..n]);
+            let n = (5 - self.header_len).min(data.len());
+            self.header[self.header_len..self.header_len + n].copy_from_slice(&data[..n]);
+            self.header_len += n;
             data = &data[n..];
-            if self.header.len() == 5 {
+            if self.header_len == 5 {
                 let len = u32::from_be_bytes([
                     self.header[1],
                     self.header[2],
                     self.header[3],
                     self.header[4],
                 ]) as usize;
-                self.header.clear();
+                self.header_len = 0;
                 if len > self.max {
                     self.oversized.store(true, Ordering::Relaxed);
                     return Err(axum::Error::new(std::io::Error::other(format!(
@@ -239,19 +244,21 @@ impl hyper::body::Body for MessageLimit {
     type Error = axum::Error;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(frame))) = &polled
-            && let Some(data) = frame.data_ref()
-        {
-            let data = data.clone();
-            if let Err(e) = self.check(&data) {
-                return Poll::Ready(Some(Err(e)));
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref()
+                    && let Err(e) = this.check(data)
+                {
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(Some(Ok(frame)))
             }
+            other => other,
         }
-        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -292,7 +299,8 @@ mod tests {
             inner: Body::empty(),
             max: 4,
             pending: 0,
-            header: Vec::new(),
+            header: [0; 5],
+            header_len: 0,
             oversized: Arc::default(),
         };
         // Two messages of 4 bytes, the second split oddly.
@@ -301,5 +309,34 @@ mod tests {
         assert!(limit.check(&[0, 4, 9, 9]).is_ok());
         assert!(limit.check(&[9, 9]).is_ok());
         assert!(limit.check(&[0, 0, 0, 0, 5]).is_err(), "5 bytes is over");
+    }
+
+    #[tokio::test]
+    async fn message_limit_streams_frames_and_rejects_oversized() {
+        let oversized = Arc::new(AtomicBool::new(false));
+        let ok_payload = Bytes::from_static(&[0, 0, 0, 0, 4, 1, 2, 3, 4]);
+        let body = Body::new(MessageLimit {
+            inner: Body::from(ok_payload.clone()),
+            max: 4,
+            pending: 0,
+            header: [0; 5],
+            header_len: 0,
+            oversized: oversized.clone(),
+        });
+        let collected = body.collect().await.unwrap().to_bytes();
+        assert_eq!(collected, ok_payload);
+        assert!(!oversized.load(Ordering::Relaxed));
+
+        let bad_payload = Bytes::from_static(&[0, 0, 0, 0, 5, 1, 2, 3, 4, 5]);
+        let body = Body::new(MessageLimit {
+            inner: Body::from(bad_payload),
+            max: 4,
+            pending: 0,
+            header: [0; 5],
+            header_len: 0,
+            oversized: oversized.clone(),
+        });
+        assert!(body.collect().await.is_err());
+        assert!(oversized.load(Ordering::Relaxed));
     }
 }

@@ -152,6 +152,11 @@ impl ProxyRoute {
     pub fn order_for(&self, pick: &crate::balance::Pick) -> Vec<Arc<Upstream>> {
         self.balancer.order(&self.upstreams, Some(pick))
     }
+
+    /// The first upstream to try for a request, without allocating an ordered list.
+    pub fn first_for(&self, pick: &crate::balance::Pick) -> Option<Arc<Upstream>> {
+        self.balancer.first(&self.upstreams, Some(pick))
+    }
 }
 
 pub struct Site {

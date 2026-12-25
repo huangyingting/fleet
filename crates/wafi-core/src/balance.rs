@@ -15,6 +15,7 @@ use crate::config::{LbPolicy, LoadBalancing};
 use crate::sites::Upstream;
 
 const DEFAULT_COOKIE: &str = "wafi_upstream";
+const STACK_CANDIDATES: usize = 64;
 
 /// What a choice may depend on.
 pub struct Pick<'a> {
@@ -25,6 +26,7 @@ pub struct Pick<'a> {
 pub struct Balancer {
     policy: LbPolicy,
     weights: Vec<u32>,
+    equal_weights: bool,
     header: Option<HeaderName>,
     cookie: String,
     cookie_max_age: Option<u64>,
@@ -41,9 +43,13 @@ impl Balancer {
         } else {
             vec![1; upstreams]
         };
+        let equal_weights = weights
+            .first()
+            .is_none_or(|&w0| weights.iter().all(|&w| w == w0));
         Self {
             policy: lb.policy,
             weights,
+            equal_weights,
             header: lb
                 .header
                 .as_deref()
@@ -55,6 +61,55 @@ impl Balancer {
         }
     }
 
+    /// The first upstream to try: identical to `order(upstreams, pick).into_iter().next()`,
+    /// without allocating intermediate `Vec`s on the common paths.
+    pub fn first(&self, upstreams: &[Arc<Upstream>], pick: Option<&Pick>) -> Option<Arc<Upstream>> {
+        let n = upstreams.len();
+        match n {
+            0 => return None,
+            1 => return Some(upstreams[0].clone()),
+            _ => {}
+        }
+        if self.policy == LbPolicy::Cookie
+            && let Some(pick) = pick
+            && let Some(id) = cookie(pick.headers, &self.cookie)
+            && let Some(u) = upstreams.iter().find(|u| u.id == id && u.healthy())
+        {
+            return Some(u.clone());
+        }
+        if self.policy == LbPolicy::First {
+            return upstreams
+                .iter()
+                .find(|u| u.healthy())
+                .or_else(|| upstreams.first())
+                .cloned();
+        }
+        let idx = if n <= STACK_CANDIDATES {
+            let mut healthy_mask: u64 = 0;
+            for (i, u) in upstreams.iter().enumerate() {
+                if u.healthy() {
+                    healthy_mask |= 1u64 << i;
+                }
+            }
+            let all_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            if healthy_mask == all_mask || healthy_mask == 0 {
+                self.select_all(upstreams, pick)
+            } else {
+                self.select_masked(upstreams, healthy_mask, pick)
+            }
+        } else if upstreams.iter().all(|u| u.healthy()) {
+            self.select_all(upstreams, pick)
+        } else {
+            let healthy: Vec<usize> = (0..n).filter(|&i| upstreams[i].healthy()).collect();
+            if healthy.is_empty() {
+                self.select_all(upstreams, pick)
+            } else {
+                self.select(upstreams, &healthy, pick)
+            }
+        };
+        Some(upstreams[idx].clone())
+    }
+
     /// The upstreams in the order to try.
     pub fn order(&self, upstreams: &[Arc<Upstream>], pick: Option<&Pick>) -> Vec<Arc<Upstream>> {
         let n = upstreams.len();
@@ -63,49 +118,136 @@ impl Balancer {
             1 => return vec![upstreams[0].clone()],
             _ => {}
         }
+        if n <= STACK_CANDIDATES {
+            let mut healthy_mask: u64 = 0;
+            for (i, u) in upstreams.iter().enumerate() {
+                if u.healthy() {
+                    healthy_mask |= 1u64 << i;
+                }
+            }
+            let all_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            if healthy_mask == all_mask || healthy_mask == 0 {
+                let first = self.select_all(upstreams, pick);
+                return (0..n).map(|k| upstreams[(first + k) % n].clone()).collect();
+            }
+            let mut stack = [0usize; STACK_CANDIDATES];
+            let mut len = 0;
+            let mut mask = healthy_mask;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                stack[len] = i;
+                len += 1;
+                mask &= mask - 1;
+            }
+            let candidates = &stack[..len];
+            let first = self.select(upstreams, candidates, pick);
+            let position = candidates.iter().position(|&i| i == first).unwrap_or(0);
+            let mut order = Vec::with_capacity(n);
+            for k in 0..len {
+                order.push(upstreams[candidates[(position + k) % len]].clone());
+            }
+            for (i, u) in upstreams.iter().enumerate() {
+                if (healthy_mask & (1u64 << i)) == 0 {
+                    order.push(u.clone());
+                }
+            }
+            return order;
+        }
         let healthy: Vec<usize> = (0..n).filter(|&i| upstreams[i].healthy()).collect();
-        let candidates: Vec<usize> = if healthy.is_empty() {
-            (0..n).collect()
-        } else {
-            healthy
-        };
-        let hashed = |key: &[u8]| self.rendezvous(upstreams, &candidates, key);
-        let first = match (self.policy, pick) {
-            (LbPolicy::First, _) => candidates[0],
-            (LbPolicy::Random, _) => self.random(&candidates),
-            (LbPolicy::LeastConn, _) => self.least_conn(upstreams, &candidates),
-            (LbPolicy::IpHash, Some(pick)) => hashed(&ip_key(pick.ip)),
-            (LbPolicy::Header, Some(pick)) => {
-                match self.header.as_ref().and_then(|h| pick.headers.get(h)) {
-                    Some(value) => hashed(value.as_bytes()),
-                    None => self.round_robin(&candidates),
-                }
-            }
-            (LbPolicy::Cookie, Some(pick)) => {
-                match self.sticky(upstreams, &candidates, pick.headers) {
-                    Some(i) => i,
-                    None => self.round_robin(&candidates),
-                }
-            }
-            _ => self.round_robin(&candidates),
-        };
+        if healthy.is_empty() || healthy.len() == n {
+            let first = self.select_all(upstreams, pick);
+            return (0..n).map(|k| upstreams[(first + k) % n].clone()).collect();
+        }
+        let first = self.select(upstreams, &healthy, pick);
         // Then the other candidates in turn after it, then the rest.
-        let position = candidates.iter().position(|&i| i == first).unwrap_or(0);
-        let mut order: Vec<Arc<Upstream>> = (0..candidates.len())
-            .map(|k| upstreams[candidates[(position + k) % candidates.len()]].clone())
-            .collect();
+        let position = healthy.iter().position(|&i| i == first).unwrap_or(0);
+        let mut order = Vec::with_capacity(n);
+        for k in 0..healthy.len() {
+            order.push(upstreams[healthy[(position + k) % healthy.len()]].clone());
+        }
         order.extend(
             (0..n)
-                .filter(|i| !candidates.contains(i))
+                .filter(|i| !healthy.contains(i))
                 .map(|i| upstreams[i].clone()),
         );
         order
     }
 
+    fn select_masked(
+        &self,
+        upstreams: &[Arc<Upstream>],
+        mut healthy_mask: u64,
+        pick: Option<&Pick>,
+    ) -> usize {
+        let mut stack = [0usize; STACK_CANDIDATES];
+        let mut len = 0;
+        while healthy_mask != 0 {
+            let i = healthy_mask.trailing_zeros() as usize;
+            stack[len] = i;
+            len += 1;
+            healthy_mask &= healthy_mask - 1;
+        }
+        self.select(upstreams, &stack[..len], pick)
+    }
+
+    fn select(
+        &self,
+        upstreams: &[Arc<Upstream>],
+        candidates: &[usize],
+        pick: Option<&Pick>,
+    ) -> usize {
+        match (self.policy, pick) {
+            (LbPolicy::First, _) => candidates[0],
+            (LbPolicy::Random, _) => self.random(candidates),
+            (LbPolicy::LeastConn, _) => self.least_conn(upstreams, candidates),
+            (LbPolicy::IpHash, Some(pick)) => {
+                let key = ip_key(pick.ip);
+                self.rendezvous(upstreams, candidates, key.as_slice())
+            }
+            (LbPolicy::Header, Some(pick)) => {
+                match self.header.as_ref().and_then(|h| pick.headers.get(h)) {
+                    Some(value) => self.rendezvous(upstreams, candidates, value.as_bytes()),
+                    None => self.round_robin(candidates),
+                }
+            }
+            (LbPolicy::Cookie, Some(pick)) => {
+                match self.sticky(upstreams, candidates, pick.headers) {
+                    Some(i) => i,
+                    None => self.round_robin(candidates),
+                }
+            }
+            _ => self.round_robin(candidates),
+        }
+    }
+
+    fn select_all(&self, upstreams: &[Arc<Upstream>], pick: Option<&Pick>) -> usize {
+        match (self.policy, pick) {
+            (LbPolicy::First, _) => 0,
+            (LbPolicy::Random, _) => self.random_all(upstreams.len()),
+            (LbPolicy::LeastConn, _) => self.least_conn_all(upstreams),
+            (LbPolicy::IpHash, Some(pick)) => {
+                let key = ip_key(pick.ip);
+                self.rendezvous_all(upstreams, key.as_slice())
+            }
+            (LbPolicy::Header, Some(pick)) => {
+                match self.header.as_ref().and_then(|h| pick.headers.get(h)) {
+                    Some(value) => self.rendezvous_all(upstreams, value.as_bytes()),
+                    None => self.round_robin_all(upstreams.len()),
+                }
+            }
+            (LbPolicy::Cookie, Some(pick)) => match self.sticky_all(upstreams, pick.headers) {
+                Some(i) => i,
+                None => self.round_robin_all(upstreams.len()),
+            },
+            _ => self.round_robin_all(upstreams.len()),
+        }
+    }
+
     fn round_robin(&self, candidates: &[usize]) -> usize {
-        if candidates
-            .iter()
-            .all(|&i| self.weights[i] == self.weights[candidates[0]])
+        if self.equal_weights
+            || candidates
+                .iter()
+                .all(|&i| self.weights[i] == self.weights[candidates[0]])
         {
             return candidates[self.next.fetch_add(1, Ordering::Relaxed) % candidates.len()];
         }
@@ -123,7 +265,27 @@ impl Balancer {
         best
     }
 
+    fn round_robin_all(&self, n: usize) -> usize {
+        if self.equal_weights || self.weights[..n].iter().all(|&w| w == self.weights[0]) {
+            return self.next.fetch_add(1, Ordering::Relaxed) % n;
+        }
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let total: i64 = self.weights[..n].iter().map(|&w| i64::from(w)).sum();
+        let mut best = 0;
+        for i in 0..n {
+            current[i] += i64::from(self.weights[i]);
+            if current[i] > current[best] {
+                best = i;
+            }
+        }
+        current[best] -= total;
+        best
+    }
+
     fn random(&self, candidates: &[usize]) -> usize {
+        if self.equal_weights && self.weights[candidates[0]] > 0 {
+            return candidates[wafi_common::rand::u64(0..candidates.len() as u64) as usize];
+        }
         let total: u64 = candidates.iter().map(|&i| u64::from(self.weights[i])).sum();
         let mut point = wafi_common::rand::u64(0..total.max(1));
         for &i in candidates {
@@ -136,6 +298,22 @@ impl Balancer {
         candidates[0]
     }
 
+    fn random_all(&self, n: usize) -> usize {
+        if self.equal_weights && self.weights[0] > 0 {
+            return wafi_common::rand::u64(0..n as u64) as usize;
+        }
+        let total: u64 = self.weights[..n].iter().map(|&w| u64::from(w)).sum();
+        let mut point = wafi_common::rand::u64(0..total.max(1));
+        for (i, &w) in self.weights[..n].iter().enumerate() {
+            let w = u64::from(w);
+            if point < w {
+                return i;
+            }
+            point -= w;
+        }
+        0
+    }
+
     /// The fewest requests in flight per unit of weight; ties in turn.
     fn least_conn(&self, upstreams: &[Arc<Upstream>], candidates: &[usize]) -> usize {
         let start = self.next.fetch_add(1, Ordering::Relaxed);
@@ -146,20 +324,50 @@ impl Balancer {
             .expect("candidates")
     }
 
+    fn least_conn_all(&self, upstreams: &[Arc<Upstream>]) -> usize {
+        let n = upstreams.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let load = |i: usize| upstreams[i].in_flight() as u64 * 1000 / u64::from(self.weights[i]);
+        (0..n)
+            .map(|k| (start + k) % n)
+            .min_by_key(|&i| load(i))
+            .expect("upstreams")
+    }
+
+    fn rendezvous_score(&self, upstream: &Upstream, weight: u32, key: &[u8]) -> f64 {
+        let h = hash(key, upstream.base.as_bytes());
+        // A uniform value in (0, 1).
+        let u = ((h >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        -f64::from(weight) / u.ln()
+    }
+
     /// Weighted rendezvous hashing: the highest score wins, and only the
     /// clients of an upstream that leaves move.
     fn rendezvous(&self, upstreams: &[Arc<Upstream>], candidates: &[usize], key: &[u8]) -> usize {
-        let score = |i: usize| {
-            let h = hash(key, upstreams[i].base.as_bytes());
-            // A uniform value in (0, 1).
-            let u = ((h >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-            -f64::from(self.weights[i]) / u.ln()
-        };
-        candidates
-            .iter()
-            .copied()
-            .max_by(|&a, &b| score(a).total_cmp(&score(b)))
-            .expect("candidates")
+        let mut iter = candidates.iter().copied();
+        let mut best = iter.next().expect("candidates");
+        let mut best_score = self.rendezvous_score(&upstreams[best], self.weights[best], key);
+        for i in iter {
+            let s = self.rendezvous_score(&upstreams[i], self.weights[i], key);
+            if s.total_cmp(&best_score) != std::cmp::Ordering::Less {
+                best = i;
+                best_score = s;
+            }
+        }
+        best
+    }
+
+    fn rendezvous_all(&self, upstreams: &[Arc<Upstream>], key: &[u8]) -> usize {
+        let mut best = 0;
+        let mut best_score = self.rendezvous_score(&upstreams[0], self.weights[0], key);
+        for (i, u) in upstreams.iter().enumerate().skip(1) {
+            let s = self.rendezvous_score(u, self.weights[i], key);
+            if s.total_cmp(&best_score) != std::cmp::Ordering::Less {
+                best = i;
+                best_score = s;
+            }
+        }
+        best
     }
 
     /// The upstream the client's cookie names, if it is a candidate.
@@ -171,6 +379,11 @@ impl Balancer {
     ) -> Option<usize> {
         let id = cookie(headers, &self.cookie)?;
         candidates.iter().copied().find(|&i| upstreams[i].id == id)
+    }
+
+    fn sticky_all(&self, upstreams: &[Arc<Upstream>], headers: &HeaderMap) -> Option<usize> {
+        let id = cookie(headers, &self.cookie)?;
+        upstreams.iter().position(|u| u.id == id)
     }
 
     /// `cookie` policy: the `Set-Cookie` naming `upstream`, unless the
@@ -212,11 +425,32 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+struct IpKey {
+    buf: [u8; 8],
+    len: usize,
+}
+
+impl IpKey {
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
 /// The client address as hashed: IPv6 by /64, as the gateway counts clients.
-fn ip_key(ip: IpAddr) -> Vec<u8> {
+fn ip_key(ip: IpAddr) -> IpKey {
     match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.octets().to_vec(),
-        IpAddr::V6(v6) => v6.octets()[..8].to_vec(),
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            IpKey {
+                buf: [o[0], o[1], o[2], o[3], 0, 0, 0, 0],
+                len: 4,
+            }
+        }
+        IpAddr::V6(v6) => {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&v6.octets()[..8]);
+            IpKey { buf, len: 8 }
+        }
     }
 }
 
@@ -409,5 +643,198 @@ mod tests {
         let other = b.order(&ups, Some(&pick))[0].clone();
         assert_ne!(other.base, "http://u2");
         assert!(b.set_cookie(&other, &with, true).is_some());
+    }
+
+    #[test]
+    fn first_matches_order_across_policies() {
+        // Empty and single upstream fast paths.
+        let empty: Vec<Arc<Upstream>> = Vec::new();
+        let b0 = Balancer::new(None, 0);
+        assert!(b0.first(&empty, None).is_none());
+        assert!(b0.order(&empty, None).is_empty());
+
+        let single = upstreams(1);
+        let b1 = Balancer::new(None, 1);
+        assert_eq!(
+            b1.first(&single, None).unwrap().base,
+            b1.order(&single, None)[0].base
+        );
+        single[0].set_down(true);
+        assert_eq!(
+            b1.first(&single, None).unwrap().base,
+            b1.order(&single, None)[0].base
+        );
+
+        // Equal-weight RoundRobin: all healthy, partial unhealthy, all unhealthy.
+        for unhealthy in [vec![], vec![1], vec![0, 1, 2]] {
+            let ups = upstreams(3);
+            for i in unhealthy {
+                ups[i].set_down(true);
+            }
+            let b_first = Balancer::new(Some(&lb(LbPolicy::RoundRobin, &[])), 3);
+            let b_order = Balancer::new(Some(&lb(LbPolicy::RoundRobin, &[])), 3);
+            for _ in 0..9 {
+                assert_eq!(
+                    b_first.first(&ups, None).unwrap().base,
+                    b_order.order(&ups, None)[0].base
+                );
+            }
+        }
+
+        // Weighted RoundRobin: all healthy, heavy upstream unhealthy (equal remaining),
+        // light upstream unhealthy (unequal remaining), all unhealthy.
+        for unhealthy in [vec![], vec![0], vec![2], vec![0, 1, 2]] {
+            let ups = upstreams(3);
+            for i in unhealthy {
+                ups[i].set_down(true);
+            }
+            let b_first = Balancer::new(Some(&lb(LbPolicy::RoundRobin, &[5, 1, 1])), 3);
+            let b_order = Balancer::new(Some(&lb(LbPolicy::RoundRobin, &[5, 1, 1])), 3);
+            for _ in 0..14 {
+                assert_eq!(
+                    b_first.first(&ups, None).unwrap().base,
+                    b_order.order(&ups, None)[0].base
+                );
+            }
+        }
+
+        // LeastConn: with ties, unequal load, weights, and unhealthy fallback.
+        for unhealthy in [vec![], vec![1], vec![0, 1, 2]] {
+            let ups = upstreams(3);
+            for i in unhealthy {
+                ups[i].set_down(true);
+            }
+            let _busy = [InFlight::new(&ups[0]), InFlight::new(&ups[2])];
+            let b_first = Balancer::new(Some(&lb(LbPolicy::LeastConn, &[2, 1, 1])), 3);
+            let b_order = Balancer::new(Some(&lb(LbPolicy::LeastConn, &[2, 1, 1])), 3);
+            for _ in 0..9 {
+                assert_eq!(
+                    b_first.first(&ups, None).unwrap().base,
+                    b_order.order(&ups, None)[0].base
+                );
+            }
+        }
+
+        // First policy: healthy, leading unhealthy, all unhealthy.
+        for unhealthy in [vec![], vec![0], vec![0, 1], vec![0, 1, 2]] {
+            let ups = upstreams(3);
+            for i in unhealthy {
+                ups[i].set_down(true);
+            }
+            let b = Balancer::new(Some(&lb(LbPolicy::First, &[])), 3);
+            assert_eq!(
+                b.first(&ups, None).unwrap().base,
+                b.order(&ups, None)[0].base
+            );
+        }
+
+        // Consistent hashing: IpHash (v4 + v6) and Header (present + absent), healthy + unhealthy.
+        let empty_headers = HeaderMap::new();
+        for unhealthy in [vec![], vec![2, 4], vec![0, 1, 2, 3, 4]] {
+            let ups = upstreams(5);
+            for i in unhealthy {
+                ups[i].set_down(true);
+            }
+            let b_ip = Balancer::new(Some(&lb(LbPolicy::IpHash, &[3, 1, 2, 1, 4])), 5);
+            for ip in [
+                IpAddr::from([10, 0, 0, 1]),
+                IpAddr::from([192, 168, 1, 42]),
+                "2001:db8:abcd:0012::1".parse().unwrap(),
+            ] {
+                let pick = Pick {
+                    ip,
+                    headers: &empty_headers,
+                };
+                assert_eq!(
+                    b_ip.first(&ups, Some(&pick)).unwrap().base,
+                    b_ip.order(&ups, Some(&pick))[0].base
+                );
+            }
+
+            let b_hdr_first = Balancer::new(Some(&lb(LbPolicy::Header, &[])), 5);
+            let b_hdr_order = Balancer::new(Some(&lb(LbPolicy::Header, &[])), 5);
+            let mut with_hdr = HeaderMap::new();
+            with_hdr.insert("x-user", "alice".parse().unwrap());
+            let pick_with = Pick {
+                ip: IpAddr::from([1, 2, 3, 4]),
+                headers: &with_hdr,
+            };
+            assert_eq!(
+                b_hdr_first.first(&ups, Some(&pick_with)).unwrap().base,
+                b_hdr_order.order(&ups, Some(&pick_with))[0].base
+            );
+            let pick_without = Pick {
+                ip: IpAddr::from([1, 2, 3, 4]),
+                headers: &empty_headers,
+            };
+            for _ in 0..5 {
+                assert_eq!(
+                    b_hdr_first.first(&ups, Some(&pick_without)).unwrap().base,
+                    b_hdr_order.order(&ups, Some(&pick_without))[0].base
+                );
+            }
+        }
+
+        // Sticky Cookie: healthy hit, unhealthy cookie target (fallback to RR), all unhealthy
+        // (keeps cookie target), missing cookie (RR).
+        for unhealthy in [vec![], vec![2], vec![0, 1, 2]] {
+            let ups = upstreams(3);
+            for i in unhealthy {
+                ups[i].set_down(true);
+            }
+            let b_first = Balancer::new(Some(&lb(LbPolicy::Cookie, &[])), 3);
+            let b_order = Balancer::new(Some(&lb(LbPolicy::Cookie, &[])), 3);
+            let mut with_cookie = HeaderMap::new();
+            with_cookie.insert(
+                header::COOKIE,
+                format!("wafi_upstream={}", ups[2].id).parse().unwrap(),
+            );
+            let pick_cookie = Pick {
+                ip: IpAddr::from([1, 1, 1, 1]),
+                headers: &with_cookie,
+            };
+            for _ in 0..4 {
+                assert_eq!(
+                    b_first.first(&ups, Some(&pick_cookie)).unwrap().base,
+                    b_order.order(&ups, Some(&pick_cookie))[0].base
+                );
+            }
+            let pick_none = Pick {
+                ip: IpAddr::from([1, 1, 1, 1]),
+                headers: &empty_headers,
+            };
+            for _ in 0..4 {
+                assert_eq!(
+                    b_first.first(&ups, Some(&pick_none)).unwrap().base,
+                    b_order.order(&ups, Some(&pick_none))[0].base
+                );
+            }
+        }
+
+        // Random: always returns a healthy candidate (or any when all unhealthy).
+        let ups = upstreams(4);
+        ups[0].set_down(true);
+        ups[2].set_down(true);
+        let b_rand = Balancer::new(Some(&lb(LbPolicy::Random, &[1, 3, 1, 1])), 4);
+        for _ in 0..32 {
+            let picked = b_rand.first(&ups, None).unwrap();
+            assert!(picked.base == "http://u1" || picked.base == "http://u3");
+        }
+        ups[1].set_down(true);
+        ups[3].set_down(true);
+        assert!(b_rand.first(&ups, None).is_some());
+
+        // Large upstream pool (> STACK_CANDIDATES) with partial unhealthy.
+        let large = upstreams(70);
+        large[0].set_down(true);
+        large[65].set_down(true);
+        let b_lg_first = Balancer::new(Some(&lb(LbPolicy::RoundRobin, &[])), 70);
+        let b_lg_order = Balancer::new(Some(&lb(LbPolicy::RoundRobin, &[])), 70);
+        for _ in 0..10 {
+            assert_eq!(
+                b_lg_first.first(&large, None).unwrap().base,
+                b_lg_order.order(&large, None)[0].base
+            );
+        }
     }
 }
