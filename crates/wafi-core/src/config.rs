@@ -869,9 +869,109 @@ pub struct TcpProxy {
     /// After a reload or stop, how long open connections may go on.
     #[serde(default = "default_tcp_drain")]
     pub drain_secs: u64,
+    /// Protocol-aware L4.5 engine (`raw`, `postgres`, `mysql`, `redis`, `ssh`).
+    /// `raw` (default) adds zero inspection overhead.
+    #[serde(default)]
+    pub protocol: TcpProtocol,
+    /// Policy rules, allowlists, blocked commands, and slow-command thresholds
+    /// applied when `protocol != "raw"`.
+    #[serde(default)]
+    pub protocol_policy: ProtocolPolicy,
     /// Stream filters (proxy-wasm plugins), in order.
     #[serde(default)]
     pub plugins: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpProtocol {
+    #[default]
+    Raw,
+    Postgres,
+    Mysql,
+    Redis,
+    Ssh,
+}
+
+impl TcpProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+            Self::Redis => "redis",
+            Self::Ssh => "ssh",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolPolicy {
+    /// Allowed database usernames (empty = allow all). Applies to Postgres/MySQL.
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    /// Allowed database/schema names (empty = allow all). Applies to Postgres/MySQL.
+    #[serde(default)]
+    pub allowed_databases: Vec<String>,
+    /// Blocked commands or leading SQL verbs (case-insensitive), e.g.
+    /// `["FLUSHALL", "CONFIG", "KEYS"]` for Redis or `["DROP", "TRUNCATE"]`
+    /// for Postgres/MySQL.
+    #[serde(default)]
+    pub blocked_commands: Vec<String>,
+    /// Read-only enforcement: blocks mutating SQL verbs (Postgres/MySQL) or
+    /// mutating Redis commands while keeping the client session usable.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Slow query/command threshold in milliseconds (`0` = disabled).
+    #[serde(default)]
+    pub slow_command_ms: u64,
+    /// Maximum failed AUTH responses per Redis session before closing (`0` = unlimited).
+    #[serde(default)]
+    pub max_auth_failures: u32,
+    /// PostgreSQL: reply `'N'` to client `SSLRequest` packets so the client
+    /// proceeds with a cleartext `StartupMessage` inside the gateway tunnel,
+    /// enabling full database routing and SQL policy inspection.
+    #[serde(default)]
+    pub postgres_reject_ssl: bool,
+    /// SSH: require `SSH-2.0-` client banner prefix (rejects SSH-1.x / malformed).
+    #[serde(default = "default_true")]
+    pub ssh_require_v2: bool,
+    /// SSH: allowed client banner substrings (empty = allow all SSH-2.0 clients).
+    #[serde(default)]
+    pub ssh_allowed_clients: Vec<String>,
+    /// SSH: blocked client banner substrings (case-insensitive).
+    #[serde(default)]
+    pub ssh_blocked_clients: Vec<String>,
+    /// SSH: timeout in milliseconds to receive the client banner line.
+    #[serde(default = "default_ssh_banner_timeout_ms")]
+    pub ssh_banner_timeout_ms: u64,
+    /// SSH: tarpit delay in milliseconds before closing a rejected SSH client (`0` = immediate).
+    #[serde(default)]
+    pub ssh_tarpit_ms: u64,
+}
+
+impl Default for ProtocolPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_users: Vec::new(),
+            allowed_databases: Vec::new(),
+            blocked_commands: Vec::new(),
+            read_only: false,
+            slow_command_ms: 0,
+            max_auth_failures: 0,
+            postgres_reject_ssl: false,
+            ssh_require_v2: true,
+            ssh_allowed_clients: Vec::new(),
+            ssh_blocked_clients: Vec::new(),
+            ssh_banner_timeout_ms: default_ssh_banner_timeout_ms(),
+            ssh_tarpit_ms: 0,
+        }
+    }
+}
+
+fn default_ssh_banner_timeout_ms() -> u64 {
+    5_000
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -1842,6 +1942,10 @@ impl Config {
             match tcp.tls {
                 TcpTls::Passthrough => {
                     ensure!(
+                        tcp.protocol == TcpProtocol::Raw,
+                        "tcp {name}: protocol inspection is incompatible with tls = \"passthrough\""
+                    );
+                    ensure!(
                         !tcp.upstreams.is_empty() || !tcp.routes.is_empty(),
                         "tcp {name} has no upstreams or routes"
                     );
@@ -1858,11 +1962,24 @@ impl Config {
                     }
                 }
                 TcpTls::Terminate | TcpTls::None => {
-                    ensure!(!tcp.upstreams.is_empty(), "tcp {name} has no upstreams");
-                    ensure!(
-                        tcp.routes.is_empty(),
-                        "tcp {name}: routes are for tls = \"passthrough\""
-                    );
+                    if tcp.protocol == TcpProtocol::Postgres {
+                        ensure!(
+                            !tcp.upstreams.is_empty() || !tcp.routes.is_empty(),
+                            "tcp {name} has no upstreams or database routes"
+                        );
+                        for db in tcp.routes.keys() {
+                            ensure!(
+                                !db.is_empty() && !db.contains('\0'),
+                                "tcp {name}: route {db:?} is not a valid database name"
+                            );
+                        }
+                    } else {
+                        ensure!(!tcp.upstreams.is_empty(), "tcp {name} has no upstreams");
+                        ensure!(
+                            tcp.routes.is_empty(),
+                            "tcp {name}: routes are for tls = \"passthrough\" or protocol = \"postgres\""
+                        );
+                    }
                 }
             }
             ensure!(

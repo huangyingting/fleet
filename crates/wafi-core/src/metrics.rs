@@ -39,6 +39,10 @@ pub struct Metrics {
     pub tcp_bytes: IntCounterVec,
     pub tcp_upstream_trips: IntCounterVec,
     pub tcp_session_duration: HistogramVec,
+    pub protocol_commands: IntCounterVec,
+    pub protocol_blocked: IntCounterVec,
+    pub protocol_errors: IntCounterVec,
+    pub protocol_slow_commands: IntCounterVec,
     pub fd_budget_used: IntGauge,
     pub fd_budget_limit: IntGauge,
     pub fd_rejected: IntCounterVec,
@@ -241,6 +245,38 @@ impl Metrics {
             &["listener"],
         )
         .unwrap();
+        let protocol_commands = IntCounterVec::new(
+            Opts::new(
+                "protocol_commands_total",
+                "Protocol-aware L4.5 commands/queries observed by listener, protocol, and command class",
+            ),
+            &["listener", "protocol", "command"],
+        )
+        .unwrap();
+        let protocol_blocked = IntCounterVec::new(
+            Opts::new(
+                "protocol_blocked_total",
+                "Protocol-aware L4.5 commands or handshakes blocked by gateway policy",
+            ),
+            &["listener", "protocol", "reason"],
+        )
+        .unwrap();
+        let protocol_errors = IntCounterVec::new(
+            Opts::new(
+                "protocol_errors_total",
+                "Protocol-aware L4.5 upstream error responses observed",
+            ),
+            &["listener", "protocol"],
+        )
+        .unwrap();
+        let protocol_slow_commands = IntCounterVec::new(
+            Opts::new(
+                "protocol_slow_commands_total",
+                "Protocol-aware L4.5 commands exceeding configured slow_command_ms",
+            ),
+            &["listener", "protocol"],
+        )
+        .unwrap();
         let fd_budget_used = IntGauge::new(
             "fd_budget_used",
             "Tracked socket file descriptors currently held across L7 and L4 listeners",
@@ -365,6 +401,10 @@ impl Metrics {
             Box::new(tcp_bytes.clone()),
             Box::new(tcp_upstream_trips.clone()),
             Box::new(tcp_session_duration.clone()),
+            Box::new(protocol_commands.clone()),
+            Box::new(protocol_blocked.clone()),
+            Box::new(protocol_errors.clone()),
+            Box::new(protocol_slow_commands.clone()),
             Box::new(fd_budget_used.clone()),
             Box::new(fd_budget_limit.clone()),
             Box::new(fd_rejected.clone()),
@@ -416,6 +456,10 @@ impl Metrics {
             tcp_bytes,
             tcp_upstream_trips,
             tcp_session_duration,
+            protocol_commands,
+            protocol_blocked,
+            protocol_errors,
+            protocol_slow_commands,
             fd_budget_used,
             fd_budget_limit,
             fd_rejected,

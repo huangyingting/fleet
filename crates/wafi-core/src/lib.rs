@@ -31,6 +31,7 @@ pub mod jws;
 pub mod metrics;
 pub mod origin;
 pub mod paths;
+pub mod protocols;
 pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;

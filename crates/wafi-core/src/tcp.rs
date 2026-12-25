@@ -28,9 +28,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::bulkhead::{Bulkhead, BulkheadPermit};
-use crate::config::{TcpLbPolicy, TcpProxy, TcpTls, host_port};
+use crate::config::{TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, host_port};
 use crate::edge::ConnectionLimiter;
 use crate::ext::{Gateway, StreamContext, StreamSession};
+use crate::protocols::{CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector};
 use crate::proxy_proto::ProxyHeader;
 use crate::ratelimit::IpRateLimiter;
 use crate::security::ipset::{IpSet, client_key};
@@ -257,12 +258,13 @@ struct Listener {
     default_pool: UpstreamPool,
     route_pools: BTreeMap<String, UpstreamPool>,
     socket_policy: PoolPolicy,
+    protocol_policy: Option<Arc<CompiledProtocolPolicy>>,
 }
 
 impl Listener {
-    fn pool_for(&self, server_name: Option<&str>) -> Option<&UpstreamPool> {
+    fn pool_for(&self, route_key: Option<&str>) -> Option<&UpstreamPool> {
         if self.proxy.tls == TcpTls::Passthrough {
-            if let Some(name) = server_name {
+            if let Some(name) = route_key {
                 if let Some(pool) = self.route_pools.get(name) {
                     return Some(pool);
                 }
@@ -271,6 +273,14 @@ impl Listener {
                 {
                     return Some(pool);
                 }
+            }
+            return (!self.default_pool.is_empty()).then_some(&self.default_pool);
+        }
+        if self.proxy.protocol == TcpProtocol::Postgres {
+            if let Some(db) = route_key
+                && let Some(pool) = self.route_pools.get(db)
+            {
+                return Some(pool);
             }
             return (!self.default_pool.is_empty()).then_some(&self.default_pool);
         }
@@ -298,6 +308,7 @@ pub struct TcpPoolSnapshot {
 pub struct TcpListenerSnapshot {
     pub name: String,
     pub listen: String,
+    pub protocol: String,
     pub lb: String,
     pub pools: Vec<TcpPoolSnapshot>,
 }
@@ -338,6 +349,7 @@ impl TcpRegistry {
             out.push(TcpListenerSnapshot {
                 name: l.proxy.name.clone(),
                 listen: l.proxy.listen.to_string(),
+                protocol: l.proxy.protocol.as_str().into(),
                 lb: format!("{:?}", l.proxy.lb).to_ascii_lowercase(),
                 pools,
             });
@@ -423,6 +435,9 @@ pub async fn serve(
         .collect();
     let ip_limiter = (proxy.connections_per_minute_per_ip > 0)
         .then(|| IpRateLimiter::new(proxy.connections_per_minute_per_ip));
+    let protocol_policy = (proxy.protocol != TcpProtocol::Raw).then(|| {
+        CompiledProtocolPolicy::compile(&proxy.name, proxy.protocol, &proxy.protocol_policy)
+    });
     let state = Arc::new(Listener {
         upstream_tls,
         allow: IpSet::parse(proxy.allow.iter().map(String::as_str))?,
@@ -439,6 +454,7 @@ pub async fn serve(
         default_pool,
         route_pools,
         socket_policy,
+        protocol_policy,
         proxy,
     });
     let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -570,9 +586,10 @@ async fn connection(
     };
 
     // Where it goes: passthrough routes by the name in the ClientHello,
-    // read without consuming it.
+    // read without consuming it. Protocol-aware listeners resolve their pool
+    // after optional pre-connect handshake inspection (e.g., Postgres DB name).
     let mut server_name = None;
-    let pool = match proxy.tls {
+    let passthrough_pool = match proxy.tls {
         TcpTls::Passthrough => {
             let hello = tokio::time::timeout(handshake, crate::security::ja4::peek_hello(&tcp))
                 .await
@@ -580,17 +597,14 @@ async fn connection(
                 .flatten();
             server_name = hello.as_deref().and_then(crate::security::ja4::server_name);
             match state.pool_for(server_name.as_deref()) {
-                Some(pool) => pool,
+                Some(pool) => Some(pool),
                 None => return Ok("no_route"),
             }
         }
-        _ => match state.pool_for(None) {
-            Some(pool) => pool,
-            None => return Ok("no_route"),
-        },
+        _ => None,
     };
 
-    let client: Box<dyn Io> = match &state.tls {
+    let mut client: Box<dyn Io> = match &state.tls {
         Some(acceptor) => {
             let stream = tokio::time::timeout(handshake, acceptor.accept(tcp))
                 .await
@@ -602,6 +616,43 @@ async fn connection(
             Box::new(stream)
         }
         None => Box::new(tcp),
+    };
+
+    // Optional protocol-aware pre-connect inspection (Postgres StartupMessage /
+    // SSLRequest, SSH-2.0 banner). Runs before upstream dial so disallowed
+    // peers never consume backend sockets and Postgres can route by database.
+    let mut protocol_route: Option<String> = None;
+    let mut prefetched = Bytes::new();
+    let mut inspector: Option<Box<dyn ProtocolInspector>> = None;
+    if let Some(policy) = &state.protocol_policy {
+        match crate::protocols::pre_connect(
+            &mut client,
+            client_addr,
+            policy.clone(),
+            crate::protocols::ProtocolMetrics::from_metrics(&app.metrics),
+            handshake,
+        )
+        .await?
+        {
+            PreConnectOutcome::Continue {
+                route_key,
+                prefetched: bytes,
+                inspector: insp,
+            } => {
+                protocol_route = route_key;
+                prefetched = bytes;
+                inspector = Some(insp);
+            }
+            PreConnectOutcome::Blocked(outcome) => return Ok(outcome),
+        }
+    }
+
+    let pool = match passthrough_pool {
+        Some(p) => p,
+        None => match state.pool_for(protocol_route.as_deref()) {
+            Some(p) => p,
+            None => return Ok("no_route"),
+        },
     };
 
     let ctx = StreamContext {
@@ -621,11 +672,24 @@ async fn connection(
         sessions.push(session);
     }
 
-    let (upstream, _up_guard) = match connect_pool(state, pool, ctx.client, local).await {
+    let (mut upstream, _up_guard) = match connect_pool(state, pool, ctx.client, local).await {
         ConnectResult::Connected(stream, guard) => (stream, guard),
         ConnectResult::Saturated => return Ok("upstream_saturated"),
         ConnectResult::Unavailable => return Ok("upstream_unavailable"),
     };
+
+    if !prefetched.is_empty() {
+        match write_with_timeout(&mut upstream, &prefetched, write_timeout_opt(proxy)).await {
+            Ok(()) => {
+                app.metrics
+                    .tcp_bytes
+                    .with_label_values(&[proxy.name.as_str(), "upstream"])
+                    .inc_by(prefetched.len() as u64);
+            }
+            Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+            Err(RelayError::Io(e)) => return Err(e),
+        }
+    }
 
     let active = app
         .metrics
@@ -633,10 +697,12 @@ async fn connection(
         .with_label_values(&[proxy.name.as_str()]);
     active.inc();
     let started = Instant::now();
-    let outcome = if sessions.is_empty() {
-        relay_direct(state, client, upstream).await
-    } else {
-        relay_filtered(state, client, upstream, &mut sessions).await
+    let outcome = match inspector {
+        Some(insp) if !insp.is_passthrough() => {
+            relay_protocol(state, client, upstream, insp, &mut sessions).await
+        }
+        _ if sessions.is_empty() => relay_direct(state, client, upstream).await,
+        _ => relay_filtered(state, client, upstream, &mut sessions).await,
     };
     active.dec();
     app.metrics
@@ -931,15 +997,21 @@ where
     }
 }
 
-/// Zero-allocation, deadlock-free concurrent bidirectional relay used whenever
-/// no stream filters are installed. Both directions pump independently with
-/// exact half-close (`SHUT_WR`), bounded write timeouts, an atomic idle
-/// watchdog, and an optional hard max-session deadline.
-async fn relay_direct(
+async fn relay_split_direct<CR, CW, UR, UW>(
     state: &Listener,
-    client: Box<dyn Io>,
-    upstream: Box<dyn Io>,
-) -> anyhow::Result<&'static str> {
+    client_read: CR,
+    client_write: CW,
+    upstream_read: UR,
+    upstream_write: UW,
+    start: Instant,
+    last_activity_ms: AtomicU64,
+) -> anyhow::Result<&'static str>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    UR: AsyncRead + Unpin,
+    UW: AsyncWrite + Unpin,
+{
     let metrics = &state.gw.app.metrics;
     let name = state.proxy.name.as_str();
     let sent_up = metrics.tcp_bytes.with_label_values(&[name, "upstream"]);
@@ -948,11 +1020,6 @@ async fn relay_direct(
     let write_to = write_timeout_opt(&state.proxy);
     let buf_len = relay_buf_size(&state.proxy);
     let max_session = state.proxy.max_session_secs;
-
-    let (client_read, client_write) = tokio::io::split(client);
-    let (upstream_read, upstream_write) = tokio::io::split(upstream);
-    let start = Instant::now();
-    let last_activity_ms = AtomicU64::new(0);
 
     let c2u = pump_one(
         client_read,
@@ -973,6 +1040,15 @@ async fn relay_direct(
         sent_down,
     );
 
+    let max_deadline = async {
+        if max_session == 0 {
+            std::future::pending::<()>().await;
+        } else {
+            let rem = Duration::from_secs(max_session).saturating_sub(start.elapsed());
+            tokio::time::sleep(rem).await;
+        }
+    };
+
     tokio::select! {
         res = async { tokio::try_join!(c2u, u2c) } => match res {
             Ok(((), ())) => Ok("completed"),
@@ -986,11 +1062,172 @@ async fn relay_direct(
             tracing::debug!(tcp = %name, "idle connection closed");
             Ok("idle_timeout")
         }
-        _ = max_session_deadline(max_session) => {
+        _ = max_deadline => {
             tracing::debug!(tcp = %name, "max session duration reached");
             Ok("max_session")
         }
     }
+}
+
+/// Zero-allocation, deadlock-free concurrent bidirectional relay used whenever
+/// no stream filters or protocol inspectors are active.
+async fn relay_direct(
+    state: &Listener,
+    client: Box<dyn Io>,
+    upstream: Box<dyn Io>,
+) -> anyhow::Result<&'static str> {
+    let (client_read, client_write) = tokio::io::split(client);
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    relay_split_direct(
+        state,
+        client_read,
+        client_write,
+        upstream_read,
+        upstream_write,
+        Instant::now(),
+        AtomicU64::new(0),
+    )
+    .await
+}
+
+/// Protocol-aware L4.5 relay for PostgreSQL, MySQL, Redis, and SSH.
+/// Automatically promotes to zero-overhead concurrent [`relay_split_direct`]
+/// once `inspector.is_passthrough()` turns true (e.g., SSH after banner audit
+/// or TLS-upgraded database streams) when no wasm stream filters are attached.
+async fn relay_protocol(
+    state: &Listener,
+    client: Box<dyn Io>,
+    upstream: Box<dyn Io>,
+    mut inspector: Box<dyn ProtocolInspector>,
+    sessions: &mut [Box<dyn StreamSession>],
+) -> anyhow::Result<&'static str> {
+    let metrics = &state.gw.app.metrics;
+    let name = state.proxy.name.as_str();
+    let sent_up = metrics.tcp_bytes.with_label_values(&[name, "upstream"]);
+    let sent_down = metrics.tcp_bytes.with_label_values(&[name, "downstream"]);
+    let idle = Duration::from_secs(state.proxy.idle_timeout_secs);
+    let write_to = write_timeout_opt(&state.proxy);
+    let buf_len = relay_buf_size(&state.proxy);
+    let max_session = state.proxy.max_session_secs;
+
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let mut from_client = vec![0u8; buf_len];
+    let mut from_upstream = vec![0u8; buf_len];
+    let (mut client_open, mut upstream_open) = (true, true);
+    let start = Instant::now();
+    let last_activity_ms = AtomicU64::new(0);
+    let watchdog = idle_watchdog(start, &last_activity_ms, idle);
+    tokio::pin!(watchdog);
+    let max_deadline = max_session_deadline(max_session);
+    tokio::pin!(max_deadline);
+
+    while client_open || upstream_open {
+        if sessions.is_empty() && inspector.is_passthrough() && client_open && upstream_open {
+            let last = last_activity_ms.load(Ordering::Relaxed);
+            return relay_split_direct(
+                state,
+                client_read,
+                client_write,
+                upstream_read,
+                upstream_write,
+                start,
+                AtomicU64::new(last),
+            )
+            .await;
+        }
+        tokio::select! {
+            read = client_read.read(&mut from_client), if client_open => {
+                let n = read?;
+                let end = n == 0;
+                client_open = !end;
+                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let action = if n > 0 {
+                    inspector.on_client(&from_client[..n])
+                } else {
+                    Default::default()
+                };
+                if !action.reply_to_client.is_empty() {
+                    match write_with_timeout(&mut client_write, &action.reply_to_client, write_to).await {
+                        Ok(()) => {
+                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            sent_down.inc_by(action.reply_to_client.len() as u64);
+                        }
+                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                        Err(RelayError::Io(e)) => return Err(e),
+                    }
+                }
+                let mut data = action.forward;
+                for session in sessions.iter_mut() {
+                    let out = session.downstream(data, end).await?;
+                    if out.close {
+                        return Ok("completed");
+                    }
+                    data = out.data;
+                }
+                if !data.is_empty() {
+                    match write_with_timeout(&mut upstream_write, &data, write_to).await {
+                        Ok(()) => {
+                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            sent_up.inc_by(data.len() as u64);
+                        }
+                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                        Err(RelayError::Io(e)) => return Err(e),
+                    }
+                }
+                if action.close {
+                    return Ok(action.close_outcome.unwrap_or("completed"));
+                }
+                if end {
+                    let _ = upstream_write.shutdown().await;
+                }
+            }
+            read = upstream_read.read(&mut from_upstream), if upstream_open => {
+                let n = read?;
+                let end = n == 0;
+                upstream_open = !end;
+                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let action = if n > 0 {
+                    inspector.on_upstream(&from_upstream[..n])
+                } else {
+                    Default::default()
+                };
+                let mut data = action.forward;
+                for session in sessions.iter_mut().rev() {
+                    let out = session.upstream(data, end).await?;
+                    if out.close {
+                        return Ok("completed");
+                    }
+                    data = out.data;
+                }
+                if !data.is_empty() {
+                    match write_with_timeout(&mut client_write, &data, write_to).await {
+                        Ok(()) => {
+                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            sent_down.inc_by(data.len() as u64);
+                        }
+                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                        Err(RelayError::Io(e)) => return Err(e),
+                    }
+                }
+                if action.close {
+                    return Ok(action.close_outcome.unwrap_or("completed"));
+                }
+                if end {
+                    let _ = client_write.shutdown().await;
+                }
+            }
+            _ = &mut watchdog => {
+                tracing::debug!(tcp = %name, "idle connection closed");
+                return Ok("idle_timeout");
+            }
+            _ = &mut max_deadline => {
+                tracing::debug!(tcp = %name, "max session duration reached");
+                return Ok("max_session");
+            }
+        }
+    }
+    Ok("completed")
 }
 
 /// Copy both ways through stream filters until both sides are done, a filter
