@@ -283,6 +283,22 @@ impl<S: AsyncRead + Unpin> Reader<S> {
     }
 }
 
+/// `count` replies read from `stream` as a connection reads them (the
+/// buffer, its compaction, replies resumed across reads), for fuzzing.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn read_replies<S: AsyncRead + Unpin>(
+    stream: S,
+    count: usize,
+) -> anyhow::Result<Vec<Value>> {
+    let mut reader = Reader::new(stream);
+    let mut replies = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        replies.push(reader.next().await?);
+    }
+    Ok(replies)
+}
+
 /// A command as RESP (an array of bulk strings).
 pub fn encode(args: &[&[u8]]) -> Vec<u8> {
     encode_parts(args.len(), args.iter().copied())
@@ -830,6 +846,23 @@ mod tests {
         assert!(parse(long.as_bytes()).await.is_err());
         assert!(parse(b"\xff\r\n").await.is_err());
         assert!(parse(b"+OK\n").await.is_err());
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn the_fuzzing_hook_reads_as_a_connection_does() {
+        let replies = read_replies(&b"+OK\r\n*1\r\n$1\r\nx\r\n:5\r\n"[..], 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            replies,
+            [
+                Value::Simple("OK".into()),
+                Value::Array(vec![Value::Bulk(b"x".to_vec())]),
+                Value::Int(5)
+            ]
+        );
+        assert!(read_replies(&b"+OK\r\n"[..], 2).await.is_err());
     }
 
     /// Replies cut anywhere by reads (here, a byte at a time) come out

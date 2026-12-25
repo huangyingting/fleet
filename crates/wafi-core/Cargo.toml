@@ -69,6 +69,11 @@ tar = "0.4"
 # Loads the XDP guard (xdp/xdp_guard.c); pure Rust, no libbpf.
 aya = { version = "0.16", default-features = false }
 
+[features]
+# Entry points for the fuzz targets (redis::read_replies, dns::parse_answer);
+# not in production builds.
+test-hooks = []
+
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
 brotli = "9"

@@ -46,8 +46,19 @@ fn md5_block(h: &mut [u32; 4], block: &[u8; 64]) {
     for (word, bytes) in m.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_le_bytes(*bytes);
     }
-    // The constants as loads: as constants, the compiler adds them last,
-    // after the round function, one more add on every step's critical path.
+    // The constants as loads, for speed only (the digest is the same
+    // either way). As constants, LLVM's reassociation moves `+ K` to the
+    // end of each step's sum, after the round function, so every step's
+    // critical path (f, add, rotate, add) carries one more add; written as
+    // `(a + K + M) + f` it moves it back. Through `black_box` the table is
+    // memory the compiler knows nothing of, so `a + K + M` is summed while
+    // f waits for b: about 13% faster than md-5 at 64 KiB, against level
+    // with plain constants (the `K-const` row of the portable bench in
+    // ~/wafi-work/perf-io shows the difference). With the LLVM backend
+    // `black_box` is an empty inline-asm barrier, which LLVM cannot see
+    // through; its documented "best effort" covers other backends, where
+    // the worst case is this speed-up lost, never a wrong digest. A
+    // volatile read would need `unsafe`; atomics cost a copy per block.
     let k = std::hint::black_box(&MD5_K);
     let [mut a, mut b, mut c, mut d] = *h;
     macro_rules! steps {

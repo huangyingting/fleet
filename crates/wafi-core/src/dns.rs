@@ -315,6 +315,25 @@ fn encode_name(name: &str, out: &mut Vec<u8>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An answer read as a lookup reads it: whether it came truncated, its
+/// rcode, and the records of `kind` for `name` (CNAMEs followed), for
+/// fuzzing.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_answer(
+    msg: &[u8],
+    id: u16,
+    name: &str,
+    kind: u16,
+) -> anyhow::Result<(bool, u8, Vec<Data>)> {
+    let answer = parse(msg, id, name, kind)?;
+    Ok((
+        answer.truncated,
+        answer.rcode,
+        follow(answer.records, name, kind),
+    ))
+}
+
 struct Answer {
     truncated: bool,
     rcode: u8,
@@ -471,6 +490,16 @@ mod tests {
             out.extend_from_slice(rdata);
         }
         out
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_fuzzing_hook_reads_as_a_lookup_does() {
+        let msg = answer(7, "a.example", A, 0x8380, &[(A, vec![192, 0, 2, 1])]);
+        let (truncated, rcode, data) = parse_answer(&msg, 7, "a.example", A).unwrap();
+        assert_eq!((truncated, rcode), (true, 0));
+        assert_eq!(data, [Data::A(Ipv4Addr::new(192, 0, 2, 1))]);
+        assert!(parse_answer(&msg, 8, "a.example", A).is_err());
     }
 
     #[test]

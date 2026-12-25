@@ -44,6 +44,8 @@ if ! az vm show -g "$RG" -n "$VM" -o none 2>/dev/null; then
   az vm create -g "$RG" -n "$VM" --image $IMAGE --size "$SIZE" --vnet-name bench-vnet --subnet vms \
     --public-ip-address "$VM-ip" --nsg bench-nsg --priority Spot --eviction-policy Delete --max-price -1 \
     --admin-username azureuser --generate-ssh-keys --os-disk-delete-option Delete --nic-delete-option Delete -o none
+else
+  az vm start -g "$RG" -n "$VM" -o none # a no-op if it is running
 fi
 
 # The working tree (tracked and new files, as on disk) and the bench directory.
