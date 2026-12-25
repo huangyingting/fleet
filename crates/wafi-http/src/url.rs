@@ -39,9 +39,78 @@ impl fmt::Display for Host {
         match self {
             Self::Domain(d) => f.write_str(d),
             Self::Ipv4(ip) => write!(f, "{ip}"),
-            Self::Ipv6(ip) => write!(f, "[{ip}]"),
+            Self::Ipv6(ip) => write!(f, "[{}]", ipv6_text(ip)),
         }
     }
+}
+
+/// The WHATWG IPv6 serialization: lower-case hex pieces, the first longest
+/// run of two or more zero pieces as `::`, no embedded IPv4.
+fn ipv6_text(ip: &Ipv6Addr) -> String {
+    let pieces = ip.segments();
+    let (mut best, mut run) = ((0, 0), (0, 0));
+    for (i, &p) in pieces.iter().enumerate() {
+        if p == 0 {
+            if run.1 == 0 {
+                run.0 = i;
+            }
+            run.1 += 1;
+            if run.1 > best.1 {
+                best = run;
+            }
+        } else {
+            run = (0, 0);
+        }
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    while i < 8 {
+        if best.1 >= 2 && i == best.0 {
+            out.push_str(if i == 0 { "::" } else { ":" });
+            i += best.1;
+            continue;
+        }
+        out.push_str(&format!("{:x}", pieces[i]));
+        if i < 7 {
+            out.push(':');
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Userinfo percent-encoded as the WHATWG userinfo set has it.
+fn encode_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let encode = !(0x21..=0x7e).contains(&b)
+            || matches!(
+                b,
+                b'"' | b'#'
+                    | b'<'
+                    | b'>'
+                    | b'?'
+                    | b'`'
+                    | b'{'
+                    | b'}'
+                    | b'/'
+                    | b':'
+                    | b';'
+                    | b'='
+                    | b'@'
+                    | b'['
+                    | b'\\'
+                    | b']'
+                    | b'^'
+                    | b'|'
+            );
+        if encode {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
 }
 
 /// A parsed `http` or `https` URL.
@@ -82,8 +151,8 @@ impl Url {
         };
         let (username, password) = match userinfo {
             Some(info) => match info.split_once(':') {
-                Some((u, p)) => (u.to_string(), p.to_string()),
-                None => (info.to_string(), String::new()),
+                Some((u, p)) => (encode_userinfo(u), encode_userinfo(p)),
+                None => (encode_userinfo(info), String::new()),
             },
             None => (String::new(), String::new()),
         };
@@ -349,8 +418,14 @@ mod tests {
         }
         assert_eq!(
             host("http://[::ffff:127.0.0.1]/").as_deref(),
-            Ok("[::ffff:127.0.0.1]")
+            Ok("[::ffff:7f00:1]")
         );
+        assert_eq!(host("http://[0:0::1]/").as_deref(), Ok("[::1]"));
+        assert_eq!(
+            host("http://[1:0:0:2:0:0:0:3]/").as_deref(),
+            Ok("[1:0:0:2::3]")
+        );
+        assert_eq!(Url::parse("http://x@y@h/").unwrap().username(), "x%40y");
         assert_eq!(host("http://EXAMPLE.com/").as_deref(), Ok("example.com"));
         assert_eq!(
             host("https://bücher.example/").as_deref(),

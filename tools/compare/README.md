@@ -23,6 +23,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_guard::safetensors` | safetensors 0.8.0 | `safetensors.rs` | `io` |
 | `wafi_modsec` `t:md5`, `t:sha1`, `t:htmlEntityDecode` | md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15 | `modsec.rs` | `modsec` |
 | `wafi_http::client` (outbound HTTP/1.1) | reqwest 0.13.5 | `crates/wafi-http/tests/client.rs` | `http_client` |
+| `wafi_http::url` (WHATWG http(s) URLs, for SSRF checks) | url 2.5.9 | `url.rs` | (none) |
 
 ## Running the differential tests
 
