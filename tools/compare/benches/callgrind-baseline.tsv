@@ -1,0 +1,23 @@
+# group	ours (instructions/iteration)	theirs	(scripts/bench/callgrind-check.sh --update; WAFI_SIMD=portable, --features soft, x86-64)
+hex::encode/1024/	4501	47817
+hex::decode/1024/	10936	41468
+base64::encode/1024/	5900	8865
+base64::decode/1024/	6854	10287
+percent::decode/query mixed/	1083	2162
+percent::parse_form/	6609	7762
+httpdate::parse/IMF-fixdate/	420	670
+glob::matches/*.conf over 220 names/	167424	670369
+ct_eq/1024/	493	13342
+lru/get hit, 1 thread/	457	853
+metrics/counter_vec 2 labels with_label_values().inc(), 1 thread/	235	207
+yaml::to_json/CRS tests (61 files)/	61364215	214714070
+nfc/latin decomposed/	70734	118909
+idna::to_ascii/unicode/	5994	7168
+json::parse/medium valid (1685 B)/	90941	128506
+json_schema::validate body/draft 7 medium valid (1685 B)/	120672	175186
+resp/HGETALL 50 fields/	87289	143498
+dns answer/8 A/	12945	9896
+safetensors/parse/	1954857	2848396
+md5/1024/	13669	11832
+sha1/1024/	25271	24796
+htmlEntityDecode/some entities/	23547	85117
