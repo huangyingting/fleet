@@ -279,34 +279,12 @@ const MUST_OPEN: &[&str] = &[
     "libmaxminddb-uint64-max-epoch.mmdb",
 ];
 
-/// `(file, reason)`: known differences, reported or deliberate.
-const DEVIATIONS: &[(&str, &str)] = &[
-    (
-        "libmaxminddb-repeated-metadata-key.mmdb",
-        "bug, reported (low): a repeated metadata key is not refused",
-    ),
-    (
-        "libmaxminddb-repeated-node-count.mmdb",
-        "bug, reported (low): a repeated metadata key is not refused",
-    ),
-    (
-        "libmaxminddb-repeated-pointer-key.mmdb",
-        "bug, reported (low): a repeated metadata key is not refused",
-    ),
-    (
-        "libmaxminddb-repeated-description-key.mmdb",
-        "bug, reported (low): description is not read, so its keys are not checked",
-    ),
-    (
-        "libmaxminddb-non-string-description-key.mmdb",
-        "bug, reported (low): description is not read, so its keys are not checked",
-    ),
-    (
-        "MaxMind-DB-test-metadata-payload-limit.mmdb",
-        "deviation: only the metadata keys the reader needs are decoded, so the \
+/// `(file, reason)`: deliberate differences.
+const DEVIATIONS: &[(&str, &str)] = &[(
+    "MaxMind-DB-test-metadata-payload-limit.mmdb",
+    "deviation: only the metadata keys the reader needs are decoded, so the \
          metadata's size costs nothing",
-    ),
-];
+)];
 
 /// Networks of the JSON sources that are not in the databases built from
 /// them (MaxMind's own reader agrees: `214.61.39.10` finds no record).

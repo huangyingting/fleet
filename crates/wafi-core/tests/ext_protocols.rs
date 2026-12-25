@@ -88,26 +88,20 @@ fn hiredis_reply_reader_cases() {
         ("LF without CR", b"+OK\n", 1, false),
         ("plus sign on a length", b"$+3\r\nabc\r\n", 1, false),
         ("leading zeros in a length", b"$03\r\nabc\r\n", 1, true),
+        ("empty length", b"$\r\n", 1, false),
+        ("minus sign alone", b"*-\r\n", 1, false),
     ];
-    // Known differences, reported (low): a negative length other than -1
-    // reads as nil, and a length may carry a `+`.
-    let known = [
-        "negative array length",
-        "negative bulk length",
-        "plus sign on a length",
-    ];
-    let (mut failed, mut deviations) = (Vec::new(), 0);
+    let mut failed = Vec::new();
     for (name, bytes, count, ok) in cases {
         let got = std::panic::catch_unwind(|| resp(bytes, *count));
         match got {
             Err(_) => failed.push(format!("{name}: panicked")),
-            Ok(r) if r.is_ok() != *ok && known.contains(name) => deviations += 1,
             Ok(r) if r.is_ok() != *ok => failed.push(format!("{name}: {r:?}, expected ok={ok}")),
             Ok(_) => {}
         }
     }
     println!(
-        "hiredis reply cases: {} checked, {} failed, {deviations} known (lenient lengths)",
+        "hiredis reply cases: {} checked, {} failed",
         cases.len(),
         failed.len()
     );
@@ -255,15 +249,14 @@ fn dns_name_compression_cases() {
         ]
         .concat(),
     );
-    let over_255 = dns::parse_answer(&long, 1, "f.isi.arpa", dns::A);
+    // RFC 1035 2.3.4: 255 octets at most.
+    if let Ok(answer) = dns::parse_answer(&long, 1, "f.isi.arpa", dns::A) {
+        failed.push(format!("a 395-octet owner name: accepted as {answer:?}"));
+    }
     println!(
-        "DNS: RFC 1035/3597 messages read; {} hostile messages, {} failed; a 395-octet owner name: {}",
+        "DNS: RFC 1035/3597 messages read; {} hostile messages and a 395-octet name, {} failed",
         hostile.len(),
-        failed.len(),
-        match &over_255 {
-            Ok(_) => "accepted (RFC 1035 limits names to 255 octets)".to_string(),
-            Err(e) => format!("refused ({e})"),
-        }
+        failed.len()
     );
     for line in &failed {
         println!("  FAIL {line}");

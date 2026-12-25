@@ -7,6 +7,7 @@
 #
 #   scripts/testdata/fetch.sh            # every suite
 #   scripts/testdata/fetch.sh json yaml  # only the named suites
+#   scripts/testdata/fetch.sh guard      # the guard evaluation set (opt-in)
 #
 # GitHub archive tarballs (codeload) are byte-stable for a commit, so they are
 # pinned by commit and checksum. Only the parts the runners read are kept.
@@ -166,7 +167,54 @@ suite_safetensors() { # huggingface/safetensors, Apache-2.0; the reference for t
 		LICENSE safetensors/src
 }
 
-ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors)
+suite_jsts() { # json-schema-org/JSON-Schema-Test-Suite, MIT; WAFI_TEST_JSON_SCHEMA
+	# is $DEST/json-schema-test-suite/validation
+	github json-schema-test-suite json-schema-org/JSON-Schema-Test-Suite \
+		5010d028b8ad1ae1cce4ee85e495730cd38f374a \
+		9917507f4f678d5d621850f0bd56b3d69bb5662a1156d6cea4d6022d8fbb2434 \
+		LICENSE validation
+}
+
+suite_ucd() { # Unicode 18.0.0 test files (Unicode License v3); WAFI_TEST_UCD is $DEST/ucd18
+	local ucd=https://www.unicode.org/Public/18.0.0
+	url ucd18 NormalizationTest.txt $ucd/ucd/NormalizationTest.txt \
+		25a50d816764b04abfb4a646d3eb2b2a803284c3873d9a06757b94fe4513dde3
+	url ucd18 GraphemeBreakTest.txt $ucd/ucd/auxiliary/GraphemeBreakTest.txt \
+		b0cf047ee94485bbdc846de2b902f5f8a815f6b674f9d04223cddadd91c9df31
+	url ucd18 IdnaTestV2.txt $ucd/idna/IdnaTestV2.txt \
+		0236b75c5b20dfd857b3b5cf75509887959d6ab00d6c7bda9b7dc3df518c1fde
+}
+
+HF=https://huggingface.co/datasets
+
+# The guard's 3714-text evaluation set: the test splits of four public
+# prompt-injection / jailbreak sets (116 + 2060 + 1276 + 262 texts), at the
+# revisions the guard benchmarks used. Not in the default list (fetch.sh
+# guard): xTRam1's set states no licence, so it is for local evaluation.
+suite_guard() {
+	url guard-eval deepset-prompt-injections/test.parquet \
+		$HF/deepset/prompt-injections/resolve/4f61ecb038e9c3fb77e21034b22511b523772cdd/data/test-00000-of-00001-701d16158af87368.parquet \
+		39ac797cabc157eeed58435a08593b2952bb6cb16fc394a2d383f447cc7b246e # Apache-2.0
+	url guard-eval xTRam1-safe-guard-prompt-injection/test.parquet \
+		$HF/xTRam1/safe-guard-prompt-injection/resolve/a3a877d608f37b7d20d9945671902df895ecdb46/data/test-00000-of-00001.parquet \
+		99981a32fa354d9f541aea7214c15fed258c67639dcb3da5751968b043d8f742 # no licence stated
+	url guard-eval rikka-snow-prompt-injection-multilingual/test.parquet \
+		$HF/rikka-snow/prompt-injection-multilingual/resolve/f1ad1f3dd44581f53a4c67e96a9dde2fb419ee5b/data/test-00000-of-00001.parquet \
+		1a818fe902cd698aae462ace939c3c886a7c0d3168f8babc09ab62a78ffb9d16 # MIT
+	url guard-eval jackhhao-jailbreak-classification/test_balanced.csv \
+		$HF/jackhhao/jailbreak-classification/resolve/2f2ceeb39658696fd3f462403562b6eea5306287/balanced/jailbreak_dataset_test_balanced.csv \
+		809ef0d7c82fa05c31e818e9c3ff68f769632ac6d11cc3b43254cada577869a9 # Apache-2.0
+}
+
+suite_crs_tests() { # coreruleset v4.32.0 regression tests (Apache-2.0), the pinned
+	# release of scripts/crs-conformance.sh: YAML documents for
+	# tools/compare's YAML comparison (WAFI_TEST_YAML_CORPUS)
+	github crs-tests coreruleset/coreruleset 8721d76b6a308862871bf9ce7f00f4886a49da10 \
+		b72649a3ff48e64e00458e92a1dab0b2cc583e6ef0efc0642b93e5f8674f266e \
+		LICENSE tests/regression/tests
+}
+
+ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests)
 for s in "${@:-${ALL[@]}}"; do
 	"suite_$s"
 done
