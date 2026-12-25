@@ -41,8 +41,11 @@ pub mod code {
     pub const UNAVAILABLE: u32 = 14;
 }
 
-/// Largest message accepted from an upstream.
-const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+/// Largest message accepted from an upstream or sent by a plugin.
+pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+/// Maximum framed messages buffered inside the forwarder while HTTP/2 flow
+/// control is stalled.
+const MAX_PENDING_SENDS: usize = 64;
 
 pub struct Request {
     pub base: String,
@@ -53,15 +56,16 @@ pub struct Request {
 }
 
 /// Make a call; `sends` carries the plugin's messages (a unary call has one
-/// message and an `End`). Events go to `events`, always ending with
-/// `Close`.
+/// message and an `End`), and `cancel` signals immediate cancellation even when
+/// `sends` is full. Events go to `events`, always ending with `Close`.
 pub async fn call(
     request: Request,
-    sends: mpsc::UnboundedReceiver<StreamSend>,
+    sends: mpsc::Receiver<StreamSend>,
+    cancel: tokio::sync::oneshot::Receiver<()>,
     events: impl Fn(GrpcEvent) + Send + 'static,
 ) {
     let deadline = request.timeout;
-    let run = run(request, sends, &events);
+    let run = run(request, sends, cancel, &events);
     let outcome = match deadline {
         Some(limit) => match tokio::time::timeout(limit, run).await {
             Ok(outcome) => outcome,
@@ -80,7 +84,8 @@ type Status = (u32, String);
 
 async fn run(
     request: Request,
-    mut sends: mpsc::UnboundedReceiver<StreamSend>,
+    mut sends: mpsc::Receiver<StreamSend>,
+    external_cancel: tokio::sync::oneshot::Receiver<()>,
     events: &(impl Fn(GrpcEvent) + Send),
 ) -> Result<Status, Status> {
     let unavailable = |e: anyhow::Error| (code::UNAVAILABLE, format!("{e:#}"));
@@ -126,7 +131,7 @@ async fn run(
                 let Some(tx) = data_tx.as_ref() else { return };
                 tokio::select! {
                     biased;
-                    item = sends.recv(), if !sends_closed => match item {
+                    item = sends.recv(), if !sends_closed && pending.len() < MAX_PENDING_SENDS => match item {
                         Some(StreamSend::Message(m)) if !eof => pending.push_back(frame(&m)),
                         Some(StreamSend::Message(_)) | Some(StreamSend::End) => eof = true,
                         Some(StreamSend::Cancel) => {
@@ -200,12 +205,24 @@ async fn run(
         .map_err(|e| (code::INTERNAL, e.to_string()))?;
 
     let cancelled = async move {
-        // Only an explicit `Ok(())` signals cancellation; dropping `cancel_tx`
-        // after a normal `StreamSend::End` must wait forever for `receive`.
-        if cancel_rx.await.is_ok() {
-            return;
+        // Only an explicit `Ok(())` on either channel signals cancellation;
+        // dropping the sender after a normal `StreamSend::End` waits for `receive`.
+        let inner = async {
+            if cancel_rx.await.is_ok() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        let outer = async {
+            if external_cancel.await.is_ok() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = inner => {}
+            () = outer => {}
         }
-        std::future::pending::<()>().await;
     };
 
     let receive = async {

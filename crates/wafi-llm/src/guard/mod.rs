@@ -553,7 +553,18 @@ impl LlmGuard {
         // Earlier user turns and tool results are where indirect attacks hide.
         documents.extend(user_texts);
         let docs: Vec<&str> = documents.iter().map(String::as_str).collect();
-        let fail = |e: anyhow::Error, report: &mut Report| -> Result<(), Blocked> {
+        let fail = |e: anyhow::Error, mode: Mode, report: &mut Report| -> Result<(), Blocked> {
+            if let Some(limit) = e.downcast_ref::<content_safety::ContentSafetyLimitExceeded>() {
+                report.add(mode, "content_safety_limit_exceeded");
+                if mode == Mode::Block {
+                    return Err(Blocked {
+                        status: 400,
+                        reason: limit.0.clone(),
+                        report: report.clone(),
+                    });
+                }
+                return Ok(());
+            }
             if cs.config.fail_open {
                 tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable; allowing the request");
                 report.add(Mode::Log, "content_safety_unavailable");
@@ -582,7 +593,7 @@ impl LlmGuard {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => fail(e, &mut report)?,
+                Err(e) => fail(e, cs.config.prompt_shields, &mut report)?,
             }
         }
         if cs.config.harm != Mode::Off {
@@ -603,7 +614,7 @@ impl LlmGuard {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => fail(e, &mut report)?,
+                Err(e) => fail(e, cs.config.harm, &mut report)?,
             }
         }
         Ok(report)
@@ -651,10 +662,18 @@ impl LlmGuard {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable for a completion");
-                        if !cs.config.fail_open {
+                        if e.downcast_ref::<content_safety::ContentSafetyLimitExceeded>()
+                            .is_some()
+                        {
+                            tracing::warn!(error = %format!("{e:#}"), "completion exceeded Content Safety limit; withholding");
                             block = true;
-                            report.add(Mode::Block, "content_safety_unavailable");
+                            report.add(Mode::Block, "content_safety_limit_exceeded");
+                        } else {
+                            tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable for a completion");
+                            if !cs.config.fail_open {
+                                block = true;
+                                report.add(Mode::Block, "content_safety_unavailable");
+                            }
                         }
                     }
                 }
@@ -931,12 +950,19 @@ impl StreamFilter {
             Ok(None) => return Ok(()),
             Ok(Some(category)) => format!("harm:{category}"),
             Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable for a streamed completion");
-                if cs.config.fail_open {
-                    self.report.add(Mode::Log, "content_safety_unavailable");
-                    return Ok(());
+                if e.downcast_ref::<content_safety::ContentSafetyLimitExceeded>()
+                    .is_some()
+                {
+                    tracing::warn!(error = %format!("{e:#}"), "streamed completion exceeded Content Safety limit; ending stream");
+                    "content_safety_limit_exceeded".into()
+                } else {
+                    tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable for a streamed completion");
+                    if cs.config.fail_open {
+                        self.report.add(Mode::Log, "content_safety_unavailable");
+                        return Ok(());
+                    }
+                    "content_safety_unavailable".into()
                 }
-                "content_safety_unavailable".into()
             }
         };
         self.report.add(Mode::Block, &kind);
@@ -1218,6 +1244,107 @@ mod tests {
             g.inspect_request(&mut many_docs, &imds).await.is_err(),
             "document beyond index 4 must not bypass Prompt Shields"
         );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pass6_alert16_content_safety_limits_fail_closed_even_when_fail_open() {
+        let addr = content_safety::fake_service().await;
+        let dir = std::env::temp_dir().join(format!("wafi-cs-p6-{}", wafi_common::rand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key"), "test-key\n").unwrap();
+        let g = guard(&format!(
+            r#"
+            [content_safety]
+            endpoint = "http://{addr}"
+            prompt_shields = "block"
+            harm = "block"
+            check_output = true
+            fail_open = true
+            [content_safety.auth]
+            kind = "api_key"
+            key_file = "{}"
+            "#,
+            dir.join("key").display()
+        ));
+        let imds = reqwest::Client::new();
+
+        // 1. Prompt exceeding MAX_SHIELD_CALLS (32 * 10k) fails closed with 400
+        //    even though fail_open = true.
+        let mut oversized_prompt = json!({
+            "messages": [{"role": "user", "content": "a".repeat(33 * 10_000)}]
+        });
+        let blocked = g
+            .inspect_request(&mut oversized_prompt, &imds)
+            .await
+            .expect_err("oversized Prompt Shields request must fail closed");
+        assert_eq!(blocked.status, 400);
+        assert!(
+            blocked
+                .report
+                .findings
+                .iter()
+                .any(|f| f.contains("content_safety_limit_exceeded")),
+            "findings: {:?}",
+            blocked.report.findings
+        );
+
+        // 2. Request exceeding MAX_ANALYZE_CALLS (10 * 10k) fails closed on harm
+        //    instead of silently truncating past 100k chars.
+        let g_harm_only = guard(&format!(
+            r#"
+            [content_safety]
+            endpoint = "http://{addr}"
+            prompt_shields = "off"
+            harm = "block"
+            check_output = true
+            fail_open = true
+            [content_safety.auth]
+            kind = "api_key"
+            key_file = "{}"
+            "#,
+            dir.join("key").display()
+        ));
+        let mut oversized_harm = json!({
+            "messages": [{"role": "user", "content": format!("{} HARMFUL", "b".repeat(11 * 10_000))}]
+        });
+        let blocked = g_harm_only
+            .inspect_request(&mut oversized_harm, &imds)
+            .await
+            .expect_err("oversized harm request must fail closed");
+        assert_eq!(blocked.status, 400);
+
+        // 3. Oversized completion fails closed even with fail_open = true.
+        let mut completion = json!({
+            "choices": [{"message": {"role": "assistant", "content": "c".repeat(11 * 10_000)}}]
+        });
+        let report = g_harm_only
+            .inspect_completion(&mut completion, &imds)
+            .await;
+        assert_eq!(
+            completion["choices"][0]["finish_reason"],
+            "content_filter",
+            "oversized completion must be withheld"
+        );
+        assert_eq!(completion["choices"][0]["message"]["content"], "");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.contains("content_safety_limit_exceeded")),
+            "findings: {:?}",
+            report.findings
+        );
+
+        // 4. Oversized streamed harm window fails closed even with fail_open = true.
+        let mut sf = g_harm_only.stream_filter(true).unwrap();
+        let err = sf
+            .check_harm(&imds, &"d".repeat(11 * 10_000))
+            .await
+            .expect_err("oversized streamed harm window must stop stream");
+        assert!(sf.stopped);
+        assert!(err["choices"].is_array());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

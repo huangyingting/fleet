@@ -18,6 +18,21 @@ const SHIELD_DOCUMENT_CHARS: usize = 10_000;
 const MAX_DOCUMENTS: usize = 5;
 const MAX_SHIELD_CALLS: usize = 32;
 
+/// Returned when input/output text exceeds the configured Content Safety batch
+/// or chunk limits. Callers MUST treat this as a client/payload limit violation
+/// (fail closed under `Mode::Block`) rather than a transient backend outage
+/// eligible for `fail_open`.
+#[derive(Debug)]
+pub struct ContentSafetyLimitExceeded(pub String);
+
+impl std::fmt::Display for ContentSafetyLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContentSafetyLimitExceeded {}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContentSafetyConfig {
@@ -235,10 +250,10 @@ impl ContentSafety {
             batches.push((extra, &[]));
         }
         if batches.len() > MAX_SHIELD_CALLS {
-            anyhow::bail!(
+            return Err(anyhow::Error::new(ContentSafetyLimitExceeded(format!(
                 "request exceeds Prompt Shields batch limit ({} > {MAX_SHIELD_CALLS})",
                 batches.len()
-            );
+            ))));
         }
 
         for (batch_prompt, batch_docs) in batches {
@@ -275,16 +290,20 @@ impl ContentSafety {
         if text.trim().is_empty() {
             return Ok(None);
         }
-        let calls = pieces(text, ANALYZE_CHARS)
-            .into_iter()
-            .take(MAX_ANALYZE_CALLS)
-            .map(|piece| {
-                self.post(
-                    imds,
-                    "analyze",
-                    json!({"text": piece, "categories": self.config.categories, "outputType": "FourSeverityLevels"}),
-                )
-            });
+        let chunks = pieces(text, ANALYZE_CHARS);
+        if chunks.len() > MAX_ANALYZE_CALLS {
+            return Err(anyhow::Error::new(ContentSafetyLimitExceeded(format!(
+                "text exceeds Content Safety harm analysis limit ({} > {MAX_ANALYZE_CALLS} chunks)",
+                chunks.len()
+            ))));
+        }
+        let calls = chunks.into_iter().map(|piece| {
+            self.post(
+                imds,
+                "analyze",
+                json!({"text": piece, "categories": self.config.categories, "outputType": "FourSeverityLevels"}),
+            )
+        });
         for result in futures_util::future::join_all(calls).await {
             let result = result?;
             for category in result["categoriesAnalysis"]

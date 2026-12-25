@@ -58,30 +58,32 @@ impl SseProcessor {
             out.extend_from_slice(event);
             return;
         };
-        let body = &event[..body_len];
-        let data = std::str::from_utf8(body)
-            .ok()
-            .filter(|b| !b.trim().contains('\n'))
-            .and_then(|b| b.trim().strip_prefix("data:"))
-            .map(str::trim);
-        let Some(data) = data else {
-            out.extend_from_slice(event);
+        if filter.stopped {
             return;
-        };
-        if data == "[DONE]" {
-            if let Some(chunk) = filter.flush() {
-                out.extend_from_slice(format!("data: {chunk}\n\n").as_bytes());
-            }
+        }
+        let parsed = parse_sse_event(&event[..body_len]);
+        if parsed.data_lines.is_empty() {
             out.extend_from_slice(event);
             return;
         }
-        match serde_json::from_str::<Value>(data) {
-            Ok(mut json) => {
-                if filter.chunk(&mut json) {
-                    out.extend_from_slice(format!("data: {json}\n\n").as_bytes());
-                }
+        let data_bytes = parsed.join_data();
+        // Fail closed on invalid UTF-8 or non-JSON data payloads when output
+        // filtering is active so unfiltered text cannot bypass the filter.
+        let Ok(data) = std::str::from_utf8(&data_bytes) else {
+            return;
+        };
+        let trimmed = data.trim();
+        if trimmed == "[DONE]" {
+            if let Some(chunk) = filter.flush() {
+                out.extend_from_slice(format!("data: {chunk}\n\n").as_bytes());
             }
-            Err(_) => out.extend_from_slice(event),
+            write_sse_event(&parsed.other_lines, b"[DONE]", out);
+            return;
+        }
+        if let Ok(mut json) = serde_json::from_str::<Value>(trimmed)
+            && filter.chunk(&mut json)
+        {
+            write_sse_event(&parsed.other_lines, json.to_string().as_bytes(), out);
         }
     }
 
@@ -119,15 +121,12 @@ impl SseProcessor {
     fn keep(&mut self, event: &[u8]) -> bool {
         // Cheap pre-filter: only events mentioning usage need parsing.
         if memchr_contains(event, b"\"usage\"") {
-            for line in event.split(|b| *b == b'\n') {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                let Some(data) = line.strip_prefix(b"data:") else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_slice::<Value>(data.trim_ascii()) else {
-                    continue;
-                };
-                if let Some(usage) = Usage::from_value(&value) {
+            let parsed = parse_sse_event(event);
+            if !parsed.data_lines.is_empty() {
+                let data = parsed.join_data();
+                if let Ok(value) = serde_json::from_slice::<Value>(data.trim_ascii())
+                    && let Some(usage) = Usage::from_value(&value)
+                {
                     self.usage = Some(usage);
                     let no_choices = value
                         .get("choices")
@@ -143,17 +142,120 @@ impl SseProcessor {
     }
 }
 
-/// Position of the first event terminator: (index, terminator length).
-fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
-    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
-    let crlf = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| (i, 4));
-    match (lf, crlf) {
-        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-        (a, b) => a.or(b),
+struct ParsedSseEvent<'a> {
+    data_lines: Vec<&'a [u8]>,
+    other_lines: Vec<&'a [u8]>,
+}
+
+impl ParsedSseEvent<'_> {
+    fn join_data(&self) -> Vec<u8> {
+        let total = self.data_lines.iter().map(|l| l.len()).sum::<usize>()
+            + self.data_lines.len().saturating_sub(1);
+        let mut out = Vec::with_capacity(total);
+        for (i, line) in self.data_lines.iter().enumerate() {
+            if i > 0 {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(line);
+        }
+        out
     }
+}
+
+/// Parse SSE lines per WHATWG EventSource: `\r\n`, `\n`, and `\r` terminate
+/// lines; multiple `data:` fields concatenate with `\n` after stripping at most
+/// one leading space after `:`.
+fn parse_sse_event(body: &[u8]) -> ParsedSseEvent<'_> {
+    let mut data_lines = Vec::new();
+    let mut other_lines = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        let start = i;
+        while i < body.len() && body[i] != b'\n' && body[i] != b'\r' {
+            i += 1;
+        }
+        let line = &body[start..i];
+        if i < body.len() {
+            if body[i] == b'\r' && i + 1 < body.len() && body[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if line.is_empty() || line.starts_with(b":") {
+            continue;
+        }
+        let (field, value) = match line.iter().position(|&b| b == b':') {
+            Some(colon) => {
+                let mut val = &line[colon + 1..];
+                if let Some(rest) = val.strip_prefix(b" ") {
+                    val = rest;
+                }
+                (&line[..colon], val)
+            }
+            None => (line, &b""[..]),
+        };
+        if field == b"data" {
+            data_lines.push(value);
+        } else {
+            other_lines.push(line);
+        }
+    }
+    ParsedSseEvent {
+        data_lines,
+        other_lines,
+    }
+}
+
+fn write_sse_event(other_lines: &[&[u8]], data: &[u8], out: &mut BytesMut) {
+    for line in other_lines {
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\n");
+    }
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\n\n");
+}
+
+/// Position of the first event terminator: (index, terminator length).
+/// Recognizes any pair of WHATWG SSE line endings (`\r\n`, `\n`, `\r`), waiting
+/// if a trailing `\r` might be the first half of `\r\n`.
+fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < buf.len() {
+        let first_len = match buf[i] {
+            b'\n' => 1,
+            b'\r' => {
+                if i + 1 >= buf.len() {
+                    return None;
+                }
+                if buf[i + 1] == b'\n' { 2 } else { 1 }
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let next = i + first_len;
+        if next >= buf.len() {
+            return None;
+        }
+        let second_len = match buf[next] {
+            b'\n' => 1,
+            b'\r' => {
+                if next + 1 >= buf.len() {
+                    return None;
+                }
+                if buf[next + 1] == b'\n' { 2 } else { 1 }
+            }
+            _ => {
+                i = next;
+                continue;
+            }
+        };
+        return Some((i, first_len + second_len));
+    }
+    None
 }
 
 fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -203,5 +305,68 @@ mod tests {
         let mut p = SseProcessor::new(false);
         assert!(p.push(b"data: partial").is_none());
         assert_eq!(p.finish().unwrap(), Bytes::from_static(b"data: partial"));
+    }
+
+    #[test]
+    fn pass6_alert17_multiline_sse_data_and_non_json_filtered_fail_closed() {
+        let cfg: crate::guard::LlmConfig = toml::from_str(
+            r#"
+            [output]
+            pii = "redact"
+            secrets = "block"
+            "#,
+        )
+        .unwrap();
+        let guard = std::sync::Arc::new(crate::guard::LlmGuard::compile(&cfg).unwrap());
+
+        let mut p = SseProcessor::new(false);
+        p.filter = guard.stream_filter(true);
+
+        // 1. Multi-line SSE data with event metadata is reassembled and PII-redacted.
+        let multiline = concat!(
+            "event: message\r\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":\r\n",
+            "data: {\"content\":\"email alice@example.com now\"},\"finish_reason\":\"stop\"}]}\r\n\r\n"
+        );
+        let out = p.push(multiline.as_bytes()).unwrap();
+        let text = String::from_utf8(out.to_vec()).unwrap();
+        assert!(text.contains("event: message\n"), "metadata preserved: {text}");
+        assert!(!text.contains("alice@example.com"), "PII must be redacted: {text}");
+        assert!(text.contains("[REDACTED:email]"), "expected redaction placeholder: {text}");
+
+        // 2. Non-JSON data payload fails closed when output filter is active.
+        assert!(
+            p.push(b"data: raw secret alice@example.com\n\n").is_none(),
+            "non-JSON SSE data must not bypass output filter"
+        );
+
+        // 3. Multi-line usage chunk is still captured and hidden.
+        let usage = concat!(
+            "data: {\"choices\":[],\"usage\":\n",
+            "data: {\"prompt_tokens\":4,\"completion_tokens\":7}}\n\n"
+        );
+        assert!(p.push(usage.as_bytes()).is_none());
+        assert_eq!(
+            p.usage,
+            Some(Usage {
+                prompt_tokens: 4,
+                completion_tokens: 7
+            })
+        );
+
+        // 4. Once output protection stops the stream, subsequent events in the
+        //    same chunk must be dropped rather than leaked.
+        let secret_and_trailing = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n-----END PRIVATE KEY-----\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trailing leaked text\"},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        let out = p.push(secret_and_trailing.as_bytes()).unwrap();
+        let text = String::from_utf8(out.to_vec()).unwrap();
+        assert!(p.stopped());
+        assert!(!text.contains("PRIVATE KEY"), "secret must not leak: {text}");
+        assert!(
+            !text.contains("trailing leaked text"),
+            "events buffered after stop must be dropped: {text}"
+        );
     }
 }

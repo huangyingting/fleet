@@ -1171,11 +1171,12 @@ fn start_ops(vm: &mut Vm, ctx: u32, client: &reqwest::Client, sink: &Sink) -> Ve
         .map(|op| {
             let sink = sink.clone();
             match op {
-                Op::Http(call) => {
+                Op::Http { call, guard } => {
                     let client = client.clone();
                     let token = call.token;
                     runtime
                         .spawn(async move {
+                            let _guard = guard;
                             let response = execute(&client, call).await;
                             sink(Event::Http { token, response });
                         })
@@ -1185,10 +1186,16 @@ fn start_ops(vm: &mut Vm, ctx: u32, client: &reqwest::Client, sink: &Sink) -> Ve
                     token,
                     request,
                     sends,
+                    cancel,
+                    guard,
                 } => runtime
-                    .spawn(grpc::call(request, sends, move |event| {
-                        sink(Event::Grpc { token, event })
-                    }))
+                    .spawn(async move {
+                        let _guard = guard;
+                        grpc::call(request, sends, cancel, move |event| {
+                            sink(Event::Grpc { token, event })
+                        })
+                        .await;
+                    })
                     .abort_handle(),
             }
         })

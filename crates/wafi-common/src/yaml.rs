@@ -41,6 +41,9 @@ use serde_json::{Map, Number, Value};
 
 /// Values a document may hold, aliases counted as what they stand for.
 const MAX_NODES: usize = 1_000_000;
+/// Total expanded string and key bytes a document may materialize, including
+/// alias expansions (checked before cloning anchored values).
+const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
 /// Collections inside each other.
 const MAX_DEPTH: usize = 128;
 
@@ -50,6 +53,14 @@ pub fn to_json(text: &str) -> anyhow::Result<Value> {
 }
 
 fn to_json_within(text: &str, max_nodes: usize) -> anyhow::Result<Value> {
+    to_json_within_limits(text, max_nodes, MAX_EXPANDED_BYTES)
+}
+
+fn to_json_within_limits(
+    text: &str,
+    max_nodes: usize,
+    max_bytes: usize,
+) -> anyhow::Result<Value> {
     // A carriage return alone is a line break too (YAML 1.2's b-char): as
     // `\n` (and CR LF as one).
     let text: Cow<str> = match text.as_bytes().iter().position(|&b| b == b'\r') {
@@ -63,7 +74,7 @@ fn to_json_within(text: &str, max_nodes: usize) -> anyhow::Result<Value> {
         }
         _ => Cow::Borrowed(text),
     };
-    let mut reader = Reader::new(&text, max_nodes).map_err(anyhow::Error::msg)?;
+    let mut reader = Reader::new(&text, max_nodes, max_bytes).map_err(anyhow::Error::msg)?;
     reader.document().map_err(anyhow::Error::msg)
 }
 
@@ -92,9 +103,12 @@ struct Reader<'a> {
     /// The last line has no line break.
     unterminated: bool,
     pos: usize,
-    anchors: HashMap<String, (Value, usize)>,
+    /// Anchor name -> `(value, node_count, byte_count)`.
+    anchors: HashMap<String, (Value, usize, usize)>,
     nodes: usize,
     max_nodes: usize,
+    bytes: usize,
+    max_bytes: usize,
     depth: usize,
 }
 
@@ -159,7 +173,7 @@ fn only_comment(text: &str) -> bool {
 }
 
 impl<'a> Reader<'a> {
-    fn new(text: &'a str, max_nodes: usize) -> Result<Self> {
+    fn new(text: &'a str, max_nodes: usize, max_bytes: usize) -> Result<Self> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = Vec::with_capacity(text.len() / 32);
         lines::each(text, |start, end, indent| {
@@ -181,6 +195,8 @@ impl<'a> Reader<'a> {
             anchors: HashMap::new(),
             nodes: 0,
             max_nodes,
+            bytes: 0,
+            max_bytes,
             depth: 0,
         })
     }
@@ -197,11 +213,22 @@ impl<'a> Reader<'a> {
     }
 
     fn count(&mut self, nodes: usize) -> Result<()> {
-        self.nodes += nodes;
+        self.nodes = self.nodes.saturating_add(nodes);
         if self.nodes > self.max_nodes {
             return self.error(format!(
                 "more than {} values (aliases count as what they repeat)",
                 self.max_nodes
+            ));
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.max_bytes {
+            return self.error(format!(
+                "expanded YAML exceeds {} bytes (aliases count as what they repeat)",
+                self.max_bytes
             ));
         }
         Ok(())
@@ -378,9 +405,10 @@ impl<'a> Reader<'a> {
                     text: bare,
                 };
                 let start = self.nodes;
+                let start_bytes = self.bytes;
                 let value = self.node(column + consumed)?;
                 let value = self.collection_tag(value, tag.as_deref())?;
-                items.push(self.anchored(anchor, value, start));
+                items.push(self.anchored(anchor, value, start, start_bytes));
             } else {
                 self.pos += 1;
                 items.push(self.value_after(rest, indent + 1, None)?);
@@ -425,7 +453,9 @@ impl<'a> Reader<'a> {
             let Some((key, after)) = self.split_key(text)? else {
                 return self.error("expected `key: value`");
             };
-            let slot = match entries.entry(key.into_owned()) {
+            let key = key.into_owned();
+            self.charge_bytes(key.len())?;
+            let slot = match entries.entry(key) {
                 Entry::Occupied(e) => return self.error(format!("duplicate key {:?}", e.key())),
                 Entry::Vacant(slot) => slot,
             };
@@ -457,6 +487,7 @@ impl<'a> Reader<'a> {
         } else {
             self.plain_lines(rest, indent + 1)?
         };
+        self.charge_bytes(key.len())?;
         self.skip_blank();
         let colon = self.lines.get(self.pos).filter(|l| {
             l.indent == indent
@@ -559,21 +590,31 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn anchored(&mut self, anchor: Option<String>, value: Value, start: usize) -> Value {
+    fn anchored(
+        &mut self,
+        anchor: Option<String>,
+        value: Value,
+        start_nodes: usize,
+        start_bytes: usize,
+    ) -> Value {
         if let Some(name) = anchor {
-            let nodes = (self.nodes - start).max(1);
-            self.anchors.insert(name, (value.clone(), nodes));
+            let nodes = (self.nodes - start_nodes).max(1);
+            let bytes = self.bytes.saturating_sub(start_bytes);
+            self.anchors.insert(name, (value.clone(), nodes, bytes));
         }
         value
     }
 
     fn alias(&mut self, text: &str) -> Result<Value> {
         let name = text[1..].trim_white();
-        let Some((value, nodes)) = self.anchors.get(name).cloned() else {
+        let Some(&(_, nodes, bytes)) = self.anchors.get(name) else {
             return self.error(format!("an alias of an unknown anchor ({name})"));
         };
+        // Enforce both node and expanded-byte limits BEFORE cloning `Value`
+        // so alias bombs cannot allocate megabytes before being rejected.
         self.count(nodes)?;
-        Ok(value)
+        self.charge_bytes(bytes)?;
+        Ok(self.anchors.get(name).expect("checked").0.clone())
     }
 
     /// The value after a mapping's colon or a sequence's dash (`rest`), its
@@ -629,6 +670,7 @@ impl<'a> Reader<'a> {
             return self.alias(before_comment(rest).trim_white());
         }
         let start = self.nodes;
+        let start_bytes = self.bytes;
         let value = if only_comment(rest) {
             self.skip_blank();
             let next = (self.pos < self.lines.len() && !self.at_marker())
@@ -672,7 +714,7 @@ impl<'a> Reader<'a> {
             let text = self.plain_lines(rest, min_indent)?;
             self.resolve(Scalar { text, plain: true }, tag.as_deref())?
         };
-        Ok(self.anchored(anchor, value, start))
+        Ok(self.anchored(anchor, value, start, start_bytes))
     }
 
     fn collection_tag(&self, value: Value, tag: Option<&str>) -> Result<Value> {
@@ -736,14 +778,11 @@ impl<'a> Reader<'a> {
     /// but not by tabs).
     fn quoted_lines(&mut self, first: &str, min_indent: usize) -> Result<String> {
         let start_line = self.line_no().saturating_sub(1).max(1);
+        let open = first.as_bytes()[0];
+        let mut scanner = QuotedScanner::new(open);
         let mut source = Cow::Borrowed(first);
-        loop {
-            if let Some((text, end)) = quoted(&source) {
-                if !only_comment(&source[end..]) {
-                    return Err(format!("line {start_line}: text after a quoted value"));
-                }
-                return Ok(text);
-            }
+        let mut closed = scanner.feed(&first.as_bytes()[1..]);
+        while !closed {
             let Some(&line) = self.lines.get(self.pos) else {
                 return Err(format!("line {start_line}: a quoted value is never closed"));
             };
@@ -757,14 +796,25 @@ impl<'a> Reader<'a> {
             more.push('\n');
             more.push_str(line.text);
             self.pos += 1;
+            scanner.feed(b"\n");
+            closed = scanner.feed(line.text.as_bytes());
         }
+        let Some((text, end)) = quoted(&source) else {
+            return Err(format!("line {start_line}: invalid escape in quoted value"));
+        };
+        if !only_comment(&source[end..]) {
+            return Err(format!("line {start_line}: text after a quoted value"));
+        }
+        Ok(text)
     }
 
     /// A flow collection that may go on over the next lines.
     fn flow_lines(&mut self, first: &str, min_indent: usize) -> Result<Value> {
         let start_line = self.line_no().saturating_sub(1).max(1);
+        let mut scanner = FlowScanner::new();
         let mut source = Cow::Borrowed(first);
-        while !flow_closed(&source) {
+        let mut closed = scanner.feed(first);
+        while !closed {
             if self.pos >= self.lines.len()
                 || self.lines[self.pos].indent < min_indent
                     && !self.lines[self.pos].text.trim_white().is_empty()
@@ -778,10 +828,13 @@ impl<'a> Reader<'a> {
             if is_marker(&self.lines[self.pos]) {
                 return self.error("a document marker inside a flow collection");
             }
+            let line_text = self.lines[self.pos].text;
             let more = source.to_mut();
             more.push('\n');
-            more.push_str(self.lines[self.pos].text);
+            more.push_str(line_text);
             self.pos += 1;
+            scanner.feed("\n");
+            closed = scanner.feed(line_text);
         }
         let mut flow = Flow {
             source: &source,
@@ -915,6 +968,7 @@ impl<'a> Reader<'a> {
             flow.skip_space();
         }
         let start = self.nodes;
+        let start_bytes = self.bytes;
         let value = match flow.peek() {
             Some('[') => {
                 flow.at += 1;
@@ -1001,6 +1055,7 @@ impl<'a> Reader<'a> {
                         return flow.error(format!("duplicate key {key:?}"));
                     }
                     self.count(1).map_err(|e| flow.relabel(e))?;
+                    self.charge_bytes(key.len()).map_err(|e| flow.relabel(e))?;
                     flow.skip_space();
                     let value = if flow.peek() == Some(':') {
                         flow.at += 1;
@@ -1061,12 +1116,12 @@ impl<'a> Reader<'a> {
                     .map_err(|e| flow.relabel(e))?
             }
         };
-        Ok(self.anchored(anchor, value, start))
+        Ok(self.anchored(anchor, value, start, start_bytes))
     }
 
     /// A scalar's value: under the core schema when plain and untagged,
     /// else as its tag says (text when quoted).
-    fn resolve(&self, scalar: Scalar, tag: Option<&str>) -> Result<Value> {
+    fn resolve(&mut self, scalar: Scalar, tag: Option<&str>) -> Result<Value> {
         let Scalar { text, plain } = scalar;
         let fits = |value: Value, kind: &str| -> Result<Value> {
             let ok = match kind {
@@ -1081,15 +1136,19 @@ impl<'a> Reader<'a> {
                 self.error(format!("{text:?} is not a {kind}"))
             }
         };
-        match tag {
-            None if plain => Ok(core(text)),
-            None | Some("!") | Some("!!str") => Ok(Value::String(text)),
-            Some("!!int") => fits(core(text.clone()), "int"),
-            Some("!!float") => fits(core(text.clone()), "float"),
-            Some("!!bool") => fits(core(text.clone()), "bool"),
-            Some("!!null") => fits(core(text.clone()), "null"),
-            Some(other) => self.error(format!("unsupported tag {other}")),
+        let value = match tag {
+            None if plain => core(text),
+            None | Some("!") | Some("!!str") => Value::String(text),
+            Some("!!int") => fits(core(text.clone()), "int")?,
+            Some("!!float") => fits(core(text.clone()), "float")?,
+            Some("!!bool") => fits(core(text.clone()), "bool")?,
+            Some("!!null") => fits(core(text.clone()), "null")?,
+            Some(other) => return self.error(format!("unsupported tag {other}")),
+        };
+        if let Value::String(ref s) = value {
+            self.charge_bytes(s.len())?;
         }
+        Ok(value)
     }
 }
 
@@ -1241,50 +1300,139 @@ fn fold(lines: &[Indented]) -> String {
     out
 }
 
-/// Whether every flow bracket opened in `source` is closed (quotes and
-/// comments aside).
-fn flow_closed(source: &str) -> bool {
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut chars = source.chars().peekable();
-    let mut previous = ' ';
-    while let Some(c) = chars.next() {
-        match quote {
-            Some('"') if c == '\\' => {
-                chars.next();
-            }
-            Some(q) if c == q => {
-                if q == '\'' && chars.peek() == Some(&'\'') {
-                    chars.next();
-                } else {
-                    quote = None;
-                }
-            }
-            Some(_) => {}
-            None => match c {
-                '"' | '\'' if matches!(previous, ' ' | '\t' | '\n' | '[' | '{' | ',' | ':') => {
-                    quote = Some(c)
-                }
-                '[' | '{' => depth += 1,
-                ']' | '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return true;
+/// Incremental quote-closure scanner for multi-line quoted scalars (`O(N)`
+/// total across continuation lines instead of rescanning from byte 0).
+struct QuotedScanner {
+    open: u8,
+    escaped: bool,
+    closed: bool,
+}
+
+impl QuotedScanner {
+    fn new(open: u8) -> Self {
+        Self {
+            open,
+            escaped: false,
+            closed: false,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        if self.closed {
+            return true;
+        }
+        if self.open == b'\'' {
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
                     }
+                    self.closed = true;
+                    return true;
                 }
-                '#' if matches!(previous, ' ' | '\t' | '\n') => {
-                    for c in chars.by_ref() {
-                        if c == '\n' {
-                            break;
+                i += 1;
+            }
+            return false;
+        }
+        for &b in bytes {
+            if self.escaped {
+                self.escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                self.escaped = true;
+            } else if b == b'"' {
+                self.closed = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Incremental flow-bracket closure scanner (`O(N)` total across multi-line
+/// flow collections).
+struct FlowScanner {
+    depth: i32,
+    quote: Option<char>,
+    escaped: bool,
+    in_comment: bool,
+    previous: char,
+    closed: bool,
+}
+
+impl FlowScanner {
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            quote: None,
+            escaped: false,
+            in_comment: false,
+            previous: ' ',
+            closed: false,
+        }
+    }
+
+    fn feed(&mut self, chunk: &str) -> bool {
+        if self.closed {
+            return true;
+        }
+        let mut chars = chunk.chars().peekable();
+        while let Some(c) = chars.next() {
+            if self.in_comment {
+                if c == '\n' {
+                    self.in_comment = false;
+                    self.previous = '\n';
+                }
+                continue;
+            }
+            if self.escaped {
+                self.escaped = false;
+                self.previous = c;
+                continue;
+            }
+            match self.quote {
+                Some('"') if c == '\\' => {
+                    self.escaped = true;
+                }
+                Some(q) if c == q => {
+                    if q == '\'' && chars.peek() == Some(&'\'') {
+                        chars.next();
+                        self.previous = '\'';
+                        continue;
+                    }
+                    self.quote = None;
+                }
+                Some(_) => {}
+                None => match c {
+                    '"' | '\''
+                        if matches!(
+                            self.previous,
+                            ' ' | '\t' | '\n' | '[' | '{' | ',' | ':'
+                        ) =>
+                    {
+                        self.quote = Some(c);
+                    }
+                    '[' | '{' => self.depth += 1,
+                    ']' | '}' => {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            self.closed = true;
+                            return true;
                         }
                     }
-                }
-                _ => {}
-            },
+                    '#' if matches!(self.previous, ' ' | '\t' | '\n') => {
+                        self.in_comment = true;
+                    }
+                    _ => {}
+                },
+            }
+            self.previous = c;
         }
-        previous = c;
+        self.depth <= 0
     }
-    depth <= 0
 }
 
 /// A quoted scalar at the start of `source`: its text, and where it ends.
@@ -1720,6 +1868,51 @@ components:
         // the key), each alias three more.
         assert!(to_json_within("a: &a [1, 2]\nb: [*a, *a]\n", 8).is_err());
         assert!(to_json_within("a: &a [1, 2]\nb: [*a, *a]\n", 20).is_ok());
+    }
+
+    #[test]
+    fn pass6_alert19_expanded_bytes_limit_and_linear_multiline_scanners() {
+        // String-amplifying alias bomb with low node count (< MAX_NODES) must
+        // be rejected by the expanded-byte budget before cloning.
+        let big = "x".repeat(1024);
+        let doc = format!(
+            "a: &a \"{big}\"\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a]\nc: [*b, *b, *b, *b, *b]\n"
+        );
+        let err = to_json_within_limits(&doc, MAX_NODES, 16 * 1024)
+            .expect_err("alias byte amplification must be rejected");
+        assert!(err.to_string().contains("expanded YAML exceeds"), "{err}");
+
+        // Multi-line double-quoted scalar with backslash continuations and
+        // single-quoted scalar with doubled quotes parse linearly and accurately.
+        let mut dq = String::from("q: \"");
+        for i in 0..500 {
+            dq.push_str(&format!("line{i}\\\n  "));
+        }
+        dq.push_str("end\"\n");
+        let parsed = yaml(&dq);
+        let s = parsed["q"].as_str().unwrap();
+        assert!(s.starts_with("line0line1") && s.ends_with("line499end"));
+
+        let mut sq = String::from("s: '");
+        for _ in 0..500 {
+            sq.push_str("it''s\n  ");
+        }
+        sq.push_str("ok'\n");
+        let parsed = yaml(&sq);
+        let s = parsed["s"].as_str().unwrap();
+        assert!(s.starts_with("it's it's") && s.ends_with("ok"));
+
+        // Multi-line flow collection with comments and quoted brackets parses accurately.
+        let mut flow = String::from("f: [\n");
+        for i in 0..500 {
+            flow.push_str(&format!("  \"item[{i}]\", # comment {i}\n"));
+        }
+        flow.push_str("  'last''s']\n");
+        let parsed = yaml(&flow);
+        let arr = parsed["f"].as_array().unwrap();
+        assert_eq!(arr.len(), 501);
+        assert_eq!(arr[0], "item[0]");
+        assert_eq!(arr[500], "last's");
     }
 
     /// Cases from YAML's test suite and differential tests (bugs since
