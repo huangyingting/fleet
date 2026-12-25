@@ -152,7 +152,7 @@ fn ban_field(ban: &Ban) -> String {
 pub struct Shared {
     config: RedisConfig,
     password: Option<String>,
-    imds: reqwest::Client,
+    imds: wafi_http::client::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// The shared connection and when it was made (read without waiting);
     /// `connecting` lets one task at a time replace it.
@@ -177,7 +177,7 @@ impl Shared {
         Ok(Self {
             config,
             password,
-            imds: reqwest::Client::builder().no_proxy().build()?,
+            imds: wafi_http::client::Client::builder().no_proxy().build()?,
             token: tokio::sync::Mutex::new(None),
             conn: arc_swap::ArcSwapOption::empty(),
             connecting: tokio::sync::Mutex::new(()),

@@ -895,7 +895,7 @@ async fn health_checks_take_failing_upstreams_out() {
     let app = gw.app.clone();
     for site in app.sites.all() {
         tokio::spawn(wafi_core::sites::health_checks(
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
             site,
             app.metrics.upstream_healthy.clone(),
         ));

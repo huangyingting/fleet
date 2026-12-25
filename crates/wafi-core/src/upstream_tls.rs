@@ -74,7 +74,7 @@ pub fn default_connector_with_policy(
 
 pub struct Clients {
     /// Health checks.
-    pub http: reqwest::Client,
+    pub http: wafi_http::client::Client,
     /// Proxied requests.
     pub upstream: HttpClient,
     pub grpc: crate::grpc::GrpcClient,
@@ -196,12 +196,12 @@ fn build(
             .unwrap_or_default()
     };
     // As the shared proxy client: no redirects followed, no overall timeout.
-    let mut http = reqwest::Client::builder()
+    let http = wafi_http::client::Client::builder()
         .connect_timeout(connect_timeout)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(wafi_http::client::Redirect::none());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
@@ -217,7 +217,6 @@ fn build(
             "upstream_tls: no certificate in {}",
             name(&settings.ca_file)
         );
-        http = http.tls_certs_only(reqwest::Certificate::from_pem_bundle(ca_pem)?);
         builder.with_root_certificates(roots)
     } else {
         let verifier = rustls_platform_verifier::Verifier::new(provider)?;
@@ -240,12 +239,6 @@ fn build(
                 name(&settings.key_file)
             )
         })?;
-        let mut identity = cert_pem.clone();
-        identity.push(b'\n');
-        identity.extend_from_slice(key_pem);
-        http = http.identity(
-            reqwest::Identity::from_pem(&identity).context("upstream_tls: client certificate")?,
-        );
         builder
             .with_client_auth_cert(chain, key)
             .context("upstream_tls: the key does not match the certificate")?
@@ -253,7 +246,7 @@ fn build(
         builder.with_no_client_auth()
     };
     Ok(Clients {
-        http: http.build()?,
+        http: http.use_preconfigured_tls(tls.clone()).build()?,
         upstream: http_client(tls.clone(), connect_timeout)
             .with_pool_policy(pool_policy)
             .with_write_timeout(write_timeout),

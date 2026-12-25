@@ -120,42 +120,43 @@ pub fn scannable(content_type: Option<&str>) -> bool {
         || media == "application/x-www-form-urlencoded")
 }
 
-/// Scan a request body: each file part of a multipart upload, or the whole
-/// body otherwise.
+/// Scan a request body: each part of a multipart upload (and the whole body
+/// when the parts are malformed), or the whole body otherwise.
 pub async fn scan_body(
     config: &AntivirusConfig,
     content_type: Option<&str>,
     body: &bytes::Bytes,
 ) -> anyhow::Result<Scan> {
-    if let Some(boundary) = content_type.and_then(|c| multer::parse_boundary(c).ok()) {
-        let source = body.clone();
-        let stream =
-            futures_util::stream::once(async move { Ok::<_, std::convert::Infallible>(source) });
-        let mut multipart = multer::Multipart::new(stream, boundary);
-        let mut index = 0;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .context("malformed multipart body")?
-        {
-            index += 1;
-            let name = field
-                .file_name()
-                .or(field.name())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("part {index}"));
-            let data = field.bytes().await.context("malformed multipart body")?;
-            if data.is_empty() {
+    let media = content_type
+        .and_then(|c| c.split(';').next())
+        .map(str::trim);
+    if let Some(content_type) = content_type
+        && media.is_some_and(|m| m.eq_ignore_ascii_case("multipart/form-data"))
+    {
+        // The WAF's parser, so the parts scanned are the parts it inspected.
+        let multipart = wafi_modsec::variables::parse_multipart(content_type, body, None);
+        for (index, part) in multipart.parts.iter().enumerate() {
+            if part.value.is_empty() {
                 continue;
             }
-            if let Some(signature) = scan_bytes(config, &data).await? {
+            if let Some(signature) = scan_bytes(config, &part.value).await? {
+                let name = part.filenames.first().unwrap_or(&part.name);
                 return Ok(Scan::Infected {
                     signature,
-                    part: name,
+                    part: if name.is_empty() {
+                        format!("part {}", index + 1)
+                    } else {
+                        name.clone()
+                    },
                 });
             }
         }
-        return Ok(Scan::Clean);
+        // A body the parser found anything wrong with (a part without a
+        // name, a broken boundary) is also scanned whole: a backend may
+        // read it otherwise.
+        if multipart.error.is_none() {
+            return Ok(Scan::Clean);
+        }
     }
     Ok(match scan_bytes(config, body).await? {
         Some(signature) => Scan::Infected {
@@ -249,6 +250,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(clean, Scan::Clean);
+
+        // A part without a name, or a boundary that never closes: the
+        // body is scanned whole as well, so nothing goes unscanned.
+        for body in [
+            format!("--XyZ\r\nContent-Disposition: form-data\r\n\r\n{EICAR}\r\n--XyZ--\r\n"),
+            format!("--XyZ\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n{EICAR}"),
+        ] {
+            let found = scan_body(
+                &config,
+                Some("multipart/form-data; boundary=XyZ"),
+                &body.into(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(found, Scan::Infected { .. }), "{found:?}");
+        }
 
         let down = AntivirusConfig {
             clamd: "tcp:127.0.0.1:1".into(),

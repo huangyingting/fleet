@@ -449,7 +449,7 @@ pub struct Plugin {
     slots: Vec<Mutex<Slot>>,
     next: AtomicUsize,
     generations: AtomicU64,
-    client: reqwest::Client,
+    client: wafi_http::client::Client,
     size: usize,
     /// Answers for root contexts, tagged with their instance.
     root_tx: mpsc::UnboundedSender<(usize, u64, Event)>,
@@ -492,8 +492,8 @@ impl Plugin {
             Duration::from_millis(config.timeout_ms),
             metrics,
         );
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = wafi_http::client::Client::builder()
+            .redirect(wafi_http::client::Redirect::none())
             .no_proxy()
             .build()?;
         let (root_tx, root_events) = mpsc::unbounded_channel();
@@ -1155,7 +1155,12 @@ fn tagged(tx: &mpsc::UnboundedSender<(usize, u64, Event)>, slot: usize, generati
 
 /// Start the calls a callback of `ctx` asked for; their answers go to
 /// `sink`.
-fn start_ops(vm: &mut Vm, ctx: u32, client: &reqwest::Client, sink: &Sink) -> Vec<AbortHandle> {
+fn start_ops(
+    vm: &mut Vm,
+    ctx: u32,
+    client: &wafi_http::client::Client,
+    sink: &Sink,
+) -> Vec<AbortHandle> {
     let ops = vm
         .ctx(ctx)
         .map(|c| std::mem::take(&mut c.ops))
@@ -1412,7 +1417,7 @@ fn local_response(local: vm::Local) -> Response {
 
 /// Make a call a plugin dispatched. Its path must be a path: the plugin
 /// chooses the path, never the host.
-async fn execute(client: &reqwest::Client, call: Call) -> CallResponse {
+async fn execute(client: &wafi_http::client::Client, call: Call) -> CallResponse {
     let method = pseudo(&call.headers, ":method").unwrap_or(b"GET").to_vec();
     let path = pseudo(&call.headers, ":path").unwrap_or(b"/").to_vec();
     let Ok(path) = String::from_utf8(path) else {

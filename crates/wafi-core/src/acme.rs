@@ -57,7 +57,7 @@ impl Managed {
 
 struct OnDemand {
     config: OnDemandTls,
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
     refused: DashMap<String, Instant>,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     minute: Mutex<(Instant, u32)>,
@@ -129,7 +129,7 @@ impl Acme {
     pub fn new(
         tls: &Tls,
         groups: Vec<Vec<String>>,
-        http: reqwest::Client,
+        http: wafi_http::client::Client,
     ) -> anyhow::Result<Arc<Self>> {
         let Tls::Acme {
             contact,
@@ -286,10 +286,8 @@ impl Acme {
     async fn account(&self) -> anyhow::Result<&Account> {
         self.account
             .get_or_try_init(|| async {
-                let builder = match &self.ca_file {
-                    Some(ca) => Account::builder_with_root(ca)?,
-                    None => Account::builder()?,
-                };
+                let builder =
+                    Account::builder_with_http(Box::new(AcmeHttp::new(self.ca_file.as_deref())?));
                 use sha2::Digest;
                 let digest =
                     wafi_common::hex::encode(&sha2::Sha256::digest(self.directory.as_bytes())[..8]);
@@ -630,15 +628,78 @@ impl Acme {
         let Some(ask) = &on_demand.config.ask else {
             return Ok(false);
         };
-        let url = reqwest::Url::parse_with_params(ask, &[("domain", name)])?;
         let response = on_demand
             .http
-            .get(url)
+            .get(ask)
+            .query(&[("domain", name)])
             .timeout(Duration::from_secs(5))
             .send()
             .await
             .context("on_demand.ask")?;
         Ok(response.status().is_success())
+    }
+}
+
+/// instant-acme's requests, through wafi-http's client: the platform's
+/// roots, or only the CA in `ca_file` (a test CA such as Pebble's); no
+/// redirects, as the ACME protocol has none.
+struct AcmeHttp(wafi_http::client::Client);
+
+impl AcmeHttp {
+    fn new(ca_file: Option<&std::path::Path>) -> anyhow::Result<Self> {
+        let builder = wafi_http::client::Client::builder()
+            .redirect(wafi_http::client::Redirect::none())
+            .timeout(Duration::from_secs(30));
+        let builder = match ca_file {
+            Some(ca) => {
+                let mut roots = rustls::RootCertStore::empty();
+                for cert in CertificateDer::pem_file_iter(ca)
+                    .with_context(|| format!("ACME CA {}", ca.display()))?
+                {
+                    roots.add(cert.with_context(|| format!("ACME CA {}", ca.display()))?)?;
+                }
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let tls = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                builder.use_preconfigured_tls(tls)
+            }
+            None => builder,
+        };
+        Ok(Self(builder.build()?))
+    }
+}
+
+impl instant_acme::HttpClient for AcmeHttp {
+    fn request(
+        &self,
+        request: http::Request<instant_acme::BodyWrapper<bytes::Bytes>>,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<instant_acme::BytesResponse, instant_acme::Error>> + Send>,
+    > {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let other = |e: Box<dyn std::error::Error + Send + Sync>| instant_acme::Error::Other(e);
+            let (parts, body) = request.into_parts();
+            let Ok(body) = http_body_util::BodyExt::collect(body).await;
+            let body = body.to_bytes();
+            let response = client
+                .request(parts.method, parts.uri)
+                .headers(parts.headers)
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| other(Box::new(e)))?;
+            let (mut head, ()) = http::Response::new(()).into_parts();
+            head.status = response.status();
+            head.headers = response.headers().clone();
+            let body = response.bytes().await.map_err(|e| other(Box::new(e)))?;
+            Ok(instant_acme::BytesResponse {
+                parts: head,
+                body: Box::new(body),
+            })
+        })
     }
 }
 
@@ -703,14 +764,14 @@ fn file_name(name: &str) -> String {
 /// A DNS provider for dns-01 TXT records.
 pub struct Dns {
     config: DnsProvider,
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// Cloudflare record IDs, by (name, value).
     created: DashMap<(String, String), String>,
 }
 
 impl Dns {
-    fn new(config: &DnsProvider, http: reqwest::Client) -> Self {
+    fn new(config: &DnsProvider, http: wafi_http::client::Client) -> Self {
         Self {
             config: config.clone(),
             http,
@@ -823,7 +884,7 @@ impl Dns {
             .timeout(Duration::from_secs(30))
             .send()
             .await?;
-        let mut values: Vec<String> = if current.status() == reqwest::StatusCode::NOT_FOUND {
+        let mut values: Vec<String> = if current.status() == http::StatusCode::NOT_FOUND {
             Vec::new()
         } else {
             let body: serde_json::Value = current.error_for_status()?.json().await?;
@@ -978,7 +1039,7 @@ mod handshake_tests {
         let acme = Acme::new(
             &tls,
             vec![vec!["a.example.com".into()]],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         let cert = acme.alpn_certificate("a.example.com", &[7u8; 32]).unwrap();
@@ -1132,7 +1193,7 @@ mod dns_tests {
                 token_file: Some(token_file("azure")),
                 management_url: Some(base),
             },
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         );
         let fqdn = "_acme-challenge.wild.example.com";
         dns.present(fqdn, "one").await.unwrap();
@@ -1197,7 +1258,7 @@ mod dns_tests {
                 api_token_file: token_file("cloudflare"),
                 api_url: Some(base),
             },
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         );
         let fqdn = "_acme-challenge.example.com";
         dns.present(fqdn, "one").await.unwrap();

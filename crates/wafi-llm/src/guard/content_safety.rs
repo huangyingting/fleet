@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -121,7 +121,7 @@ pub struct ContentSafety {
     pub config: ContentSafetyConfig,
     key: Option<String>,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
-    client: reqwest::Client,
+    client: wafi_http::client::Client,
 }
 
 /// Split at character boundaries into pieces of at most `size` characters.
@@ -154,7 +154,9 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn validate_endpoint(raw: &str) -> anyhow::Result<String> {
-    let url = reqwest::Url::parse(raw).context("content_safety.endpoint must be a valid URL")?;
+    let url = wafi_http::url::Url::parse(raw)
+        .map_err(anyhow::Error::msg)
+        .context("content_safety.endpoint must be a valid URL")?;
     anyhow::ensure!(
         url.username().is_empty() && url.password().is_none(),
         "content_safety.endpoint must not contain userinfo"
@@ -163,10 +165,8 @@ fn validate_endpoint(raw: &str) -> anyhow::Result<String> {
         url.query().is_none() && url.fragment().is_none(),
         "content_safety.endpoint must not contain query or fragment"
     );
-    let host_str = url
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("content_safety.endpoint must include a host"))?;
+    let host_str = url.host_str();
+    let host_str = host_str.as_str();
     let unbracketed = host_str
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -190,7 +190,7 @@ fn validate_endpoint(raw: &str) -> anyhow::Result<String> {
         }
         _ => anyhow::bail!("content_safety.endpoint must use https://"),
     }
-    Ok(url.as_str().trim_end_matches('/').to_string())
+    Ok(url.to_string().trim_end_matches('/').to_string())
 }
 
 impl ContentSafety {
@@ -220,10 +220,10 @@ impl ContentSafety {
             _ => None,
         };
         Ok(Self {
-            client: reqwest::Client::builder()
+            client: wafi_http::client::Client::builder()
                 .timeout(Duration::from_millis(config.timeout_ms))
                 .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(wafi_http::client::Redirect::none())
                 .dns_resolver(std::sync::Arc::new(wafi_core::SafeBackendDnsResolver))
                 .build()?,
             config,
@@ -234,7 +234,7 @@ impl ContentSafety {
 
     async fn post(
         &self,
-        imds: &reqwest::Client,
+        imds: &wafi_http::client::Client,
         operation: &str,
         body: Value,
     ) -> anyhow::Result<Value> {
@@ -283,7 +283,7 @@ impl ContentSafety {
     /// documents in groups of `MAX_DOCUMENTS` so nothing is silently skipped.
     pub async fn shield(
         &self,
-        imds: &reqwest::Client,
+        imds: &wafi_http::client::Client,
         prompt: &str,
         documents: &[&str],
     ) -> anyhow::Result<Option<String>> {
@@ -359,7 +359,11 @@ impl ContentSafety {
     }
 
     /// Harm analysis; Some("Category:severity") at or above the threshold.
-    pub async fn harm(&self, imds: &reqwest::Client, text: &str) -> anyhow::Result<Option<String>> {
+    pub async fn harm(
+        &self,
+        imds: &wafi_http::client::Client,
+        text: &str,
+    ) -> anyhow::Result<Option<String>> {
         if text.trim().is_empty() {
             return Ok(None);
         }
@@ -467,7 +471,7 @@ mod tests {
             api_version: default_api_version(),
         })
         .unwrap();
-        let imds = reqwest::Client::new();
+        let imds = wafi_http::client::Client::new();
         assert_eq!(cs.shield(&imds, "hello", &[]).await.unwrap(), None);
         assert_eq!(
             cs.shield(&imds, "ATTACK", &[]).await.unwrap().as_deref(),

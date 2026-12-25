@@ -1021,7 +1021,7 @@ async fn deliver(
     out: Option<Bytes>,
     last: bool,
     tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
-    imds: &reqwest::Client,
+    imds: &wafi_http::client::Client,
 ) -> bool {
     if let Some(out) = out {
         held.extend_from_slice(&out);
@@ -1047,7 +1047,10 @@ async fn deliver(
     tx.send(Ok(held.split().freeze())).await.is_ok()
 }
 
-async fn read_limited(response: reqwest::Response, limit: usize) -> anyhow::Result<Bytes> {
+async fn read_limited(
+    response: wafi_http::client::Response,
+    limit: usize,
+) -> anyhow::Result<Bytes> {
     let mut stream = response.bytes_stream();
     let mut out = bytes::BytesMut::new();
     while let Some(chunk) = stream.next().await {

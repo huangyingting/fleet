@@ -13,11 +13,13 @@
 
 pub mod body;
 pub mod buf;
+pub mod client;
 pub mod h1;
 pub mod h2;
 pub mod headers;
 pub mod router;
 pub mod simd;
 pub mod sse;
+pub mod url;
 
 pub use body::{Body, Error};

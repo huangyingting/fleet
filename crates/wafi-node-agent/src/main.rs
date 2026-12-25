@@ -65,9 +65,9 @@ struct Agent {
     state: Mutex<AgentState>,
     changed: Notify,
     /// Controller and backend traffic.
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
     /// Instance metadata; never bound to the tunnel address.
-    imds: reqwest::Client,
+    imds: wafi_http::client::Client,
 }
 
 impl Agent {
@@ -117,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
-    let http = reqwest::Client::builder()
+    let http = wafi_http::client::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .local_address(config.source_ip)
@@ -128,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
         state: Mutex::new(AgentState::default()),
         changed: Notify::new(),
         http,
-        imds: reqwest::Client::builder().no_proxy().build()?,
+        imds: wafi_http::client::Client::builder().no_proxy().build()?,
     });
 
     tokio::spawn(probe_backend(agent.clone()));
@@ -215,7 +215,7 @@ async fn imds_get(
     agent: &Agent,
     path: &str,
     timeout: Duration,
-) -> anyhow::Result<reqwest::Response> {
+) -> anyhow::Result<wafi_http::client::Response> {
     let resp = agent
         .imds
         .get(format!("{}{}", agent.config.imds_url, path))

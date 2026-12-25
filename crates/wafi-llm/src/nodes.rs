@@ -15,10 +15,13 @@ pub(crate) use wafi_core::{is_forbidden_backend_ip, is_forbidden_metadata_host};
 /// unspecified, multicast, broadcast, link-local, or cloud-metadata targets.
 /// Returns the canonical origin (`scheme://host[:port]`).
 pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
-    let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid base_url: {e}"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("base_url scheme must be http or https".into());
-    }
+    let url = wafi_http::url::Url::parse(raw).map_err(|e| {
+        if e.starts_with("unsupported scheme") {
+            "base_url scheme must be http or https".to_string()
+        } else {
+            format!("invalid base_url: {e}")
+        }
+    })?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err("base_url must not contain userinfo".into());
     }
@@ -28,12 +31,8 @@ pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
     if !matches!(url.path(), "" | "/") {
         return Err("base_url must be origin-only with no path".into());
     }
-    let Some(host_str) = url.host_str() else {
-        return Err("base_url must include a host".into());
-    };
-    if host_str.is_empty() {
-        return Err("base_url must include a host".into());
-    }
+    let host_str = url.host_str();
+    let host_str = host_str.as_str();
     let unbracketed = host_str
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -45,7 +44,7 @@ pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
     } else if is_forbidden_metadata_host(unbracketed) {
         return Err("base_url targets a forbidden metadata host".into());
     }
-    Ok(url.origin().ascii_serialization())
+    Ok(url.origin())
 }
 
 pub struct NodeRuntime {

@@ -2453,10 +2453,11 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                         );
                     }
                 }
-                let url = reqwest::Url::parse(token_url)
+                let url: http::Uri = token_url
+                    .parse()
                     .with_context(|| format!("upstream_auth.token_url {token_url}"))?;
                 // The client secret goes there: TLS, except on this machine.
-                let local = match url.host_str() {
+                let local = match url.host() {
                     Some("localhost") => true,
                     Some(host) => host
                         .trim_matches(['[', ']'])
@@ -2465,7 +2466,8 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                     None => false,
                 };
                 ensure!(
-                    url.scheme() == "https" || (url.scheme() == "http" && local),
+                    url.scheme_str() == Some("https")
+                        || (url.scheme_str() == Some("http") && local),
                     "upstream_auth.token_url must be https:// (http:// only on loopback)"
                 );
                 ensure!(!client_id.is_empty(), "upstream_auth.client_id is empty");

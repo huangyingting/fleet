@@ -14,6 +14,7 @@ pub mod bulkhead;
 pub mod cache;
 pub mod cli;
 pub mod coding;
+pub mod compress;
 pub mod config;
 pub mod crs;
 pub mod dns;
@@ -41,6 +42,7 @@ pub mod runtime_guard;
 pub mod security;
 pub mod site_proxy;
 pub mod sites;
+pub mod static_files;
 pub mod tcp;
 pub mod trace;
 pub mod udp;
@@ -53,7 +55,6 @@ pub mod xdp;
 
 use std::sync::Arc;
 
-use http::StatusCode;
 use wafi_http::router::ConnectInfo;
 use wafi_http::router::Router;
 use wafi_http::router::{get, post, put};
@@ -76,7 +77,7 @@ pub struct App {
     /// Client for side requests of proxy sites (forward_auth, token
     /// endpoints, health checks): never follows redirects, no overall
     /// timeout.
-    pub proxy_client: reqwest::Client,
+    pub proxy_client: wafi_http::client::Client,
     /// Dials the upstreams of proxied requests (without `upstream_tls`);
     /// their connections are kept per thread (`upstream_pool`).
     pub upstream: upstream_pool::Connector,
@@ -95,9 +96,9 @@ pub struct App {
     pub metrics: Metrics,
     pub reqlog: RequestLog,
     /// General outbound client (feeds, identity providers, APIs).
-    pub client: reqwest::Client,
+    pub client: wafi_http::client::Client,
     /// Client for instance metadata (managed identity tokens).
-    pub imds: reqwest::Client,
+    pub imds: wafi_http::client::Client,
     /// Distributed tracing (`[tracing]`).
     pub tracer: Option<Arc<trace::Tracer>>,
     pub admin_token: String,
@@ -115,13 +116,13 @@ impl App {
             None => RequestLog::disabled(metrics.log_dropped.clone()),
         };
         let dns_resolver = Arc::new(SafeBackendDnsResolver);
-        let client = reqwest::Client::builder()
+        let client = wafi_http::client::Client::builder()
             .connect_timeout(config.timeouts.connect())
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .pool_max_idle_per_host(256)
             .tcp_nodelay(true)
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(wafi_http::client::Redirect::none())
             .dns_resolver(dns_resolver.clone())
             .build()?;
         Ok(Arc::new(Self {
@@ -132,17 +133,17 @@ impl App {
                 .tracing
                 .as_ref()
                 .map(|t| Arc::new(trace::Tracer::new(t, metrics.trace_dropped.clone()))),
-            proxy_client: reqwest::Client::builder()
+            proxy_client: wafi_http::client::Client::builder()
                 .connect_timeout(config.timeouts.connect())
                 .pool_idle_timeout(std::time::Duration::from_secs(90))
                 .tcp_nodelay(true)
                 .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(wafi_http::client::Redirect::none())
                 .dns_resolver(dns_resolver)
                 .build()?,
-            imds: reqwest::Client::builder()
+            imds: wafi_http::client::Client::builder()
                 .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(wafi_http::client::Redirect::none())
                 .build()?,
             upstream: upstream_tls::default_connector_with_policy(
                 config.timeouts.connect(),
@@ -362,33 +363,21 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
         // Responses of sites with `compress`, when the client accepts it;
         // not event streams, images or tiny bodies (the default
         // predicate), nor what the upstream already compressed.
-        let layer = tower_http::compression::CompressionLayer::new()
-            .no_deflate()
-            .compress_when(tower_http::compression::Predicate::and(
-                tower_http::compression::predicate::DefaultPredicate::new(),
-                |_: StatusCode,
-                 _: http::Version,
-                 _: &http::HeaderMap,
-                 extensions: &http::Extensions| {
-                    extensions.get::<sites::Compress>().is_some()
-                },
-            ));
         router = router.layer(wafi_http::router::middleware::from_fn(
-            move |req: wafi_http::router::Request, next: wafi_http::router::Next| {
-                let layer = layer.clone();
-                async move {
-                    use tower::{Layer, ServiceExt};
-                    let inner = tower::service_fn(move |r: wafi_http::router::Request| {
-                        let next = next.clone();
-                        async move { Ok::<_, std::convert::Infallible>(next.run(r).await) }
+            |req: wafi_http::router::Request, next: wafi_http::router::Next| async move {
+                let accept = req
+                    .headers()
+                    .get_all(http::header::ACCEPT_ENCODING)
+                    .iter()
+                    .fold(http::HeaderMap::new(), |mut h, v| {
+                        h.append(http::header::ACCEPT_ENCODING, v.clone());
+                        h
                     });
-                    let resp = layer
-                        .layer(inner)
-                        .oneshot(req)
-                        .await
-                        .expect("infallible compression service");
-                    resp.map(wafi_http::Body::new)
+                let response = next.run(req).await;
+                if response.extensions().get::<sites::Compress>().is_none() {
+                    return response;
                 }
+                compress::response(&accept, response)
             },
         ));
     }
@@ -641,46 +630,41 @@ pub fn is_forbidden_metadata_host(host: &str) -> bool {
     )
 }
 
-/// Connect-time `reqwest::dns::Resolve` wrapper that rejects metadata hostnames
+/// Connect-time `wafi_http::client::Resolve` wrapper that rejects metadata hostnames
 /// and any DNS answer containing link-local, cloud-metadata, NAT64-metadata,
 /// unspecified, multicast, or broadcast IP addresses (defending against DNS
 /// rebinding on outbound HTTP clients).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SafeBackendDnsResolver;
 
-impl reqwest::dns::Resolve for SafeBackendDnsResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
+impl wafi_http::client::Resolve for SafeBackendDnsResolver {
+    fn resolve(&self, host: &str) -> wafi_http::client::Resolving {
+        let host = host.to_string();
         Box::pin(async move {
+            let refuse = |kind, message: String| std::io::Error::new(kind, message);
             if is_forbidden_metadata_host(&host) {
-                return Err(Box::new(std::io::Error::new(
+                return Err(refuse(
                     std::io::ErrorKind::PermissionDenied,
                     format!("outbound connection to metadata host {host:?} is forbidden"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
+                ));
             }
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+            let addrs: Vec<std::net::IpAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .map(|a| a.ip())
                 .collect();
             if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
+                return Err(refuse(
                     std::io::ErrorKind::AddrNotAvailable,
                     format!("no DNS records for {host:?}"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
+                ));
             }
-            if let Some(bad) = addrs.iter().find(|a| is_forbidden_backend_ip(a.ip())) {
-                return Err(Box::new(std::io::Error::new(
+            if let Some(bad) = addrs.iter().find(|ip| is_forbidden_backend_ip(**ip)) {
+                return Err(refuse(
                     std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "outbound DNS resolution for {host:?} returned forbidden IP {}",
-                        bad.ip()
-                    ),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
+                    format!("outbound DNS resolution for {host:?} returned forbidden IP {bad}"),
+                ));
             }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+            Ok(addrs)
         })
     }
 }
@@ -731,10 +715,9 @@ mod net_guard_tests {
 
     #[tokio::test]
     async fn safe_backend_dns_resolver_rejects_metadata_hostname() {
-        use reqwest::dns::Resolve;
+        use wafi_http::client::Resolve;
         let resolver = SafeBackendDnsResolver;
-        let name: reqwest::dns::Name = "metadata.google.internal".parse().unwrap();
-        let res = resolver.resolve(name).await;
+        let res = resolver.resolve("metadata.google.internal").await;
         assert!(
             res.is_err(),
             "metadata hostname must be rejected at DNS resolve time"

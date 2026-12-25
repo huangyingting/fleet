@@ -147,13 +147,16 @@ pub fn is_valid_boot_id(boot_id: &str) -> bool {
 /// Rejects embedded credentials and requires `https://` for any non-loopback
 /// host. Returns `Ok(is_loopback)` so callers can enforce `.https_only(!is_loopback)`.
 pub fn validate_service_url(label: &str, raw: &str) -> anyhow::Result<bool> {
-    let url = reqwest::Url::parse(raw).with_context(|| format!("invalid {label} url"))?;
+    let url: http::Uri = raw
+        .parse()
+        .with_context(|| format!("invalid {label} url"))?;
     ensure!(
-        url.username().is_empty() && url.password().is_none(),
+        !url.authority().is_some_and(|a| a.as_str().contains('@')),
         "{label} url must not embed credentials"
     );
     let host = url
-        .host_str()
+        .host()
+        .filter(|h| !h.is_empty())
         .ok_or_else(|| anyhow::anyhow!("{label} url must include a host"))?;
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host
@@ -161,7 +164,7 @@ pub fn validate_service_url(label: &str, raw: &str) -> anyhow::Result<bool> {
             .trim_end_matches(']')
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-    match url.scheme() {
+    match url.scheme_str().unwrap_or_default() {
         "https" => Ok(is_loopback),
         "http" if is_loopback => Ok(true),
         "http" => anyhow::bail!("{label} url must use https for non-loopback host {host}"),

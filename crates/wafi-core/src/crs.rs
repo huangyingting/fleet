@@ -65,7 +65,7 @@ fn previous_marker(dir: &Path) -> PathBuf {
 
 /// (download URL, sha256) of a release's minimal tarball.
 async fn resolve(
-    http: &reqwest::Client,
+    http: &wafi_http::client::Client,
     api: &str,
     version: &str,
 ) -> anyhow::Result<(String, String, String)> {
@@ -105,7 +105,7 @@ async fn resolve(
     Ok((version, download, digest))
 }
 
-async fn download(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
+async fn download(http: &wafi_http::client::Client, url: &str) -> anyhow::Result<Vec<u8>> {
     use futures_util::StreamExt;
     let response = http
         .get(url)
@@ -273,7 +273,7 @@ fn switch(dir: &Path, target: &Path) -> anyhow::Result<Option<PathBuf>> {
 async fn reload(config: &Config) -> anyhow::Result<bool> {
     let token = wafi_common::util::read_secret(&config.admin_token_file)?;
     let url = format!("http://{}/admin/v1/security/reload", config.admin_listen);
-    let response = match reqwest::Client::new()
+    let response = match wafi_http::client::Client::new()
         .post(url)
         .bearer_auth(token)
         .timeout(std::time::Duration::from_secs(120))
@@ -314,7 +314,7 @@ fn prune(dir: &Path, keep: &[&Path]) {
 pub async fn update(opts: &UpdateOptions) -> anyhow::Result<String> {
     let config = Config::load(&opts.config)?;
     let current = installed_version(&opts.dir);
-    let http = reqwest::Client::builder()
+    let http = wafi_http::client::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
     let (tarball, expected) = match &opts.file {

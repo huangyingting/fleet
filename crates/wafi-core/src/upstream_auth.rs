@@ -406,11 +406,29 @@ impl Dpop {
 
     /// The URL without query and fragment (`htu`), and its origin.
     fn target(url: &str) -> anyhow::Result<(String, String)> {
-        let mut url = reqwest::Url::parse(url).context("DPoP target")?;
-        url.set_query(None);
-        url.set_fragment(None);
-        let origin = url.origin().ascii_serialization();
-        Ok((url.to_string(), origin))
+        let url = url.split('#').next().unwrap_or_default();
+        let uri: http::Uri = url.parse().context("DPoP target")?;
+        let scheme = uri
+            .scheme_str()
+            .context("DPoP target without a scheme")?
+            .to_ascii_lowercase();
+        let host = uri
+            .host()
+            .filter(|h| !h.is_empty())
+            .context("DPoP target without a host")?
+            .to_ascii_lowercase();
+        // As the WHATWG URL serialization writes it: no default port, and
+        // "/" for an empty path.
+        let port = match (scheme.as_str(), uri.port_u16()) {
+            ("https", Some(443)) | ("http", Some(80)) | (_, None) => String::new(),
+            (_, Some(port)) => format!(":{port}"),
+        };
+        let origin = format!("{scheme}://{host}{port}");
+        let path = match uri.path() {
+            "" => "/",
+            path => path,
+        };
+        Ok((format!("{origin}{path}"), origin))
     }
 
     fn set_nonce(&self, url: &str, nonce: &str) {
@@ -486,8 +504,8 @@ impl Token {
 /// The clients a fetch uses (owned: renewals run in the background).
 #[derive(Clone)]
 struct Http {
-    client: reqwest::Client,
-    imds: reqwest::Client,
+    client: wafi_http::client::Client,
+    imds: wafi_http::client::Client,
 }
 
 impl Tokens {
@@ -577,7 +595,11 @@ impl Tokens {
 }
 
 impl OAuth {
-    async fn fetch(&self, client: &reqwest::Client, dpop: Option<&Dpop>) -> anyhow::Result<Token> {
+    async fn fetch(
+        &self,
+        client: &wafi_http::client::Client,
+        dpop: Option<&Dpop>,
+    ) -> anyhow::Result<Token> {
         // A DPoP nonce asked for by the token endpoint: once more with it.
         let mut nonce_retry = dpop.is_some();
         loop {
@@ -638,9 +660,9 @@ impl OAuth {
 
     fn request(
         &self,
-        client: &reqwest::Client,
+        client: &wafi_http::client::Client,
         dpop: Option<&Dpop>,
-    ) -> anyhow::Result<reqwest::RequestBuilder> {
+    ) -> anyhow::Result<wafi_http::client::RequestBuilder> {
         let mut form: Vec<(&str, String)> = vec![("grant_type", "client_credentials".into())];
         if let Some(scope) = &self.scope {
             form.push(("scope", scope.clone()));

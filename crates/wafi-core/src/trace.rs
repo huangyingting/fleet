@@ -253,11 +253,17 @@ impl Tracer {
             ("http.request.method", Value::from(span.method.as_str())),
             ("url.full", Value::from(span.url.as_str())),
         ];
-        if let Ok(url) = reqwest::Url::parse(&span.url) {
-            if let Some(host) = url.host_str() {
+        if let Ok(url) = span.url.parse::<http::Uri>() {
+            if let Some(host) = url.host() {
+                let host = host.trim_start_matches('[').trim_end_matches(']');
                 attributes.push(("server.address", Value::from(host)));
             }
-            if let Some(port) = url.port_or_known_default() {
+            let default = match url.scheme_str() {
+                Some("https") => Some(443),
+                Some("http") => Some(80),
+                _ => None,
+            };
+            if let Some(port) = url.port_u16().or(default) {
                 attributes.push(("server.port", Value::from(port)));
             }
         }
@@ -288,7 +294,7 @@ impl Tracer {
     }
 
     /// Export batches until the process ends.
-    pub fn spawn(self: &Arc<Self>, client: reqwest::Client) {
+    pub fn spawn(self: &Arc<Self>, client: wafi_http::client::Client) {
         let Some(mut receiver) = self
             .receiver
             .lock()
@@ -321,7 +327,7 @@ impl Tracer {
         });
     }
 
-    async fn export(&self, client: &reqwest::Client, spans: Vec<Span>) {
+    async fn export(&self, client: &wafi_http::client::Client, spans: Vec<Span>) {
         let count = spans.len();
         let body = json!({"resourceSpans": [{
             "resource": {"attributes": [

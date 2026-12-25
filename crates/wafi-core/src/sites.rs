@@ -332,30 +332,10 @@ impl Upstream {
 }
 
 /// A directory served as files.
-pub type Files = tower::util::BoxCloneSyncService<
-    Request<wafi_http::Body>,
-    wafi_http::router::Response,
-    std::convert::Infallible,
->;
+pub type Files = crate::static_files::Files;
 
 fn files(root: &std::path::Path, spa: bool) -> Files {
-    use tower::ServiceExt;
-    // Percent-decoding and `..` handling are ServeDir's; pre-compressed
-    // `.br`/`.gz` siblings are served when the client accepts them.
-    let dir = tower_http::services::ServeDir::new(root)
-        .precompressed_br()
-        .precompressed_gzip();
-    type Body = tower_http::services::fs::ServeFileSystemResponseBody;
-    let map = |r: http::Response<Body>| r.map(wafi_http::Body::new);
-    if spa {
-        let index = tower_http::services::ServeFile::new(root.join("index.html"));
-        let service =
-            ServiceExt::<Request<wafi_http::Body>>::map_response(dir.fallback(index), map);
-        tower::util::BoxCloneSyncService::new(service)
-    } else {
-        let service = ServiceExt::<Request<wafi_http::Body>>::map_response(dir, map);
-        tower::util::BoxCloneSyncService::new(service)
-    }
+    Files::new(root, spa)
 }
 
 pub struct ProxyRoute {
@@ -948,7 +928,7 @@ impl Sites {
 /// still try them (in rotation order): checks never take a site down by
 /// themselves.
 pub async fn health_checks(
-    client: reqwest::Client,
+    client: wafi_http::client::Client,
     site: Arc<Site>,
     gauge: wafi_common::metrics::IntGaugeVec,
 ) {

@@ -14,7 +14,7 @@ mod tx;
 
 pub use collection::{Collection, HashMapCollection, MutableCollection};
 pub use key_regex::KeyRegex;
-pub use multipart::MultipartFlags;
+pub use multipart::{parse as parse_multipart, Multipart, MultipartFlags, Part};
 pub use request::{BodyLimits, RequestData};
 pub(crate) use resolver::since_epoch;
 pub use resolver::{ResolvedName, ResolvedValue, VariableResolver};

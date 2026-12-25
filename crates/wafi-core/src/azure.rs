@@ -8,7 +8,7 @@ use anyhow::Context;
 /// Token from the VM's managed identity (IMDS), cached until 5 minutes
 /// before expiry.
 pub async fn managed_identity_token(
-    imds: &reqwest::Client,
+    imds: &wafi_http::client::Client,
     resource: &str,
     client_id: Option<&str>,
     cached: &tokio::sync::Mutex<Option<(String, Instant)>>,
@@ -27,7 +27,7 @@ pub async fn managed_identity_token(
 
 /// A token of the VM's managed identity for `resource`, and its lifetime.
 pub async fn imds_token(
-    imds: &reqwest::Client,
+    imds: &wafi_http::client::Client,
     resource: &str,
     client_id: Option<&str>,
 ) -> anyhow::Result<(String, Duration)> {
@@ -38,9 +38,9 @@ pub async fn imds_token(
     // Overridable for tests; the default is the Azure Instance Metadata Service.
     let endpoint = std::env::var("WAFI_IMDS_ENDPOINT")
         .unwrap_or_else(|_| "http://169.254.169.254/metadata/identity/oauth2/token".into());
-    let url = reqwest::Url::parse_with_params(&endpoint, &query)?;
     let body: serde_json::Value = imds
-        .get(url)
+        .get(&endpoint)
+        .query(&query)
         .header("Metadata", "true")
         .timeout(Duration::from_secs(10))
         .send()

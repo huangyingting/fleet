@@ -392,12 +392,15 @@ struct Entry {
 
 pub struct Validator {
     entries: Vec<Entry>,
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
 }
 
 impl Validator {
     /// Introspection client secrets are read here.
-    pub fn new(providers: Vec<Provider>, http: reqwest::Client) -> anyhow::Result<Arc<Self>> {
+    pub fn new(
+        providers: Vec<Provider>,
+        http: wafi_http::client::Client,
+    ) -> anyhow::Result<Arc<Self>> {
         let mut entries = Vec::with_capacity(providers.len());
         for provider in providers {
             let introspector = match &provider.introspection {
@@ -933,7 +936,7 @@ mod tests {
         let server = idp(&[&key], None).await;
         let v = Validator::new(
             vec![entra(format!("{}/keys", server.base))],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         // Keys are fetched on demand.
@@ -965,7 +968,7 @@ mod tests {
         let mut roles = entra(format!("{}/keys", server.base));
         roles.required_roles = vec!["WaFi.User".into()];
         roles.allowed_subjects = vec!["oid-ok".into()];
-        let v = Validator::new(vec![roles], reqwest::Client::new()).unwrap();
+        let v = Validator::new(vec![roles], wafi_http::client::Client::new()).unwrap();
         let mut c = entra_claims(TENANT, "oid-ok");
         assert_eq!(
             v.validate(&key.sign(&c)).await,
@@ -984,7 +987,11 @@ mod tests {
     async fn forged_tampered_and_confused_tokens_are_refused() {
         let key = TestKey::rsa("k1");
         let server = idp(&[&key], None).await;
-        let v = Validator::new(vec![generic("idp", &server.base)], reqwest::Client::new()).unwrap();
+        let v = Validator::new(
+            vec![generic("idp", &server.base)],
+            wafi_http::client::Client::new(),
+        )
+        .unwrap();
         let c = claims(&server.base, "u");
         assert!(v.validate(&key.sign(&c)).await.is_ok());
         // Same key ID, another key.
@@ -1035,7 +1042,11 @@ mod tests {
     async fn discovery_finds_keys_of_every_type() {
         let (rsa, ec, ed) = (TestKey::rsa("r"), TestKey::p256("e"), TestKey::ed25519("d"));
         let server = idp(&[&rsa, &ec, &ed], None).await;
-        let v = Validator::new(vec![generic("idp", &server.base)], reqwest::Client::new()).unwrap();
+        let v = Validator::new(
+            vec![generic("idp", &server.base)],
+            wafi_http::client::Client::new(),
+        )
+        .unwrap();
         let c = claims(&server.base, "u-1");
         for token in [
             rsa.sign(&c),
@@ -1053,7 +1064,11 @@ mod tests {
 
         // A discovery document for another issuer is not trusted.
         let server = idp(&[&rsa], Some("https://someone-else.example")).await;
-        let v = Validator::new(vec![generic("idp", &server.base)], reqwest::Client::new()).unwrap();
+        let v = Validator::new(
+            vec![generic("idp", &server.base)],
+            wafi_http::client::Client::new(),
+        )
+        .unwrap();
         assert_eq!(
             v.validate(&rsa.sign(&claims(&server.base, "u"))).await,
             Err(TokenError::UnknownKey)
@@ -1080,7 +1095,7 @@ mod tests {
         .unwrap();
         let v = Validator::new(
             vec![Provider::from_config(&provider)],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         let mut c = claims(&server.base, "u");
@@ -1141,7 +1156,7 @@ mod tests {
                 &format!("{}/introspect", server.base),
                 "\"wafi.invoke\"",
             )],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         let principal = v.validate("good").await.unwrap();
@@ -1166,7 +1181,7 @@ mod tests {
         // Claim checks apply to the answer.
         let v = Validator::new(
             vec![config(&format!("{}/introspect", server.base), "\"admin\"")],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         assert_eq!(v.validate("good").await, Err(TokenError::MissingScope));
@@ -1174,7 +1189,7 @@ mod tests {
         // An endpoint that cannot be reached gives no verdict.
         let v = Validator::new(
             vec![config("http://127.0.0.1:1/introspect", "")],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         assert_eq!(v.validate("good").await, Err(TokenError::Unavailable));
@@ -1198,7 +1213,7 @@ mod tests {
                 make("provider_a", &format!("{}/introspect", srv_a.base)),
                 make("provider_b", &format!("{}/introspect", srv_b.base)),
             ],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         let allowed = vec!["provider_b".to_string()];

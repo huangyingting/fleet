@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +27,7 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -116,6 +117,24 @@ pub struct ClientConfig {
     write_timeout: Option<Duration>,
     pool: PoolPolicy,
     limits: Limits,
+    /// Addresses dialled for a host instead of resolving it (the URL's
+    /// port is kept), e.g. addresses already checked against SSRF.
+    resolve: Arc<Vec<(String, Vec<IpAddr>)>>,
+    /// The local address connections are made from.
+    local_address: Option<IpAddr>,
+    /// Resolves host names (not IP literals) instead of the system
+    /// resolver, e.g. to refuse addresses an outbound call must not reach.
+    resolver: Option<Arc<dyn Resolve>>,
+}
+
+/// What [`Resolve::resolve`] returns.
+pub type Resolving = Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send>>;
+
+/// A resolver of host names for [`ClientConfig::with_resolver`].
+pub trait Resolve: Send + Sync + 'static {
+    /// The addresses of `host` (a name, never an IP literal); an error
+    /// refuses the connection.
+    fn resolve(&self, host: &str) -> Resolving;
 }
 
 impl ClientConfig {
@@ -133,6 +152,9 @@ impl ClientConfig {
                 max_header_bytes: 64 * 1024,
                 max_headers: 128,
             },
+            resolve: Arc::default(),
+            local_address: None,
+            resolver: None,
         }
     }
 
@@ -159,6 +181,32 @@ impl ClientConfig {
         self
     }
 
+    /// Dial `host` at `addrs` instead of resolving it. A new pool identity:
+    /// connections made otherwise are never reused for it.
+    pub fn with_resolve(mut self, host: &str, addrs: Vec<IpAddr>) -> Self {
+        let mut resolve = (*self.resolve).clone();
+        resolve.retain(|(h, _)| !h.eq_ignore_ascii_case(host));
+        resolve.push((host.to_ascii_lowercase(), addrs));
+        self.resolve = Arc::new(resolve);
+        self.id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
+    /// Resolve host names with `resolver`. A new pool identity, as for
+    /// `with_resolve`.
+    pub fn with_resolver(mut self, resolver: Arc<dyn Resolve>) -> Self {
+        self.resolver = Some(resolver);
+        self.id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
+    /// Connect from `address`. A new pool identity, as for `with_resolve`.
+    pub fn with_local_address(mut self, address: IpAddr) -> Self {
+        self.local_address = Some(address);
+        self.id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
     pub fn connect_timeout(&self) -> Duration {
         self.connect_timeout
     }
@@ -178,6 +226,19 @@ pub struct Origin {
     pub authority: Authority,
     /// The base URL's path without a trailing slash (`""` for none).
     pub path: String,
+    /// The forward proxy the origin is reached through, if any.
+    proxy: Option<Arc<ProxyRoute>>,
+}
+
+/// An HTTP forward proxy: `https` origins are tunnelled through it with
+/// `CONNECT`, `http` ones are sent to it in absolute form.
+#[derive(Debug)]
+pub struct ProxyRoute {
+    /// The proxy's host (IPv6 in brackets) and port.
+    pub host: String,
+    pub port: u16,
+    /// `Proxy-Authorization`, from credentials in the proxy URL.
+    pub authorization: Option<HeaderValue>,
 }
 
 impl Origin {
@@ -201,7 +262,21 @@ impl Origin {
             port,
             authority,
             path: uri.path().trim_end_matches('/').to_string(),
+            proxy: None,
         })
+    }
+
+    /// The same origin reached through `proxy`, with a pool identity of its
+    /// own.
+    pub fn with_proxy(mut self, proxy: Arc<ProxyRoute>) -> Self {
+        self.proxy = Some(proxy);
+        self.id = NEXT_ORIGIN_ID.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
+    /// `host:port`, as `CONNECT` names it.
+    fn host_port(&self) -> String {
+        format!("{}:{}", self.host, self.port)
     }
 
     /// Extract the hostname without IPv6 brackets for `TcpStream::connect`
@@ -346,12 +421,38 @@ struct UpstreamConn {
 impl UpstreamConn {
     async fn connect(client: &ClientConfig, origin: &Origin) -> Result<Self, Error> {
         let host = origin.connect_host();
-        let tcp = tokio::time::timeout(
-            client.connect_timeout,
-            TcpStream::connect((host, origin.port)),
-        )
-        .await
-        .map_err(|_| Error::Connect(io::Error::new(io::ErrorKind::TimedOut, "connect timeout")))?
+        let timed_out = |what| Error::Connect(io::Error::new(io::ErrorKind::TimedOut, what));
+        let tcp = match &origin.proxy {
+            None if client.resolve.is_empty()
+                && client.local_address.is_none()
+                && client.resolver.is_none() =>
+            {
+                tokio::time::timeout(
+                    client.connect_timeout,
+                    TcpStream::connect((host, origin.port)),
+                )
+                .await
+            }
+            None => {
+                tokio::time::timeout(client.connect_timeout, dial(client, host, origin.port)).await
+            }
+            Some(proxy) => {
+                let proxy_host = proxy
+                    .host
+                    .strip_prefix('[')
+                    .and_then(|h| h.strip_suffix(']'))
+                    .unwrap_or(&proxy.host);
+                tokio::time::timeout(client.connect_timeout, async {
+                    let mut tcp = dial(client, proxy_host, proxy.port).await?;
+                    if origin.https {
+                        tunnel(&mut tcp, origin, proxy).await?;
+                    }
+                    Ok(tcp)
+                })
+                .await
+            }
+        }
+        .map_err(|_| timed_out("connect timeout"))?
         .map_err(Error::Connect)?;
         configure_tcp_socket(&tcp, client.pool);
         let io = if origin.https {
@@ -382,6 +483,95 @@ impl UpstreamConn {
             parsed_headers: ParsedHeaders::with_capacity(24),
             created_at: Instant::now(),
         })
+    }
+}
+
+/// Connect to `host:port`: the client's addresses for the host if it has
+/// some, else the resolver's, in turn; from its local address if set.
+async fn dial(client: &ClientConfig, host: &str, port: u16) -> io::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = match client
+        .resolve
+        .iter()
+        .find(|(h, _)| h.eq_ignore_ascii_case(host))
+    {
+        Some((_, ips)) => ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
+        None => match &client.resolver {
+            Some(resolver) if host.parse::<IpAddr>().is_err() => resolver
+                .resolve(host)
+                .await?
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+            _ => tokio::net::lookup_host((host, port)).await?.collect(),
+        },
+    };
+    let mut last = None;
+    for addr in addrs {
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        }?;
+        if let Some(local) = client.local_address {
+            if local.is_ipv4() != addr.is_ipv4() {
+                continue;
+            }
+            socket.bind(SocketAddr::new(local, 0))?;
+        }
+        match socket.connect(addr).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no usable address for {host}"),
+        )
+    }))
+}
+
+/// Open a `CONNECT` tunnel to `origin` through the proxy `tcp` is
+/// connected to.
+async fn tunnel(tcp: &mut TcpStream, origin: &Origin, proxy: &ProxyRoute) -> io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let target = origin.host_port();
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nhost: {target}\r\n").into_bytes();
+    if let Some(auth) = &proxy.authorization {
+        request.extend_from_slice(b"proxy-authorization: ");
+        request.extend_from_slice(auth.as_bytes());
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"\r\n");
+    tcp.write_all(&request).await?;
+    // The proxy's answer, to the blank line (nothing follows it before the
+    // TLS handshake, which we start).
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= 8 * 1024 || tcp.read(&mut byte).await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy closed or sent an oversized CONNECT response",
+            ));
+        }
+        head.push(byte[0]);
+    }
+    let status = head
+        .strip_prefix(b"HTTP/1.")
+        .and_then(|rest| rest.get(2..5))
+        .and_then(|code| std::str::from_utf8(code).ok())
+        .and_then(|code| code.parse::<u16>().ok());
+    match status {
+        Some(200..=299) => Ok(()),
+        Some(code) => Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("proxy refused CONNECT to {target}: {code}"),
+        )),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid CONNECT response",
+        )),
     }
 }
 
@@ -1387,11 +1577,16 @@ fn write_request_head(
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP method").into());
     }
-    let target = parts
-        .uri
-        .path_and_query()
-        .map_or("/", |pq| pq.as_str())
-        .as_bytes();
+    let path = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    // Through a forward proxy, a plain-HTTP request names its origin.
+    let absolute;
+    let target = match &origin.proxy {
+        Some(_) if !origin.https => {
+            absolute = format!("http://{}{path}", origin.authority);
+            absolute.as_bytes()
+        }
+        _ => path.as_bytes(),
+    };
     if !target.iter().all(|&b| (0x21..=0x7E).contains(&b)) {
         return Err(
             io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP request target").into(),
@@ -1435,6 +1630,16 @@ fn write_request_head(
     if !has_host {
         out.extend_from_slice(b"host: ");
         out.extend_from_slice(origin.authority.as_str().as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some(ProxyRoute {
+        authorization: Some(auth),
+        ..
+    }) = origin.proxy.as_deref()
+        && !origin.https
+    {
+        out.extend_from_slice(b"proxy-authorization: ");
+        out.extend_from_slice(auth.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
 

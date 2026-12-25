@@ -22,7 +22,6 @@ dashmap.workspace = true
 wafi-common.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

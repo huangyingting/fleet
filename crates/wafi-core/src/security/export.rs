@@ -181,8 +181,8 @@ fn chrono_like(seconds: i64, nanos: u32) -> String {
 struct Exporter {
     config: ExporterConfig,
     name: String,
-    client: reqwest::Client,
-    imds: reqwest::Client,
+    client: wafi_http::client::Client,
+    imds: wafi_http::client::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     bearer: Option<String>,
     sent: wafi_common::metrics::IntCounterVec,
@@ -396,10 +396,10 @@ impl Exporters {
             let exporter = Exporter {
                 name: config.name(),
                 config: config.clone(),
-                client: reqwest::Client::builder()
+                client: wafi_http::client::Client::builder()
                     .timeout(Duration::from_secs(30))
                     .build()?,
-                imds: reqwest::Client::builder().no_proxy().build()?,
+                imds: wafi_http::client::Client::builder().no_proxy().build()?,
                 token: tokio::sync::Mutex::new(None),
                 bearer,
                 sent: metrics.security_exported.clone(),

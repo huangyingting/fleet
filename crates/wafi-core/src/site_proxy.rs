@@ -2281,7 +2281,6 @@ async fn serve_files(
     req: Request,
     log: Logged,
 ) -> Response {
-    use tower::ServiceExt;
     if !matches!(*req.method(), http::Method::GET | http::Method::HEAD) {
         log.finish(app, site, 405, None, "rejected:method");
         let mut response = status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -2314,14 +2313,15 @@ async fn serve_files(
             }
         }
     }
-    let response = match files
-        .clone()
-        .oneshot(Request::from_parts(parts, body))
-        .await
-    {
-        Ok(response) => response,
-        Err(never) => match never {},
-    };
+    drop(body);
+    let response = files
+        .serve(
+            &parts.method,
+            parts.uri.path(),
+            parts.uri.query(),
+            &parts.headers,
+        )
+        .await;
     log.finish(app, site, response.status().as_u16(), None, "file");
     response
 }

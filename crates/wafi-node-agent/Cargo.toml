@@ -10,7 +10,6 @@ wafi-common.workspace = true
 wafi-http.workspace = true
 anyhow.workspace = true
 http.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -472,7 +472,7 @@ pub async fn fetch_model(dir: &Path, base: Option<&str>) -> anyhow::Result<()> {
     let base = base
         .unwrap_or("https://huggingface.co")
         .trim_end_matches('/');
-    let client = reqwest::Client::builder()
+    let client = wafi_http::client::Client::builder()
         .timeout(Duration::from_secs(1800))
         .build()?;
     for (name, want) in DEFAULT_FILES {

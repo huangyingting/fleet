@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use reqwest::header::HeaderValue;
+use http::header::HeaderValue;
 use wafi_common::actuator::{ActuatorError, DesiredRequest, StatesResponse};
 
 use crate::config::validate_service_url;
@@ -15,7 +15,7 @@ pub struct ActuatorClient {
     pub name: String,
     base: String,
     key: HeaderValue,
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
 }
 
 #[derive(Debug)]
@@ -34,7 +34,7 @@ impl std::fmt::Display for PushError {
     }
 }
 
-async fn bounded_error_body(mut resp: reqwest::Response) -> String {
+async fn bounded_error_body(mut resp: wafi_http::client::Response) -> String {
     let mut buf = Vec::with_capacity(MAX_ERROR_BODY_BYTES);
     let mut truncated = false;
     while let Ok(Some(chunk)) = resp.chunk().await {
@@ -62,9 +62,9 @@ impl ActuatorClient {
         // Generous timeout: a cold Function start plus a batched ARM list.
         // Disable redirects and ambient proxy env vars so credentials cannot be
         // exfiltrated to an unexpected host.
-        let http = reqwest::Client::builder()
+        let http = wafi_http::client::Client::builder()
             .https_only(!is_loopback)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(wafi_http::client::Redirect::none())
             .no_proxy()
             .timeout(Duration::from_secs(60))
             .build()?;
@@ -102,7 +102,7 @@ impl ActuatorClient {
             .await
             .map_err(|e| PushError::Other(e.into()))?;
         let status = resp.status();
-        if status == reqwest::StatusCode::CONFLICT {
+        if status == http::StatusCode::CONFLICT {
             let body = resp
                 .json::<ActuatorError>()
                 .await

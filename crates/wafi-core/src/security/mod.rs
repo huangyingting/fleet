@@ -599,7 +599,7 @@ impl Security {
 
     /// Background work: reload on file changes, refresh feeds, expire state,
     /// persist enforcement, watch for attacks.
-    pub fn spawn_tasks(self: &Arc<Self>, client: reqwest::Client) {
+    pub fn spawn_tasks(self: &Arc<Self>, client: wafi_http::client::Client) {
         if self.state.shared.is_some() {
             self.spawn_sync();
         }

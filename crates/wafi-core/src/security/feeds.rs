@@ -238,7 +238,7 @@ impl Feeds {
     }
 
     /// Download every feed that is due.
-    pub async fn refresh_due(&self, client: &reqwest::Client) {
+    pub async fn refresh_due(&self, client: &wafi_http::client::Client) {
         let now = wafi_common::util::unix_now() as u64;
         for feed in self.all() {
             if feed.next_due.load(Ordering::Relaxed) > now {
@@ -278,7 +278,7 @@ impl Feeds {
 }
 
 async fn fetch(
-    client: &reqwest::Client,
+    client: &wafi_http::client::Client,
     url: &str,
     headers: &[(String, String)],
     public_only: bool,
@@ -290,8 +290,8 @@ async fn fetch(
             tokio::task::spawn_blocking(move || validate_public_feed_url(&url_owned))
                 .await
                 .map_err(|e| anyhow::anyhow!("feed DNS validation task failed: {e}"))??;
-        pinned_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        pinned_client = wafi_http::client::Client::builder()
+            .redirect(wafi_http::client::Redirect::none())
             .resolve_to_addrs(&host, &addrs)
             .timeout(Duration::from_secs(60))
             .build()?;
@@ -350,7 +350,7 @@ mod tests {
         );
         tokio::spawn(async move { wafi_http::router::serve(listener, app).await });
         let url = format!("http://{addr}/drop.txt");
-        let client = reqwest::Client::new();
+        let client = wafi_http::client::Client::new();
 
         let feeds = Feeds::new(Some(dir.clone()));
         let feed = feeds.register(&url, 3600);
