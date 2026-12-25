@@ -2315,6 +2315,67 @@ fn equal(a: &Value, b: &Value) -> bool {
     a == b
 }
 
+/// Whether no two items are [`equal`] (`uniqueItems`): linear on average.
+/// Items are bucketed by a hash that equal values share (numbers by value,
+/// object members in any order), keyed per process so a request cannot
+/// aim collisions; only items in one bucket are compared.
+fn all_distinct(items: &[Value]) -> bool {
+    use std::hash::{BuildHasher, Hasher};
+    static KEYS: std::sync::OnceLock<std::collections::hash_map::RandomState> =
+        std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(Default::default);
+    fn feed(v: &Value, keys: &std::collections::hash_map::RandomState, h: &mut impl Hasher) {
+        match v {
+            Value::Null => h.write_u8(0),
+            Value::Bool(b) => h.write_u8(1 + u8::from(*b)),
+            Value::Number(n) => {
+                h.write_u8(3);
+                // Equal numbers round to the same double; 0 and -0 are one.
+                let f = n.as_f64().unwrap_or(f64::NAN);
+                h.write_u64(if f == 0.0 { 0 } else { f.to_bits() });
+            }
+            Value::String(s) => {
+                h.write_u8(4);
+                h.write(s.as_bytes());
+                h.write_u8(0xff);
+            }
+            Value::Array(items) => {
+                h.write_u8(5);
+                h.write_usize(items.len());
+                for item in items {
+                    feed(item, keys, h);
+                }
+            }
+            Value::Object(map) => {
+                // Order-free: a sum of the members' own hashes.
+                h.write_u8(6);
+                h.write_usize(map.len());
+                let mut sum = 0u64;
+                for (key, value) in map.iter() {
+                    let mut member = keys.build_hasher();
+                    member.write(key.as_bytes());
+                    member.write_u8(0xff);
+                    feed(value, keys, &mut member);
+                    sum = sum.wrapping_add(member.finish());
+                }
+                h.write_u64(sum);
+            }
+        }
+    }
+    let mut seen: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let mut h = keys.build_hasher();
+        feed(item, keys, &mut h);
+        let bucket = seen.entry(h.finish()).or_default();
+        if bucket.iter().any(|&j| equal(&items[j], item)) {
+            return false;
+        }
+        bucket.push(i);
+    }
+    true
+}
+
 /// A name's length and its first and last eight bytes (or four, or all):
 /// names of up to 16 bytes are equal when these are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3583,12 +3644,7 @@ fn holds_rare(check: &Check, instance: &Value) -> bool {
             !*json || Value::parse_bytes(&bytes).is_ok()
         }
         Check::Format(format) => instance.as_str().is_none_or(|s| formats::valid(format, s)),
-        Check::Unique => instance.as_array().is_none_or(|items| {
-            !items
-                .iter()
-                .enumerate()
-                .any(|(i, a)| items[i + 1..].iter().any(|b| equal(a, b)))
-        }),
+        Check::Unique => instance.as_array().is_none_or(|items| all_distinct(items)),
         Check::DependentRequired(deps) => instance.as_object().is_none_or(|map| {
             deps.iter().all(|(name, needs)| {
                 !map.contains_key(name) || needs.iter().all(|n| map.contains_key(n))
