@@ -1204,3 +1204,72 @@ fn request_host_rejects_non_numeric_and_invalid_ports() {
     }
 }
 
+#[tokio::test]
+async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
+    use http_body_util::Full;
+
+    // 1. Slow-POST streaming body (Fixed & Chunked) must time out via body_read_idle_timeout.
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let cfg = wafi_http::h1::server::ServerConfig {
+        header_read_timeout: Duration::from_millis(120),
+        idle_timeout: None,
+        body_read_idle_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    };
+    let addr = spawn_test_server(cfg, rx, |req| async move {
+        match req.into_body().collect().await {
+            Ok(_) => http::Response::new(Full::new(Bytes::from_static(b"ok"))),
+            Err(_) => http::Response::builder()
+                .status(408)
+                .body(Full::new(Bytes::from_static(b"timeout")))
+                .unwrap(),
+        }
+    })
+    .await;
+
+    // Fixed-length body that stalls after headers
+    let mut s_fixed = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s_fixed
+        .write_all(b"POST /slow HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\n\r\npart")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), s_fixed.read_to_end(&mut out))
+        .await
+        .expect("Slow-POST fixed body must time out promptly")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out).starts_with("HTTP/1.1 408"),
+        "expected 408 on Slow-POST fixed body, got: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+
+    // Chunked body that stalls mid-stream
+    let mut s_chunk = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s_chunk
+        .write_all(b"POST /slow HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n")
+        .await
+        .unwrap();
+    let mut out2 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), s_chunk.read_to_end(&mut out2))
+        .await
+        .expect("Slow-POST chunked body must time out promptly")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out2).starts_with("HTTP/1.1 408"),
+        "expected 408 on Slow-POST chunked body, got: {:?}",
+        String::from_utf8_lossy(&out2)
+    );
+
+    // 2. Silent 0-byte initial connection with idle_timeout: None must still
+    //    expire within header_read_timeout.
+    let mut s_silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(2), s_silent.read(&mut buf))
+        .await
+        .expect("silent initial connection with idle_timeout=None must expire under header_read_timeout")
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+

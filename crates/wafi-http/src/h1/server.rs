@@ -104,6 +104,10 @@ pub struct ServerConfig {
     /// Maximum idle wait time for the first byte of a request (both initial
     /// silent connections and keep-alive pauses between requests).
     pub idle_timeout: Option<Duration>,
+    /// Maximum idle wait between consecutive socket reads while streaming an
+    /// HTTP/1.1 request body (`Content-Length` or `Transfer-Encoding: chunked`).
+    /// Prevents Slow-POST clients from pinning connections indefinitely.
+    pub body_read_idle_timeout: Option<Duration>,
     /// Grace period after shutdown signal during which responses carry
     /// `Connection: close` before idle connections are closed.
     pub drain_grace: Duration,
@@ -115,6 +119,7 @@ impl Default for ServerConfig {
             limits: Limits::default(),
             header_read_timeout: Duration::from_secs(10),
             idle_timeout: Some(Duration::from_secs(60)),
+            body_read_idle_timeout: Some(Duration::from_secs(30)),
             drain_grace: Duration::from_secs(3),
         }
     }
@@ -424,6 +429,7 @@ where
                     tx,
                     notify,
                     mode,
+                    cfg.body_read_idle_timeout,
                     handler(req),
                 ))
                 .await
@@ -541,13 +547,10 @@ where
                 Err(e) => return Ok(ReadHeadOutcome::ProtocolError(error_status(e))),
             }
         } else if requests_served == 0 {
-            // Newly accepted connection waiting for its first byte: arm header_read_timeout
-            // when draining so newly accepted pre-handoff connections get their first request
-            // served or time out cleanly.
-            if let Some(dl) = *drain_deadline
-                && tokio::time::Instant::now() >= dl
-                && header_deadline.is_none()
-            {
+            // Newly accepted connection waiting for its first byte: always arm
+            // `header_read_timeout` immediately so silent TCP connections expire
+            // promptly even when `idle_timeout` is `None`.
+            if header_deadline.is_none() {
                 header_deadline = Some(tokio::time::Instant::now() + cfg.header_read_timeout);
             }
         }
@@ -564,8 +567,9 @@ where
 
         // Compute the earliest active timeout (header timeout, idle timeout, or drain grace).
         let read_res = match (header_deadline, *drain_deadline, idle_deadline) {
-            (Some(hdl), _, _) => {
-                match tokio::time::timeout_at(hdl, read_buf.read_more(io, 4096)).await {
+            (Some(hdl), _, idl) => {
+                let effective = idl.map_or(hdl, |i| i.min(hdl));
+                match tokio::time::timeout_at(effective, read_buf.read_more(io, 4096)).await {
                     Ok(res) => res,
                     Err(_) => {
                         return Ok(if read_buf.is_empty() {
@@ -659,6 +663,25 @@ enum PumpMode {
     Chunked(ChunkDecoder),
 }
 
+/// Read body bytes from `io` into `read_buf` enforcing an optional per-read
+/// idle timeout so Slow-POST clients cannot pin streaming handlers indefinitely.
+async fn read_body_more<S: AsyncRead + Unpin>(
+    io: &mut S,
+    read_buf: &mut ConnBuf,
+    idle_timeout: Option<Duration>,
+) -> io::Result<usize> {
+    match idle_timeout {
+        Some(limit) => match tokio::time::timeout(limit, read_buf.read_more(io, 16 * 1024)).await {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request body read timed out",
+            )),
+        },
+        None => read_buf.read_more(io, 16 * 1024).await,
+    }
+}
+
 /// Concurrently run `handler_fut` and pump the client's request body from `io`
 /// into `tx` on the SAME task (zero `tokio::spawn`). Returns `(response, body_clean)`.
 #[cold]
@@ -669,6 +692,7 @@ async fn drive_streaming_handler<S, Fut, ResBody>(
     tx: mpsc::Sender<Result<Bytes, io::Error>>,
     expect_notify: Option<Arc<Notify>>,
     mut mode: PumpMode,
+    body_read_idle_timeout: Option<Duration>,
     handler_fut: Fut,
 ) -> (Response<ResBody>, bool)
 where
@@ -764,7 +788,7 @@ where
                         drop(permit);
                         return (resp, false);
                     }
-                    r = read_buf.read_more(io, 16 * 1024) => r,
+                    r = read_body_more(io, read_buf, body_read_idle_timeout) => r,
                 };
                 match read {
                     Ok(0) => {
@@ -829,7 +853,7 @@ where
                         drop(permit);
                         return (resp, false);
                     }
-                    r = read_buf.read_more(io, 16 * 1024) => r,
+                    r = read_body_more(io, read_buf, body_read_idle_timeout) => r,
                 };
                 match read {
                     Ok(0) => {

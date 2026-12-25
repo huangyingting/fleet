@@ -1838,10 +1838,10 @@ where
                     let _permit = permit;
                     let mut tcp = tcp;
                     let mut buf = ConnBuf::new();
-                    // Sniff up to the 24-byte HTTP/2 preface. Normal HTTP/1.1
-                    // requests mismatch on byte 0/1 after the very first read
-                    // and proceed immediately with zero extra syscalls.
-                    let sniff_timeout = h1_cfg.idle_timeout.unwrap_or(Duration::from_secs(60));
+                    // Sniff up to the 24-byte HTTP/2 preface under a single
+                    // cumulative deadline bounded by `header_read_timeout` so a
+                    // trickle-feeding client cannot reset the timer per byte.
+                    let sniff_deadline = tokio::time::Instant::now() + h1_cfg.header_read_timeout;
                     let is_h2 = loop {
                         if buf.len() >= H2_PREFACE.len() {
                             break buf.filled().starts_with(H2_PREFACE);
@@ -1852,7 +1852,7 @@ where
                         let read_res = tokio::select! {
                             biased;
                             _ = drain.changed() => return,
-                            res = tokio::time::timeout(sniff_timeout, buf.read_more(&mut tcp, 1024)) => res,
+                            res = tokio::time::timeout_at(sniff_deadline, buf.read_more(&mut tcp, 1024)) => res,
                         };
                         match read_res {
                             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,

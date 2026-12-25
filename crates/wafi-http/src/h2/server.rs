@@ -68,6 +68,17 @@ const MAX_SERVER_ENCODER_TABLE_SIZE: usize = 65_536;
 const GOAWAY_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Opaque payload for the 2-phase graceful drain `PING`.
 const DRAIN_PING_OPAQUE: [u8; 8] = *b"WAFIDRN1";
+/// Non-`END_STREAM` `DATA` frames smaller than this threshold are metered
+/// against `control_bucket` to stop 1-byte `DATA` heap amplification floods.
+const MIN_UNMETERED_DATA_FRAME_BYTES: usize = 64;
+/// Maximum unread `DATA` frame chunks queued per stream before terminating the
+/// connection with `ENHANCE_YOUR_CALM`.
+const MAX_QUEUED_DATA_CHUNKS_PER_STREAM: usize = 2048;
+/// Maximum unread `DATA` frame chunks queued across all streams on a connection.
+const MAX_QUEUED_DATA_CHUNKS_PER_CONN: usize = 8192;
+/// Maximum `SETTINGS_INITIAL_WINDOW_SIZE` entries accepted within a single
+/// `SETTINGS` frame.
+const MAX_INITIAL_WINDOW_SETTINGS_PER_FRAME: usize = 4;
 
 // ---------------------------------------------------------------------------
 // Public Configuration & Lifecycle Hooks
@@ -161,7 +172,7 @@ impl H2ServerHooks for NoopH2Hooks {}
 
 enum RecvBodyItem {
     Data(Bytes),
-    Trailers(HeaderMap),
+    Trailers(Box<HeaderMap>),
     Error(BodyError),
 }
 
@@ -174,6 +185,8 @@ struct StreamRecvBody {
     stream_id: u32,
     rx: mpsc::UnboundedReceiver<RecvBodyItem>,
     cmd_tx: mpsc::UnboundedSender<ConnCmd>,
+    stream_queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
+    conn_queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
     remaining_cl: Option<u64>,
     done: bool,
 }
@@ -184,10 +197,18 @@ impl Drop for StreamRecvBody {
             return;
         }
         let mut unread: u32 = 0;
+        let mut unread_chunks: usize = 0;
         while let Ok(item) = self.rx.try_recv() {
             if let RecvBodyItem::Data(b) = item {
                 unread = unread.saturating_add(b.len().min(u32::MAX as usize) as u32);
+                unread_chunks += 1;
             }
+        }
+        if unread_chunks > 0 {
+            self.stream_queued_chunks
+                .fetch_sub(unread_chunks, std::sync::atomic::Ordering::Relaxed);
+            self.conn_queued_chunks
+                .fetch_sub(unread_chunks, std::sync::atomic::Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(ConnCmd::RecvBodyDropped {
             stream_id: self.stream_id,
@@ -221,6 +242,8 @@ impl H2RecvBody {
         stream_id: u32,
         rx: mpsc::UnboundedReceiver<RecvBodyItem>,
         cmd_tx: mpsc::UnboundedSender<ConnCmd>,
+        stream_queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
+        conn_queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
         content_length: Option<u64>,
     ) -> Self {
         Self {
@@ -228,6 +251,8 @@ impl H2RecvBody {
                 stream_id,
                 rx,
                 cmd_tx,
+                stream_queued_chunks,
+                conn_queued_chunks,
                 remaining_cl: content_length,
                 done: false,
             }),
@@ -270,6 +295,10 @@ impl HttpBody for H2RecvBody {
                         Poll::Ready(None)
                     }
                     Poll::Ready(Some(RecvBodyItem::Data(bytes))) => {
+                        s.stream_queued_chunks
+                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        s.conn_queued_chunks
+                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         let len = bytes.len().min(u32::MAX as usize) as u32;
                         if len > 0 {
                             let _ = s.cmd_tx.send(ConnCmd::ReleaseRecvWindow {
@@ -284,7 +313,7 @@ impl HttpBody for H2RecvBody {
                     }
                     Poll::Ready(Some(RecvBodyItem::Trailers(trailers))) => {
                         s.done = true;
-                        Poll::Ready(Some(Ok(BodyFrame::trailers(trailers))))
+                        Poll::Ready(Some(Ok(BodyFrame::trailers(*trailers))))
                     }
                     Poll::Ready(Some(RecvBodyItem::Error(err))) => {
                         s.done = true;
@@ -419,16 +448,21 @@ impl TokenBucket {
 
     #[inline]
     fn take(&mut self) -> bool {
+        self.take_n(1.0)
+    }
+
+    #[inline]
+    fn take_n(&mut self, cost: f64) -> bool {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
         if self.per_sec > 0.0 {
             self.tokens = (self.tokens + elapsed * self.per_sec).min(self.burst);
         }
-        if self.tokens < 1.0 {
+        if self.tokens < cost {
             return false;
         }
-        self.tokens -= 1.0;
+        self.tokens -= cost;
         true
     }
 }
@@ -605,6 +639,7 @@ struct StreamState {
     expected_content_length: Option<u64>,
     received_data_bytes: u64,
     body_tx: Option<mpsc::UnboundedSender<RecvBodyItem>>,
+    queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
     recv_body_dropped: bool,
     pending_head: Option<ResponseHead>,
     headers_sent: bool,
@@ -695,6 +730,7 @@ where
     conn_recv_window_target: u32,
     conn_recv_window: i64,
     conn_recv_consumed: u32,
+    conn_queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
 
     conn_send_window: i64,
     peer_initial_window_size: u32,
@@ -814,6 +850,7 @@ where
             conn_recv_window_target,
             conn_recv_window: conn_recv_window_target as i64,
             conn_recv_consumed: 0,
+            conn_queued_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
 
             conn_send_window: DEFAULT_INITIAL_WINDOW_SIZE as i64,
             peer_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
@@ -1543,7 +1580,7 @@ where
         let is_initial = self.awaiting_initial_settings;
         if is_initial {
             self.awaiting_initial_settings = false;
-        } else if !self.control_bucket.take() {
+        } else if !self.control_bucket.take_n(settings.len().max(1) as f64) {
             self.hooks.on_h2_flood();
             self.set_terminal_goaway(
                 ErrorCode::EnhanceYourCalm,
@@ -1553,6 +1590,7 @@ where
         }
 
         let mut window_increased = false;
+        let mut initial_window_updates = 0usize;
         for setting in settings {
             match setting {
                 Setting::HeaderTableSize(size) => {
@@ -1563,6 +1601,15 @@ where
                 }
                 Setting::EnablePush(_) | Setting::MaxConcurrentStreams(_) => {}
                 Setting::InitialWindowSize(new_init) => {
+                    initial_window_updates += 1;
+                    if initial_window_updates > MAX_INITIAL_WINDOW_SETTINGS_PER_FRAME {
+                        self.hooks.on_h2_flood();
+                        self.set_terminal_goaway(
+                            ErrorCode::EnhanceYourCalm,
+                            b"SETTINGS_INITIAL_WINDOW_SIZE flood",
+                        );
+                        return;
+                    }
                     let delta = (new_init as i64) - (self.peer_initial_window_size as i64);
                     self.peer_initial_window_size = new_init;
                     for st in self.active_streams.values_mut() {
@@ -1868,7 +1915,7 @@ where
             if let Some(tx) = st.body_tx.take()
                 && !st.recv_body_dropped
             {
-                let _ = tx.send(RecvBodyItem::Trailers(trailers));
+                let _ = tx.send(RecvBodyItem::Trailers(Box::new(trailers)));
             }
             finished_both = st.local_end_stream;
         }
@@ -1922,12 +1969,20 @@ where
         };
 
         let is_head = validated.method == Method::HEAD;
+        let stream_queued_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (body, body_tx) = if end_stream {
             (H2RecvBody::empty(), None)
         } else {
             let (tx, rx) = mpsc::unbounded_channel();
             (
-                H2RecvBody::streaming(stream_id, rx, self.cmd_tx.clone(), validated.content_length),
+                H2RecvBody::streaming(
+                    stream_id,
+                    rx,
+                    self.cmd_tx.clone(),
+                    stream_queued_chunks.clone(),
+                    self.conn_queued_chunks.clone(),
+                    validated.content_length,
+                ),
                 Some(tx),
             )
         };
@@ -1959,6 +2014,7 @@ where
                 expected_content_length: validated.content_length,
                 received_data_bytes: 0,
                 body_tx,
+                queued_chunks: stream_queued_chunks,
                 recv_body_dropped: false,
                 pending_head: None,
                 headers_sent: false,
@@ -1980,12 +2036,14 @@ where
         data: Bytes,
         flow_controlled_len: u32,
     ) {
-        // Meter empty non-END_STREAM DATA frames against control-frame flood budget.
-        if data.is_empty() && !end_stream && !self.control_bucket.take() {
+        // Meter empty or tiny non-END_STREAM DATA frames against control-frame
+        // flood budget to stop 1-byte DATA heap amplification floods.
+        if data.len() < MIN_UNMETERED_DATA_FRAME_BYTES && !end_stream && !self.control_bucket.take()
+        {
             self.hooks.on_h2_flood();
             self.set_terminal_goaway(
                 ErrorCode::EnhanceYourCalm,
-                b"control frame flood (empty DATA)",
+                b"control frame flood (tiny DATA)",
             );
             return;
         }
@@ -2088,7 +2146,29 @@ where
                 }
             } else if !data.is_empty() {
                 if let Some(tx) = &st.body_tx {
+                    let stream_q = st.queued_chunks.load(std::sync::atomic::Ordering::Relaxed);
+                    let conn_q = self
+                        .conn_queued_chunks
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if stream_q >= MAX_QUEUED_DATA_CHUNKS_PER_STREAM
+                        || conn_q >= MAX_QUEUED_DATA_CHUNKS_PER_CONN
+                    {
+                        self.hooks.on_h2_flood();
+                        self.set_terminal_goaway(
+                            ErrorCode::EnhanceYourCalm,
+                            b"DATA chunk queue limit exceeded",
+                        );
+                        return;
+                    }
+                    st.queued_chunks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.conn_queued_chunks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if tx.send(RecvBodyItem::Data(data)).is_err() {
+                        st.queued_chunks
+                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        self.conn_queued_chunks
+                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         st.recv_body_dropped = true;
                         st.body_tx = None;
                         self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(data_len);

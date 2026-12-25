@@ -658,6 +658,7 @@ fn h1_server_config(edge: &Edge) -> wafi_http::h1::server::ServerConfig {
         // Keep the per-read timer only for sub-2s timeouts (typically tests).
         idle_timeout: (edge.idle_timeout_ms < 2000)
             .then(|| Duration::from_millis(edge.idle_timeout_ms)),
+        body_read_idle_timeout: Some(Duration::from_millis(edge.idle_timeout_ms.max(1000))),
         limits: wafi_http::h1::parse::Limits {
             max_header_bytes: edge.max_header_bytes.max(8192),
             max_headers: 100,

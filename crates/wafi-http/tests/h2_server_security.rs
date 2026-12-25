@@ -3275,3 +3275,91 @@ async fn server_rejects_rfc9110_forbidden_request_trailers() {
     task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn pass6_h2_tiny_data_flood_and_oversized_settings_rejected() {
+    // 1. 1-byte non-END_STREAM DATA frame flood must trip control_bucket -> ENHANCE_YOUR_CALM.
+    {
+        let cfg = H2ServerConfig {
+            max_control_burst: 20.0,
+            max_control_per_sec: 0.0,
+            ..Default::default()
+        };
+        let hooks = SharedHooks::new();
+        let (io, _drain, task) = spawn_server(cfg, vec![], hooks.clone(), echo_handler);
+        let mut client = RawH2Client::new(io);
+        client.handshake().await;
+        client
+            .send_headers(
+                1,
+                &[
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/tiny"),
+                ],
+                false,
+            )
+            .await;
+        let mut wire = Vec::new();
+        for _ in 0..30 {
+            frame::write_data_frame(&mut wire, 1, b"a", false);
+        }
+        client.send_raw(&wire).await;
+        let (_, code) = client.read_until_goaway().await;
+        assert_eq!(code, ErrorCode::EnhanceYourCalm);
+        assert!(hooks.floods() >= 1);
+        task.await.unwrap().unwrap();
+    }
+
+    // 2. Single SETTINGS frame with > MAX_SETTINGS_ENTRIES (64) -> ENHANCE_YOUR_CALM.
+    {
+        let (io, _drain, task) = spawn_server(
+            H2ServerConfig::default(),
+            vec![],
+            SharedHooks::new(),
+            echo_handler,
+        );
+        let mut client = RawH2Client::new(io);
+        client.handshake().await;
+        let mut payload = Vec::with_capacity(65 * 6);
+        for _ in 0..65 {
+            payload.extend_from_slice(&4u16.to_be_bytes());
+            payload.extend_from_slice(&65_535u32.to_be_bytes());
+        }
+        client
+            .send_raw(&raw_frame(frame_type::SETTINGS, 0, 0, &payload))
+            .await;
+        let (_, code) = client.read_until_goaway().await;
+        assert_eq!(code, ErrorCode::EnhanceYourCalm);
+        task.await.unwrap().unwrap();
+    }
+
+    // 3. Single SETTINGS frame repeating SETTINGS_INITIAL_WINDOW_SIZE > 4 times -> ENHANCE_YOUR_CALM.
+    {
+        let hooks = SharedHooks::new();
+        let (io, _drain, task) = spawn_server(
+            H2ServerConfig::default(),
+            vec![],
+            hooks.clone(),
+            echo_handler,
+        );
+        let mut client = RawH2Client::new(io);
+        client.handshake().await;
+        let mut wire = Vec::new();
+        frame::write_settings(
+            &mut wire,
+            &[
+                Setting::InitialWindowSize(65_535),
+                Setting::InitialWindowSize(65_534),
+                Setting::InitialWindowSize(65_535),
+                Setting::InitialWindowSize(65_534),
+                Setting::InitialWindowSize(65_535),
+            ],
+        );
+        client.send_raw(&wire).await;
+        let (_, code) = client.read_until_goaway().await;
+        assert_eq!(code, ErrorCode::EnhanceYourCalm);
+        assert!(hooks.floods() >= 1);
+        task.await.unwrap().unwrap();
+    }
+}
+

@@ -71,6 +71,20 @@ const MAX_INFO_RESPONSES: usize = 16;
 /// Maximum consecutive empty DATA frames (without `END_STREAM`) allowed before aborting.
 const MAX_CONSECUTIVE_EMPTY_DATA: usize = 64;
 
+/// Non-`END_STREAM` `DATA` frames smaller than this threshold are counted toward
+/// `MAX_CONSECUTIVE_TINY_DATA` to stop 1-byte `DATA` memory amplification.
+const MIN_UNMETERED_DATA_FRAME_BYTES: usize = 64;
+
+/// Maximum consecutive tiny (< 64 byte) non-`END_STREAM` DATA frames allowed.
+const MAX_CONSECUTIVE_TINY_DATA: usize = 512;
+
+/// Maximum unread `DATA` frame chunks queued per response stream / connection.
+const MAX_QUEUED_DATA_CHUNKS_PER_STREAM: usize = 2048;
+const MAX_QUEUED_DATA_CHUNKS_PER_CONN: usize = 8192;
+
+/// Maximum `SETTINGS_INITIAL_WINDOW_SIZE` entries accepted within a single `SETTINGS` frame.
+const MAX_INITIAL_WINDOW_SETTINGS_PER_FRAME: usize = 4;
+
 /// Maximum consecutive non-productive control frames (PING/SETTINGS/PRIORITY/Unknown) allowed.
 const MAX_CONSECUTIVE_CONTROL_FRAMES: usize = 256;
 
@@ -169,7 +183,7 @@ impl std::error::Error for H2ClientError {
 
 enum BodyEvent {
     Data { data: Bytes, end_stream: bool },
-    Trailers(HeaderMap),
+    Trailers(Box<HeaderMap>),
     Error(BodyError),
 }
 
@@ -186,6 +200,8 @@ pub struct H2ClientBody {
     stream_id: u32,
     rx: Option<mpsc::UnboundedReceiver<BodyEvent>>,
     ctrl_tx: Option<mpsc::UnboundedSender<CtrlMsg>>,
+    stream_queued_chunks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    conn_queued_chunks: Option<Arc<std::sync::atomic::AtomicUsize>>,
     remaining_cl: Option<u64>,
     finished: bool,
 }
@@ -196,6 +212,8 @@ impl H2ClientBody {
             stream_id: 0,
             rx: None,
             ctrl_tx: None,
+            stream_queued_chunks: None,
+            conn_queued_chunks: None,
             remaining_cl: Some(0),
             finished: true,
         }
@@ -205,12 +223,16 @@ impl H2ClientBody {
         stream_id: u32,
         rx: mpsc::UnboundedReceiver<BodyEvent>,
         ctrl_tx: mpsc::UnboundedSender<CtrlMsg>,
+        stream_queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
+        conn_queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
         expected_cl: Option<u64>,
     ) -> Self {
         Self {
             stream_id,
             rx: Some(rx),
             ctrl_tx: Some(ctrl_tx),
+            stream_queued_chunks: Some(stream_queued_chunks),
+            conn_queued_chunks: Some(conn_queued_chunks),
             remaining_cl: expected_cl,
             finished: false,
         }
@@ -229,12 +251,22 @@ impl fmt::Debug for H2ClientBody {
 impl Drop for H2ClientBody {
     fn drop(&mut self) {
         let mut dropped_bytes = 0u32;
+        let mut dropped_chunks = 0usize;
         if let Some(mut rx) = self.rx.take() {
             rx.close();
             while let Ok(ev) = rx.try_recv() {
                 if let BodyEvent::Data { data, .. } = ev {
                     dropped_bytes = dropped_bytes.saturating_add(data.len().min(u32::MAX as usize) as u32);
+                    dropped_chunks += 1;
                 }
+            }
+        }
+        if dropped_chunks > 0 {
+            if let Some(c) = &self.stream_queued_chunks {
+                c.fetch_sub(dropped_chunks, Ordering::Relaxed);
+            }
+            if let Some(c) = &self.conn_queued_chunks {
+                c.fetch_sub(dropped_chunks, Ordering::Relaxed);
             }
         }
         if (!self.finished || dropped_bytes > 0)
@@ -272,6 +304,12 @@ impl HttpBody for H2ClientBody {
                 Poll::Ready(None)
             }
             Poll::Ready(Some(BodyEvent::Data { data, end_stream })) => {
+                if let Some(c) = &self.stream_queued_chunks {
+                    c.fetch_sub(1, Ordering::Relaxed);
+                }
+                if let Some(c) = &self.conn_queued_chunks {
+                    c.fetch_sub(1, Ordering::Relaxed);
+                }
                 let len = data.len();
                 if let Some(rem) = self.remaining_cl.as_mut() {
                     *rem = rem.saturating_sub(len as u64);
@@ -293,7 +331,7 @@ impl HttpBody for H2ClientBody {
             Poll::Ready(Some(BodyEvent::Trailers(trailers))) => {
                 self.finished = true;
                 self.rx = None;
-                Poll::Ready(Some(Ok(BodyFrame::trailers(trailers))))
+                Poll::Ready(Some(Ok(BodyFrame::trailers(*trailers))))
             }
             Poll::Ready(Some(BodyEvent::Error(err))) => {
                 self.finished = true;
@@ -1265,6 +1303,7 @@ struct StreamState {
     recv_bytes: u64,
     resp_tx: Option<oneshot::Sender<Result<Response<H2ClientBody>, H2ClientError>>>,
     body_tx: Option<mpsc::UnboundedSender<BodyEvent>>,
+    queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
     req_body: Option<Body>,
     send_buf: Bytes,
     send_trailers: Option<HeaderMap>,
@@ -1370,6 +1409,7 @@ struct ConnectionDriver<IO> {
     conn_send_window: i64,
     conn_recv_window: i64,
     conn_recv_unacked: u32,
+    conn_queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
 
     next_stream_id: u32,
     last_allocated_stream_id: u32,
@@ -1381,6 +1421,7 @@ struct ConnectionDriver<IO> {
     continuation: Option<ContinuationState>,
 
     consecutive_empty_data: usize,
+    consecutive_tiny_data: usize,
     consecutive_control_frames: usize,
 
     last_read_activity: Instant,
@@ -1471,6 +1512,7 @@ where
             conn_send_window: DEFAULT_INITIAL_WINDOW_SIZE as i64,
             conn_recv_window: local_conn_window_target as i64,
             conn_recv_unacked: 0,
+            conn_queued_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             next_stream_id: 1,
             last_allocated_stream_id: 0,
             rr_cursor: 0,
@@ -1479,6 +1521,7 @@ where
             locally_reset: LocallyResetTracker::new(),
             continuation: None,
             consecutive_empty_data: 0,
+            consecutive_tiny_data: 0,
             consecutive_control_frames: 0,
             last_read_activity: now,
             ping_seq: 1,
@@ -1749,6 +1792,7 @@ where
                 recv_bytes: 0,
                 resp_tx: Some(cmd.resp_tx),
                 body_tx: None,
+                queued_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 req_body: cmd.req_body,
                 send_buf: Bytes::new(),
                 send_trailers: None,
@@ -2048,7 +2092,7 @@ where
                         }
                     }
                 } else {
-                    self.consecutive_control_frames += 1;
+                    self.consecutive_control_frames += settings.len().max(1);
                     if self.consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
                         return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
                     }
@@ -2149,6 +2193,7 @@ where
     }
 
     fn apply_peer_settings(&mut self, settings: &[Setting]) -> Result<(), ConnFailure> {
+        let mut initial_window_updates = 0usize;
         for &setting in settings {
             match setting {
                 Setting::HeaderTableSize(val) => {
@@ -2163,6 +2208,10 @@ where
                         .store(val, Ordering::Release);
                 }
                 Setting::InitialWindowSize(new_val) => {
+                    initial_window_updates += 1;
+                    if initial_window_updates > MAX_INITIAL_WINDOW_SETTINGS_PER_FRAME {
+                        return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
+                    }
                     let delta = (new_val as i64) - (self.peer_initial_window_size as i64);
                     self.peer_initial_window_size = new_val;
                     for st in self.streams.values_mut() {
@@ -2348,6 +2397,11 @@ where
                 return Ok(());
             }
 
+            let stream_queued_chunks = self
+                .streams
+                .get(&stream_id)
+                .map(|st| st.queued_chunks.clone())
+                .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
             let (body, body_tx) = if end_stream {
                 (H2ClientBody::empty(), None)
             } else {
@@ -2357,6 +2411,8 @@ where
                         stream_id,
                         rx,
                         self.ctrl_tx.clone(),
+                        stream_queued_chunks,
+                        self.conn_queued_chunks.clone(),
                         if no_body_expected {
                             Some(0)
                         } else {
@@ -2419,7 +2475,7 @@ where
             if let Some(st) = self.streams.get_mut(&stream_id) {
                 st.recv_eof = true;
                 if let Some(tx) = st.body_tx.take() {
-                    let _ = tx.send(BodyEvent::Trailers(trailers));
+                    let _ = tx.send(BodyEvent::Trailers(Box::new(trailers)));
                 }
                 should_remove = st.send_closed;
             }
@@ -2456,7 +2512,7 @@ where
             StreamLookup::Active => {}
         }
 
-        // Track empty non-final DATA flood (CVE-2019-9518 defense).
+        // Track empty / tiny non-final DATA floods (CVE-2019-9518 & 1-byte amplification).
         if data.is_empty() && !end_stream {
             self.consecutive_empty_data += 1;
             if self.consecutive_empty_data > MAX_CONSECUTIVE_EMPTY_DATA {
@@ -2464,6 +2520,14 @@ where
             }
         } else {
             self.consecutive_empty_data = 0;
+        }
+        if data.len() < MIN_UNMETERED_DATA_FRAME_BYTES && !end_stream {
+            self.consecutive_tiny_data += 1;
+            if self.consecutive_tiny_data > MAX_CONSECUTIVE_TINY_DATA {
+                return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
+            }
+        } else {
+            self.consecutive_tiny_data = 0;
         }
 
         let data_len = data.len() as u32;
@@ -2523,7 +2587,18 @@ where
         if let Some(st) = self.streams.get_mut(&stream_id) {
             if !data.is_empty() {
                 if let Some(tx) = st.body_tx.as_ref() {
+                    let stream_q = st.queued_chunks.load(Ordering::Relaxed);
+                    let conn_q = self.conn_queued_chunks.load(Ordering::Relaxed);
+                    if stream_q >= MAX_QUEUED_DATA_CHUNKS_PER_STREAM
+                        || conn_q >= MAX_QUEUED_DATA_CHUNKS_PER_CONN
+                    {
+                        return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
+                    }
+                    st.queued_chunks.fetch_add(1, Ordering::Relaxed);
+                    self.conn_queued_chunks.fetch_add(1, Ordering::Relaxed);
                     if tx.send(BodyEvent::Data { data, end_stream }).is_err() {
+                        st.queued_chunks.fetch_sub(1, Ordering::Relaxed);
+                        self.conn_queued_chunks.fetch_sub(1, Ordering::Relaxed);
                         rejected_bytes = data_len;
                     }
                 } else {

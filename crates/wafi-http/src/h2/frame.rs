@@ -545,6 +545,12 @@ fn parse_rst_stream(hdr: FrameHeader, payload: &[u8]) -> Result<Frame, FrameErro
     })
 }
 
+/// Maximum number of 6-byte parameter entries accepted in a single `SETTINGS`
+/// frame (RFC 9113 defines 6 standard identifiers). Rejecting oversized frames
+/// prevents `O(entries * streams)` CPU amplification via repeated
+/// `SETTINGS_INITIAL_WINDOW_SIZE` updates.
+pub const MAX_SETTINGS_ENTRIES: usize = 64;
+
 fn parse_settings(hdr: FrameHeader, payload: &[u8]) -> Result<Frame, FrameError> {
     if hdr.stream_id != 0 {
         return Err(FrameError::connection(ErrorCode::ProtocolError));
@@ -562,8 +568,12 @@ fn parse_settings(hdr: FrameHeader, payload: &[u8]) -> Result<Frame, FrameError>
     if !payload.len().is_multiple_of(6) {
         return Err(FrameError::connection(ErrorCode::FrameSizeError));
     }
+    let entry_count = payload.len() / 6;
+    if entry_count > MAX_SETTINGS_ENTRIES {
+        return Err(FrameError::connection(ErrorCode::EnhanceYourCalm));
+    }
 
-    let mut settings = Vec::with_capacity(payload.len() / 6);
+    let mut settings = Vec::with_capacity(entry_count);
     for chunk in payload.as_chunks::<6>().0 {
         let id = u16::from_be_bytes([chunk[0], chunk[1]]);
         let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
