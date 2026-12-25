@@ -12,11 +12,16 @@
 //!
 //! Format: RFC 1035, EDNS0 RFC 6891, DNS over TCP RFC 7766.
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
+use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use wafi_common::metrics::IntCounterVec;
 
 pub const A: u16 = 1;
 pub const CNAME: u16 = 5;
@@ -46,6 +51,7 @@ pub enum Data {
 struct Record {
     name: String,
     kind: u16,
+    ttl: u32,
     data: Data,
 }
 
@@ -126,13 +132,23 @@ impl Resolver {
     /// optional), following CNAMEs within the answer. A name that does not
     /// exist has none; a failure of every server is an error.
     pub async fn lookup(&self, name: &str, kind: u16) -> anyhow::Result<Vec<Data>> {
+        Ok(self
+            .lookup_with_ttl(name, kind)
+            .await?
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect())
+    }
+
+    /// Like [`lookup`](Self::lookup), preserving each matching record's wire TTL.
+    pub async fn lookup_with_ttl(&self, name: &str, kind: u16) -> anyhow::Result<Vec<(Data, u32)>> {
         let name = name.trim_end_matches('.');
         ensure!(!self.servers.is_empty(), "no DNS server");
         let mut last = None;
         for _ in 0..self.attempts {
             for server in &self.servers {
                 match self.ask(*server, name, kind).await {
-                    Ok(records) => return Ok(follow(records, name, kind)),
+                    Ok(records) => return Ok(follow_with_ttl(records, name, kind)),
                     Err(e) => last = Some(e),
                 }
             }
@@ -154,20 +170,33 @@ impl Resolver {
 
     /// The addresses of `name`: its A and AAAA records, asked together.
     pub async fn ips(&self, name: &str) -> anyhow::Result<Vec<IpAddr>> {
-        let (v4, v6) = tokio::join!(self.lookup(name, A), self.lookup(name, AAAA));
+        Ok(self.ips_with_ttl(name).await?.0)
+    }
+
+    /// The addresses of `name` along with the minimum positive wire TTL
+    /// across returned A/AAAA records (defaults to 60 s when absent).
+    pub async fn ips_with_ttl(&self, name: &str) -> anyhow::Result<(Vec<IpAddr>, u32)> {
+        let (v4, v6) = tokio::join!(
+            self.lookup_with_ttl(name, A),
+            self.lookup_with_ttl(name, AAAA)
+        );
         if let (Err(e), Err(_)) = (&v4, &v6) {
             bail!("{e:#}");
         }
-        Ok(v4
-            .unwrap_or_default()
-            .into_iter()
-            .chain(v6.unwrap_or_default())
-            .filter_map(|d| match d {
-                Data::A(a) => Some(IpAddr::V4(a)),
-                Data::Aaaa(a) => Some(IpAddr::V6(a)),
-                _ => None,
-            })
-            .collect())
+        let mut ips = Vec::new();
+        let mut min_ttl: Option<u32> = None;
+        for (data, ttl) in v4.unwrap_or_default().into_iter().chain(v6.unwrap_or_default()) {
+            let ip = match data {
+                Data::A(a) => IpAddr::V4(a),
+                Data::Aaaa(a) => IpAddr::V6(a),
+                _ => continue,
+            };
+            ips.push(ip);
+            if ttl > 0 {
+                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+            }
+        }
+        Ok((ips, min_ttl.unwrap_or(60)))
     }
 
     /// The TXT records of `name`, each's strings joined.
@@ -261,7 +290,15 @@ pub fn reverse_name(ip: IpAddr) -> String {
 }
 
 /// The records of `kind` for `name` and the names it is a CNAME of.
+#[cfg(any(test, feature = "test-hooks"))]
 fn follow(records: Vec<Record>, name: &str, kind: u16) -> Vec<Data> {
+    follow_with_ttl(records, name, kind)
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect()
+}
+
+fn follow_with_ttl(records: Vec<Record>, name: &str, kind: u16) -> Vec<(Data, u32)> {
     let mut names = vec![name.to_ascii_lowercase()];
     for _ in 0..MAX_CNAMES {
         let current = names.last().expect("a name");
@@ -279,7 +316,7 @@ fn follow(records: Vec<Record>, name: &str, kind: u16) -> Vec<Data> {
     records
         .into_iter()
         .filter(|r| r.kind == kind && names.iter().any(|n| r.name.eq_ignore_ascii_case(n)))
-        .map(|r| r.data)
+        .map(|r| (r.data, r.ttl))
         .collect()
 }
 
@@ -367,6 +404,12 @@ fn parse(msg: &[u8], id: u16, name: &str, kind: u16) -> anyhow::Result<Answer> {
     for _ in 0..answers {
         let (mut owner, next) = read_name(msg, at)?;
         let (rtype, class, len) = (word(next)?, word(next + 2)?, usize::from(word(next + 8)?));
+        let ttl = u32::from_be_bytes(
+            msg.get(next + 4..next + 8)
+                .context("DNS record TTL ends early")?
+                .try_into()
+                .expect("4 bytes"),
+        );
         let start = next + 10;
         let rdata = msg
             .get(start..start + len)
@@ -406,6 +449,7 @@ fn parse(msg: &[u8], id: u16, name: &str, kind: u16) -> anyhow::Result<Answer> {
         records.push(Record {
             name: owner,
             kind: rtype,
+            ttl,
             data,
         });
     }
@@ -468,6 +512,282 @@ fn read_name(msg: &[u8], mut at: usize) -> anyhow::Result<(String, usize)> {
             _ => bail!("DNS label type unknown"),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DnsEntrySnapshot {
+    pub host: String,
+    pub ips: Vec<String>,
+    pub ttl_secs: u32,
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DnsCacheSnapshot {
+    pub entries: Vec<DnsEntrySnapshot>,
+    pub hits: u64,
+    pub stale_hits: u64,
+    pub misses: u64,
+    pub errors: u64,
+}
+
+struct CacheEntry {
+    ips: Vec<IpAddr>,
+    fresh_until: Instant,
+    stale_until: Instant,
+    ttl_secs: u32,
+    rr: AtomicUsize,
+}
+
+impl CacheEntry {
+    fn rotated(&self) -> Vec<IpAddr> {
+        let len = self.ips.len();
+        if len <= 1 {
+            return self.ips.clone();
+        }
+        let start = self.rr.fetch_add(1, Ordering::Relaxed) % len;
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(&self.ips[start..]);
+        out.extend_from_slice(&self.ips[..start]);
+        out
+    }
+}
+
+/// Async TTL-respecting DNS cache with stale-while-revalidate and outage
+/// resilience.
+///
+/// - Literal IP addresses bypass the cache completely (zero locks/allocs).
+/// - Fresh hits serve cached addresses immediately with round-robin rotation.
+/// - Stale hits (past fresh TTL, within `stale_grace`) return cached addresses
+///   immediately while spawning at most one deduplicated background refresh per
+///   hostname.
+/// - During a DNS outage, stale entries continue to be served until
+///   `stale_grace` expires instead of failing closed.
+pub struct CachingResolver {
+    resolver: Option<Resolver>,
+    allow_system_fallback: bool,
+    min_ttl: Duration,
+    max_ttl: Duration,
+    stale_grace: Duration,
+    entries: RwLock<HashMap<String, Arc<CacheEntry>>>,
+    in_flight: Mutex<HashSet<String>>,
+    hits: AtomicU64,
+    stale_hits: AtomicU64,
+    misses: AtomicU64,
+    errors: AtomicU64,
+    metrics: Option<IntCounterVec>,
+}
+
+impl CachingResolver {
+    /// Production resolver backed by `/etc/resolv.conf` (when available) with
+    /// `/etc/hosts` + OS fallback for local names such as `localhost`.
+    pub fn system(metrics: Option<IntCounterVec>) -> Arc<Self> {
+        Arc::new(Self {
+            resolver: Resolver::system().ok(),
+            allow_system_fallback: true,
+            min_ttl: Duration::from_secs(5),
+            max_ttl: Duration::from_secs(300),
+            stale_grace: Duration::from_secs(3600),
+            entries: RwLock::new(HashMap::new()),
+            in_flight: Mutex::new(HashSet::new()),
+            hits: AtomicU64::new(0),
+            stale_hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            metrics,
+        })
+    }
+
+    /// Custom resolver with explicit TTL bounds (no OS fallback).
+    pub fn with_resolver(
+        resolver: Resolver,
+        min_ttl: Duration,
+        max_ttl: Duration,
+        stale_grace: Duration,
+        metrics: Option<IntCounterVec>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            resolver: Some(resolver),
+            allow_system_fallback: false,
+            min_ttl,
+            max_ttl,
+            stale_grace,
+            entries: RwLock::new(HashMap::new()),
+            in_flight: Mutex::new(HashSet::new()),
+            hits: AtomicU64::new(0),
+            stale_hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            metrics,
+        })
+    }
+
+    fn record_metric(&self, outcome: &str) {
+        if let Some(m) = &self.metrics {
+            m.with_label_values(&[outcome]).inc();
+        }
+    }
+
+    /// Resolve `host` to rotated `IpAddr`s. Literal IPs bypass caching.
+    pub async fn resolve(self: &Arc<Self>, host: &str) -> anyhow::Result<Vec<IpAddr>> {
+        let stripped = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        let key = stripped.to_ascii_lowercase();
+        let now = Instant::now();
+
+        let cached = {
+            let guard = self.entries.read().expect("dns cache lock");
+            guard.get(&key).cloned()
+        };
+
+        if let Some(entry) = &cached {
+            if now < entry.fresh_until {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.record_metric("hit");
+                return Ok(entry.rotated());
+            }
+            if now < entry.stale_until {
+                self.stale_hits.fetch_add(1, Ordering::Relaxed);
+                self.record_metric("stale_hit");
+                self.spawn_refresh(key);
+                return Ok(entry.rotated());
+            }
+        }
+
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.record_metric("miss");
+        match self.query_upstream(&key).await {
+            Ok((ips, ttl_secs)) => {
+                let entry = self.insert(&key, ips, ttl_secs);
+                Ok(entry.rotated())
+            }
+            Err(e) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                self.record_metric("error");
+                if let Some(entry) = cached {
+                    // Survive transient DNS outages by serving the last known
+                    // good records instead of failing closed.
+                    self.stale_hits.fetch_add(1, Ordering::Relaxed);
+                    self.record_metric("stale_hit");
+                    return Ok(entry.rotated());
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Resolve `(host, port)` into rotated `SocketAddr`s.
+    pub async fn resolve_addr(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+    ) -> anyhow::Result<Vec<SocketAddr>> {
+        let ips = self.resolve(host).await?;
+        Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
+    }
+
+    fn spawn_refresh(self: &Arc<Self>, key: String) {
+        {
+            let mut in_flight = self.in_flight.lock().expect("dns in_flight lock");
+            if !in_flight.insert(key.clone()) {
+                return;
+            }
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            match this.query_upstream(&key).await {
+                Ok((ips, ttl_secs)) => {
+                    this.insert(&key, ips, ttl_secs);
+                }
+                Err(e) => {
+                    this.errors.fetch_add(1, Ordering::Relaxed);
+                    this.record_metric("error");
+                    tracing::debug!(host = %key, error = %format!("{e:#}"), "background DNS revalidation failed; keeping stale entry");
+                }
+            }
+            this.in_flight.lock().expect("dns in_flight lock").remove(&key);
+        });
+    }
+
+    fn insert(&self, key: &str, ips: Vec<IpAddr>, ttl_secs: u32) -> Arc<CacheEntry> {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(u64::from(ttl_secs))
+            .max(self.min_ttl)
+            .min(self.max_ttl);
+        let entry = Arc::new(CacheEntry {
+            ips,
+            fresh_until: now + ttl,
+            stale_until: now + ttl + self.stale_grace,
+            ttl_secs,
+            rr: AtomicUsize::new(0),
+        });
+        let mut guard = self.entries.write().expect("dns cache lock");
+        // Bound cache cardinality to protect against unbounded random-label lookups.
+        if guard.len() >= 4096 && !guard.contains_key(key) {
+            guard.retain(|_, v| now < v.stale_until);
+            if guard.len() >= 4096
+                && let Some(oldest) = guard.keys().next().cloned()
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(key.to_string(), entry.clone());
+        entry
+    }
+
+    async fn query_upstream(&self, host: &str) -> anyhow::Result<(Vec<IpAddr>, u32)> {
+        if self.allow_system_fallback && host.eq_ignore_ascii_case("localhost") {
+            return lookup_system_hosts(host).await;
+        }
+        if let Some(resolver) = &self.resolver {
+            match resolver.ips_with_ttl(host).await {
+                Ok((ips, ttl)) if !ips.is_empty() => return Ok((ips, ttl)),
+                Ok(_) if !self.allow_system_fallback => {
+                    bail!("DNS returned no address records for {host}");
+                }
+                Err(e) if !self.allow_system_fallback => return Err(e),
+                _ => {}
+            }
+        }
+        if self.allow_system_fallback {
+            return lookup_system_hosts(host).await;
+        }
+        bail!("no DNS resolver available for {host}")
+    }
+
+    pub fn snapshot(&self) -> DnsCacheSnapshot {
+        let now = Instant::now();
+        let guard = self.entries.read().expect("dns cache lock");
+        let mut entries: Vec<DnsEntrySnapshot> = guard
+            .iter()
+            .map(|(host, e)| DnsEntrySnapshot {
+                host: host.clone(),
+                ips: e.ips.iter().map(ToString::to_string).collect(),
+                ttl_secs: e.ttl_secs,
+                stale: now >= e.fresh_until,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.host.cmp(&b.host));
+        DnsCacheSnapshot {
+            entries,
+            hits: self.hits.load(Ordering::Relaxed),
+            stale_hits: self.stale_hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+async fn lookup_system_hosts(host: &str) -> anyhow::Result<(Vec<IpAddr>, u32)> {
+    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
+        .await
+        .with_context(|| format!("system lookup for {host}"))?
+        .map(|s| s.ip())
+        .collect();
+    ensure!(!addrs.is_empty(), "no addresses found for {host}");
+    Ok((addrs, 30))
 }
 
 #[cfg(test)]
@@ -686,5 +1006,175 @@ mod tests {
             .with_timeout(Duration::from_millis(100))
             .with_attempts(1);
         assert!(resolver.lookup("host.test", A).await.is_err());
+    }
+
+    fn answer_with_ttl(
+        id: u16,
+        name: &str,
+        kind: u16,
+        ttl: u32,
+        records: &[(u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut out = id.to_be_bytes().to_vec();
+        out.extend_from_slice(&0x8180u16.to_be_bytes());
+        out.extend_from_slice(&[0, 1]);
+        out.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        encode_name(name, &mut out).unwrap();
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&IN.to_be_bytes());
+        for (rtype, rdata) in records {
+            out.extend_from_slice(&[0xC0, 12]);
+            out.extend_from_slice(&rtype.to_be_bytes());
+            out.extend_from_slice(&IN.to_be_bytes());
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(rdata);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn caching_resolver_rotates_revalidates_and_survives_outage() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let mode = Arc::new(AtomicUsize::new(0)); // 0=v1, 1=v2, 2=outage (silent)
+        let queries = Arc::new(AtomicUsize::new(0));
+        let m_clone = mode.clone();
+        let q_clone = queries.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                if n < 18 {
+                    continue;
+                }
+                q_clone.fetch_add(1, Ordering::SeqCst);
+                let cur = m_clone.load(Ordering::SeqCst);
+                if cur == 2 {
+                    continue; // simulate DNS outage
+                }
+                let id = u16::from_be_bytes([buf[0], buf[1]]);
+                let (_, end_name) = read_name(&buf[..n], 12).unwrap();
+                let qtype = u16::from_be_bytes([buf[end_name], buf[end_name + 1]]);
+                let records = match (qtype, cur) {
+                    (A, 0) => vec![(A, vec![10, 0, 0, 1]), (A, vec![10, 0, 0, 2])],
+                    (A, 1) => vec![(A, vec![10, 0, 0, 99])],
+                    _ => vec![],
+                };
+                let reply = answer_with_ttl(id, "svc.internal", qtype, 1, &records);
+                let _ = udp.send_to(&reply, from).await;
+            }
+        });
+
+        let resolver = Resolver::new(vec![addr])
+            .with_timeout(Duration::from_millis(80))
+            .with_attempts(1);
+        let cache = CachingResolver::with_resolver(
+            resolver,
+            Duration::from_millis(80),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            None,
+        );
+
+        // Literal IP bypasses DNS entirely.
+        assert_eq!(
+            cache.resolve("127.0.0.1").await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+        assert_eq!(queries.load(Ordering::SeqCst), 0);
+
+        // First lookup populates cache (A + AAAA = 2 UDP queries).
+        let first = cache.resolve("svc.internal").await.unwrap();
+        assert_eq!(
+            first,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            ]
+        );
+        let q_after_miss = queries.load(Ordering::SeqCst);
+        assert_eq!(q_after_miss, 2);
+
+        // Second lookup is a fresh cache hit and rotates IPs without hitting DNS.
+        let second = cache.resolve("svc.internal").await.unwrap();
+        assert_eq!(
+            second,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            ]
+        );
+        assert_eq!(queries.load(Ordering::SeqCst), q_after_miss);
+
+        // Wait for fresh TTL (1s wire TTL clamped to max=60s? No, wire TTL is 1s!).
+        // Wait: wire TTL is 1s -> use 1s wait? Better: test stale-while-revalidate
+        // using a 0s wire TTL clamped to min_ttl (80ms)!
+        mode.store(1, Ordering::SeqCst);
+        // Force a 0-TTL entry test via a separate hostname to avoid 1s sleep.
+        let udp2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = udp2.local_addr().unwrap();
+        let mode2 = Arc::new(AtomicUsize::new(0));
+        let m2 = mode2.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = udp2.recv_from(&mut buf).await {
+                if n < 18 {
+                    continue;
+                }
+                let cur = m2.load(Ordering::SeqCst);
+                if cur == 2 {
+                    continue;
+                }
+                let id = u16::from_be_bytes([buf[0], buf[1]]);
+                let (_, end_name) = read_name(&buf[..n], 12).unwrap();
+                let qtype = u16::from_be_bytes([buf[end_name], buf[end_name + 1]]);
+                let records = match (qtype, cur) {
+                    (A, 0) => vec![(A, vec![10, 1, 0, 1])],
+                    (A, 1) => vec![(A, vec![10, 1, 0, 2])],
+                    _ => vec![],
+                };
+                // ttl = 1s, max_ttl = 100ms in cache2 below!
+                let reply = answer_with_ttl(id, "fast.internal", qtype, 1, &records);
+                let _ = udp2.send_to(&reply, from).await;
+            }
+        });
+        let cache2 = CachingResolver::with_resolver(
+            Resolver::new(vec![addr2])
+                .with_timeout(Duration::from_millis(60))
+                .with_attempts(1),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+            None,
+        );
+        assert_eq!(
+            cache2.resolve("fast.internal").await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1))]
+        );
+        mode2.store(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        // Stale hit returns old IP immediately while spawning background refresh!
+        assert_eq!(
+            cache2.resolve("fast.internal").await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1))]
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Background refresh updated the cache to v2!
+        assert_eq!(
+            cache2.resolve("fast.internal").await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2))]
+        );
+
+        // Simulate complete DNS outage + wait past fresh TTL -> still serves v2 from stale grace!
+        mode2.store(2, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert_eq!(
+            cache2.resolve("fast.internal").await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2))]
+        );
+        let snap = cache2.snapshot();
+        assert_eq!(snap.entries.len(), 1);
+        assert!(snap.stale_hits >= 2);
     }
 }

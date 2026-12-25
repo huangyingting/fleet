@@ -42,6 +42,11 @@ pub struct Metrics {
     pub fd_budget_used: IntGauge,
     pub fd_budget_limit: IntGauge,
     pub fd_rejected: IntCounterVec,
+    pub process_rss_bytes: IntGauge,
+    pub rss_pressure_level: IntGauge,
+    pub rss_evictions: IntCounter,
+    pub rss_shed: IntCounter,
+    pub dns_lookups: IntCounterVec,
     pub reputation_signals: IntCounterVec,
     pub reputation_clients: IntGauge,
     pub enforcement: IntCounterVec,
@@ -254,6 +259,34 @@ impl Metrics {
             &["listener"],
         )
         .unwrap();
+        let process_rss_bytes = IntGauge::new(
+            "process_rss_bytes",
+            "Current gateway process resident set size in bytes",
+        )
+        .unwrap();
+        let rss_pressure_level = IntGauge::new(
+            "rss_pressure_level",
+            "RSS memory pressure level (0 = normal, 1 = soft, 2 = hard)",
+        )
+        .unwrap();
+        let rss_evictions = IntCounter::new(
+            "rss_evictions_total",
+            "Response cache eviction passes triggered by the soft RSS watermark",
+        )
+        .unwrap();
+        let rss_shed = IntCounter::new(
+            "rss_shed_total",
+            "Requests and connections shed by the hard RSS memory watermark",
+        )
+        .unwrap();
+        let dns_lookups = IntCounterVec::new(
+            Opts::new(
+                "dns_lookups_total",
+                "Caching DNS resolver lookups by outcome (hit, stale_hit, miss, error)",
+            ),
+            &["outcome"],
+        )
+        .unwrap();
         let reputation_signals = IntCounterVec::new(
             Opts::new(
                 "reputation_signals_total",
@@ -335,6 +368,11 @@ impl Metrics {
             Box::new(fd_budget_used.clone()),
             Box::new(fd_budget_limit.clone()),
             Box::new(fd_rejected.clone()),
+            Box::new(process_rss_bytes.clone()),
+            Box::new(rss_pressure_level.clone()),
+            Box::new(rss_evictions.clone()),
+            Box::new(rss_shed.clone()),
+            Box::new(dns_lookups.clone()),
             Box::new(reputation_signals.clone()),
             Box::new(reputation_clients.clone()),
             Box::new(enforcement.clone()),
@@ -381,6 +419,11 @@ impl Metrics {
             fd_budget_used,
             fd_budget_limit,
             fd_rejected,
+            process_rss_bytes,
+            rss_pressure_level,
+            rss_evictions,
+            rss_shed,
+            dns_lookups,
             reputation_signals,
             reputation_clients,
             enforcement,

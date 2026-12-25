@@ -1250,6 +1250,13 @@ pub struct Edge {
     /// Process-wide soft file descriptor admission budget across L7 + L4
     /// listeners (`0` = auto-detect from `RLIMIT_NOFILE` minus safety headroom).
     pub max_open_fds: usize,
+    /// Soft RSS memory watermark in bytes (`0` = monitor only). When exceeded,
+    /// response caches are evicted across sites to reclaim memory.
+    pub rss_soft_limit_bytes: u64,
+    /// Hard RSS memory watermark in bytes (`0` = disabled). When exceeded,
+    /// non-exempt incoming HTTP requests (`503`) and new L4 TCP sessions shed
+    /// before the kernel OOM killer triggers.
+    pub rss_hard_limit_bytes: u64,
 }
 
 impl Default for Edge {
@@ -1272,6 +1279,8 @@ impl Default for Edge {
             require_header: None,
             max_buffered_body_bytes: 256 * 1024 * 1024,
             max_open_fds: 0,
+            rss_soft_limit_bytes: 0,
+            rss_hard_limit_bytes: 0,
         }
     }
 }
@@ -1565,6 +1574,12 @@ impl Config {
         ensure!(
             self.circuit.max_ejection_percent <= 100,
             "circuit.max_ejection_percent must be 0..=100"
+        );
+        ensure!(
+            self.edge.rss_soft_limit_bytes == 0
+                || self.edge.rss_hard_limit_bytes == 0
+                || self.edge.rss_soft_limit_bytes <= self.edge.rss_hard_limit_bytes,
+            "edge.rss_soft_limit_bytes must be <= edge.rss_hard_limit_bytes"
         );
         if let Some(certs) = &self.client_certs {
             for file in std::iter::once(&certs.ca_file).chain(&certs.crl_files) {

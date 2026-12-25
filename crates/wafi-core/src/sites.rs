@@ -78,6 +78,19 @@ impl Upstream {
         self.ewma_latency_us.load(Ordering::Relaxed)
     }
 
+    pub fn is_circuit_open(&self) -> bool {
+        let until = self.circuit_open_until.load(Ordering::Relaxed);
+        until != 0 && (self.epoch.elapsed().as_millis() as u64) < until
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn consecutive_5xx(&self) -> u32 {
+        self.consecutive_5xx.load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub fn healthy(&self) -> bool {
         if self.down.load(Ordering::Relaxed) {

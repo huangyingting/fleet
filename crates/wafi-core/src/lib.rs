@@ -36,6 +36,7 @@ pub mod ratelimit;
 pub mod redis;
 pub mod reqlog;
 pub mod rules;
+pub mod runtime_guard;
 pub mod security;
 pub mod site_proxy;
 pub mod sites;
@@ -84,6 +85,12 @@ pub struct App {
     pub body_budget: Arc<bulkhead::MemoryBudget>,
     /// Process-wide file descriptor admission guard across L7 + L4 listeners.
     pub fd_budget: Arc<bulkhead::FdBudget>,
+    /// Process RSS memory watermark guard (cache eviction + load shedding).
+    pub rss_guard: Arc<runtime_guard::RssGuard>,
+    /// TTL-respecting async DNS cache with stale-while-revalidate.
+    pub dns_cache: Arc<dns::CachingResolver>,
+    /// Live registry of active L4 TCP listeners for admin debug introspection.
+    pub tcp_registry: Arc<tcp::TcpRegistry>,
     pub metrics: Metrics,
     pub reqlog: RequestLog,
     /// General outbound client (feeds, identity providers, APIs).
@@ -144,6 +151,16 @@ impl App {
                 Some(metrics.fd_budget_used.clone()),
                 Some(metrics.fd_budget_limit.clone()),
             ),
+            rss_guard: runtime_guard::RssGuard::new(
+                config.edge.rss_soft_limit_bytes,
+                config.edge.rss_hard_limit_bytes,
+                Some(metrics.process_rss_bytes.clone()),
+                Some(metrics.rss_pressure_level.clone()),
+                Some(metrics.rss_evictions.clone()),
+                Some(metrics.rss_shed.clone()),
+            ),
+            dns_cache: dns::CachingResolver::system(Some(metrics.dns_lookups.clone())),
+            tcp_registry: Arc::new(tcp::TcpRegistry::default()),
             config,
             metrics,
             reqlog,
@@ -158,8 +175,31 @@ impl App {
         self.security.waf()
     }
 
+    /// Sample process RSS against soft/hard watermarks, evicting response
+    /// caches across sites when the soft watermark is reached.
+    pub fn check_rss_pressure(&self) -> runtime_guard::RssPressure {
+        let (_, pressure) = self.rss_guard.sample();
+        if pressure >= runtime_guard::RssPressure::Soft && self.rss_guard.should_evict(5_000) {
+            let mut purged = 0usize;
+            for site in self.sites.all() {
+                if let Some(cache) = &site.cache {
+                    cache.purge(None);
+                    purged += 1;
+                }
+            }
+            self.rss_guard.record_eviction();
+            tracing::warn!(
+                rss_bytes = self.rss_guard.rss_bytes(),
+                ?pressure,
+                purged_caches = purged,
+                "RSS soft watermark reached; evicted response caches"
+            );
+        }
+        pressure
+    }
+
     /// Periodic housekeeping: security policy reloads and feeds, health
-    /// checks, rate-limit sweeps.
+    /// checks, rate-limit sweeps, RSS watermark sampling.
     pub fn spawn_maintenance(self: &Arc<Self>) {
         self.security.spawn_tasks(self.client.clone());
         if let Some(tracer) = &self.tracer {
@@ -180,6 +220,15 @@ impl App {
             loop {
                 tick.tick().await;
                 app.ip_limiter.sweep();
+            }
+        });
+        let rss_app = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let _ = rss_app.check_rss_pressure();
             }
         });
     }
@@ -452,6 +501,9 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
         )
         .route("/admin/v1/cache", wafi_http::router::delete(admin::purge_cache))
         .route("/admin/v1/security/geo_networks", get(admin::geo_networks))
+        .route("/admin/v1/debug/upstreams", get(admin::debug_upstreams))
+        .route("/admin/v1/debug/runtime", get(admin::debug_runtime))
+        .route("/admin/v1/debug/tcp", get(admin::debug_tcp))
         .route("/metrics", get(admin::metrics))
         .with_state(gw.clone());
     for ext in &gw.extensions {

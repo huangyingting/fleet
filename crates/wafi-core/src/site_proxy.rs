@@ -89,6 +89,15 @@ fn shed_503(retry_after_secs: u64, text: &'static str) -> Response {
     resp
 }
 
+#[inline]
+fn is_rss_shed_exempt(site: &Site, path: &str) -> bool {
+    matches!(path, "/health" | "/healthz" | "/livez" | "/ready" | "/readyz")
+        || site
+            .health_check
+            .as_ref()
+            .is_some_and(|hc| hc.path == path)
+}
+
 /// Whether `name` (lowercase ASCII from `HeaderName::as_str()`) is nominated
 /// in any `Connection` header of `headers`.
 fn connection_lists(headers: &HeaderMap, name: &str) -> bool {
@@ -866,6 +875,15 @@ pub(crate) async fn handle_fast(
     }
 
     let prepared = {
+        let path = req.uri().path();
+        if app.rss_guard.is_overloaded() && !is_rss_shed_exempt(&site, path) {
+            app.rss_guard.record_shed();
+            app.metrics
+                .bulkhead_rejected
+                .with_label_values(&[site.name.as_str(), "rss_hard"])
+                .inc();
+            return shed_503(5, "gateway under memory pressure");
+        }
         let can_fast = policy.sites.is_empty()
             && app.config.circuit.is_simple()
             && !site.forward_client_cert
@@ -1136,6 +1154,15 @@ async fn handle_inner(
         log.finish(&app, &site, 404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
+    if app.rss_guard.is_overloaded() && !is_rss_shed_exempt(&site, path) {
+        app.rss_guard.record_shed();
+        app.metrics
+            .bulkhead_rejected
+            .with_label_values(&[site.name.as_str(), "rss_hard"])
+            .inc();
+        log.finish(&app, &site, 503, None, "rss_shed");
+        return shed_503(5, "gateway under memory pressure");
+    }
     let waf = app.waf();
     let mode = if ctx.skip_waf {
         WafMode::Off

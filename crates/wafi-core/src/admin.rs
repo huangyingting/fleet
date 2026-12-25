@@ -979,6 +979,86 @@ pub async fn policy_status(State(gw): State<Arc<Gateway>>) -> Response {
     }
 }
 
+/// Live operational snapshot of HTTP upstream pools, circuit breakers,
+/// EWMA latencies, slow-start windows, and concurrency bulkheads.
+pub async fn debug_upstreams(State(gw): State<Arc<Gateway>>) -> Response {
+    let app = &gw.app;
+    let slow_start_ms = app.config.circuit.slow_start_ms;
+    let sites: Vec<serde_json::Value> = app
+        .sites
+        .all()
+        .into_iter()
+        .map(|site| {
+            let routes: Vec<serde_json::Value> = site
+                .routes
+                .iter()
+                .map(|route| {
+                    let upstreams: Vec<serde_json::Value> = route
+                        .upstreams
+                        .iter()
+                        .map(|u| {
+                            json!({
+                                "base": u.base,
+                                "id": u.id,
+                                "healthy": u.healthy(),
+                                "down": u.is_down(),
+                                "circuit_open": u.is_circuit_open(),
+                                "in_flight": u.in_flight(),
+                                "ewma_latency_us": u.ewma_latency_us(),
+                                "consecutive_failures": u.consecutive_failures(),
+                                "consecutive_5xx": u.consecutive_5xx(),
+                                "slow_start_factor_pct": u.slow_start_factor(slow_start_ms),
+                                "bulkhead": u.bulkhead.as_ref().map(|b| json!({
+                                    "in_flight": b.in_flight(),
+                                    "limit": b.limit(),
+                                })),
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "prefix": route.prefix,
+                        "bulkhead": route.bulkhead.as_ref().map(|b| json!({
+                            "in_flight": b.in_flight(),
+                            "limit": b.limit(),
+                        })),
+                        "upstreams": upstreams,
+                    })
+                })
+                .collect();
+            json!({
+                "site": site.name,
+                "kind": site.kind.as_str(),
+                "routes": routes,
+            })
+        })
+        .collect();
+    Json(json!({ "sites": sites })).into_response()
+}
+
+/// Live operational snapshot of process resource guards (FD budget, HTTP body
+/// memory budget, Linux RSS watermarks) and the caching DNS resolver.
+pub async fn debug_runtime(State(gw): State<Arc<Gateway>>) -> Response {
+    let app = &gw.app;
+    Json(json!({
+        "fd_budget": {
+            "used": app.fd_budget.used_fds(),
+            "limit": app.fd_budget.max_fds(),
+        },
+        "body_memory_budget": {
+            "used_bytes": app.body_budget.used_bytes(),
+            "max_bytes": app.body_budget.max_bytes(),
+        },
+        "rss_guard": app.rss_guard.snapshot(),
+        "dns_cache": app.dns_cache.snapshot(),
+    }))
+    .into_response()
+}
+
+/// Live operational snapshot of active L4 TCP listeners and their upstream pools.
+pub async fn debug_tcp(State(gw): State<Arc<Gateway>>) -> Response {
+    Json(json!({ "listeners": gw.app.tcp_registry.snapshot() })).into_response()
+}
+
 /// Turn a dry-run rule on for real: the current policy with the rule's
 /// `dry_run` off, published as a new version.
 pub async fn promote_rule(

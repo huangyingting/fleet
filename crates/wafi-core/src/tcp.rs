@@ -18,11 +18,12 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
+use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -277,6 +278,90 @@ impl Listener {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct TcpUpstreamSnapshot {
+    pub spec: String,
+    pub active: usize,
+    pub healthy: bool,
+    pub consecutive_failures: u32,
+    pub bulkhead_in_flight: Option<usize>,
+    pub bulkhead_limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TcpPoolSnapshot {
+    pub route: String,
+    pub upstreams: Vec<TcpUpstreamSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TcpListenerSnapshot {
+    pub name: String,
+    pub listen: String,
+    pub lb: String,
+    pub pools: Vec<TcpPoolSnapshot>,
+}
+
+/// Live registry of active L4 TCP listeners for `/admin/v1/debug/tcp`.
+#[derive(Default)]
+pub struct TcpRegistry {
+    listeners: RwLock<Vec<Weak<Listener>>>,
+}
+
+impl TcpRegistry {
+    fn register(&self, listener: &Arc<Listener>) {
+        let mut guard = self.listeners.write().expect("tcp registry lock");
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(listener));
+    }
+
+    pub fn snapshot(&self) -> Vec<TcpListenerSnapshot> {
+        let guard = self.listeners.read().expect("tcp registry lock");
+        let mut out = Vec::new();
+        for weak in guard.iter() {
+            let Some(l) = weak.upgrade() else {
+                continue;
+            };
+            let mut pools = Vec::new();
+            if !l.default_pool.is_empty() {
+                pools.push(TcpPoolSnapshot {
+                    route: "*".into(),
+                    upstreams: l.default_pool.snapshot(),
+                });
+            }
+            for (route, pool) in &l.route_pools {
+                pools.push(TcpPoolSnapshot {
+                    route: route.clone(),
+                    upstreams: pool.snapshot(),
+                });
+            }
+            out.push(TcpListenerSnapshot {
+                name: l.proxy.name.clone(),
+                listen: l.proxy.listen.to_string(),
+                lb: format!("{:?}", l.proxy.lb).to_ascii_lowercase(),
+                pools,
+            });
+        }
+        out
+    }
+}
+
+impl UpstreamPool {
+    fn snapshot(&self) -> Vec<TcpUpstreamSnapshot> {
+        self.upstreams
+            .iter()
+            .map(|u| TcpUpstreamSnapshot {
+                spec: u.spec.clone(),
+                active: u.active(),
+                healthy: u.is_healthy(),
+                consecutive_failures: u.consecutive_failures.load(Ordering::Relaxed),
+                bulkhead_in_flight: u.bulkhead.as_ref().map(|b| b.in_flight()),
+                bulkhead_limit: u.bulkhead.as_ref().map(|b| b.limit()),
+            })
+            .collect()
+    }
+}
+
 /// Serve one `[[tcp]]` listener until `stop` turns true, then let open
 /// connections go on for `drain_secs`.
 pub async fn serve(
@@ -357,6 +442,7 @@ pub async fn serve(
         proxy,
     });
     let listener = tokio::net::TcpListener::from_std(listener)?;
+    app.tcp_registry.register(&state);
     let name = state.proxy.name.clone();
     tracing::info!(tcp = %name, listen = %listener.local_addr()?, "serving TCP");
     let mut connections = tokio::task::JoinSet::new();
@@ -426,6 +512,10 @@ async fn connection(
 ) -> anyhow::Result<&'static str> {
     let app = &state.gw.app;
     let proxy = &state.proxy;
+    if app.rss_guard.is_overloaded() {
+        app.rss_guard.record_shed();
+        return Ok("rss_shed");
+    }
     let Some(_fd_permit) = app.fd_budget.try_acquire(2) else {
         app.metrics
             .fd_rejected
@@ -644,12 +734,31 @@ async fn connect_one(
 ) -> anyhow::Result<Box<dyn Io>> {
     let proxy = &state.proxy;
     let (host, port) = host_port(spec).ok_or_else(|| anyhow!("not host:port"))?;
-    let mut tcp = tokio::time::timeout(
-        Duration::from_millis(proxy.connect_timeout_ms),
-        TcpStream::connect((host, port)),
-    )
-    .await
-    .context("connecting timed out")??;
+    let timeout = Duration::from_millis(proxy.connect_timeout_ms);
+    let deadline = Instant::now() + timeout;
+    let addrs = tokio::time::timeout(timeout, state.gw.app.dns_cache.resolve_addr(host, port))
+        .await
+        .context("DNS resolution timed out")?
+        .with_context(|| format!("resolving {host}:{port}"))?;
+    let mut tcp = None;
+    let mut last_err = None;
+    for addr in addrs {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            bail!("connecting timed out");
+        };
+        match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                tcp = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => last_err = Some(anyhow::Error::from(e)),
+            Err(_) => bail!("connecting timed out"),
+        }
+    }
+    let mut tcp = match tcp {
+        Some(s) => s,
+        None => return Err(last_err.unwrap_or_else(|| anyhow!("no upstream addresses"))),
+    };
     crate::upstream_pool::configure_tcp_socket(&tcp, state.socket_policy);
     if proxy.proxy_protocol {
         let hdr = proxy_v2(client, local);
