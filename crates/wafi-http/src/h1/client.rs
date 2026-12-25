@@ -667,9 +667,11 @@ where
         .await
         {
             Ok(resp) => return Ok(finish_response(conn, pool_key, resp)),
-            Err(SendConnError::Retryable(_)) if replay_body.is_some() => {
+            Err(SendConnError::Retryable(_))
+                if replay_body.is_some() && parts.method.is_idempotent() =>
+            {
                 // Idle connection was closed by upstream right as we used it;
-                // transparently redial once.
+                // transparently redial once for idempotent methods (RFC 9110 §9.2.2).
                 drop(conn);
             }
             Err(e) => return Err(Error::Failed(e.into_boxed())),

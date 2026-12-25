@@ -1671,7 +1671,7 @@ async fn control_frame_floods_all_vectors() {
         task.await.unwrap().unwrap();
     }
 
-    // E: SETTINGS(ACK) and WINDOW_UPDATE do NOT trip control flood
+    // E1: Legitimate flow-control WINDOW_UPDATE (>= 1024) does NOT trip control flood
     {
         let hooks = SharedHooks::new();
         let (io, _drain, task) = spawn_server(flood_cfg, vec![], hooks.clone(), echo_handler);
@@ -1679,8 +1679,7 @@ async fn control_frame_floods_all_vectors() {
         client.handshake().await;
         let mut wire = Vec::new();
         for _ in 0..40 {
-            frame::write_settings_ack(&mut wire);
-            frame::write_window_update(&mut wire, 0, 1);
+            frame::write_window_update(&mut wire, 0, 4096);
         }
         client.send_raw(&wire).await;
         client
@@ -1699,6 +1698,102 @@ async fn control_frame_floods_all_vectors() {
         assert_eq!(body, b"ok");
         assert_eq!(hooks.floods(), 0);
         drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    // E2: Unsolicited SETTINGS(ACK) flood -> GOAWAY(ENHANCE_YOUR_CALM)
+    {
+        let hooks = SharedHooks::new();
+        let (io, _drain, task) = spawn_server(flood_cfg, vec![], hooks.clone(), echo_handler);
+        let mut client = RawH2Client::new(io);
+        client.handshake().await;
+        let mut wire = Vec::new();
+        for _ in 0..25 {
+            frame::write_settings_ack(&mut wire);
+        }
+        client.send_raw(&wire).await;
+        let (_, code) = client.read_until_goaway().await;
+        assert_eq!(code, ErrorCode::EnhanceYourCalm);
+        assert!(hooks.floods() >= 1);
+        task.await.unwrap().unwrap();
+    }
+
+    // E3: Unsolicited PING(ACK) flood -> GOAWAY(ENHANCE_YOUR_CALM)
+    {
+        let hooks = SharedHooks::new();
+        let (io, _drain, task) = spawn_server(flood_cfg, vec![], hooks.clone(), echo_handler);
+        let mut client = RawH2Client::new(io);
+        client.handshake().await;
+        let mut wire = Vec::new();
+        for i in 0..25u64 {
+            frame::write_ping(&mut wire, i.to_be_bytes(), true);
+        }
+        client.send_raw(&wire).await;
+        let (_, code) = client.read_until_goaway().await;
+        assert_eq!(code, ErrorCode::EnhanceYourCalm);
+        assert!(hooks.floods() >= 1);
+        task.await.unwrap().unwrap();
+    }
+
+    // E4: Duplicate GOAWAY flood -> GOAWAY(ENHANCE_YOUR_CALM)
+    {
+        let hooks = SharedHooks::new();
+        let (io, _drain, task) = spawn_server(flood_cfg, vec![], hooks.clone(), echo_handler);
+        let mut client = RawH2Client::new(io);
+        client.handshake().await;
+        let mut wire = Vec::new();
+        for _ in 0..25 {
+            frame::write_goaway(&mut wire, 0, ErrorCode::NoError, b"");
+        }
+        client.send_raw(&wire).await;
+        let (_, code) = client.read_until_goaway().await;
+        assert_eq!(code, ErrorCode::EnhanceYourCalm);
+        assert!(hooks.floods() >= 1);
+        task.await.unwrap().unwrap();
+    }
+
+    // E5: Tiny 1-byte WINDOW_UPDATE and closed-stream WINDOW_UPDATE floods -> GOAWAY(ENHANCE_YOUR_CALM)
+    {
+        let hooks = SharedHooks::new();
+        let (io, _drain, task) = spawn_server(flood_cfg, vec![], hooks.clone(), echo_handler);
+        let mut client = RawH2Client::new(io);
+        client.handshake().await;
+        let mut wire = Vec::new();
+        for _ in 0..25 {
+            frame::write_window_update(&mut wire, 0, 1);
+        }
+        client.send_raw(&wire).await;
+        let (_, code) = client.read_until_goaway().await;
+        assert_eq!(code, ErrorCode::EnhanceYourCalm);
+        assert!(hooks.floods() >= 1);
+        task.await.unwrap().unwrap();
+    }
+    {
+        let hooks = SharedHooks::new();
+        let (io, _drain, task) = spawn_server(flood_cfg, vec![], hooks.clone(), echo_handler);
+        let mut client = RawH2Client::new(io);
+        client.handshake().await;
+        // Open and close stream 1, then flood WINDOW_UPDATE on closed stream 1.
+        client
+            .send_headers(
+                1,
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/close-me"),
+                ],
+                true,
+            )
+            .await;
+        let _ = client.read_complete_response(1).await;
+        let mut wire = Vec::new();
+        for _ in 0..25 {
+            frame::write_window_update(&mut wire, 1, 4096);
+        }
+        client.send_raw(&wire).await;
+        let (_, code) = client.read_until_goaway().await;
+        assert_eq!(code, ErrorCode::EnhanceYourCalm);
+        assert!(hooks.floods() >= 1);
         task.await.unwrap().unwrap();
     }
 }
@@ -3130,3 +3225,53 @@ async fn deterministic_wire_fuzzing_zero_panics() {
         );
     }
 }
+
+#[tokio::test]
+async fn server_rejects_rfc9110_forbidden_request_trailers() {
+    let forbidden: &[(&[u8], &[u8])] = &[
+        (b"content-length", b"0"),
+        (b"host", b"evil.test"),
+        (b"authorization", b"Bearer evil"),
+        (b"cookie", b"sid=evil"),
+        (b"set-cookie", b"a=b"),
+        (b"content-type", b"text/plain"),
+        (b"te", b"trailers"),
+        (b"cache-control", b"no-store"),
+    ];
+
+    let (io, _drain, task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        SharedHooks::new(),
+        echo_handler,
+    );
+    let mut client = RawH2Client::new(io);
+    client.handshake().await;
+
+    for (idx, &(name, val)) in forbidden.iter().enumerate() {
+        let sid = (idx as u32) * 2 + 1;
+        client
+            .send_headers(
+                sid,
+                &[
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/trailers"),
+                ],
+                false,
+            )
+            .await;
+        client.send_data(sid, b"ok", false).await;
+        client.send_headers(sid, &[(name, val)], true).await;
+        assert_eq!(
+            client.read_until_rst(sid).await,
+            ErrorCode::ProtocolError,
+            "forbidden trailer {:?} must fail with PROTOCOL_ERROR",
+            String::from_utf8_lossy(name)
+        );
+    }
+
+    drop(client);
+    task.await.unwrap().unwrap();
+}
+

@@ -315,11 +315,15 @@ pub async fn to_bytes(body: Body, limit: usize) -> Result<Bytes, Error> {
                     if let Some(acc) = buf.as_mut() {
                         acc.extend_from_slice(&data);
                     } else if let Some(prev) = first.take() {
-                        let cap = (prev.len() + data.len()).max(
-                            hint.exact()
-                                .map(|e| (e as usize).min(limit))
-                                .unwrap_or(0),
-                        );
+                        // Cap upfront pre-allocation from untrusted Content-Length hints
+                        // so a peer sending `Content-Length: 16 MiB` + two 1-byte frames
+                        // cannot force a 16 MiB allocation before delivering bytes.
+                        const MAX_PREALLOC: usize = 64 * 1024;
+                        let hint_cap = hint
+                            .exact()
+                            .map(|e| (e as usize).min(limit).min(MAX_PREALLOC))
+                            .unwrap_or(0);
+                        let cap = (prev.len() + data.len()).max(hint_cap);
                         let mut acc = BytesMut::with_capacity(cap);
                         acc.extend_from_slice(&prev);
                         acc.extend_from_slice(&data);

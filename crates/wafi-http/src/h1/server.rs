@@ -34,9 +34,10 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use crate::buf::{ConnBuf, PooledBuf};
 use crate::h1::client::UpgradedStream;
 use crate::h1::parse::{
-    BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseError, ParseStatus, parse_request_head,
+    BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseError, ParseStatus, has_connection_token,
+    parse_request_head,
 };
-use crate::headers::{KnownHeader, ParsedHeaders};
+use crate::headers::{KnownHeader, ParsedHeaders, is_forbidden_trailer};
 use crate::simd::is_valid_header_value;
 
 /// Maximum request body size taken directly from `read_buf` without streaming.
@@ -100,6 +101,9 @@ impl ServerHooks for NoopHooks {}
 pub struct ServerConfig {
     pub limits: Limits,
     pub header_read_timeout: Duration,
+    /// Maximum idle wait time for the first byte of a request (both initial
+    /// silent connections and keep-alive pauses between requests).
+    pub idle_timeout: Option<Duration>,
     /// Grace period after shutdown signal during which responses carry
     /// `Connection: close` before idle connections are closed.
     pub drain_grace: Duration,
@@ -110,6 +114,7 @@ impl Default for ServerConfig {
         Self {
             limits: Limits::default(),
             header_read_timeout: Duration::from_secs(10),
+            idle_timeout: Some(Duration::from_secs(60)),
             drain_grace: Duration::from_secs(3),
         }
     }
@@ -290,12 +295,18 @@ where
                 return Ok(());
             }
         };
-        let has_upgrade_header = parsed_headers.get_first(KnownHeader::Upgrade).is_some();
         let is_head_req = method == Method::HEAD;
         let version = head.version.to_http();
         let mut keep_alive = head.keep_alive;
         let expect_continue = head.expect_continue;
         let framing = head.framing;
+        // RFC 9110 §7.8: only allow protocol upgrade handoff when the client
+        // explicitly negotiated `Connection: upgrade` + `Upgrade` AND carried
+        // no request body (prevents smuggling unread body bytes into the
+        // upgraded stream).
+        let can_upgrade = parsed_headers.get_first(KnownHeader::Upgrade).is_some()
+            && has_connection_token(filled, &parsed_headers, b"upgrade")
+            && matches!(framing, BodyFraming::Empty | BodyFraming::Fixed(0));
         read_buf.consume(head.head_len);
 
         // 3. Construct the request body (zero-channel fast path for Empty or
@@ -349,9 +360,9 @@ where
         *req.version_mut() = version;
         *req.headers_mut() = header_map;
 
-        // Allocate an upgrade channel ONLY when the request actually carries
-        // an `Upgrade` header (zero overhead on normal HTTP requests!).
-        let upgrade_tx = if has_upgrade_header {
+        // Allocate an upgrade channel ONLY when the request satisfies strict
+        // upgrade preconditions (zero overhead on normal HTTP requests!).
+        let upgrade_tx = if can_upgrade {
             let (tx, rx) = oneshot::channel();
             req.extensions_mut().insert(OnUpgrade::new(rx));
             Some(tx)
@@ -387,21 +398,32 @@ where
         }
 
         // 5. Handle `101 Switching Protocols` upgrade handoff.
-        if response.status() == StatusCode::SWITCHING_PROTOCOLS
-            && let Some(tx) = upgrade_tx
-        {
-            let res =
-                write_upgrade_response(&mut io, &mut write_buf, response.headers(), &hooks).await;
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            if body_clean
+                && matches!(framing, BodyFraming::Empty | BodyFraming::Fixed(0))
+                && let Some(tx) = upgrade_tx
+            {
+                let res =
+                    write_upgrade_response(&mut io, &mut write_buf, response.headers(), &hooks)
+                        .await;
+                drop(response);
+                hooks.on_upgrade();
+                hooks.on_request_end();
+                res?;
+                let leftover = if read_buf.is_empty() {
+                    Vec::new()
+                } else {
+                    read_buf.filled().to_vec()
+                };
+                let _ = tx.send(Box::new(UpgradedStream::new(io, leftover)));
+                return Ok(());
+            }
+            // Handler returned 101 without a valid upgrade precondition or clean
+            // request body — refuse to hand off raw socket bytes and close.
             drop(response);
-            hooks.on_upgrade();
+            let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_GATEWAY).await;
             hooks.on_request_end();
-            res?;
-            let leftover = if read_buf.is_empty() {
-                Vec::new()
-            } else {
-                read_buf.filled().to_vec()
-            };
-            let _ = tx.send(Box::new(UpgradedStream::new(io, leftover)));
+            let _ = io.shutdown().await;
             return Ok(());
         }
 
@@ -449,6 +471,10 @@ async fn read_request_head<S: AsyncRead + Unpin>(
     drain_deadline: &mut Option<tokio::time::Instant>,
 ) -> io::Result<ReadHeadOutcome> {
     let mut header_deadline: Option<tokio::time::Instant> = None;
+    let idle_deadline: Option<tokio::time::Instant> = cfg
+        .idle_timeout
+        .filter(|d| !d.is_zero())
+        .map(|d| tokio::time::Instant::now() + d);
 
     loop {
         if !read_buf.is_empty() {
@@ -464,9 +490,8 @@ async fn read_request_head<S: AsyncRead + Unpin>(
             }
         } else if requests_served == 0 {
             // Newly accepted connection waiting for its first byte: arm header_read_timeout
-            // when draining (so newly accepted pre-handoff connections get their first request
-            // served or time out cleanly). When not draining, wait normally (idle sweeper
-            // closes silent connections; Slowloris starts as soon as 1 byte arrives).
+            // when draining so newly accepted pre-handoff connections get their first request
+            // served or time out cleanly.
             if let Some(dl) = *drain_deadline
                 && tokio::time::Instant::now() >= dl
                 && header_deadline.is_none()
@@ -485,9 +510,9 @@ async fn read_request_head<S: AsyncRead + Unpin>(
             return Ok(ReadHeadOutcome::Closed);
         }
 
-        // Compute the earliest active timeout (header timeout vs drain grace).
-        let read_res = match (header_deadline, *drain_deadline) {
-            (Some(hdl), _) => {
+        // Compute the earliest active timeout (header timeout, idle timeout, or drain grace).
+        let read_res = match (header_deadline, *drain_deadline, idle_deadline) {
+            (Some(hdl), _, _) => {
                 match tokio::time::timeout_at(hdl, read_buf.read_more(io, 4096)).await {
                     Ok(res) => res,
                     Err(_) => {
@@ -499,11 +524,12 @@ async fn read_request_head<S: AsyncRead + Unpin>(
                     }
                 }
             }
-            (None, Some(ddl)) => {
-                match tokio::time::timeout_at(ddl, read_buf.read_more(io, 4096)).await {
+            (None, Some(ddl), idl) => {
+                let effective = idl.map_or(ddl, |i| i.min(ddl));
+                match tokio::time::timeout_at(effective, read_buf.read_more(io, 4096)).await {
                     Ok(res) => res,
                     Err(_) => {
-                        if requests_served > 0 {
+                        if idl.is_some_and(|i| i <= ddl) || requests_served > 0 {
                             return Ok(ReadHeadOutcome::Closed);
                         }
                         // First request grace after drain: arm header_read_timeout.
@@ -513,7 +539,25 @@ async fn read_request_head<S: AsyncRead + Unpin>(
                     }
                 }
             }
-            (None, None) => {
+            (None, None, Some(idl)) => {
+                // Wait for incoming bytes, idle deadline, or drain signal.
+                tokio::select! {
+                    biased;
+                    res = tokio::time::timeout_at(idl, read_buf.read_more(io, 4096)) => {
+                        match res {
+                            Ok(r) => r,
+                            Err(_) => return Ok(ReadHeadOutcome::Closed),
+                        }
+                    }
+                    changed = drain.changed() => {
+                        if changed.is_ok() && *drain.borrow() {
+                            *drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
+                        }
+                        continue;
+                    }
+                }
+            }
+            (None, None, None) => {
                 // Wait for either incoming bytes or the drain signal.
                 tokio::select! {
                     biased;
@@ -1154,25 +1198,6 @@ where
     }
 
     Ok(())
-}
-
-#[inline]
-fn is_forbidden_trailer(name: &[u8]) -> bool {
-    matches!(
-        KnownHeader::from_bytes(name),
-        KnownHeader::TransferEncoding
-            | KnownHeader::ContentLength
-            | KnownHeader::Host
-            | KnownHeader::Authorization
-            | KnownHeader::Connection
-            | KnownHeader::Upgrade
-            | KnownHeader::Expect
-            | KnownHeader::Te
-            | KnownHeader::Trailer
-            | KnownHeader::KeepAlive
-            | KnownHeader::ProxyConnection
-            | KnownHeader::ProxyAuthorization
-    )
 }
 
 #[inline]

@@ -256,7 +256,7 @@ pub fn parse_request_head(
     // 3. Validate Host, Expect, framing (anti-smuggling), and keep-alive.
     validate_request_host(buf, headers, version)?;
     let expect_continue = validate_expect(buf, headers)?;
-    let framing = resolve_request_framing(buf, headers)?;
+    let framing = resolve_request_framing(version, buf, headers)?;
     let keep_alive = resolve_keep_alive(buf, headers, version);
 
     Ok(ParseStatus::Complete(RequestHead {
@@ -621,42 +621,21 @@ fn parse_request_transfer_encoding(
     Ok(seen_any)
 }
 
-/// Validate `Transfer-Encoding` on upstream responses (RFC 9112 §6.3):
-/// must be non-empty, valid tokens, ending with `chunked` (no duplicate
-/// `chunked` or codings after `chunked`).
+/// Validate response `Transfer-Encoding`: only a single `chunked` coding is
+/// supported (unhandled codings such as `gzip, chunked` are rejected so
+/// compressed transfer payloads cannot bypass upstream/WAF framing).
 fn parse_response_transfer_encoding(
     buf: &[u8],
     headers: &ParsedHeaders,
 ) -> Result<bool, ParseError> {
-    let mut seen_any = false;
-    let mut saw_chunked = false;
-    for h in headers.iter_known(KnownHeader::TransferEncoding) {
-        seen_any = true;
-        let val = h.value(buf);
-        if val.is_empty() {
-            return Err(ParseError::InvalidTransferEncoding);
-        }
-        for part in val.split(|&b| b == b',') {
-            let token = trim_ows(part);
-            if token.is_empty() || !token.iter().all(|&b| TCHAR_LUT[b as usize]) {
-                return Err(ParseError::InvalidTransferEncoding);
-            }
-            if saw_chunked {
-                // Nothing may follow `chunked` (prevents `chunked, identity` / `chunked, chunked`).
-                return Err(ParseError::InvalidTransferEncoding);
-            }
-            if token.eq_ignore_ascii_case(b"chunked") {
-                saw_chunked = true;
-            }
-        }
-    }
-    if seen_any && !saw_chunked {
-        return Err(ParseError::InvalidTransferEncoding);
-    }
-    Ok(seen_any)
+    parse_request_transfer_encoding(buf, headers).map_err(|e| match e {
+        ParseError::UnsupportedTransferEncoding => ParseError::InvalidTransferEncoding,
+        other => other,
+    })
 }
 
 fn resolve_request_framing(
+    version: Version,
     buf: &[u8],
     headers: &ParsedHeaders,
 ) -> Result<BodyFraming, ParseError> {
@@ -667,6 +646,10 @@ fn resolve_request_framing(
         return Err(ParseError::ConflictingFraming);
     }
     if has_te {
+        // RFC 9112 §6.1 / §6.3: HTTP/1.0 does not define Transfer-Encoding.
+        if version == Version::Http10 {
+            return Err(ParseError::InvalidTransferEncoding);
+        }
         let chunked = parse_request_transfer_encoding(buf, headers)?;
         return Ok(if chunked {
             BodyFraming::Chunked

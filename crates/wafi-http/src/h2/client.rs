@@ -74,6 +74,11 @@ const MAX_CONSECUTIVE_EMPTY_DATA: usize = 64;
 /// Maximum consecutive non-productive control frames (PING/SETTINGS/PRIORITY/Unknown) allowed.
 const MAX_CONSECUTIVE_CONTROL_FRAMES: usize = 256;
 
+/// Maximum concurrent HTTP/2 connections cached per origin in the pool.
+/// Prevents an upstream advertising `SETTINGS_MAX_CONCURRENT_STREAMS = 0`
+/// from causing unbounded TCP/TLS dialing.
+const MAX_CONNS_PER_POOL_KEY: usize = 32;
+
 /// Maximum poll iterations per driver tick to preserve Tokio cooperative fairness.
 const MAX_POLL_ITERS: usize = 32;
 
@@ -747,6 +752,8 @@ impl H2Client {
                     Action::Use(conn, permit)
                 } else if let Some(rx) = entry.dialing.clone() {
                     Action::WaitDial(rx)
+                } else if entry.conns.len() >= MAX_CONNS_PER_POOL_KEY {
+                    return Err(H2ClientError::Protocol(ErrorCode::EnhanceYourCalm));
                 } else {
                     let (tx, rx) = watch::channel(DialState::InProgress);
                     entry.dialing = Some(rx);
@@ -1292,6 +1299,7 @@ struct ConnectionDriver<IO> {
     decoded_headers: Vec<(Bytes, Bytes)>,
 
     server_settings_received: bool,
+    awaiting_settings_ack: bool,
     goaway_received: bool,
     goaway_code: ErrorCode,
     peer_initial_window_size: u32,
@@ -1393,6 +1401,7 @@ where
             header_scratch: Vec::with_capacity(512),
             decoded_headers: Vec::with_capacity(32),
             server_settings_received: false,
+            awaiting_settings_ack: true,
             goaway_received: false,
             goaway_code: ErrorCode::NoError,
             peer_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
@@ -1954,7 +1963,16 @@ where
 
         match frame {
             Frame::Settings { ack, settings } => {
-                if !ack {
+                if ack {
+                    if self.awaiting_settings_ack {
+                        self.awaiting_settings_ack = false;
+                    } else {
+                        self.consecutive_control_frames += 1;
+                        if self.consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
+                            return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
+                        }
+                    }
+                } else {
                     self.consecutive_control_frames += 1;
                     if self.consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
                         return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
@@ -1988,7 +2006,9 @@ where
                 data,
                 flow_controlled_len,
             } => {
-                self.consecutive_control_frames = 0;
+                if !data.is_empty() {
+                    self.consecutive_control_frames = 0;
+                }
                 self.handle_data(stream_id, end_stream, data, flow_controlled_len)
             }
             Frame::RstStream {
@@ -2013,6 +2033,11 @@ where
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + interval);
                         }
+                    } else {
+                        self.consecutive_control_frames += 1;
+                        if self.consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
+                            return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
+                        }
                     }
                 } else {
                     self.consecutive_control_frames += 1;
@@ -2029,6 +2054,12 @@ where
                 error_code,
                 ..
             } => {
+                if self.goaway_received {
+                    self.consecutive_control_frames += 1;
+                    if self.consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
+                        return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
+                    }
+                }
                 self.handle_goaway(last_stream_id, error_code);
                 Ok(())
             }
@@ -2483,7 +2514,12 @@ where
         increment: u32,
     ) -> Result<(), ConnFailure> {
         if stream_id == 0 {
-            self.consecutive_control_frames = 0;
+            if increment < 1024 {
+                self.consecutive_control_frames += 1;
+                if self.consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
+                    return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
+                }
+            }
             let next = self.conn_send_window.checked_add(increment as i64);
             match next {
                 Some(w) if w <= MAX_WINDOW_SIZE as i64 => {
@@ -2497,7 +2533,12 @@ where
                 return Err(ConnFailure::Protocol(ErrorCode::ProtocolError));
             }
             if let Some(st) = self.streams.get_mut(&stream_id) {
-                self.consecutive_control_frames = 0;
+                if increment < 1024 {
+                    self.consecutive_control_frames += 1;
+                    if self.consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
+                        return Err(ConnFailure::Protocol(ErrorCode::EnhanceYourCalm));
+                    }
+                }
                 let next = st.send_window.checked_add(increment as i64);
                 match next {
                     Some(w) if w <= MAX_WINDOW_SIZE as i64 => {

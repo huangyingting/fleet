@@ -574,8 +574,17 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         let https_port = config.listen.port();
         let stop = stopped();
         let acme = tls.as_ref().and_then(|t| t.acme.clone());
+        let redirect_app = app.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::edge::serve_redirect(redirect, https_port, acme, stop).await {
+            if let Err(e) = crate::edge::serve_redirect_with_app(
+                redirect_app,
+                redirect,
+                https_port,
+                acme,
+                stop,
+            )
+            .await
+            {
                 tracing::error!(error = %format!("{e:#}"), "HTTP redirect listener failed");
             }
         });

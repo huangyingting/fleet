@@ -333,6 +333,54 @@ impl ParsedHeaders {
     }
 }
 
+/// Returns true if `name` is forbidden in HTTP trailer sections per RFC 9110 §6.5.1
+/// (message framing, routing, request modifiers, authentication, and response control
+/// fields that must never be injected via chunked or HTTP/2 trailers).
+#[inline]
+pub(crate) fn is_forbidden_trailer(name: &[u8]) -> bool {
+    if !matches!(
+        KnownHeader::from_bytes(name),
+        KnownHeader::Other
+            | KnownHeader::AcceptEncoding
+            | KnownHeader::UserAgent
+            | KnownHeader::XForwardedFor
+            | KnownHeader::XForwardedHost
+            | KnownHeader::XForwardedProto
+            | KnownHeader::XRealIp
+            | KnownHeader::Forwarded
+    ) {
+        // Rejects Host, Content-Length, Transfer-Encoding, Connection,
+        // Keep-Alive, Upgrade, TE, Trailer, Proxy-Connection,
+        // Proxy-Authenticate, Proxy-Authorization, Expect, Content-Type,
+        // Cookie, Set-Cookie, Authorization, and Date.
+        return true;
+    }
+    // Additional RFC 9110 §6.5.1 forbidden trailer fields not in KnownHeader.
+    match name.len() {
+        3 => name.eq_ignore_ascii_case(b"age"),
+        4 => name.eq_ignore_ascii_case(b"vary"),
+        5 => name.eq_ignore_ascii_case(b"range"),
+        7 => name.eq_ignore_ascii_case(b"expires") || name.eq_ignore_ascii_case(b"warning"),
+        8 => {
+            name.eq_ignore_ascii_case(b"if-match")
+                || name.eq_ignore_ascii_case(b"if-range")
+                || name.eq_ignore_ascii_case(b"location")
+        }
+        11 => name.eq_ignore_ascii_case(b"retry-after"),
+        12 => name.eq_ignore_ascii_case(b"max-forwards"),
+        13 => {
+            name.eq_ignore_ascii_case(b"cache-control")
+                || name.eq_ignore_ascii_case(b"content-range")
+                || name.eq_ignore_ascii_case(b"if-none-match")
+        }
+        16 => name.eq_ignore_ascii_case(b"content-encoding")
+            || name.eq_ignore_ascii_case(b"www-authenticate"),
+        17 => name.eq_ignore_ascii_case(b"if-modified-since"),
+        19 => name.eq_ignore_ascii_case(b"if-unmodified-since"),
+        _ => false,
+    }
+}
+
 impl Default for ParsedHeaders {
     fn default() -> Self {
         Self::with_capacity(32)

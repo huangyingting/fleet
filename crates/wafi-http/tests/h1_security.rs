@@ -842,3 +842,212 @@ async fn server_upgrade_101_preserves_pipelined_client_frames() {
     assert!(text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
     assert!(text.ends_with("\r\n\r\nWORLD-WS"), "got: {text:?}");
 }
+
+#[test]
+fn http10_transfer_encoding_and_response_non_chunked_te_are_rejected() {
+    // Alert 8: HTTP/1.0 does not define Transfer-Encoding (RFC 9112 §6.1).
+    let mut headers = ParsedHeaders::default();
+    let res = parse_request_head(
+        b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        &mut headers,
+        Limits::default(),
+    );
+    assert_eq!(res, Err(ParseError::InvalidTransferEncoding));
+
+    // Alert 8: Response Transfer-Encoding with unhandled codings before chunked
+    // (e.g. `gzip, chunked`) must be rejected.
+    assert_eq!(
+        parse_resp(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            false
+        ),
+        Err(ParseError::InvalidTransferEncoding)
+    );
+}
+
+#[tokio::test]
+async fn server_rejects_upgrade_without_connection_token_or_with_body() {
+    use http_body_util::Full;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_test_server(Default::default(), rx, |mut req| async move {
+        let has_upgrade = req
+            .extensions_mut()
+            .remove::<wafi_http::h1::server::OnUpgrade>()
+            .is_some();
+        if req.uri().path() == "/force101" {
+            // Even if a buggy handler emits 101 when preconditions weren't met,
+            // server must NOT hand off raw socket bytes.
+            return http::Response::builder()
+                .status(101)
+                .header("upgrade", "websocket")
+                .header("connection", "upgrade")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+        http::Response::new(Full::new(Bytes::from(format!("upgrade={has_upgrade}"))))
+    })
+    .await;
+
+    // Missing Connection: upgrade -> no OnUpgrade, and forced 101 turns into 502.
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    sock.write_all(b"GET /check HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    sock.read_to_end(&mut out).await.unwrap();
+    assert!(String::from_utf8_lossy(&out).ends_with("\r\n\r\nupgrade=false"));
+
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    sock.write_all(b"GET /force101 HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    sock.read_to_end(&mut out).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&out).starts_with("HTTP/1.1 502 "),
+        "got: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+
+    // Non-empty body on upgrade -> no OnUpgrade attached.
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    sock.write_all(
+        b"GET /check HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 4\r\n\r\nBODY",
+    )
+    .await
+    .unwrap();
+    let mut buf = [0u8; 256];
+    let n = sock.read(&mut buf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&buf[..n]).ends_with("\r\n\r\nupgrade=false"),
+        "got: {:?}",
+        String::from_utf8_lossy(&buf[..n])
+    );
+}
+
+#[tokio::test]
+async fn server_closes_silent_zero_byte_connection_on_idle_timeout() {
+    use http_body_util::Full;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let cfg = wafi_http::h1::server::ServerConfig {
+        idle_timeout: Some(Duration::from_millis(80)),
+        ..Default::default()
+    };
+    let addr = spawn_test_server(cfg, rx, |_req| async move {
+        http::Response::new(Full::new(Bytes::from_static(b"ok")))
+    })
+    .await;
+
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+        .await
+        .expect("silent 0-byte connection must be closed by idle_timeout")
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn to_bytes_caps_preallocation_for_inflated_size_hint() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct LyingBody(u8);
+    impl http_body::Body for LyingBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            let step = self.0;
+            self.0 += 1;
+            match step {
+                0 => Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_static(b"a"))))),
+                1 => Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_static(b"b"))))),
+                _ => Poll::Ready(None),
+            }
+        }
+        fn size_hint(&self) -> http_body::SizeHint {
+            // Untrusted enormous exact Content-Length hint that would OOM if
+            // passed straight to BytesMut::with_capacity.
+            http_body::SizeHint::with_exact((usize::MAX / 2) as u64)
+        }
+    }
+
+    let body = wafi_http::Body::new(LyingBody(0));
+    let out = wafi_http::body::to_bytes(body, usize::MAX / 2)
+        .await
+        .expect("capped pre-allocation must not OOM");
+    assert_eq!(out, Bytes::from_static(b"ab"));
+}
+
+#[tokio::test]
+async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let conns_srv = conns.clone();
+
+    tokio::spawn(async move {
+        // Conn 1: serve 1 GET keep-alive, then read the next request (POST) and
+        // drop the socket immediately without responding (simulating upstream
+        // closing after receiving a non-idempotent POST).
+        let (mut s1, _) = listener.accept().await.unwrap();
+        conns_srv.fetch_add(1, Ordering::SeqCst);
+        let mut buf = [0u8; 512];
+        let _ = s1.read(&mut buf).await;
+        let _ = s1
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+            .await;
+        let _ = s1.read(&mut buf).await;
+        drop(s1);
+
+        // Conn 2 (only reached if client illegally redials POST or retries GET).
+        if let Ok((mut s2, _)) = listener.accept().await {
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s2.read(&mut buf).await;
+            let _ = s2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry")
+                .await;
+        }
+    });
+
+    let client = wafi_http::h1::client::ClientConfig::default_platform(Duration::from_secs(5))
+        .expect("default platform TLS config");
+    let origin = wafi_http::h1::client::Origin::parse(&format!("http://{addr}")).unwrap();
+
+    // Prime pooled keep-alive connection with GET.
+    let req1 = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("/prime")
+        .body(wafi_http::Body::empty())
+        .unwrap();
+    let r1 = wafi_http::h1::client::send(&client, &origin, req1)
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    drop(r1);
+
+    // Non-idempotent POST on the stale keep-alive socket MUST NOT auto-replay!
+    let req2 = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("/charge")
+        .body(wafi_http::Body::from(Bytes::from_static(b"amount=100")))
+        .unwrap();
+    assert!(
+        wafi_http::h1::client::send(&client, &origin, req2)
+            .await
+            .is_err(),
+        "non-idempotent POST must not silently replay on stale keep-alive EOF"
+    );
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        1,
+        "client must not have dialed a second connection to replay POST"
+    );
+}
+

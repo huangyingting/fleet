@@ -885,6 +885,10 @@ where
         timer: &mut Pin<Box<tokio::time::Sleep>>,
         armed_deadline: &mut Option<Instant>,
     ) -> Poll<io::Result<()>> {
+        // Bound consecutive iterations per poll so a single chatty H2 peer
+        // cannot starve other connections sharing a single-threaded worker.
+        const MAX_POLL_ITERS: usize = 32;
+        let mut iters = 0usize;
         loop {
             let mut progressed = false;
 
@@ -992,6 +996,11 @@ where
             }
 
             if !progressed {
+                return Poll::Pending;
+            }
+            iters += 1;
+            if iters >= MAX_POLL_ITERS {
+                cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
         }
@@ -1491,7 +1500,17 @@ where
                 );
             }
             Frame::GoAway { .. } => {
-                self.peer_goaway_received = true;
+                if self.peer_goaway_received {
+                    if !self.control_bucket.take() {
+                        self.hooks.on_h2_flood();
+                        self.set_terminal_goaway(
+                            ErrorCode::EnhanceYourCalm,
+                            b"control frame flood (GOAWAY)",
+                        );
+                    }
+                } else {
+                    self.peer_goaway_received = true;
+                }
             }
             Frame::Unknown { .. } => {
                 if !self.control_bucket.take() {
@@ -1511,6 +1530,12 @@ where
                 self.awaiting_settings_ack = false;
                 self.hpack_decoder
                     .set_allowed_max_size(self.config.header_table_size);
+            } else if !self.control_bucket.take() {
+                self.hooks.on_h2_flood();
+                self.set_terminal_goaway(
+                    ErrorCode::EnhanceYourCalm,
+                    b"control frame flood (unsolicited SETTINGS ACK)",
+                );
             }
             return;
         }
@@ -1570,15 +1595,25 @@ where
 
     fn handle_ping(&mut self, ack: bool, opaque_data: [u8; 8]) {
         if ack {
+            let mut matched = false;
             if let Some((expected, _)) = self.pending_keepalive
                 && expected == opaque_data
             {
                 self.pending_keepalive = None;
+                matched = true;
             }
             if opaque_data == DRAIN_PING_OPAQUE
                 && let DrainState::Phase1 { final_deadline, .. } = self.drain_state
             {
                 self.advance_drain_phase2(final_deadline);
+                matched = true;
+            }
+            if !matched && !self.control_bucket.take() {
+                self.hooks.on_h2_flood();
+                self.set_terminal_goaway(
+                    ErrorCode::EnhanceYourCalm,
+                    b"control frame flood (unsolicited PING ACK)",
+                );
             }
             return;
         }
@@ -1595,6 +1630,14 @@ where
         if stream_id == 0 {
             self.fingerprint
                 .on_conn_window_update(increment, &self.hooks);
+            if increment < 1024 && !self.control_bucket.take() {
+                self.hooks.on_h2_flood();
+                self.set_terminal_goaway(
+                    ErrorCode::EnhanceYourCalm,
+                    b"control frame flood (tiny WINDOW_UPDATE)",
+                );
+                return;
+            }
             let updated = self.conn_send_window + (increment as i64);
             if updated > MAX_WINDOW_SIZE as i64 {
                 self.set_terminal_goaway(
@@ -1617,6 +1660,14 @@ where
         }
 
         if let Some(st) = self.active_streams.get_mut(&stream_id) {
+            if increment < 1024 && !self.control_bucket.take() {
+                self.hooks.on_h2_flood();
+                self.set_terminal_goaway(
+                    ErrorCode::EnhanceYourCalm,
+                    b"control frame flood (tiny stream WINDOW_UPDATE)",
+                );
+                return;
+            }
             let updated = st.send_window + (increment as i64);
             if updated > MAX_WINDOW_SIZE as i64 {
                 self.send_client_error_rst_stream(stream_id, ErrorCode::FlowControlError);
@@ -1626,6 +1677,13 @@ where
             if st.send_window > 0 && self.conn_send_window > 0 && st.has_pending_write() {
                 self.enqueue_write(stream_id);
             }
+        } else if !self.control_bucket.take() {
+            // Closed-stream WINDOW_UPDATE flood.
+            self.hooks.on_h2_flood();
+            self.set_terminal_goaway(
+                ErrorCode::EnhanceYourCalm,
+                b"control frame flood (closed-stream WINDOW_UPDATE)",
+            );
         }
     }
 
@@ -2990,14 +3048,8 @@ fn validate_trailers(fields: &[HeaderField]) -> Result<HeaderMap, ()> {
         if !is_valid_regular_header_name(name) || !is_valid_header_value(val) {
             return Err(());
         }
-        match KnownHeader::from_bytes(name) {
-            KnownHeader::Connection
-            | KnownHeader::KeepAlive
-            | KnownHeader::ProxyConnection
-            | KnownHeader::TransferEncoding
-            | KnownHeader::Upgrade => return Err(()),
-            KnownHeader::Te if !val.eq_ignore_ascii_case(b"trailers") => return Err(()),
-            _ => {}
+        if crate::headers::is_forbidden_trailer(name) {
+            return Err(());
         }
         let hname = HeaderName::from_bytes(name).map_err(|_| ())?;
         let hval = HeaderValue::from_bytes(val).map_err(|_| ())?;

@@ -159,16 +159,6 @@ pub(crate) fn upstream_headers(
     out
 }
 
-fn response_headers(incoming: &HeaderMap) -> HeaderMap {
-    let mut out = HeaderMap::with_capacity(incoming.len());
-    for (name, value) in incoming {
-        if !HOP_BY_HOP.contains(&name.as_str()) {
-            out.append(name.clone(), value.clone());
-        }
-    }
-    out
-}
-
 /// The upstream's response headers without hop-by-hop ones (including headers
 /// nominated by `Connection`), in place.
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
@@ -614,7 +604,30 @@ pub async fn handle(
         log.finish(404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
+    let waf = app.waf();
+    let mode = if ctx.skip_waf {
+        WafMode::Off
+    } else {
+        site.waf_mode(waf.as_ref().map(|w| w.mode))
+    };
     if let Some(files) = &route.files {
+        if req
+            .extensions_mut()
+            .remove::<crate::guard::WafBodyPending>()
+            .is_some()
+            && let (Some(waf), true) = (&waf, mode != WafMode::Off)
+        {
+            let (parts, body) = req.into_parts();
+            if let Some((tag, denial)) =
+                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
+            {
+                let mut log = log;
+                log.record.waf = Some(tag);
+                log.finish(denial.status, None, "rejected:waf");
+                return crate::guard::denial_response(&denial, None);
+            }
+            req = Request::from_parts(parts, body);
+        }
         return Box::pin(serve_files(files, &route.prefix, req, log)).await;
     }
     if crate::grpc::is_grpc(req.headers()) {
@@ -625,11 +638,60 @@ pub async fn handle(
                 "gRPC is not enabled for this site",
             );
         }
+        if req
+            .extensions_mut()
+            .remove::<crate::guard::WafBodyPending>()
+            .is_some()
+            && let (Some(waf), true) = (&waf, mode != WafMode::Off)
+        {
+            let (parts, body) = req.into_parts();
+            if let Some((tag, denial)) =
+                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
+            {
+                let mut log = log;
+                log.record.waf = Some(tag);
+                log.finish(denial.status, None, "rejected:waf");
+                return crate::grpc::error(
+                    crate::grpc::code::PERMISSION_DENIED,
+                    "request blocked by security policy",
+                );
+            }
+            req = Request::from_parts(parts, body);
+        }
         return Box::pin(grpc(&app, &site, route, ip, &host, &ctx, req, log)).await;
     }
     let policy = app.security.policy.load_full();
     let inspection = policy.sites.get(&site.name).cloned();
     if is_websocket(&req) {
+        // RFC 6455 / RFC 9110 §7.8: WebSocket GET upgrades must not carry a
+        // request body. Rejecting non-empty bodies prevents smuggling and
+        // closes the deferred WAF Phase 2 (`WafBodyPending`) bypass.
+        if crate::guard::declares_body(req.headers(), req.body())
+            || req.headers().contains_key(header::TRANSFER_ENCODING)
+        {
+            log.finish(400, None, "rejected:upgrade_with_body");
+            return status(
+                StatusCode::BAD_REQUEST,
+                "websocket upgrade request must not carry a body",
+            );
+        }
+        if req
+            .extensions_mut()
+            .remove::<crate::guard::WafBodyPending>()
+            .is_some()
+            && let (Some(waf), true) = (&waf, mode != WafMode::Off)
+        {
+            let (parts, body) = req.into_parts();
+            if let Some((tag, denial)) =
+                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
+            {
+                let mut log = log;
+                log.record.waf = Some(tag);
+                log.finish(denial.status, None, "rejected:waf");
+                return crate::guard::denial_response(&denial, None);
+            }
+            req = Request::from_parts(parts, body);
+        }
         let inspect = inspection.as_ref().and_then(|i| i.websocket).map(|rules| {
             let waf = app.waf().filter(|w| {
                 rules.waf && !ctx.skip_waf && site.waf_mode(Some(w.mode)) != WafMode::Off
@@ -637,7 +699,21 @@ pub async fn handle(
             let mode = site.waf_mode(waf.as_ref().map(|w| w.mode));
             MessageInspection { rules, waf, mode }
         });
-        return Box::pin(websocket(app, &site, route, &ctx, inspect, host, req, log)).await;
+        return Box::pin(websocket(
+            app,
+            &site,
+            route,
+            &ctx,
+            peer,
+            inspect,
+            inspection,
+            waf,
+            mode,
+            host,
+            req,
+            log,
+        ))
+        .await;
     }
 
     let declared = req
@@ -652,12 +728,6 @@ pub async fn handle(
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::guard::declares_body(req.headers(), req.body());
-    let waf = app.waf();
-    let mode = if ctx.skip_waf {
-        WafMode::Off
-    } else {
-        site.waf_mode(waf.as_ref().map(|w| w.mode))
-    };
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1358,7 +1428,11 @@ async fn websocket(
     site: &Site,
     route: &ProxyRoute,
     ctx: &RequestContext,
+    peer: SocketAddr,
     inspect: Option<MessageInspection>,
+    site_inspection: Option<Arc<crate::security::policy::SitePolicy>>,
+    waf: Option<Arc<crate::waf::Waf>>,
+    mode: WafMode,
     host: String,
     mut req: Request,
     log: Logged,
@@ -1403,6 +1477,18 @@ async fn websocket(
         return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
     };
     let mut headers = upstream_headers(&app, req.headers(), ip, &host, true);
+    let inspect_responses = waf.is_some()
+        && mode != WafMode::Off
+        && site_inspection
+            .as_ref()
+            .is_some_and(|i| i.inspect_responses);
+    if inspect_responses {
+        // Ensure a non-101 rejection response is uncompressed for WAF inspection.
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
     if inspect.is_some() {
         // Messages are read as they cross: no compression (permessage-
         // deflate) may be negotiated, or they would cross unreadable.
@@ -1452,18 +1538,64 @@ async fn websocket(
     let (upstream_headers, mut upstream_io) = match upgrade_result {
         crate::upstream_pool::UpgradeOutcome::Upgraded { headers, stream } => (headers, stream),
         crate::upstream_pool::UpgradeOutcome::Rejected(rejected) => {
-            // The upstream refused the upgrade; relay its answer.
+            // The upstream refused the upgrade; relay its answer through the
+            // same hop-by-hop stripping, bounded WAF response inspection, and
+            // streaming body path as regular HTTP proxying (never unbounded
+            // `.collect().await`).
             let code = rejected.status();
-            let headers = response_headers(rejected.headers());
-            let body = crate::upstream_pool::into_axum_body(rejected.into_body())
-                .collect()
-                .await
-                .map(|b| b.to_bytes())
-                .unwrap_or_default();
+            let (rejected_parts, rejected_body) = rejected.into_parts();
+            let mut resp_headers = rejected_parts.headers;
+            strip_hop_by_hop(&mut resp_headers);
+            let response_type = resp_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            let stream_body = crate::upstream_pool::into_axum_body(rejected_body);
+            let out_body = match (&waf, &site_inspection) {
+                (Some(waf), Some(insp))
+                    if inspect_responses && insp.inspects(response_type) =>
+                {
+                    let head = RequestHead {
+                        method: req.method().as_str(),
+                        uri: &path_and_query,
+                        version: crate::guard::http_version(req.version()),
+                        headers: req.headers(),
+                        authority: req.uri().authority().map(|a| a.as_str()),
+                        peer: SocketAddr::new(ip, peer.port()),
+                    };
+                    let empty_body = Bytes::new();
+                    match Box::pin(inspect_response(
+                        &app,
+                        waf,
+                        mode,
+                        (ctx, &head, &empty_body, req.uri()),
+                        code.as_u16(),
+                        &resp_headers,
+                        stream_body,
+                        insp.response_limit_bytes,
+                    ))
+                    .await
+                    {
+                        Ok(body) => body,
+                        Err(denial) => {
+                            log.finish(
+                                denial.status,
+                                Some(&upstream.base),
+                                "rejected:waf_response",
+                            );
+                            return status(
+                                StatusCode::from_u16(denial.status)
+                                    .unwrap_or(StatusCode::FORBIDDEN),
+                                "response blocked by security policy",
+                            );
+                        }
+                    }
+                }
+                _ => stream_body,
+            };
             log.finish(code.as_u16(), Some(&upstream.base), "completed");
-            let mut out = Response::new(Body::from(body));
+            let mut out = Response::new(out_body);
             *out.status_mut() = code;
-            *out.headers_mut() = headers;
+            *out.headers_mut() = resp_headers;
             return out;
         }
     };

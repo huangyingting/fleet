@@ -577,6 +577,7 @@ fn h2_server_config(edge: &Edge) -> wafi_http::h2::server::H2ServerConfig {
 fn h1_server_config(edge: &Edge) -> wafi_http::h1::server::ServerConfig {
     wafi_http::h1::server::ServerConfig {
         header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
+        idle_timeout: Some(Duration::from_millis(edge.idle_timeout_ms)),
         limits: wafi_http::h1::parse::Limits {
             max_header_bytes: edge.max_header_bytes.max(8192),
             max_headers: 100,
@@ -712,6 +713,28 @@ pub async fn serve_redirect(
     acme: Option<Arc<crate::acme::Acme>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    serve_redirect_inner(listener, https_port, acme, None, stop).await
+}
+
+/// Plain-HTTP redirect listener enforcing the gateway's [`Edge`] connection
+/// limits, IP ban list, and idle/header timeouts.
+pub async fn serve_redirect_with_app(
+    app: Arc<App>,
+    listener: std::net::TcpListener,
+    https_port: u16,
+    acme: Option<Arc<crate::acme::Acme>>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    serve_redirect_inner(listener, https_port, acme, Some(app), stop).await
+}
+
+async fn serve_redirect_inner(
+    listener: std::net::TcpListener,
+    https_port: u16,
+    acme: Option<Arc<crate::acme::Acme>>,
+    app: Option<Arc<App>>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
     use axum::http::{Response, StatusCode, header};
     use bytes::Bytes;
     use http_body_util::Full;
@@ -720,7 +743,34 @@ pub async fn serve_redirect(
     tracing::info!(listen = %listener.local_addr()?, "redirecting HTTP to HTTPS");
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut conns = tokio::task::JoinSet::new();
-    let cfg = wafi_http::h1::server::ServerConfig::default();
+    let (cfg, limiter) = match &app {
+        Some(app) => {
+            let edge = &app.config.edge;
+            let limiter = ConnectionLimiter::new(
+                edge.max_connections,
+                edge.max_connections_per_ip,
+                crate::security::ipset::IpSet::parse(
+                    edge.trusted_proxies.iter().map(String::as_str),
+                )?,
+                app.metrics.connections_rejected.clone(),
+            );
+            (h1_server_config(edge), limiter)
+        }
+        None => {
+            let edge = Edge::default();
+            let rejected = wafi_common::metrics::IntCounter::new(
+                "wafi_redirect_connections_rejected_total",
+                "Rejected plain-HTTP redirect connections",
+            )?;
+            let limiter = ConnectionLimiter::new(
+                edge.max_connections,
+                edge.max_connections_per_ip,
+                crate::security::ipset::IpSet::default(),
+                rejected,
+            );
+            (h1_server_config(&edge), limiter)
+        }
+    };
     tokio::pin!(stop);
 
     loop {
@@ -728,14 +778,31 @@ pub async fn serve_redirect(
             _ = &mut stop => break,
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accepted = listener.accept() => {
-                let Ok((tcp, _)) = accepted else {
+                let Ok((tcp, peer)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let ip = peer.ip().to_canonical();
+                if let Some(app) = &app
+                    && !app.security.client_ip.is_trusted(ip)
+                    && app.security.state.banned(ip).is_some()
+                {
+                    app.metrics
+                        .connections_closed
+                        .with_label_values(&["banned"])
+                        .inc();
+                    drop(tcp);
+                    continue;
+                }
+                let Some(permit) = limiter.try_acquire(ip) else {
+                    drop(tcp);
                     continue;
                 };
                 let _ = tcp.set_nodelay(true);
                 let acme = acme.clone();
                 let drain = drain_rx.clone();
                 conns.spawn(async move {
+                    let _permit = permit;
                     let _ = wafi_http::h1::server::serve(
                         tcp,
                         wafi_http::buf::ConnBuf::new(),

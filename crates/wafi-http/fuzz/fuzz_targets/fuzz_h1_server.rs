@@ -47,6 +47,7 @@ fuzz_target!(|data: &[u8]| {
                 max_headers: 32,
             },
             header_read_timeout: Duration::from_millis(50),
+            idle_timeout: Some(Duration::from_millis(50)),
             drain_grace: Duration::from_millis(50),
         };
 

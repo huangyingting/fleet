@@ -1112,3 +1112,40 @@ async fn odd_content_lengths_do_not_skip_the_waf() {
         );
     }
 }
+
+#[tokio::test]
+async fn websocket_upgrade_with_body_cannot_bypass_waf_phase2() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Alert 1 (CRITICAL): sending `Connection: upgrade` + `Upgrade: websocket`
+    // with a 1-byte body previously deferred CRS Phase 2 via `WafBodyPending`
+    // and then skipped `body_phase` inside `site_proxy::handle`, letting SQLi
+    // in the query string reach the upstream.
+    let gw = Gateway::start("", |_| {}).await;
+    let addr = gw.url.trim_start_matches("http://").to_string();
+
+    for (label, framing) in [
+        ("content-length-1", "Content-Length: 1\r\n\r\nx"),
+        (
+            "chunked-body",
+            "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        ),
+    ] {
+        let mut conn = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let request = format!(
+            "GET {SQLI} HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 198.51.100.78\r\nUser-Agent: Mozilla/5.0\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{framing}"
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut response)).await;
+        let status = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            status.contains(" 400 ") || status.contains(" 403 "),
+            "{label}: WebSocket upgrade with body reached upstream: {status}"
+        );
+    }
+}
+

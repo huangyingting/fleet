@@ -28,10 +28,10 @@ use crate::h1::server::{NoopHooks, ServerConfig};
 use crate::sse::{Event, Sse};
 
 /// HTTP request with WaFi's zero-boxing [`Body`].
-pub type Request = http::Request<Body>;
+pub type Request<T = Body> = http::Request<T>;
 
 /// HTTP response with WaFi's zero-boxing [`Body`].
-pub type Response = http::Response<Body>;
+pub type Response<T = Body> = http::Response<T>;
 
 /// Heap-allocated `Send` future returned by type-erased route endpoints.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -905,6 +905,7 @@ where
 // ---------------------------------------------------------------------------
 
 /// The next stage in a middleware pipeline.
+#[derive(Clone)]
 pub struct Next {
     inner: Endpoint,
 }
@@ -1427,6 +1428,10 @@ pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> io::Res
     serve_with_graceful_shutdown(listener, router, std::future::pending()).await
 }
 
+/// Default maximum concurrent connections handled by [`serve`] /
+/// [`serve_with_graceful_shutdown`].
+const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+
 /// Serve a [`Router`] until `shutdown` resolves, then gracefully drain open
 /// HTTP/1.1 connections.
 pub async fn serve_with_graceful_shutdown<F>(
@@ -1439,6 +1444,7 @@ where
 {
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut conns = tokio::task::JoinSet::new();
+    let permits = Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONNECTIONS));
     let cfg = ServerConfig::default();
     tokio::pin!(shutdown);
 
@@ -1455,10 +1461,15 @@ where
                         continue;
                     }
                 };
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
                 let _ = tcp.set_nodelay(true);
                 let router = router.clone();
                 let drain = drain_rx.clone();
                 conns.spawn(async move {
+                    let _permit = permit;
                     let _ = crate::h1::server::serve(
                         tcp,
                         ConnBuf::new(),

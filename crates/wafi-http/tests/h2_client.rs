@@ -2662,5 +2662,47 @@ async fn control_frame_and_empty_data_flood_triggers_enhance_your_calm() {
         ));
         assert_eq!(server.await.unwrap(), Some(ErrorCode::EnhanceYourCalm));
     }
+
+    // (c) Unsolicited SETTINGS(ACK), unsolicited PING(ACK), and tiny WINDOW_UPDATE floods
+    //     must also trigger GOAWAY(ENHANCE_YOUR_CALM) (and WINDOW_UPDATE must not reset the counter).
+    for kind in ["settings_ack", "ping_ack", "tiny_wu", "ping_plus_wu"] {
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let server = tokio::spawn(async move {
+            let mut peer = MockH2Peer::new(server_io);
+            peer.handshake(&[]).await.unwrap();
+            let _ = peer.read_non_control_frame().await.unwrap();
+            let mut flood = Vec::new();
+            for i in 0..300u64 {
+                match kind {
+                    "settings_ack" => write_settings_ack(&mut flood),
+                    "ping_ack" => write_ping(&mut flood, i.to_be_bytes(), true),
+                    "tiny_wu" => write_window_update(&mut flood, 0, 1),
+                    "ping_plus_wu" => {
+                        write_ping(&mut flood, i.to_be_bytes(), false);
+                        write_window_update(&mut flood, 0, 4096);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let _ = peer.send_raw(&flood).await;
+            peer.expect_goaway().await
+        });
+
+        let conn = connect_io(client_io, H2ClientConfig::default());
+        let err = conn
+            .request(Request::get("/control-flood").body(Body::empty()).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, H2ClientError::Protocol(ErrorCode::EnhanceYourCalm)),
+            "{kind}: expected EnhanceYourCalm, got {err:?}"
+        );
+        assert_eq!(
+            server.await.unwrap(),
+            Some(ErrorCode::EnhanceYourCalm),
+            "{kind}: server must observe GOAWAY(ENHANCE_YOUR_CALM)"
+        );
+    }
 }
+
 
