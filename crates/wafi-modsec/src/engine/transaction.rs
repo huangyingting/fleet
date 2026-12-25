@@ -1898,10 +1898,10 @@ fn match_stages(
         let Some((chain, transformation)) = stages.next() else {
             return Ok(None);
         };
-        let next = values
+        let (next, stage_changed) = values
             .derive(value, stage, chain, transformation)
             .ok_or(())?;
-        changed = next != stage;
+        changed = stage_changed;
         stage = next;
     }
 }

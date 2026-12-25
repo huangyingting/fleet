@@ -902,8 +902,10 @@ fn sql_lex_verbs(
                     nested_clause_ready = word == "EXPLAIN";
                 }
                 in_with = word == "WITH";
-                in_select_or_with =
-                    matches!(word.as_str(), "SELECT" | "WITH" | "EXPLAIN" | "PREPARE");
+                in_select_or_with = matches!(
+                    word.as_str(),
+                    "SELECT" | "WITH" | "EXPLAIN" | "PREPARE" | "TABLE" | "VALUES"
+                );
                 check_start_target = word == "START";
                 verbs.push(word);
                 want_verb = false;
@@ -913,13 +915,20 @@ fn sql_lex_verbs(
                     verbs.push(word);
                 }
             } else {
-                // `SELECT ... INTO` creates tables in PostgreSQL and writes
-                // server files (`INTO OUTFILE` / `INTO DUMPFILE`) or session
-                // variables in MySQL; flag it so `read_only` blocks it.
+                // `SELECT/TABLE/VALUES ... INTO` creates tables in PostgreSQL
+                // and writes server files (`INTO OUTFILE` / `INTO DUMPFILE`) or
+                // session variables in MySQL; flag it so `read_only` blocks it.
                 if in_select_or_with && word == "INTO" && !verbs.iter().any(|v| v == "INTO") {
                     verbs.push("INTO".to_string());
                 }
                 if inspect_nested {
+                    // `EXPLAIN ANALYZE WITH ...` / `EXPLAIN (ANALYZE) WITH ...` /
+                    // `PREPARE p AS WITH ...` start a top-level CTE after the
+                    // leading verb; enable `in_with` so SEARCH/CYCLE clauses
+                    // cannot mask an outer DML/DDL verb.
+                    if word == "WITH" && paren_depth == 0 {
+                        in_with = true;
+                    }
                     // After closing a top-level CTE body (`paren_depth == 0`),
                     // any CTE SEARCH/CYCLE clauses precede the main statement.
                     // Because `SELECT`/`TABLE` are reserved keywords in
@@ -1166,23 +1175,30 @@ const PG_GSSENC_REQUEST_CODE: u32 = 80_877_104;
 const PG_CANCEL_REQUEST_CODE: u32 = 80_877_102;
 const PG_PROTOCOL_V3: u32 = 196_608; // 3.0
 
+/// Match C `isspace()` used by PostgreSQL's `pg_split_opts()` (unlike Rust's
+/// `u8::is_ascii_whitespace()`, C `isspace()` includes vertical tab `0x0B`).
+#[inline]
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
 /// Replicate PostgreSQL's `pg_split_opts()` (`src/backend/utils/init/postinit.c`):
-/// split an `options` StartupMessage value on unescaped ASCII whitespace while
-/// unescaping backslash-escaped characters (`\x` -> `x`).
+/// split an `options` StartupMessage value on unescaped C `isspace()` bytes
+/// while unescaping backslash-escaped characters (`\x` -> `x`).
 fn pg_split_opts(s: &str) -> Vec<String> {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut tokens = Vec::new();
     while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
+        while i < len && is_c_space(bytes[i]) {
             i += 1;
         }
         if i >= len {
             break;
         }
         let mut tok = Vec::new();
-        while i < len && !bytes[i].is_ascii_whitespace() {
+        while i < len && !is_c_space(bytes[i]) {
             if bytes[i] == b'\\' {
                 i += 1;
                 if i < len {
@@ -1197,6 +1213,19 @@ fn pg_split_opts(s: &str) -> Vec<String> {
         tokens.push(String::from_utf8_lossy(&tok).into_owned());
     }
     tokens
+}
+
+/// Allow only UTF-8 / SQL_ASCII client encodings under a SQL policy so
+/// multibyte encodings with `0x5C` trailing bytes (SJIS, BIG5, GBK, UHC,
+/// JOHAB) cannot smuggle quotes past `E'...'` lexing.
+fn is_safe_pg_client_encoding(val: &str) -> bool {
+    let norm: String = val
+        .trim()
+        .bytes()
+        .filter(|b| !matches!(b, b'-' | b'_'))
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    matches!(norm.as_str(), "utf8" | "unicode" | "sqlascii")
 }
 
 fn is_blocked_pg_startup_guc(name_lower: &str) -> bool {
@@ -1215,11 +1244,13 @@ fn is_blocked_pg_startup_guc(name_lower: &str) -> bool {
 }
 
 /// Inspect a PostgreSQL StartupMessage `options` parameter after running
-/// PostgreSQL's exact `pg_split_opts()` backslash-unescaping tokenizer.
+/// PostgreSQL's exact `pg_split_opts()` C-`isspace` backslash-unescaping
+/// tokenizer.
 ///
-/// Blocks `-c name=value`, `-cname=value`, `--name=value`, and `-W`/`-d`
-/// style combinations targeting security-sensitive GUCs, and also fails
-/// closed if any unparsed `-c` / `--` flag leaves an ambiguous GUC name.
+/// Only permits explicit `-c name=value`, `-cname=value`, and `--name=value`
+/// forms for safe GUCs; fails closed on bundled `getopt()` flags (such as
+/// `-ec ...` or `-e-...`), unknown flags, trailing `-c` without an argument,
+/// blocked security GUCs, or unsafe `client_encoding` values.
 fn pg_options_contains_blocked_guc(val: &str) -> bool {
     let tokens = pg_split_opts(val);
     let mut i = 0;
@@ -1227,24 +1258,29 @@ fn pg_options_contains_blocked_guc(val: &str) -> bool {
         let tok = tokens[i].as_str();
         let assignment = if tok == "-c" {
             i += 1;
-            tokens.get(i).map(|s| s.as_str())
+            match tokens.get(i) {
+                Some(v) => v.as_str(),
+                None => return true,
+            }
         } else if let Some(rest) = tok.strip_prefix("-c") {
-            Some(rest)
-        } else {
-            tok.strip_prefix("--")
-        };
-        if let Some(assign) = assignment {
-            let guc_name = assign
-                .split_once('=')
-                .map(|(k, _)| k)
-                .unwrap_or(assign)
-                .trim()
-                .to_ascii_lowercase();
-            // PostgreSQL normalizes `-` to `_` in `--guc-name=val` CLI options.
-            let guc_norm = guc_name.replace('-', "_");
-            if is_blocked_pg_startup_guc(&guc_norm) {
+            rest
+        } else if let Some(rest) = tok.strip_prefix("--") {
+            if rest.is_empty() {
                 return true;
             }
+            rest
+        } else {
+            // Fail closed on bundled getopt switches (`-ec...`, `-e-...`),
+            // unknown switches, or bare positional tokens.
+            return true;
+        };
+        let (guc_raw, guc_val) = assignment.split_once('=').unwrap_or((assignment, ""));
+        let guc_norm = guc_raw.trim().to_ascii_lowercase().replace('-', "_");
+        if guc_norm.is_empty()
+            || is_blocked_pg_startup_guc(&guc_norm)
+            || (guc_norm == "client_encoding" && !is_safe_pg_client_encoding(guc_val))
+        {
+            return true;
         }
         i += 1;
     }
@@ -1444,6 +1480,8 @@ where
                 let key_l = key.to_ascii_lowercase();
                 if is_blocked_pg_startup_guc(&key_l) {
                     blocked_startup_param = Some(key_l);
+                } else if key_l == "client_encoding" && !is_safe_pg_client_encoding(&val) {
+                    blocked_startup_param = Some("client_encoding".into());
                 } else if key_l == "options" && pg_options_contains_blocked_guc(&val) {
                     blocked_startup_param = Some("options".into());
                 }
@@ -1675,8 +1713,15 @@ impl ProtocolInspector for PostgresInspector {
                 b'Q' => {
                     // Simple Query: NUL-terminated SQL string.
                     let sql_bytes = payload.split(|&b| b == 0).next().unwrap_or(payload);
-                    let sql = String::from_utf8_lossy(sql_bytes);
-                    match self.inspect_sql(&sql, true) {
+                    let inspected = if self.policy.has_sql_policy() {
+                        match std::str::from_utf8(sql_bytes) {
+                            Ok(sql) => self.inspect_sql(sql, true),
+                            Err(_) => Err("NON_UTF8_QUERY".to_string()),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    match inspected {
                         Ok(()) => forward.put_slice(&frame),
                         Err(verb) => {
                             self.metrics
@@ -1719,11 +1764,16 @@ impl ProtocolInspector for PostgresInspector {
                     // `ReadyForQuery` ('Z') on `Sync` ('S'), not per `Parse`.
                     let mut parts = payload.split(|&b| b == 0);
                     let _stmt = parts.next();
-                    let sql = parts
-                        .next()
-                        .map(|s| String::from_utf8_lossy(s))
-                        .unwrap_or_default();
-                    match self.inspect_sql(&sql, false) {
+                    let sql_bytes = parts.next().unwrap_or(&[]);
+                    let inspected = if self.policy.has_sql_policy() {
+                        match std::str::from_utf8(sql_bytes) {
+                            Ok(sql) => self.inspect_sql(sql, false),
+                            Err(_) => Err("NON_UTF8_QUERY".to_string()),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    match inspected {
                         Ok(()) => forward.put_slice(&frame),
                         Err(verb) => {
                             self.metrics
@@ -3040,6 +3090,13 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// `Ok(Some(UPPERCASE_CMD))` for a valid first token, or `Err(())` for
 /// malformed inline quoting (unterminated quote or non-space after closing quote).
 fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<String>, ()> {
+    // Redis passes inline lines to C `sdssplitargs(const char *)`, which stops
+    // at the first raw NUL byte (`0x00`). Reject any inline command carrying a
+    // raw NUL byte so `FLUSHALL\x00\r\n` or `\x00CMD\r\n` cannot smuggle
+    // commands or desync pipelined reply counts.
+    if trimmed.contains(&0) {
+        return Err(());
+    }
     let mut i = 0;
     while i < trimmed.len() && is_redis_inline_space(trimmed[i]) {
         i += 1;
@@ -5137,5 +5194,140 @@ mod tests {
         // Benign StartupMessage options still pass.
         assert!(!pg_options_contains_blocked_guc("-c statement_timeout=5000"));
         assert!(!pg_options_contains_blocked_guc("-c application_name=bi\\ tool"));
+        assert!(!pg_options_contains_blocked_guc("-c client_encoding=UTF8"));
+    }
+
+    #[tokio::test]
+    async fn pass4_alerts2_to_6_pg_encoding_options_explain_mysql_table_and_redis_nul_blocked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pg_policy = CompiledProtocolPolicy::compile(
+            "pg-ro-p4",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let metrics = Metrics::new();
+        let pmetrics = ProtocolMetrics::from_metrics(&metrics);
+        let peer: SocketAddr = "127.0.0.1:54325".parse().unwrap();
+
+        // Alert 2: unsafe `client_encoding` in StartupMessage blocked, UTF8 allowed.
+        for bad_enc in ["SJIS", "BIG5", "GBK", "UHC", "JOHAB"] {
+            let mut body = Vec::new();
+            body.extend_from_slice(&196_608u32.to_be_bytes());
+            for (pk, pv) in [("user", "ro"), ("database", "app"), ("client_encoding", bad_enc)] {
+                body.extend_from_slice(pk.as_bytes());
+                body.push(0);
+                body.extend_from_slice(pv.as_bytes());
+                body.push(0);
+            }
+            body.push(0);
+            let mut startup = ((4 + body.len()) as u32).to_be_bytes().to_vec();
+            startup.extend_from_slice(&body);
+            let (mut client_end, mut server_end) = tokio::io::duplex(4096);
+            client_end.write_all(&startup).await.unwrap();
+            let outcome = pre_connect_postgres(
+                &mut server_end,
+                peer,
+                pg_policy.clone(),
+                pmetrics.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, PreConnectOutcome::Blocked("protocol_blocked")),
+                "client_encoding={bad_enc} must be blocked"
+            );
+            let mut resp = [0u8; 256];
+            let n = client_end.read(&mut resp).await.unwrap();
+            assert!(n > 0 && resp[0] == b'E');
+        }
+        assert!(is_safe_pg_client_encoding("UTF8"));
+        assert!(is_safe_pg_client_encoding("UTF-8"));
+        assert!(is_safe_pg_client_encoding("SQL_ASCII"));
+
+        // Alert 2b: non-UTF-8 raw bytes (e.g. SJIS 0x81 0x5c before `'`) in 'Q' and 'P' blocked.
+        let mut insp = PostgresInspector::new(
+            peer,
+            "ro".into(),
+            "app".into(),
+            pg_policy.clone(),
+            pmetrics.clone(),
+        );
+        let mut q_payload = b"SELECT E'".to_vec();
+        q_payload.extend_from_slice(&[0x81, 0x5c]);
+        q_payload.extend_from_slice(b"'; DROP TABLE users; --'\0");
+        let mut q_frame = vec![b'Q'];
+        q_frame.extend_from_slice(&((4 + q_payload.len()) as u32).to_be_bytes());
+        q_frame.extend_from_slice(&q_payload);
+        let act = insp.on_client(&q_frame);
+        assert!(act.forward.is_empty() && !act.reply_to_client.is_empty() && act.reply_to_client[0] == b'E');
+
+        // Alert 3: vertical tab `\x0b` splitting & bundled getopt flags (`-ec`, `-e-`).
+        for bad_opts in [
+            "-c application_name=x\x0b-c\x0bdefault_transaction_read_only=off",
+            "-ec default_transaction_read_only=off",
+            "-ecrole=admin",
+            "-e-standard_conforming_strings=off",
+            "-c client_encoding=SJIS",
+            "-c",
+        ] {
+            assert!(
+                pg_options_contains_blocked_guc(bad_opts),
+                "options `{bad_opts:?}` must be blocked"
+            );
+        }
+
+        // Alert 4: `EXPLAIN ANALYZE WITH RECURSIVE ... SEARCH/CYCLE ... DELETE/UPDATE`.
+        for q in [
+            "EXPLAIN ANALYZE WITH RECURSIVE t(x) AS (SELECT 1) SEARCH DEPTH FIRST BY x SET ord DELETE FROM users",
+            "EXPLAIN (ANALYZE, BUFFERS) WITH RECURSIVE t(x) AS (SELECT 1) CYCLE x SET is_cycle USING path UPDATE users SET admin=true",
+        ] {
+            let verbs = sql_statement_verbs_for(q, SqlDialect::Postgres);
+            assert!(
+                verbs.iter().any(|v| pg_policy.sql_verb_blocked(v)),
+                "query `{q}` must be blocked under read_only; got {verbs:?}"
+            );
+        }
+
+        // Alert 5: MySQL 8.0 `TABLE ... INTO OUTFILE` / `DUMPFILE` and `VALUES ... INTO`.
+        let mysql_policy = CompiledProtocolPolicy::compile(
+            "mysql-ro-p4",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        for q in [
+            "TABLE users INTO OUTFILE '/var/lib/mysql-files/dump.txt'",
+            "TABLE users INTO DUMPFILE '/tmp/pwn'",
+            "VALUES ROW(1, 2) INTO OUTFILE '/tmp/v'",
+        ] {
+            let verbs = sql_statement_verbs_for(q, SqlDialect::Mysql);
+            assert!(
+                verbs.iter().any(|v| mysql_policy.sql_verb_blocked(v)),
+                "query `{q}` must be blocked under read_only; got {verbs:?}"
+            );
+        }
+
+        // Alert 6: Redis inline NUL-byte smuggling rejected.
+        assert!(parse_redis_inline_cmd(b"FLUSHALL\x00").is_err());
+        assert!(parse_redis_inline_cmd(b"MONITOR\x00extra").is_err());
+        assert!(parse_redis_inline_cmd(b"\x00PING").is_err());
+        let redis_policy = CompiledProtocolPolicy::compile(
+            "redis-block-p4",
+            TcpProtocol::Redis,
+            &ProtocolPolicy {
+                blocked_commands: vec!["FLUSHALL".into()],
+                ..Default::default()
+            },
+        );
+        let mut r_insp = RedisInspector::new(peer, redis_policy, pmetrics);
+        let r_act = r_insp.on_client(b"FLUSHALL\x00\r\n");
+        assert!(r_act.close && r_act.forward.is_empty());
     }
 }

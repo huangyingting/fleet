@@ -90,9 +90,10 @@ struct Entry {
     /// value itself.
     text: Option<(u32, u32)>,
     profile: Profile,
-    /// Where the marks of the rules whose strings the text holds are in
-    /// [`ValueCache::marks`], once a rule asked (super::literals).
-    marks: Option<u32>,
+    /// `(literal_group, offset_in_marks)` for the rules whose strings the text
+    /// holds, once a rule asked (super::literals). Tagged with `literal_group`
+    /// so entries can never return another group's bitset.
+    marks: Option<(u32, u32)>,
 }
 
 /// Values a phase transformed, by value and chain.
@@ -212,29 +213,37 @@ impl ValueCache {
     }
 
     /// The entry of `value` transformed by chain `chain`, which is the chain
-    /// of entry `from` followed by `transformation`, made from `from`'s text:
-    /// `from` itself when `transformation` leaves that as it is. `None` when
-    /// the cache is full.
+    /// of entry `from` followed by `transformation`, made from `from`'s text,
+    /// along with whether `transformation` actually changed the text.
+    /// Returns `None` when the cache is full.
     ///
-    /// Most transformations can tell from a scan that they leave a value as
-    /// it is, which is cheaper than looking the entry up; only a text one
-    /// may change is looked up, and kept.
+    /// Never aliases two distinct chain IDs to the same `Entry` in `self.index`,
+    /// because each chain has its own `ChainLiterals` group and bitset layout.
     pub(crate) fn derive(
         &mut self,
         value: &str,
         from: usize,
         chain: u32,
         transformation: &dyn Transformation,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let current = match self.entries[from].text {
             Some((start, len)) => &self.text[start as usize..(start + len) as usize],
             None => value,
         };
         if transformation.leaves_unchanged(current) {
-            return Some(from);
+            return Some((from, false));
         }
         if let Some(index) = self.find(value, chain) {
-            return Some(index);
+            let changed = if self.entries[index].text == self.entries[from].text {
+                false
+            } else {
+                let existing = match self.entries[index].text {
+                    Some((start, len)) => &self.text[start as usize..(start + len) as usize],
+                    None => value,
+                };
+                existing != current
+            };
+            return Some((index, changed));
         }
         if self.entries.len() >= MAX_ENTRIES {
             return None;
@@ -243,8 +252,19 @@ impl ValueCache {
         let next = match transformation.transform(current) {
             Cow::Owned(next) if next != current => next,
             _ => {
-                self.index.insert(key(value, chain), from as u32);
-                return Some(from);
+                // Allocate a distinct Entry for `chain` sharing `from`'s text
+                // slice and profile, with fresh `marks: None`, so `chain`'s
+                // literal group never collides with `from`'s literal group.
+                let index = self.entries.len();
+                let source_text = self.entries[from].text;
+                let source_profile = self.entries[from].profile;
+                self.entries.push(Entry {
+                    text: source_text,
+                    profile: source_profile,
+                    marks: None,
+                });
+                self.index.insert(key(value, chain), index as u32);
+                return Some((index, false));
             }
         };
         if self.text.len() + next.len() > MAX_TEXT {
@@ -259,7 +279,7 @@ impl ValueCache {
             marks: None,
         });
         self.index.insert(key(value, chain), index as u32);
-        Some(index)
+        Some((index, true))
     }
 
     /// The entry of `value` as it is ([`UNTRANSFORMED`]). `None` when the
@@ -296,9 +316,12 @@ impl ValueCache {
     /// `value`, are: worked out by `literals`, the strings of the entry's
     /// chain, the first time a rule asks.
     fn marks_at(&mut self, index: usize, value: &str, literals: &ChainLiterals) -> usize {
+        let group = literals.group();
         let entry = &self.entries[index];
-        if let Some(at) = entry.marks {
-            return at as usize;
+        if let Some((cached_group, at)) = entry.marks {
+            if cached_group == group {
+                return at as usize;
+            }
         }
         let at = self.marks.len();
         self.marks.resize(at + literals.words(), 0);
@@ -307,7 +330,7 @@ impl ValueCache {
             None => value,
         };
         literals.mark(&entry.profile.bytes(text), &mut self.marks[at..]);
-        self.entries[index].marks = Some(at as u32);
+        self.entries[index].marks = Some((group, at as u32));
         at
     }
 

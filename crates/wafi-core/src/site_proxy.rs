@@ -290,15 +290,15 @@ fn upstream_headers_with(
         }
         out.append(name.clone(), value.clone());
     }
-    // HTTP/2 clients send :authority instead of Host; upstreams still get
-    // the site's name, as HTTP/1.1 clients would send it. Never forward an
-    // incoming Host header whose hostname disagrees with the validated host.
+    // HTTP/2 clients send :authority instead of Host; upstreams always receive
+    // the canonical validated site hostname without attacker-supplied `:port`
+    // suffixes, keeping `Host`, `X-Forwarded-Host`, and response cache keys
+    // identical to prevent Host-port cache poisoning.
     let host_value = HeaderValue::from_str(host).ok();
-    let host_matches = out
+    let host_exact = out
         .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| strip_host_port(raw).eq_ignore_ascii_case(host));
-    if !host_matches
+        .is_some_and(|v| v.as_bytes() == host.as_bytes());
+    if !host_exact
         && let Some(v) = &host_value
     {
         out.insert(header::HOST, v.clone());
@@ -386,17 +386,11 @@ fn prepare_upstream_headers_in_place_with(
         headers.remove(name);
     }
 
-    let (host_matches, existing_exact_host) = match headers.get(header::HOST) {
-        Some(v) => {
-            let matches = v
-                .to_str()
-                .ok()
-                .is_some_and(|raw| strip_host_port(raw).eq_ignore_ascii_case(host));
-            let exact = (v.as_bytes() == host.as_bytes()).then(|| v.clone());
-            (matches, exact)
-        }
-        None => (false, None),
-    };
+    let existing_exact_host = headers
+        .get(header::HOST)
+        .filter(|v| v.as_bytes() == host.as_bytes())
+        .cloned();
+    let host_exact = existing_exact_host.is_some();
     let host_value = if let Some(h) = site_host
         && h.as_bytes() == host.as_bytes()
     {
@@ -410,7 +404,7 @@ fn prepare_upstream_headers_in_place_with(
     } else {
         HeaderValue::from_str(host).ok()
     };
-    if !host_matches
+    if !host_exact
         && let Some(v) = &host_value
     {
         headers.insert(header::HOST, v.clone());
@@ -445,16 +439,6 @@ fn prepare_upstream_headers_in_place_with(
 /// nominated by `Connection`), in place.
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     crate::upstream_pool::strip_hop_by_hop(headers);
-}
-
-fn strip_host_port(raw: &str) -> &str {
-    if raw.starts_with('[') {
-        return match raw.find(']') {
-            Some(end) => &raw[..=end],
-            None => raw,
-        };
-    }
-    raw.rsplit_once(':').map_or(raw, |(h, _)| h)
 }
 
 fn has_connection_upgrade(headers: &HeaderMap) -> bool {
@@ -3210,5 +3194,26 @@ mod tests {
             principal_in_place.get("x-wafi-principal-name").unwrap(),
             "Alice"
         );
+
+        // 5. Pass 4 Alert 7: client-supplied `:port` suffix in Host is stripped
+        // so upstream `Host`, `X-Forwarded-Host`, and response cache keys match.
+        let mut port_headers = HeaderMap::new();
+        port_headers.insert(header::HOST, HeaderValue::from_static("example.com:1337"));
+        let port_out = upstream_headers_with(true, &port_headers, peer.ip(), "example.com", false);
+        assert_eq!(port_out.get(header::HOST).unwrap(), "example.com");
+        assert_eq!(port_out.get("x-forwarded-host").unwrap(), "example.com");
+
+        let mut port_in_place = port_headers;
+        prepare_upstream_headers_in_place_with(
+            true,
+            Some(&site_host),
+            &mut port_in_place,
+            peer.ip(),
+            peer,
+            Some(&peer_ip),
+            "example.com",
+        );
+        assert_eq!(port_in_place.get(header::HOST).unwrap(), "example.com");
+        assert_eq!(port_in_place.get("x-forwarded-host").unwrap(), "example.com");
     }
 }

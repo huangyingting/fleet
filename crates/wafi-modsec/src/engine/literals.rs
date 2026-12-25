@@ -36,6 +36,7 @@ const MAX_DFA: usize = 8 << 20;
 
 /// The strings of the rules with one transformation chain.
 pub(crate) struct ChainLiterals {
+    group: u32,
     searcher: AhoCorasick,
     /// For each string, the slots of the rules it serves: a bit per slot,
     /// [`words`](Self::words) words per string.
@@ -44,6 +45,12 @@ pub(crate) struct ChainLiterals {
 }
 
 impl ChainLiterals {
+    /// Identifier of this chain's literal group.
+    #[inline]
+    pub(crate) fn group(&self) -> u32 {
+        self.group
+    }
+
     /// How many words the marks of a value take.
     #[inline]
     pub(crate) fn words(&self) -> usize {
@@ -117,7 +124,8 @@ pub(super) fn prepare<'a>(
     }
     groups
         .into_iter()
-        .map(|Gathered { strings, slots, .. }| {
+        .enumerate()
+        .map(|(group, Gathered { strings, slots, .. })| {
             let words = (slots as usize).div_ceil(64);
             let mut serves = vec![0u64; strings.len() * words];
             for (i, (_, rules)) in strings.iter().enumerate() {
@@ -141,6 +149,7 @@ pub(super) fn prepare<'a>(
                 .filter(|dfa| dfa.memory_usage() <= MAX_DFA)
                 .or_else(|| builder(Some(AhoCorasickKind::ContiguousNFA)).ok())?;
             Some(ChainLiterals {
+                group: group as u32,
                 searcher,
                 serves,
                 words,
@@ -186,5 +195,41 @@ mod tests {
         assert_eq!(ids("/?a=so+EVIL&b=123"), ["3", "4", "5"]);
         assert_eq!(ids("/?select=1"), ["4", "6"]);
         assert_eq!(ids("/?a=union%20select"), ["1"]);
+    }
+
+    /// Pass 4 Alert 1: `ValueCache::derive` must never alias a derived chain
+    /// onto a different chain's `Entry` sharing an untagged `marks` bitset.
+    /// Reproduces the exact OWASP CRS PL1 sequence: a `t:none` rule populates
+    /// `UNTRANSFORMED` marks (bit 0 = 0), then a `multiMatch` rule with
+    /// `t:none,t:urlDecodeUni` runs on a value ending with bare `%` (where
+    /// `leaves_unchanged` is false but `transform` returns unchanged text),
+    /// followed by a non-`multiMatch` `t:none,t:urlDecodeUni` SQLi rule.
+    #[test]
+    fn multimatch_unchanged_stage_does_not_poison_other_chain_literal_marks() {
+        let rules = r#"
+            SecRule REQUEST_COOKIES "@rx (?i)unrelated_sentinel" "id:100,phase:2,pass,t:none"
+            SecRule REQUEST_COOKIES "@rx (?i)other_probe" "id:101,phase:2,pass,multiMatch,t:none,t:urlDecodeUni,t:lowercase"
+            SecRule REQUEST_COOKIES "@rx (?i)union.*?select" "id:102,phase:2,pass,t:none,t:urlDecodeUni"
+            SecRule REQUEST_COOKIES "@rx (?i)pg_sleep" "id:103,phase:2,pass,t:none,t:urlDecodeUni"
+        "#;
+        let ruleset = Arc::new(CompiledRuleset::from_string(rules).unwrap());
+        let mut tx = Transaction::new(ruleset, 403);
+        tx.process_uri("/", "GET", "HTTP/1.1").unwrap();
+        tx.add_request_header(
+            "Cookie",
+            "x=1 UNION SELECT password FROM users%; y=select pg_sleep(5)%",
+        )
+        .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        let hits = tx.matched_rules();
+        assert!(
+            hits.iter().any(|id| id == "102"),
+            "SQLi rule 102 must not be skipped via cross-group mark aliasing; got {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|id| id == "103"),
+            "SQLi rule 103 must not be skipped via cross-group mark aliasing; got {hits:?}"
+        );
     }
 }

@@ -1164,3 +1164,43 @@ async fn upgrade_101_forbids_framing_headers_in_parser_and_server() {
     assert!(!text.contains("transfer-encoding:"), "101 must strip Transfer-Encoding: {text:?}");
 }
 
+#[test]
+fn request_host_rejects_non_numeric_and_invalid_ports() {
+    for bad in [
+        b"GET / HTTP/1.1\r\nHost: victim.com:evil.com\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nHost: victim.com:abc\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: victim.com:99999\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: victim.com:0\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: victim.com:\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: :8080\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: [::1]:evil\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: [::1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a:b:c\r\n\r\n",
+    ] {
+        let mut headers = ParsedHeaders::default();
+        assert_eq!(
+            parse_request_head(bad, &mut headers, Limits::default()),
+            Err(ParseError::InvalidHost),
+            "bad Host header must be rejected: {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    for good in [
+        b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nHost: example.com:8443\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: [2001:db8::1]\r\n\r\n",
+    ] {
+        let mut headers = ParsedHeaders::default();
+        assert!(
+            matches!(
+                parse_request_head(good, &mut headers, Limits::default()),
+                Ok(ParseStatus::Complete(_))
+            ),
+            "valid Host header must be accepted: {:?}",
+            String::from_utf8_lossy(good)
+        );
+    }
+}
+

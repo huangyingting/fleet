@@ -515,9 +515,10 @@ pub(crate) fn parse_header_lines(
     }
 }
 
-/// Validate RFC 9112 §3.2 `Host` rules:
+/// Validate RFC 9110 §7.2 / RFC 9112 §3.2 `Host = uri-host [ ":" port ]` rules:
 /// - HTTP/1.1 MUST carry exactly one `Host` header.
-/// - Any `Host` header present MUST NOT contain whitespace, `/`, `\`, `@`, `?`, or `#`.
+/// - No whitespace, control bytes, non-ASCII, or `/ \ @ ? #`.
+/// - If a `:port` suffix is present, it MUST be a valid 1..=65535 decimal port.
 fn validate_request_host(
     buf: &[u8],
     headers: &ParsedHeaders,
@@ -530,10 +531,7 @@ fn validate_request_host(
             return Err(ParseError::InvalidHost);
         }
         let val = h.value(buf);
-        if val
-            .iter()
-            .any(|&b| matches!(b, b' ' | b'\t' | b'/' | b'\\' | b'@' | b'?' | b'#') || b >= 0x80)
-        {
+        if !is_valid_host_header(val) {
             return Err(ParseError::InvalidHost);
         }
     }
@@ -541,6 +539,58 @@ fn validate_request_host(
         return Err(ParseError::InvalidHost);
     }
     Ok(())
+}
+
+fn is_valid_host_header(val: &[u8]) -> bool {
+    if val.is_empty() {
+        return true;
+    }
+    if val
+        .iter()
+        .any(|&b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return false;
+    }
+    let port = if val[0] == b'[' {
+        let Some(end) = val.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        if end <= 1
+            || !val[1..end]
+                .iter()
+                .all(|&b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'))
+        {
+            return false;
+        }
+        let rest = &val[end + 1..];
+        if rest.is_empty() {
+            None
+        } else if let Some(p) = rest.strip_prefix(b":") {
+            Some(p)
+        } else {
+            return false;
+        }
+    } else if let Some(colon) = val.iter().position(|&b| b == b':') {
+        if colon == 0 {
+            return false;
+        }
+        Some(&val[colon + 1..])
+    } else {
+        None
+    };
+    if let Some(p) = port {
+        if p.is_empty() || p.len() > 5 || !p.iter().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let mut n = 0u32;
+        for &b in p {
+            n = n * 10 + u32::from(b - b'0');
+        }
+        if n == 0 || n > 65535 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Validate `Expect` header per RFC 9110 §10.1.1 (only `100-continue` allowed).
