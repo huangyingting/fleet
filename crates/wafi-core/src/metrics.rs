@@ -4,7 +4,8 @@
 //! per-caller analytics belong in the request log.
 
 use wafi_common::metrics::{
-    Collector, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    Collector, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry,
 };
 
 pub struct Metrics {
@@ -36,6 +37,11 @@ pub struct Metrics {
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
+    pub tcp_upstream_trips: IntCounterVec,
+    pub tcp_session_duration: HistogramVec,
+    pub fd_budget_used: IntGauge,
+    pub fd_budget_limit: IntGauge,
+    pub fd_rejected: IntCounterVec,
     pub reputation_signals: IntCounterVec,
     pub reputation_clients: IntGauge,
     pub enforcement: IntCounterVec,
@@ -211,6 +217,43 @@ impl Metrics {
             &["listener", "direction"],
         )
         .unwrap();
+        let tcp_upstream_trips = IntCounterVec::new(
+            Opts::new(
+                "tcp_upstream_trips_total",
+                "TCP upstream circuit-breaker ejections",
+            ),
+            &["listener", "upstream"],
+        )
+        .unwrap();
+        let tcp_session_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "tcp_session_duration_seconds",
+                "TCP proxy session duration in seconds",
+            )
+            .buckets(vec![
+                0.01, 0.05, 0.25, 1.0, 5.0, 30.0, 120.0, 600.0, 3600.0,
+            ]),
+            &["listener"],
+        )
+        .unwrap();
+        let fd_budget_used = IntGauge::new(
+            "fd_budget_used",
+            "Tracked socket file descriptors currently held across L7 and L4 listeners",
+        )
+        .unwrap();
+        let fd_budget_limit = IntGauge::new(
+            "fd_budget_limit",
+            "Process-wide socket file descriptor admission ceiling (0 = unbounded)",
+        )
+        .unwrap();
+        let fd_rejected = IntCounterVec::new(
+            Opts::new(
+                "fd_rejected_total",
+                "Connections rejected by the global file descriptor admission guard",
+            ),
+            &["listener"],
+        )
+        .unwrap();
         let reputation_signals = IntCounterVec::new(
             Opts::new(
                 "reputation_signals_total",
@@ -287,6 +330,11 @@ impl Metrics {
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
             Box::new(tcp_bytes.clone()),
+            Box::new(tcp_upstream_trips.clone()),
+            Box::new(tcp_session_duration.clone()),
+            Box::new(fd_budget_used.clone()),
+            Box::new(fd_budget_limit.clone()),
+            Box::new(fd_rejected.clone()),
             Box::new(reputation_signals.clone()),
             Box::new(reputation_clients.clone()),
             Box::new(enforcement.clone()),
@@ -328,6 +376,11 @@ impl Metrics {
             tcp_connections,
             tcp_active,
             tcp_bytes,
+            tcp_upstream_trips,
+            tcp_session_duration,
+            fd_budget_used,
+            fd_budget_limit,
+            fd_rejected,
             reputation_signals,
             reputation_clients,
             enforcement,

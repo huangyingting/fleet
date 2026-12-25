@@ -391,6 +391,116 @@ impl MemoryBudget {
     }
 }
 
+/// Process-wide file descriptor admission guard across L7 (HTTP) and L4 (TCP)
+/// listeners so connection floods shed gracefully *before* hitting `EMFILE`
+/// accept-loop storms.
+pub struct FdBudget {
+    max_fds: usize,
+    used: AtomicUsize,
+    used_gauge: Option<IntGauge>,
+}
+
+/// RAII permit holding `cost` file descriptor slots (e.g. 1 for an accepted
+/// HTTP client socket, 2 for a proxied TCP session holding client + upstream).
+pub struct FdPermit {
+    budget: Arc<FdBudget>,
+    cost: usize,
+}
+
+impl Drop for FdPermit {
+    fn drop(&mut self) {
+        if self.cost > 0 {
+            let prev = self.budget.used.fetch_sub(self.cost, Ordering::AcqRel);
+            if let Some(g) = &self.budget.used_gauge {
+                g.set(prev.saturating_sub(self.cost) as i64);
+            }
+        }
+    }
+}
+
+/// Detect the effective soft `RLIMIT_NOFILE` minus headroom for logs, admin,
+/// DNS, and accept sockets. Returns `0` when the limit is unbounded or cannot
+/// be queried.
+fn detect_nofile_budget() -> usize {
+    #[cfg(unix)]
+    {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rlim` is a valid mutable pointer to `libc::rlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
+            if rlim.rlim_cur == libc::RLIM_INFINITY {
+                return 0;
+            }
+            let soft = usize::try_from(rlim.rlim_cur).unwrap_or(usize::MAX);
+            // Reserve 10% (capped at 256 FDs) for listeners, files, admin, DNS.
+            let reserve = (soft / 10).clamp(32, 256);
+            return soft.saturating_sub(reserve).max(16);
+        }
+    }
+    0
+}
+
+impl FdBudget {
+    /// Create a process-wide FD budget. When `configured_max == 0`, auto-detect
+    /// from `RLIMIT_NOFILE` (minus headroom).
+    pub fn new(
+        configured_max: usize,
+        used_gauge: Option<IntGauge>,
+        limit_gauge: Option<IntGauge>,
+    ) -> Arc<Self> {
+        let max_fds = if configured_max > 0 {
+            configured_max
+        } else {
+            detect_nofile_budget()
+        };
+        if let Some(g) = &limit_gauge {
+            g.set(max_fds as i64);
+        }
+        Arc::new(Self {
+            max_fds,
+            used: AtomicUsize::new(0),
+            used_gauge,
+        })
+    }
+
+    #[inline]
+    pub fn max_fds(&self) -> usize {
+        self.max_fds
+    }
+
+    #[inline]
+    pub fn used_fds(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Try to reserve `cost` FDs without blocking. Always succeeds if the
+    /// budget is unbounded (`max_fds == 0`) or `cost == 0`.
+    pub fn try_acquire(self: &Arc<Self>, cost: usize) -> Option<FdPermit> {
+        if self.max_fds == 0 || cost == 0 {
+            return Some(FdPermit {
+                budget: self.clone(),
+                cost: 0,
+            });
+        }
+        let max = self.max_fds;
+        let prev = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(cost).filter(|&next| next <= max)
+            })
+            .ok()?;
+        if let Some(g) = &self.used_gauge {
+            g.set((prev + cost) as i64);
+        }
+        Some(FdPermit {
+            budget: self.clone(),
+            cost,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +582,22 @@ mod tests {
         assert_eq!(budget.used_bytes(), 1000);
         drop((p1, p2));
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn fd_budget_enforces_cap_and_releases_on_drop() {
+        let fds = FdBudget::new(5, None, None);
+        assert_eq!(fds.max_fds(), 5);
+        let p1 = fds.try_acquire(2).unwrap();
+        let p2 = fds.try_acquire(2).unwrap();
+        assert_eq!(fds.used_fds(), 4);
+        assert!(fds.try_acquire(2).is_none());
+        let p3 = fds.try_acquire(1).unwrap();
+        assert_eq!(fds.used_fds(), 5);
+        drop(p1);
+        assert_eq!(fds.used_fds(), 3);
+        let p4 = fds.try_acquire(2).unwrap();
+        drop((p2, p3, p4));
+        assert_eq!(fds.used_fds(), 0);
     }
 }

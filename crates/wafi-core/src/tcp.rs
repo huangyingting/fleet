@@ -1,46 +1,280 @@
-//! Layer-4 proxies (`[[tcp]]`): TCP listeners that forward connections to
-//! upstreams, for databases, message brokers or any TLS service by name.
+//! Layer-4 proxies (`[[tcp]]`): hardened TCP listeners that forward connections
+//! to upstreams for databases, SSH, message brokers, or TLS services by SNI.
 //!
-//! * TLS: bytes as they come, terminated by the gateway (its certificates),
-//!   or passed through untouched and routed by the ClientHello's name.
-//! * Protection: bans (as for HTTP; the XDP filter covers every port),
-//!   an allow list, connection caps (per client, IPv6 per /64), idle
-//!   connections closed.
-//! * Upstreams in turn, the next when one refuses; a PROXY protocol v2
-//!   header tells them the client; TLS to them if asked.
-//! * Stream filters (proxy-wasm plugins) see and may change the data both
-//!   ways, hold it back, or close the connection.
-//! * Reloads hand the listener over; open connections go on for
-//!   `drain_secs`.
+//! * TLS: raw bytes, terminated by the gateway (its certificates), or passed
+//!   through untouched and routed by the ClientHello's SNI name.
+//! * Inbound & outbound PROXY protocol: accepts v1/v2 from trusted proxies
+//!   (zero-over-read so SNI peek and TLS accept work seamlessly) and emits
+//!   outbound PROXY protocol v2 headers with the real client address.
+//! * Protection: global FD budget guard, bans, allow list, per-IP connection
+//!   caps and connection-rate limits, per-upstream bulkheads, passive circuit
+//!   breakers, and TCP keepalive + Linux `TCP_USER_TIMEOUT` on both sockets.
+//! * Relay: deadlock-free concurrent bidirectional relay with zero per-chunk
+//!   allocations (on filter-less fast path), exact half-close (`SHUT_WR`),
+//!   bounded `write_timeout_ms`, atomic-timestamp `idle_timeout_secs` watchdog,
+//!   and hard `max_session_secs` deadlines.
+//! * Reloads hand the listener over; open connections drain for `drain_secs`.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::config::{TcpProxy, TcpTls, host_port};
+use crate::bulkhead::{Bulkhead, BulkheadPermit};
+use crate::config::{TcpLbPolicy, TcpProxy, TcpTls, host_port};
 use crate::edge::ConnectionLimiter;
 use crate::ext::{Gateway, StreamContext, StreamSession};
+use crate::proxy_proto::ProxyHeader;
+use crate::ratelimit::IpRateLimiter;
 use crate::security::ipset::{IpSet, client_key};
+use crate::upstream_pool::PoolPolicy;
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+fn now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+struct TcpUpstream {
+    spec: String,
+    active: AtomicUsize,
+    consecutive_failures: AtomicU32,
+    circuit_open_until: AtomicU64,
+    bulkhead: Option<Arc<Bulkhead>>,
+}
+
+impl TcpUpstream {
+    fn new(spec: String, max_connections: usize) -> Arc<Self> {
+        let bulkhead = (max_connections > 0)
+            .then(|| Bulkhead::new(max_connections, Duration::ZERO, 1, false, 1));
+        Arc::new(Self {
+            spec,
+            active: AtomicUsize::new(0),
+            consecutive_failures: AtomicU32::new(0),
+            circuit_open_until: AtomicU64::new(0),
+            bulkhead,
+        })
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_healthy(&self) -> bool {
+        let until = self.circuit_open_until.load(Ordering::Acquire);
+        until == 0 || now_ms() >= until
+    }
+
+    #[inline]
+    fn has_capacity(&self) -> bool {
+        self.bulkhead.as_ref().is_none_or(|b| b.has_capacity())
+    }
+
+    fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.circuit_open_until.store(0, Ordering::Release);
+    }
+
+    /// Record a connect failure. Returns `true` when the circuit newly opens.
+    fn record_failure(&self, open_ms: u64, threshold: u32) -> bool {
+        if open_ms == 0 {
+            return false;
+        }
+        let fails = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        if fails < threshold.max(1) {
+            return false;
+        }
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        let until = now_ms().saturating_add(open_ms);
+        let prev = self.circuit_open_until.swap(until, Ordering::AcqRel);
+        prev == 0 || now_ms() >= prev
+    }
+}
+
+struct UpstreamSessionGuard {
+    upstream: Arc<TcpUpstream>,
+    _permit: Option<BulkheadPermit>,
+}
+
+impl UpstreamSessionGuard {
+    fn acquire(upstream: Arc<TcpUpstream>, permit: Option<BulkheadPermit>) -> Self {
+        upstream.active.fetch_add(1, Ordering::AcqRel);
+        Self {
+            upstream,
+            _permit: permit,
+        }
+    }
+}
+
+impl Drop for UpstreamSessionGuard {
+    fn drop(&mut self) {
+        self.upstream.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct UpstreamPool {
+    upstreams: Vec<Arc<TcpUpstream>>,
+    next: AtomicUsize,
+    lb: TcpLbPolicy,
+}
+
+impl UpstreamPool {
+    fn new(specs: &[String], lb: TcpLbPolicy, max_upstream_connections: usize) -> Self {
+        Self {
+            upstreams: specs
+                .iter()
+                .map(|s| TcpUpstream::new(s.clone(), max_upstream_connections))
+                .collect(),
+            next: AtomicUsize::new(0),
+            lb,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.upstreams.is_empty()
+    }
+
+    /// Ordered candidate list honoring health, per-upstream bulkhead capacity,
+    /// and the configured LB policy. Tripped upstreams are skipped whenever at
+    /// least one healthy upstream exists; if every upstream is tripped, all
+    /// are returned in rotation order so recovery probes can still connect.
+    fn ordered(&self, client_ip: IpAddr) -> Vec<Arc<TcpUpstream>> {
+        let n = self.upstreams.len();
+        if n <= 1 {
+            return self.upstreams.clone();
+        }
+        let mut ready: Vec<usize> = Vec::with_capacity(n);
+        let mut busy_healthy: Vec<usize> = Vec::new();
+        let mut tripped: Vec<usize> = Vec::new();
+        for (i, u) in self.upstreams.iter().enumerate() {
+            if u.is_healthy() {
+                if u.has_capacity() {
+                    ready.push(i);
+                } else {
+                    busy_healthy.push(i);
+                }
+            } else {
+                tripped.push(i);
+            }
+        }
+
+        let mut out = Vec::with_capacity(n);
+        if !ready.is_empty() {
+            self.append_ordered(&ready, client_ip, &mut out);
+        }
+        if !busy_healthy.is_empty() {
+            self.append_ordered(&busy_healthy, client_ip, &mut out);
+        }
+        // Only fall back to tripped upstreams when zero healthy peers remain.
+        if out.is_empty() && !tripped.is_empty() {
+            self.append_ordered(&tripped, client_ip, &mut out);
+        }
+        out
+    }
+
+    fn append_ordered(
+        &self,
+        indices: &[usize],
+        client_ip: IpAddr,
+        out: &mut Vec<Arc<TcpUpstream>>,
+    ) {
+        let len = indices.len();
+        if len == 0 {
+            return;
+        }
+        match self.lb {
+            TcpLbPolicy::First => {
+                for &i in indices {
+                    out.push(self.upstreams[i].clone());
+                }
+            }
+            TcpLbPolicy::RoundRobin => {
+                let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
+                for k in 0..len {
+                    out.push(self.upstreams[indices[(start + k) % len]].clone());
+                }
+            }
+            TcpLbPolicy::LeastConn => {
+                let start = self.next.fetch_add(1, Ordering::Relaxed);
+                let mut ranked: Vec<(usize, usize, usize)> = (0..len)
+                    .map(|k| {
+                        let idx = indices[(start + k) % len];
+                        (self.upstreams[idx].active(), k, idx)
+                    })
+                    .collect();
+                ranked.sort_unstable();
+                for (_, _, idx) in ranked {
+                    out.push(self.upstreams[idx].clone());
+                }
+            }
+            TcpLbPolicy::IpHash => {
+                let start = ip_hash_index(client_ip, len);
+                for k in 0..len {
+                    out.push(self.upstreams[indices[(start + k) % len]].clone());
+                }
+            }
+        }
+    }
+}
+
+fn ip_hash_index(ip: IpAddr, len: usize) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => mix(&mut h, &v4.octets()),
+        IpAddr::V6(v6) => mix(&mut h, &v6.octets()),
+    }
+    (h as usize) % len.max(1)
+}
 
 struct Listener {
     gw: Arc<Gateway>,
     proxy: TcpProxy,
     allow: IpSet,
+    trusted_proxies: IpSet,
     limiter: Arc<ConnectionLimiter>,
+    ip_limiter: Option<IpRateLimiter>,
     /// TLS termination (ALPN cleared: no HTTP here).
     tls: Option<tokio_rustls::TlsAcceptor>,
     /// TLS to upstreams with settings (client certificate, private CA).
     upstream_tls: Option<crate::upstream_tls::TlsClients>,
-    next: AtomicUsize,
+    default_pool: UpstreamPool,
+    route_pools: BTreeMap<String, UpstreamPool>,
+    socket_policy: PoolPolicy,
+}
+
+impl Listener {
+    fn pool_for(&self, server_name: Option<&str>) -> Option<&UpstreamPool> {
+        if self.proxy.tls == TcpTls::Passthrough {
+            if let Some(name) = server_name {
+                if let Some(pool) = self.route_pools.get(name) {
+                    return Some(pool);
+                }
+                if let Some((_, rest)) = name.split_once('.')
+                    && let Some(pool) = self.route_pools.get(&format!("*.{rest}"))
+                {
+                    return Some(pool);
+                }
+            }
+            return (!self.default_pool.is_empty()).then_some(&self.default_pool);
+        }
+        (!self.default_pool.is_empty()).then_some(&self.default_pool)
+    }
 }
 
 /// Serve one `[[tcp]]` listener until `stop` turns true, then let open
@@ -67,26 +301,59 @@ pub async fn serve(
         .metrics
         .tcp_connections
         .with_label_values(&[proxy.name.as_str(), "limit"]);
+    let socket_policy = PoolPolicy {
+        tcp_keepalive: (proxy.tcp_keepalive_secs > 0)
+            .then(|| Duration::from_secs(proxy.tcp_keepalive_secs)),
+        tcp_user_timeout: (proxy.tcp_user_timeout_ms > 0)
+            .then(|| Duration::from_millis(proxy.tcp_user_timeout_ms)),
+        ..PoolPolicy::default()
+    };
     let upstream_tls = proxy
         .upstream_tls
         .settings()
         .map(|t| {
-            crate::upstream_tls::TlsClients::new(t, Duration::from_millis(proxy.connect_timeout_ms))
+            crate::upstream_tls::TlsClients::new_with_policy(
+                t,
+                Duration::from_millis(proxy.connect_timeout_ms),
+                socket_policy,
+                (proxy.write_timeout_ms > 0).then(|| Duration::from_millis(proxy.write_timeout_ms)),
+            )
         })
         .transpose()
         .with_context(|| format!("tcp {}", proxy.name))?;
+    let default_pool = UpstreamPool::new(
+        &proxy.upstreams,
+        proxy.lb,
+        proxy.max_upstream_connections,
+    );
+    let route_pools = proxy
+        .routes
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                UpstreamPool::new(v, proxy.lb, proxy.max_upstream_connections),
+            )
+        })
+        .collect();
+    let ip_limiter = (proxy.connections_per_minute_per_ip > 0)
+        .then(|| IpRateLimiter::new(proxy.connections_per_minute_per_ip));
     let state = Arc::new(Listener {
         upstream_tls,
         allow: IpSet::parse(proxy.allow.iter().map(String::as_str))?,
+        trusted_proxies: trusted.clone(),
         limiter: ConnectionLimiter::new(
             proxy.max_connections,
             proxy.max_connections_per_ip,
             trusted,
             refused,
         ),
+        ip_limiter,
         gw: gw.clone(),
         tls,
-        next: AtomicUsize::new(0),
+        default_pool,
+        route_pools,
+        socket_policy,
         proxy,
     });
     let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -95,9 +362,16 @@ pub async fn serve(
     let mut connections = tokio::task::JoinSet::new();
     let stopped = crate::edge::until_set(stop);
     tokio::pin!(stopped);
+    let mut sweep = tokio::time::interval(Duration::from_secs(30));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = &mut stopped => break,
+            _ = sweep.tick(), if state.ip_limiter.is_some() => {
+                if let Some(lim) = &state.ip_limiter {
+                    lim.sweep();
+                }
+            }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 let (tcp, peer) = match accepted {
@@ -147,42 +421,85 @@ pub async fn serve(
 /// One connection, to its end; returns the outcome for metrics.
 async fn connection(
     state: &Arc<Listener>,
-    tcp: TcpStream,
+    mut tcp: TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<&'static str> {
     let app = &state.gw.app;
     let proxy = &state.proxy;
-    let ip = peer.ip().to_canonical();
+    let Some(_fd_permit) = app.fd_budget.try_acquire(2) else {
+        app.metrics
+            .fd_rejected
+            .with_label_values(&[proxy.name.as_str()])
+            .inc();
+        return Ok("fd_limit");
+    };
+    crate::upstream_pool::configure_tcp_socket(&tcp, state.socket_policy);
+
+    let handshake = Duration::from_millis(app.config.edge.tls_handshake_timeout_ms);
+    let mut local = tcp.local_addr()?;
+    let peer_ip = peer.ip().to_canonical();
+    let mut client_addr = SocketAddr::new(peer_ip, peer.port());
+
+    // Inbound PROXY protocol v1/v2 (only accepted from configured trusted proxies).
+    if proxy.accept_proxy_protocol {
+        if !state.trusted_proxies.contains(peer_ip) {
+            return Ok("untrusted_proxy_protocol");
+        }
+        match tokio::time::timeout(handshake, crate::proxy_proto::read_header(&mut tcp)).await {
+            Ok(Ok(ProxyHeader::Proxied {
+                client,
+                destination,
+            })) => {
+                client_addr = SocketAddr::new(client.ip().to_canonical(), client.port());
+                local = destination;
+            }
+            Ok(Ok(ProxyHeader::Local)) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(tcp = %proxy.name, %peer, error = %format!("{e:#}"), "invalid inbound PROXY header");
+                return Ok("bad_proxy_protocol");
+            }
+            Err(_) => return Ok("bad_proxy_protocol"),
+        }
+    }
+
+    let ip = client_addr.ip().to_canonical();
     if !app.security.client_ip.is_trusted(ip) && app.security.state.banned(ip).is_some() {
         return Ok("banned");
     }
     if !proxy.allow.is_empty() && !state.allow.contains(ip) {
         return Ok("not_allowed");
     }
+    if let Some(ip_limiter) = &state.ip_limiter
+        && !state.trusted_proxies.contains(ip)
+        && ip_limiter.check(client_key(ip)).is_err()
+    {
+        return Ok("rate_limited");
+    }
     let Some(_guard) = state.limiter.try_acquire(client_key(ip)) else {
         return Ok("limit");
     };
-    tcp.set_nodelay(true)?;
-    let local = tcp.local_addr()?;
-    let handshake = Duration::from_millis(app.config.edge.tls_handshake_timeout_ms);
 
     // Where it goes: passthrough routes by the name in the ClientHello,
     // read without consuming it.
     let mut server_name = None;
-    let upstreams: &[String] = match proxy.tls {
+    let pool = match proxy.tls {
         TcpTls::Passthrough => {
             let hello = tokio::time::timeout(handshake, crate::security::ja4::peek_hello(&tcp))
                 .await
                 .ok()
                 .flatten();
             server_name = hello.as_deref().and_then(crate::security::ja4::server_name);
-            match route(proxy, server_name.as_deref()) {
-                Some(list) => list,
+            match state.pool_for(server_name.as_deref()) {
+                Some(pool) => pool,
                 None => return Ok("no_route"),
             }
         }
-        _ => &proxy.upstreams,
+        _ => match state.pool_for(None) {
+            Some(pool) => pool,
+            None => return Ok("no_route"),
+        },
     };
+
     let client: Box<dyn Io> = match &state.tls {
         Some(acceptor) => {
             let stream = tokio::time::timeout(handshake, acceptor.accept(tcp))
@@ -199,7 +516,7 @@ async fn connection(
 
     let ctx = StreamContext {
         listener: proxy.name.clone(),
-        client: SocketAddr::new(ip, peer.port()),
+        client: client_addr,
         local,
         server_name,
     };
@@ -214,21 +531,34 @@ async fn connection(
         sessions.push(session);
     }
 
-    let Some(upstream) = connect(state, upstreams, ctx.client, local).await else {
-        return Ok("upstream_unavailable");
+    let (upstream, _up_guard) = match connect_pool(state, pool, ctx.client, local).await {
+        ConnectResult::Connected(stream, guard) => (stream, guard),
+        ConnectResult::Saturated => return Ok("upstream_saturated"),
+        ConnectResult::Unavailable => return Ok("upstream_unavailable"),
     };
+
     let active = app
         .metrics
         .tcp_active
         .with_label_values(&[proxy.name.as_str()]);
     active.inc();
-    let result = relay(state, client, upstream, &mut sessions).await;
+    let started = Instant::now();
+    let outcome = if sessions.is_empty() {
+        relay_direct(state, client, upstream).await
+    } else {
+        relay_filtered(state, client, upstream, &mut sessions).await
+    };
     active.dec();
-    result.map(|()| "completed")
+    app.metrics
+        .tcp_session_duration
+        .with_label_values(&[proxy.name.as_str()])
+        .observe(started.elapsed().as_secs_f64());
+    outcome
 }
 
 /// The upstreams for a passthrough connection's name: an exact route, a
 /// wildcard one, or the default list.
+#[cfg(test)]
 fn route<'a>(proxy: &'a TcpProxy, name: Option<&str>) -> Option<&'a [String]> {
     if let Some(name) = name {
         if let Some(list) = proxy.routes.get(name) {
@@ -243,25 +573,67 @@ fn route<'a>(proxy: &'a TcpProxy, name: Option<&str>) -> Option<&'a [String]> {
     (!proxy.upstreams.is_empty()).then_some(proxy.upstreams.as_slice())
 }
 
-/// Connect to the upstreams in turn from the next in rotation.
-async fn connect(
+enum ConnectResult {
+    Connected(Box<dyn Io>, UpstreamSessionGuard),
+    Saturated,
+    Unavailable,
+}
+
+/// Connect to the ordered upstreams from `pool`, honoring per-upstream
+/// bulkheads and recording passive circuit-breaker failures.
+async fn connect_pool(
     state: &Listener,
-    upstreams: &[String],
+    pool: &UpstreamPool,
     client: SocketAddr,
     local: SocketAddr,
-) -> Option<Box<dyn Io>> {
+) -> ConnectResult {
     let proxy = &state.proxy;
-    let start = state.next.fetch_add(1, Ordering::Relaxed);
-    for i in 0..upstreams.len() {
-        let spec = &upstreams[(start + i) % upstreams.len()];
-        match connect_one(state, spec, client, local).await {
-            Ok(stream) => return Some(stream),
+    let candidates = pool.ordered(client.ip());
+    let mut saw_saturated = false;
+    let mut attempted_any = false;
+    for up in candidates {
+        let permit = match &up.bulkhead {
+            Some(bh) => match bh.try_acquire() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    saw_saturated = true;
+                    continue;
+                }
+            },
+            None => None,
+        };
+        attempted_any = true;
+        match connect_one(state, &up.spec, client, local).await {
+            Ok(stream) => {
+                up.record_success();
+                let guard = UpstreamSessionGuard::acquire(up, permit);
+                return ConnectResult::Connected(stream, guard);
+            }
             Err(e) => {
-                tracing::warn!(tcp = %proxy.name, upstream = %spec, error = %format!("{e:#}"), "upstream unavailable");
+                drop(permit);
+                if up.record_failure(proxy.circuit_open_ms, proxy.circuit_consecutive_failures) {
+                    state
+                        .gw
+                        .app
+                        .metrics
+                        .tcp_upstream_trips
+                        .with_label_values(&[proxy.name.as_str(), up.spec.as_str()])
+                        .inc();
+                }
+                tracing::warn!(
+                    tcp = %proxy.name,
+                    upstream = %up.spec,
+                    error = %format!("{e:#}"),
+                    "upstream unavailable"
+                );
             }
         }
     }
-    None
+    if saw_saturated && !attempted_any {
+        ConnectResult::Saturated
+    } else {
+        ConnectResult::Unavailable
+    }
 }
 
 async fn connect_one(
@@ -278,9 +650,10 @@ async fn connect_one(
     )
     .await
     .context("connecting timed out")??;
-    tcp.set_nodelay(true)?;
+    crate::upstream_pool::configure_tcp_socket(&tcp, state.socket_policy);
     if proxy.proxy_protocol {
-        tcp.write_all(&proxy_v2(client, local)).await?;
+        let hdr = proxy_v2(client, local);
+        write_with_timeout(&mut tcp, &hdr, write_timeout_opt(proxy)).await?;
     }
     if !proxy.upstream_tls.enabled() {
         return Ok(Box::new(tcp));
@@ -291,10 +664,14 @@ async fn connect_one(
         Some(clients) => clients.current().tcp.clone(),
         None => upstream_tls()?,
     };
-    let stream = tokio_rustls::TlsConnector::from(config)
-        .connect(name, tcp)
-        .await
-        .context("TLS to the upstream")?;
+    let handshake = Duration::from_millis(state.gw.app.config.edge.tls_handshake_timeout_ms);
+    let stream = tokio::time::timeout(
+        handshake,
+        tokio_rustls::TlsConnector::from(config).connect(name, tcp),
+    )
+    .await
+    .context("upstream TLS handshake timed out")?
+    .context("TLS to the upstream")?;
     Ok(Box::new(stream))
 }
 
@@ -342,14 +719,179 @@ pub fn proxy_v2(client: SocketAddr, local: SocketAddr) -> Vec<u8> {
     out
 }
 
-/// Copy both ways through the stream filters until both sides are done, a
-/// filter closes the connection, or it is idle too long.
-async fn relay(
+#[inline]
+fn write_timeout_opt(proxy: &TcpProxy) -> Option<Duration> {
+    (proxy.write_timeout_ms > 0).then(|| Duration::from_millis(proxy.write_timeout_ms))
+}
+
+#[inline]
+fn relay_buf_size(proxy: &TcpProxy) -> usize {
+    proxy.relay_buffer_bytes.clamp(4 * 1024, 256 * 1024)
+}
+
+enum RelayError {
+    WriteTimeout,
+    Io(anyhow::Error),
+}
+
+async fn write_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    timeout_opt: Option<Duration>,
+) -> std::result::Result<(), RelayError> {
+    match timeout_opt {
+        Some(limit) => match tokio::time::timeout(limit, writer.write_all(data)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(RelayError::Io(e.into())),
+            Err(_) => Err(RelayError::WriteTimeout),
+        },
+        None => writer
+            .write_all(data)
+            .await
+            .map_err(|e| RelayError::Io(e.into())),
+    }
+}
+
+impl From<RelayError> for anyhow::Error {
+    fn from(e: RelayError) -> Self {
+        match e {
+            RelayError::WriteTimeout => anyhow!("write timed out"),
+            RelayError::Io(err) => err,
+        }
+    }
+}
+
+/// Lazy idle watchdog: sleeps until `last_activity + idle` without resetting
+/// the Tokio timer wheel on every data chunk.
+async fn idle_watchdog(start: Instant, last_activity_ms: &AtomicU64, idle: Duration) {
+    let idle_ms = idle.as_millis() as u64;
+    if idle_ms == 0 {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let sleep = tokio::time::sleep(idle);
+    tokio::pin!(sleep);
+    loop {
+        sleep.as_mut().await;
+        let now = start.elapsed().as_millis() as u64;
+        let last = last_activity_ms.load(Ordering::Relaxed);
+        let elapsed = now.saturating_sub(last);
+        if elapsed >= idle_ms {
+            return;
+        }
+        let rem = Duration::from_millis(idle_ms - elapsed);
+        sleep.as_mut().reset(tokio::time::Instant::now() + rem);
+    }
+}
+
+async fn max_session_deadline(max_secs: u64) {
+    if max_secs == 0 {
+        std::future::pending::<()>().await;
+    } else {
+        tokio::time::sleep(Duration::from_secs(max_secs)).await;
+    }
+}
+
+async fn pump_one<R, W>(
+    mut reader: R,
+    mut writer: W,
+    buf_len: usize,
+    write_to: Option<Duration>,
+    start: Instant,
+    activity: &AtomicU64,
+    counter: wafi_common::metrics::IntCounter,
+) -> std::result::Result<(), RelayError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; buf_len];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|e| RelayError::Io(e.into()))?;
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(());
+        }
+        activity.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        write_with_timeout(&mut writer, &buf[..n], write_to).await?;
+        activity.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        counter.inc_by(n as u64);
+    }
+}
+
+/// Zero-allocation, deadlock-free concurrent bidirectional relay used whenever
+/// no stream filters are installed. Both directions pump independently with
+/// exact half-close (`SHUT_WR`), bounded write timeouts, an atomic idle
+/// watchdog, and an optional hard max-session deadline.
+async fn relay_direct(
+    state: &Listener,
+    client: Box<dyn Io>,
+    upstream: Box<dyn Io>,
+) -> anyhow::Result<&'static str> {
+    let metrics = &state.gw.app.metrics;
+    let name = state.proxy.name.as_str();
+    let sent_up = metrics.tcp_bytes.with_label_values(&[name, "upstream"]);
+    let sent_down = metrics.tcp_bytes.with_label_values(&[name, "downstream"]);
+    let idle = Duration::from_secs(state.proxy.idle_timeout_secs);
+    let write_to = write_timeout_opt(&state.proxy);
+    let buf_len = relay_buf_size(&state.proxy);
+    let max_session = state.proxy.max_session_secs;
+
+    let (client_read, client_write) = tokio::io::split(client);
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    let start = Instant::now();
+    let last_activity_ms = AtomicU64::new(0);
+
+    let c2u = pump_one(
+        client_read,
+        upstream_write,
+        buf_len,
+        write_to,
+        start,
+        &last_activity_ms,
+        sent_up,
+    );
+    let u2c = pump_one(
+        upstream_read,
+        client_write,
+        buf_len,
+        write_to,
+        start,
+        &last_activity_ms,
+        sent_down,
+    );
+
+    tokio::select! {
+        res = async { tokio::try_join!(c2u, u2c) } => match res {
+            Ok(((), ())) => Ok("completed"),
+            Err(RelayError::WriteTimeout) => {
+                tracing::debug!(tcp = %name, "TCP write timed out");
+                Ok("write_timeout")
+            }
+            Err(RelayError::Io(e)) => Err(e),
+        },
+        _ = idle_watchdog(start, &last_activity_ms, idle) => {
+            tracing::debug!(tcp = %name, "idle connection closed");
+            Ok("idle_timeout")
+        }
+        _ = max_session_deadline(max_session) => {
+            tracing::debug!(tcp = %name, "max session duration reached");
+            Ok("max_session")
+        }
+    }
+}
+
+/// Copy both ways through stream filters until both sides are done, a filter
+/// closes the connection, or idle / write / max-session limits expire.
+async fn relay_filtered(
     state: &Listener,
     client: Box<dyn Io>,
     upstream: Box<dyn Io>,
     sessions: &mut [Box<dyn StreamSession>],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<&'static str> {
     let metrics = &state.gw.app.metrics;
     let name = state.proxy.name.as_str();
     let (sent_up, sent_down) = (
@@ -357,30 +899,48 @@ async fn relay(
         metrics.tcp_bytes.with_label_values(&[name, "downstream"]),
     );
     let idle = Duration::from_secs(state.proxy.idle_timeout_secs);
+    let write_to = write_timeout_opt(&state.proxy);
+    let buf_len = relay_buf_size(&state.proxy);
+    let max_session = state.proxy.max_session_secs;
+
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
-    let mut from_client = vec![0u8; 16 * 1024];
-    let mut from_upstream = vec![0u8; 16 * 1024];
+    let mut from_client = vec![0u8; buf_len];
+    let mut from_upstream = vec![0u8; buf_len];
     let (mut client_open, mut upstream_open) = (true, true);
+    let start = Instant::now();
+    let last_activity_ms = AtomicU64::new(0);
+    let watchdog = idle_watchdog(start, &last_activity_ms, idle);
+    tokio::pin!(watchdog);
+    let max_deadline = max_session_deadline(max_session);
+    tokio::pin!(max_deadline);
+
     while client_open || upstream_open {
         tokio::select! {
             read = client_read.read(&mut from_client), if client_open => {
                 let n = read?;
                 let end = n == 0;
                 client_open = !end;
+                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let mut data = Bytes::copy_from_slice(&from_client[..n]);
                 for session in sessions.iter_mut() {
                     let out = session.downstream(data, end).await?;
                     if out.close {
-                        return Ok(());
+                        return Ok("completed");
                     }
                     data = out.data;
                 }
                 if !data.is_empty() {
-                    upstream_write.write_all(&data).await?;
-                    sent_up.inc_by(data.len() as u64);
+                    match write_with_timeout(&mut upstream_write, &data, write_to).await {
+                        Ok(()) => {
+                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            sent_up.inc_by(data.len() as u64);
+                        }
+                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                        Err(RelayError::Io(e)) => return Err(e),
+                    }
                 }
-                                if end {
+                if end {
                     tracing::debug!(tcp = %name, "client closed its side");
                     let _ = upstream_write.shutdown().await;
                 }
@@ -389,30 +949,41 @@ async fn relay(
                 let n = read?;
                 let end = n == 0;
                 upstream_open = !end;
+                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let mut data = Bytes::copy_from_slice(&from_upstream[..n]);
                 for session in sessions.iter_mut().rev() {
                     let out = session.upstream(data, end).await?;
                     if out.close {
-                        return Ok(());
+                        return Ok("completed");
                     }
                     data = out.data;
                 }
                 if !data.is_empty() {
-                    client_write.write_all(&data).await?;
-                    sent_down.inc_by(data.len() as u64);
+                    match write_with_timeout(&mut client_write, &data, write_to).await {
+                        Ok(()) => {
+                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            sent_down.inc_by(data.len() as u64);
+                        }
+                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                        Err(RelayError::Io(e)) => return Err(e),
+                    }
                 }
-                                if end {
+                if end {
                     tracing::debug!(tcp = %name, "upstream closed its side");
                     let _ = client_write.shutdown().await;
                 }
             }
-            _ = tokio::time::sleep(idle) => {
+            _ = &mut watchdog => {
                 tracing::debug!(tcp = %name, "idle connection closed");
-                return Ok(());
+                return Ok("idle_timeout");
+            }
+            _ = &mut max_deadline => {
+                tracing::debug!(tcp = %name, "max session duration reached");
+                return Ok("max_session");
             }
         }
     }
-    Ok(())
+    Ok("completed")
 }
 
 #[cfg(test)]
@@ -448,5 +1019,26 @@ mod tests {
         assert_eq!(route(&proxy, Some("x.b.example.com")).unwrap(), ["b:1"]);
         assert_eq!(route(&proxy, Some("x.y.b.example.com")).unwrap(), ["d:1"]);
         assert_eq!(route(&proxy, None).unwrap(), ["d:1"]);
+    }
+
+    #[test]
+    fn least_conn_and_circuit_breaker_ordering() {
+        let pool = UpstreamPool::new(
+            &["a:1".into(), "b:2".into(), "c:3".into()],
+            TcpLbPolicy::LeastConn,
+            0,
+        );
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        pool.upstreams[0].active.store(5, Ordering::Relaxed);
+        pool.upstreams[1].active.store(1, Ordering::Relaxed);
+        pool.upstreams[2].active.store(3, Ordering::Relaxed);
+        let order: Vec<String> = pool.ordered(ip).into_iter().map(|u| u.spec.clone()).collect();
+        assert_eq!(order, ["b:2", "c:3", "a:1"]);
+
+        // Trip b:2 after 2 failures -> skipped completely while healthy peers exist.
+        assert!(!pool.upstreams[1].record_failure(60_000, 2));
+        assert!(pool.upstreams[1].record_failure(60_000, 2));
+        let order: Vec<String> = pool.ordered(ip).into_iter().map(|u| u.spec.clone()).collect();
+        assert_eq!(order, ["c:3", "a:1"]);
     }
 }

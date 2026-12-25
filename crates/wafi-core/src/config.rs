@@ -808,6 +808,14 @@ pub struct TcpProxy {
     /// Send upstreams a PROXY protocol v2 header with the client address.
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// Accept an inbound PROXY protocol v1/v2 header from `edge.trusted_proxies`
+    /// to recover the real client IP before allowlist, ban, SNI, or TLS stages.
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
+    /// Load-balancing policy across TCP upstreams (`round_robin`, `least_conn`,
+    /// `ip_hash`, `first`). `least_conn` is recommended for long-lived DB/SSH.
+    #[serde(default)]
+    pub lb: TcpLbPolicy,
     /// `tls = "terminate"`: clients must present a certificate of
     /// `[client_certs]`.
     #[serde(default)]
@@ -820,17 +828,60 @@ pub struct TcpProxy {
     pub max_connections: usize,
     #[serde(default = "default_tcp_connections_per_ip")]
     pub max_connections_per_ip: usize,
+    /// Per-upstream active connection bulkhead (`0` = unlimited). When one
+    /// upstream reaches this cap, new connections spill to an idle peer.
+    #[serde(default)]
+    pub max_upstream_connections: usize,
+    /// Per-IP new connection rate limit per minute (`0` = unlimited). Protects
+    /// DB/SSH backends against connection storms and brute-force floods.
+    #[serde(default)]
+    pub connections_per_minute_per_ip: u32,
     #[serde(default = "default_tcp_connect_timeout")]
     pub connect_timeout_ms: u64,
+    /// Maximum time to wait for a single write chunk to flush (`0` = disabled).
+    /// Prevents slow-read clients or stalled upstreams from pinning sessions.
+    #[serde(default = "default_tcp_write_timeout")]
+    pub write_timeout_ms: u64,
     /// Silence in both directions after which a connection is closed.
     #[serde(default = "default_tcp_idle")]
     pub idle_timeout_secs: u64,
+    /// Hard wall-clock cap on a single TCP session (`0` = unlimited). Defeats
+    /// trickle keepalives and forces periodic re-authentication when needed.
+    #[serde(default)]
+    pub max_session_secs: u64,
+    /// TCP keepalive idle probe interval on both client and upstream sockets
+    /// (`0` = disabled). Reaps half-open dead peers promptly.
+    #[serde(default = "default_tcp_keepalive")]
+    pub tcp_keepalive_secs: u64,
+    /// Linux `TCP_USER_TIMEOUT` on client and upstream sockets (`0` = disabled).
+    #[serde(default = "default_tcp_user_timeout")]
+    pub tcp_user_timeout_ms: u64,
+    /// Passive circuit-breaker ejection window after consecutive upstream
+    /// connect failures (`0` = disabled).
+    #[serde(default = "default_tcp_circuit_open")]
+    pub circuit_open_ms: u64,
+    /// Consecutive connect failures required to eject a TCP upstream.
+    #[serde(default = "default_tcp_circuit_failures")]
+    pub circuit_consecutive_failures: u32,
+    /// Per-direction relay buffer size in bytes (clamped to 4 KiB..256 KiB).
+    #[serde(default = "default_tcp_relay_buffer")]
+    pub relay_buffer_bytes: usize,
     /// After a reload or stop, how long open connections may go on.
     #[serde(default = "default_tcp_drain")]
     pub drain_secs: u64,
     /// Stream filters (proxy-wasm plugins), in order.
     #[serde(default)]
     pub plugins: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpLbPolicy {
+    #[default]
+    RoundRobin,
+    LeastConn,
+    IpHash,
+    First,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -856,8 +907,26 @@ fn default_tcp_connections_per_ip() -> usize {
 fn default_tcp_connect_timeout() -> u64 {
     5_000
 }
+fn default_tcp_write_timeout() -> u64 {
+    30_000
+}
 fn default_tcp_idle() -> u64 {
     600
+}
+fn default_tcp_keepalive() -> u64 {
+    60
+}
+fn default_tcp_user_timeout() -> u64 {
+    30_000
+}
+fn default_tcp_circuit_open() -> u64 {
+    10_000
+}
+fn default_tcp_circuit_failures() -> u32 {
+    3
+}
+fn default_tcp_relay_buffer() -> usize {
+    32 * 1024
 }
 fn default_tcp_drain() -> u64 {
     60
@@ -1178,6 +1247,9 @@ pub struct Edge {
     /// Process-wide cap on concurrently buffered HTTP request bodies (bytes;
     /// `0` = unlimited). Prevents many slow uploads from exhausting gateway RAM.
     pub max_buffered_body_bytes: usize,
+    /// Process-wide soft file descriptor admission budget across L7 + L4
+    /// listeners (`0` = auto-detect from `RLIMIT_NOFILE` minus safety headroom).
+    pub max_open_fds: usize,
 }
 
 impl Default for Edge {
@@ -1199,6 +1271,7 @@ impl Default for Edge {
             client_ip_header: "x-forwarded-for".into(),
             require_header: None,
             max_buffered_body_bytes: 256 * 1024 * 1024,
+            max_open_fds: 0,
         }
     }
 }

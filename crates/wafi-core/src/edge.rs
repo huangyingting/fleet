@@ -239,6 +239,7 @@ pub struct GuardedStream<S> {
     inner: S,
     tls: Option<Arc<TlsInfo>>,
     _guard: ConnectionGuard,
+    _fd: crate::bulkhead::FdPermit,
     _ja4: Option<crate::security::ja4::Ja4Guard>,
     activity: Registration,
 }
@@ -536,6 +537,8 @@ type RefuseJa4 = Arc<dyn Fn(&str, IpAddr) -> bool + Send + Sync>;
 pub struct EdgeAcceptor<A> {
     inner: A,
     limiter: Arc<ConnectionLimiter>,
+    fd_budget: Arc<crate::bulkhead::FdBudget>,
+    fd_rejected: wafi_common::metrics::IntCounter,
     handshake_timeout: Duration,
     /// TLS listeners record each connection's JA4 fingerprint here.
     ja4: Option<crate::security::ja4::Ja4Registry>,
@@ -560,6 +563,8 @@ where
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let limiter = self.limiter.clone();
+        let fd_budget = self.fd_budget.clone();
+        let fd_rejected = self.fd_rejected.clone();
         let inner = self.inner.clone();
         let handshake_timeout = self.handshake_timeout;
         let ja4 = self.ja4.clone();
@@ -574,6 +579,13 @@ where
             if refuse(peer.ip().to_canonical()) {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "banned"));
             }
+            let Some(fd_permit) = fd_budget.try_acquire(1) else {
+                fd_rejected.inc();
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "file descriptor budget reached",
+                ));
+            };
             let guard = limiter
                 .try_acquire(crate::security::ipset::client_key(peer.ip()))
                 .ok_or_else(|| {
@@ -613,6 +625,7 @@ where
                     tls: stream.tls_info(),
                     inner: stream,
                     _guard: guard,
+                    _fd: fd_permit,
                     _ja4: fingerprint,
                     activity: connections.register(peer),
                 },
@@ -858,6 +871,21 @@ async fn serve_redirect_inner(
                     drop(tcp);
                     continue;
                 }
+                let fd_permit = if let Some(app) = &app {
+                    match app.fd_budget.try_acquire(1) {
+                        Some(p) => Some(p),
+                        None => {
+                            app.metrics
+                                .fd_rejected
+                                .with_label_values(&["http_redirect"])
+                                .inc();
+                            drop(tcp);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let Some(permit) = limiter.try_acquire(ip) else {
                     drop(tcp);
                     continue;
@@ -870,6 +898,7 @@ async fn serve_redirect_inner(
                 let drain = drain_rx.clone();
                 conns.spawn(async move {
                     let _permit = permit;
+                    let _fd_permit = fd_permit;
                     let _ = wafi_http::h1::server::serve(
                         tcp,
                         wafi_http::buf::ConnBuf::new(),
@@ -1236,6 +1265,11 @@ pub async fn serve_public(
             EdgeAcceptor {
                 inner: $inner,
                 limiter,
+                fd_budget: app.fd_budget.clone(),
+                fd_rejected: app
+                    .metrics
+                    .fd_rejected
+                    .with_label_values(&["public"]),
                 handshake_timeout,
                 ja4: $ja4,
                 connections: app.connections.clone(),

@@ -31,6 +31,7 @@ pub mod jws;
 pub mod metrics;
 pub mod origin;
 pub mod paths;
+pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;
 pub mod reqlog;
@@ -81,6 +82,8 @@ pub struct App {
     pub connections: edge::Connections,
     /// Process-wide cap on concurrently buffered HTTP request bodies.
     pub body_budget: Arc<bulkhead::MemoryBudget>,
+    /// Process-wide file descriptor admission guard across L7 + L4 listeners.
+    pub fd_budget: Arc<bulkhead::FdBudget>,
     pub metrics: Metrics,
     pub reqlog: RequestLog,
     /// General outbound client (feeds, identity providers, APIs).
@@ -135,6 +138,11 @@ impl App {
             body_budget: bulkhead::MemoryBudget::new(
                 config.edge.max_buffered_body_bytes,
                 Some(metrics.body_budget_bytes.clone()),
+            ),
+            fd_budget: bulkhead::FdBudget::new(
+                config.edge.max_open_fds,
+                Some(metrics.fd_budget_used.clone()),
+                Some(metrics.fd_budget_limit.clone()),
             ),
             config,
             metrics,
