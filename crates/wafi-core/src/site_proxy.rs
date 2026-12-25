@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use wafi_http::Body;
-use wafi_http::router::Request;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use wafi_http::router::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use tokio::time::timeout;
+use wafi_http::Body;
+use wafi_http::router::Request;
+use wafi_http::router::{IntoResponse, Response};
 
 use crate::App;
 use crate::reqlog::RequestRecord;
@@ -94,11 +94,13 @@ fn is_rss_shed_exempt(method: &http::Method, site: &Site, path: &str) -> bool {
     if !matches!(*method, http::Method::GET | http::Method::HEAD) {
         return false;
     }
-    matches!(path, "/health" | "/healthz" | "/livez" | "/ready" | "/readyz")
-        || site
-            .health_check
-            .as_ref()
-            .is_some_and(|hc| hc.path != "/" && hc.path == path)
+    matches!(
+        path,
+        "/health" | "/healthz" | "/livez" | "/ready" | "/readyz"
+    ) || site
+        .health_check
+        .as_ref()
+        .is_some_and(|hc| hc.path != "/" && hc.path == path)
 }
 
 /// Centralized RSS hard-pressure admission guard invoked before `forward_auth`,
@@ -264,7 +266,13 @@ pub(crate) fn upstream_headers(
     host: &str,
     keep_upgrade: bool,
 ) -> HeaderMap {
-    upstream_headers_with(app.config.tls.is_some(), incoming, client, host, keep_upgrade)
+    upstream_headers_with(
+        app.config.tls.is_some(),
+        incoming,
+        client,
+        host,
+        keep_upgrade,
+    )
 }
 
 fn upstream_headers_with(
@@ -298,9 +306,7 @@ fn upstream_headers_with(
     let host_exact = out
         .get(header::HOST)
         .is_some_and(|v| v.as_bytes() == host.as_bytes());
-    if !host_exact
-        && let Some(v) = &host_value
-    {
+    if !host_exact && let Some(v) = &host_value {
         out.insert(header::HOST, v.clone());
     }
     // Formatted on the stack; refcounted `Bytes` shared across both headers.
@@ -404,9 +410,7 @@ fn prepare_upstream_headers_in_place_with(
     } else {
         HeaderValue::from_str(host).ok()
     };
-    if !host_exact
-        && let Some(v) = &host_value
-    {
+    if !host_exact && let Some(v) = &host_value {
         headers.insert(header::HOST, v.clone());
     }
 
@@ -736,7 +740,10 @@ async fn grpc(
                     .with_label_values(&[site.name.as_str(), scope])
                     .inc();
                 log.finish(app, site, 200, None, "rejected:bulkhead");
-                return error(code::RESOURCE_EXHAUSTED, "upstream concurrency limit reached");
+                return error(
+                    code::RESOURCE_EXHAUSTED,
+                    "upstream concurrency limit reached",
+                );
             }
         },
         None => None,
@@ -891,7 +898,13 @@ pub async fn forward_auth(
             None
         }
         Ok(Decision::Deny(response)) => {
-            log.finish(app, site, response.status().as_u16(), None, "forward_auth_denied");
+            log.finish(
+                app,
+                site,
+                response.status().as_u16(),
+                None,
+                "forward_auth_denied",
+            );
             if grpc {
                 // A login redirect means the same to a gRPC client as a 401.
                 let code = match response.status() {
@@ -990,7 +1003,10 @@ pub(crate) async fn handle_fast(
             && site.origin_auth.is_none()
             && site.rules.headers.request.is_empty()
             && app.tracer.is_none()
-            && req.extensions().get::<crate::trace::TraceContext>().is_none()
+            && req
+                .extensions()
+                .get::<crate::trace::TraceContext>()
+                .is_none()
             && !is_websocket(&req)
             && !crate::guard::declares_body(req.headers(), req.body());
         if !can_fast {
@@ -1078,10 +1094,8 @@ pub(crate) async fn handle_fast(
                                     *request.headers_mut() = parts.headers;
                                     let track_in_flight =
                                         route.balancer.tracks_in_flight(route.upstreams.len());
-                                    let in_flight = crate::balance::InFlight::maybe(
-                                        &upstream,
-                                        track_in_flight,
-                                    );
+                                    let in_flight =
+                                        crate::balance::InFlight::maybe(&upstream, track_in_flight);
                                     let first_byte = route
                                         .first_byte
                                         .unwrap_or(app.config.timeouts.first_byte());
@@ -1850,7 +1864,13 @@ async fn handle_inner(
                                 .bulkhead_rejected
                                 .with_label_values(&[site.name.as_str(), "upstream"])
                                 .inc();
-                            log.finish(&app, &site, 503, Some(&u.base), "rejected:upstream_bulkhead");
+                            log.finish(
+                                &app,
+                                &site,
+                                503,
+                                Some(&u.base),
+                                "rejected:upstream_bulkhead",
+                            );
                             return shed_503(
                                 ubh.retry_after_secs(),
                                 "upstream concurrency limit reached",
@@ -2048,8 +2068,7 @@ async fn handle_inner(
                         let tripped = if app.config.circuit.consecutive_5xx > 0 {
                             upstream.record_failure(&app.config.circuit, &route.upstreams, true)
                         } else {
-                            upstream
-                                .trip_within_ejection_cap(&app.config.circuit, &route.upstreams)
+                            upstream.trip_within_ejection_cap(&app.config.circuit, &route.upstreams)
                         };
                         if tripped {
                             app.metrics
@@ -2069,11 +2088,7 @@ async fn handle_inner(
                     if upstream.record_failure(&app.config.circuit, &route.upstreams, true) {
                         app.metrics
                             .upstream_circuit_trips
-                            .with_label_values(&[
-                                site.name.as_str(),
-                                upstream.base.as_str(),
-                                "5xx",
-                            ])
+                            .with_label_values(&[site.name.as_str(), upstream.base.as_str(), "5xx"])
                             .inc();
                     }
                 } else {
@@ -2161,15 +2176,22 @@ async fn handle_inner(
                     },
                 };
                 log.set_attempts(attempt as u32);
-                log.finish(&app, &site, code.as_u16(), Some(&upstream.base), "completed");
+                log.finish(
+                    &app,
+                    &site,
+                    code.as_u16(),
+                    Some(&upstream.base),
+                    "completed",
+                );
                 let mut out = Response::new(out_body);
                 *out.status_mut() = code;
                 *out.headers_mut() = headers;
                 if route.balancer.is_cookie()
-                    && let Some(cookie) =
-                        route
-                            .balancer
-                            .set_cookie(upstream, &parts.headers, app.config.tls.is_some())
+                    && let Some(cookie) = route.balancer.set_cookie(
+                        upstream,
+                        &parts.headers,
+                        app.config.tls.is_some(),
+                    )
                 {
                     out.headers_mut().append(header::SET_COOKIE, cookie);
                 }
@@ -2199,11 +2221,7 @@ async fn handle_inner(
                 if upstream.record_failure(&app.config.circuit, &route.upstreams, false) {
                     app.metrics
                         .upstream_circuit_trips
-                        .with_label_values(&[
-                            site.name.as_str(),
-                            upstream.base.as_str(),
-                            "timeout",
-                        ])
+                        .with_label_values(&[site.name.as_str(), upstream.base.as_str(), "timeout"])
                         .inc();
                 }
                 if can_retry && resend_allowed && retry_on(crate::config::RetryOn::Timeout) {
@@ -2232,16 +2250,12 @@ async fn serve_files(
     log: Logged,
 ) -> Response {
     use tower::ServiceExt;
-    if !matches!(
-        *req.method(),
-        http::Method::GET | http::Method::HEAD
-    ) {
+    if !matches!(*req.method(), http::Method::GET | http::Method::HEAD) {
         log.finish(app, site, 405, None, "rejected:method");
         let mut response = status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        response.headers_mut().insert(
-            header::ALLOW,
-            http::HeaderValue::from_static("GET, HEAD"),
-        );
+        response
+            .headers_mut()
+            .insert(header::ALLOW, http::HeaderValue::from_static("GET, HEAD"));
         return response;
     }
     let (mut parts, body) = req.into_parts();
@@ -2666,7 +2680,9 @@ async fn websocket(
     };
     let mut valid_accept = false;
     {
-        let mut iter = upstream_headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter();
+        let mut iter = upstream_headers
+            .get_all(header::SEC_WEBSOCKET_ACCEPT)
+            .iter();
         if let Some(first) = iter.next()
             && iter.next().is_none()
             && first.as_bytes() == expected_accept.as_bytes()
@@ -2721,8 +2737,7 @@ async fn websocket(
                             .await
                     }
                     None => {
-                        let _ =
-                            tokio::io::copy_bidirectional(&mut client, &mut upstream_io).await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream_io).await;
                         "completed"
                     }
                 };
@@ -2952,7 +2967,10 @@ mod tests {
             "x-request-id",
             "cache-control",
         ] {
-            assert!(!is_hop_by_hop(normal), "false positive hop-by-hop: {normal}");
+            assert!(
+                !is_hop_by_hop(normal),
+                "false positive hop-by-hop: {normal}"
+            );
             assert!(
                 !is_forwarding(normal),
                 "false positive forwarding: {normal}"
@@ -2966,11 +2984,7 @@ mod tests {
             let mut out: Vec<(String, Vec<Vec<u8>>)> = h
                 .keys()
                 .map(|k| {
-                    let vals = h
-                        .get_all(k)
-                        .iter()
-                        .map(|v| v.as_bytes().to_vec())
-                        .collect();
+                    let vals = h.get_all(k).iter().map(|v| v.as_bytes().to_vec()).collect();
                     (k.as_str().to_string(), vals)
                 })
                 .collect();
@@ -3076,7 +3090,10 @@ mod tests {
         // 1. Client sends Connection naming identity header + Content-Type + hop header.
         let mut req_headers = HeaderMap::new();
         req_headers.insert(header::HOST, HeaderValue::from_static("example.com"));
-        req_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        req_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         req_headers.insert(
             header::CONNECTION,
             HeaderValue::from_static("X-Auth-User, Content-Type, X-Client-Hop"),
@@ -3120,19 +3137,28 @@ mod tests {
             "example.com",
         );
         assert_eq!(in_place.get("x-auth-user").unwrap(), "alice");
-        assert_eq!(in_place.get(header::CONTENT_TYPE).unwrap(), "application/json");
+        assert_eq!(
+            in_place.get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
 
         // 2. Direct upstream_headers_with also refuses to strip protected headers via Connection.
         let mut direct = HeaderMap::new();
         direct.insert(header::HOST, HeaderValue::from_static("example.com"));
-        direct.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        direct.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         direct.insert(header::CONTENT_LENGTH, HeaderValue::from_static("42"));
         direct.insert(
             header::CONNECTION,
             HeaderValue::from_static("Content-Type, Content-Length, Host"),
         );
         let direct_out = upstream_headers_with(true, &direct, peer.ip(), "example.com", false);
-        assert_eq!(direct_out.get(header::CONTENT_TYPE).unwrap(), "application/json");
+        assert_eq!(
+            direct_out.get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
         assert_eq!(direct_out.get(header::CONTENT_LENGTH).unwrap(), "42");
         assert_eq!(direct_out.get(header::HOST).unwrap(), "example.com");
 
@@ -3166,14 +3192,8 @@ mod tests {
         );
         let principal_out =
             upstream_headers_with(true, &principal_headers, peer.ip(), "example.com", false);
-        assert_eq!(
-            principal_out.get("x-wafi-principal").unwrap(),
-            "user-123"
-        );
-        assert_eq!(
-            principal_out.get("x-wafi-principal-name").unwrap(),
-            "Alice"
-        );
+        assert_eq!(principal_out.get("x-wafi-principal").unwrap(), "user-123");
+        assert_eq!(principal_out.get("x-wafi-principal-name").unwrap(), "Alice");
 
         let mut principal_in_place = principal_headers.clone();
         prepare_upstream_headers_in_place_with(
@@ -3213,6 +3233,9 @@ mod tests {
             "example.com",
         );
         assert_eq!(port_in_place.get(header::HOST).unwrap(), "example.com");
-        assert_eq!(port_in_place.get("x-forwarded-host").unwrap(), "example.com");
+        assert_eq!(
+            port_in_place.get("x-forwarded-host").unwrap(),
+            "example.com"
+        );
     }
 }

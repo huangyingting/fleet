@@ -11,8 +11,8 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -816,8 +816,8 @@ async fn serve_redirect_inner(
     app: Option<Arc<App>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    use http::{Response, StatusCode, header};
     use bytes::Bytes;
+    use http::{Response, StatusCode, header};
     use http_body_util::Full;
 
     let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -1270,10 +1270,7 @@ pub async fn serve_public(
                 inner: $inner,
                 limiter,
                 fd_budget: app.fd_budget.clone(),
-                fd_rejected: app
-                    .metrics
-                    .fd_rejected
-                    .with_label_values(&["public"]),
+                fd_rejected: app.metrics.fd_rejected.with_label_values(&["public"]),
                 handshake_timeout,
                 ja4: $ja4,
                 connections: app.connections.clone(),

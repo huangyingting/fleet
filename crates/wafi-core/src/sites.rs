@@ -27,7 +27,9 @@ pub struct HalfOpenPermit<'a> {
 
 impl Drop for HalfOpenPermit<'_> {
     fn drop(&mut self) {
-        self.upstream.half_open_probe.store(false, Ordering::Release);
+        self.upstream
+            .half_open_probe
+            .store(false, Ordering::Release);
     }
 }
 
@@ -196,9 +198,7 @@ impl Upstream {
             let max_ejected = (siblings.len() * usize::from(cfg.max_ejection_percent)) / 100;
             let already_ejected = siblings
                 .iter()
-                .filter(|u| {
-                    !std::ptr::eq(u.as_ref(), self) && (u.is_down() || u.is_circuit_open())
-                })
+                .filter(|u| !std::ptr::eq(u.as_ref(), self) && (u.is_down() || u.is_circuit_open()))
                 .count();
             if already_ejected >= max_ejected {
                 return false;
@@ -228,12 +228,7 @@ impl Upstream {
     /// counters / open circuit when `observed_gen` matches the current circuit
     /// generation so stale in-flight completions never clear a newer trip.
     #[inline]
-    pub fn record_success(
-        &self,
-        observed_gen: u64,
-        latency_us: Option<u64>,
-        slow_start_ms: u64,
-    ) {
+    pub fn record_success(&self, observed_gen: u64, latency_us: Option<u64>, slow_start_ms: u64) {
         if self.circuit_gen.load(Ordering::Acquire) == observed_gen {
             if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
                 self.consecutive_failures.store(0, Ordering::Relaxed);
@@ -247,7 +242,8 @@ impl Upstream {
                 if swapped != 0 && slow_start_ms > 0 {
                     let now = self.epoch.elapsed().as_millis() as u64;
                     if now.saturating_sub(swapped) < slow_start_ms {
-                        self.recovered_at_ms.store(swapped.max(1), Ordering::Relaxed);
+                        self.recovered_at_ms
+                            .store(swapped.max(1), Ordering::Relaxed);
                     }
                 }
             }
@@ -472,7 +468,8 @@ impl ProxyRoute {
             None => (path_and_query, None),
         };
         let raw_matches = !prefix.is_empty() && route_matches_prefix(raw_path, prefix);
-        let must_normalize = has_path_ambiguity(raw_path) || (self.strip && !prefix.is_empty() && !raw_matches);
+        let must_normalize =
+            has_path_ambiguity(raw_path) || (self.strip && !prefix.is_empty() && !raw_matches);
         if !must_normalize {
             return match path_and_query.strip_prefix(prefix) {
                 Some(rest) if self.strip && !prefix.is_empty() => {
@@ -680,13 +677,14 @@ impl Sites {
                 .transpose()?;
             let pool_policy = config.upstream_pool.policy();
             let global_write = config.timeouts.write_opt();
-            let resolve_opt_ms = |route_v: Option<u64>, site_v: Option<u64>, global: Option<Duration>| {
-                match route_v.or(site_v) {
+            let resolve_opt_ms =
+                |route_v: Option<u64>, site_v: Option<u64>, global: Option<Duration>| match route_v
+                    .or(site_v)
+                {
                     Some(0) => None,
                     Some(ms) => Some(Duration::from_millis(ms)),
                     None => global,
-                }
-            };
+                };
             // Clients for `upstream_tls`, or for a connect/write timeout of the
             // site's or route's own (merging route & site timeout fields
             // independently so overriding only `write_ms` preserves site
@@ -879,7 +877,8 @@ impl Sites {
                     // Promote once so per-request clones never hit `promotable_even_clone`.
                     let _promoted = v.clone();
                 });
-            let request_counters = metrics.map(|m| SiteRequestCounters::new(&m.site_requests, &name));
+            let request_counters =
+                metrics.map(|m| SiteRequestCounters::new(&m.site_requests, &name));
             let runtime = Arc::new(Site {
                 origin_auth,
                 name,
@@ -1445,8 +1444,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(75));
         let (probe_gen, guard) = u.try_begin_attempt().expect("first half-open probe");
         assert!(guard.is_some());
-        assert!(!u.healthy(), "peer with active half-open probe stays out of general pool");
-        assert!(u.try_begin_attempt().is_none(), "second concurrent probe rejected");
+        assert!(
+            !u.healthy(),
+            "peer with active half-open probe stays out of general pool"
+        );
+        assert!(
+            u.try_begin_attempt().is_none(),
+            "second concurrent probe rejected"
+        );
 
         u.record_success(probe_gen, Some(50), 0);
         drop(guard);
@@ -1510,7 +1515,10 @@ mod tests {
             "/admin/",
         ] {
             let r = app.route(bypass).expect("route");
-            assert_eq!(r.prefix, "/admin", "bypass path `{bypass}` must match /admin");
+            assert_eq!(
+                r.prefix, "/admin",
+                "bypass path `{bypass}` must match /admin"
+            );
         }
 
         // Segment boundary: `/administrator` must NOT match `/admin`.
@@ -1520,7 +1528,10 @@ mod tests {
         // `upstream_target` normalizes traversal and percent-encoded segments before
         // stripping prefix or joining to upstream base path.
         let admin_route = app.route("/admin").unwrap();
-        assert_eq!(admin_route.upstream_target("/%61dmin/users?x=1").0, "/users?x=1");
+        assert_eq!(
+            admin_route.upstream_target("/%61dmin/users?x=1").0,
+            "/users?x=1"
+        );
 
         // `/admin/../secret` normalizes to `/secret`, so it routes to `/` not `/admin`!
         let r2 = app.route("/admin/../secret").unwrap();

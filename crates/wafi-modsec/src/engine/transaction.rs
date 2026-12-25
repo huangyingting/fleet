@@ -36,7 +36,11 @@ use crate::variables::{
 /// Extract the trimmed, lowercased RFC 9110 media-type essence (`type/subtype`
 /// before any `;` parameters) from a `Content-Type` header value.
 fn media_type_essence(ct: &str) -> String {
-    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+    ct.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// Whether `Content-Type` starts with `multipart/form-data` as its media type.

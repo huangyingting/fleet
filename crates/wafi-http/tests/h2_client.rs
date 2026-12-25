@@ -24,9 +24,7 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
 use wafi_http::body::{Body, Error as BodyError};
-use wafi_http::h2::client::{
-    H2Client, H2ClientBody, H2ClientConfig, H2ClientError, connect_io,
-};
+use wafi_http::h2::client::{H2Client, H2ClientBody, H2ClientConfig, H2ClientError, connect_io};
 use wafi_http::h2::frame::{
     self, CONNECTION_PREFACE, DEFAULT_MAX_FRAME_SIZE, ErrorCode, FRAME_HEADER_LEN, Frame,
     FrameHeader, Setting, flags, frame_type, parse_frame, write_continuation_frame,
@@ -265,12 +263,10 @@ fn default_test_tls_client() -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
-fn generate_self_signed_tls(
-    alpn: Vec<Vec<u8>>,
-) -> (rustls::ServerConfig, rustls::ClientConfig) {
+fn generate_self_signed_tls(alpn: Vec<Vec<u8>>) -> (rustls::ServerConfig, rustls::ClientConfig) {
     let key = KeyPair::generate().unwrap();
-    let params = CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
-        .unwrap();
+    let params =
+        CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let cert_der = cert.der().to_vec();
     let key_der = key.serialize_der();
@@ -537,7 +533,10 @@ async fn authority_omits_default_port_and_handles_ipv6_and_head_204_304() {
         assert_eq!(stream_id, 1);
         assert!(end_stream);
         let hdrs = peer.decode_headers(&header_block);
-        assert_eq!(header_value(&hdrs, b":authority"), Some(b"[::1]".as_slice()));
+        assert_eq!(
+            header_value(&hdrs, b":authority"),
+            Some(b"[::1]".as_slice())
+        );
         assert_eq!(header_value(&hdrs, b":path"), Some(b"/".as_slice()));
         peer.send_headers(
             1,
@@ -658,13 +657,9 @@ async fn tls_alpn_h2_end_to_end_and_alpn_mismatch_rejected() {
             {
                 let hdrs = peer.decode_headers(&header_block);
                 assert_eq!(header_value(&hdrs, b":scheme"), Some(b"https".as_slice()));
-                peer.send_headers(
-                    stream_id,
-                    &[(b":status", b"200"), (b"x-tls", b"ok")],
-                    false,
-                )
-                .await
-                .unwrap();
+                peer.send_headers(stream_id, &[(b":status", b"200"), (b"x-tls", b"ok")], false)
+                    .await
+                    .unwrap();
                 peer.send_data(stream_id, b"hello over tls h2", true)
                     .await
                     .unwrap();
@@ -890,13 +885,9 @@ async fn grpc_trailers_trailers_only_and_100_continue_skip() {
         peer.send_data(1, b"\x00\x00\x00\x00\x02hi", false)
             .await
             .unwrap();
-        peer.send_headers(
-            1,
-            &[(b"grpc-status", b"0"), (b"grpc-message", b"ok")],
-            true,
-        )
-        .await
-        .unwrap();
+        peer.send_headers(1, &[(b"grpc-status", b"0"), (b"grpc-message", b"ok")], true)
+            .await
+            .unwrap();
 
         // Stream 3: Trailers-only response (HEADERS(END_STREAM) with grpc-status: 14).
         let Frame::Headers { stream_id: 3, .. } =
@@ -1053,11 +1044,7 @@ async fn request_body_error_sends_rst_stream_cancel_and_returns_body_error() {
         ],
     };
     let err = conn
-        .request(
-            Request::post("/grpc/oversized")
-                .body(failing_body)
-                .unwrap(),
-        )
+        .request(Request::post("/grpc/oversized").body(failing_body).unwrap())
         .await
         .unwrap_err();
     assert!(
@@ -1180,7 +1167,9 @@ async fn large_body_bidirectional_flow_control_and_batched_window_updates() {
     const TOTAL_BYTES: usize = 300 * 1024; // 300 KiB > 256 KiB
     const SMALL_WINDOW: u32 = 4096;
 
-    let upload_payload: Vec<u8> = (0..TOTAL_BYTES).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let upload_payload: Vec<u8> = (0..TOTAL_BYTES)
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
     let download_payload: Vec<u8> = (0..TOTAL_BYTES)
         .map(|i| ((i * 17 + 13) & 0xff) as u8)
         .collect();
@@ -1245,9 +1234,7 @@ async fn large_body_bidirectional_flow_control_and_batched_window_updates() {
                 if avail <= 0 {
                     break;
                 }
-                let take = (TOTAL_BYTES - resp_sent)
-                    .min(avail as usize)
-                    .min(2048);
+                let take = (TOTAL_BYTES - resp_sent).min(avail as usize).min(2048);
                 let chunk = &server_download[resp_sent..resp_sent + take];
                 resp_sent += take;
                 client_conn_win -= take as i64;
@@ -1473,7 +1460,14 @@ async fn h2_client_rejects_forbidden_response_trailers_and_strips_unverified_str
         );
         // Drain request DATA(END_STREAM)
         while let Ok(Some(frame)) = peer.read_non_control_frame().await {
-            if matches!(frame, Frame::Data { stream_id: 1, end_stream: true, .. }) {
+            if matches!(
+                frame,
+                Frame::Data {
+                    stream_id: 1,
+                    end_stream: true,
+                    ..
+                }
+            ) {
                 break;
             }
         }
@@ -1595,13 +1589,19 @@ async fn goaway_fails_higher_streams_finishes_lower_and_opens_new_connection() {
     // One of the two concurrent requests got stream 1 (survived), the other got stream 3 (GoAway).
     let (ok_resp, goaway_err) = match (res1, res2) {
         (Ok(r), Err(e)) | (Err(e), Ok(r)) => (r, e),
-        other => panic!("expected one Ok and one GoAway Err, got ({}, {})", other.0.is_ok(), other.1.is_ok()),
+        other => panic!(
+            "expected one Ok and one GoAway Err, got ({}, {})",
+            other.0.is_ok(),
+            other.1.is_ok()
+        ),
     };
     assert!(
         matches!(goaway_err, H2ClientError::GoAway(ErrorCode::NoError)),
         "expected GoAway(NoError), got {goaway_err:?}"
     );
-    let (body1, _) = collect_body_and_trailers(ok_resp.into_body()).await.unwrap();
+    let (body1, _) = collect_body_and_trailers(ok_resp.into_body())
+        .await
+        .unwrap();
     assert_eq!(body1, Bytes::from_static(b"stream1-survived"));
 
     // Next request MUST transparently open a brand new TCP connection!
@@ -1635,7 +1635,10 @@ async fn rejects_non_settings_first_frame() {
             write_settings_ack(&mut w);
             w
         }),
-        ("HTTP/1.1 plaintext response", b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
+        (
+            "HTTP/1.1 plaintext response",
+            b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+        ),
     ];
 
     for (label, wire) in cases {
@@ -1781,10 +1784,8 @@ async fn rejects_invalid_response_pseudo_headers_and_status() {
 
     for &(label, hdrs) in invalid_blocks {
         let (client_io, server_io) = tokio::io::duplex(65_536);
-        let owned: Vec<(Vec<u8>, Vec<u8>)> = hdrs
-            .iter()
-            .map(|(k, v)| (k.to_vec(), v.to_vec()))
-            .collect();
+        let owned: Vec<(Vec<u8>, Vec<u8>)> =
+            hdrs.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
         let server = tokio::spawn(async move {
             let mut peer = MockH2Peer::new(server_io);
             peer.handshake(&[]).await.unwrap();
@@ -2046,8 +2047,14 @@ async fn rejects_content_length_malformed_conflicting_underflow_and_overflow() {
     // (a) Malformed and conflicting Content-Length headers.
     type HeaderCase<'a> = (&'a str, &'a [(&'a [u8], &'a [u8])]);
     let bad_cls: &[HeaderCase<'_>] = &[
-        ("non-numeric", &[(b":status", b"200"), (b"content-length", b"abc")]),
-        ("signed +5", &[(b":status", b"200"), (b"content-length", b"+5")]),
+        (
+            "non-numeric",
+            &[(b":status", b"200"), (b"content-length", b"abc")],
+        ),
+        (
+            "signed +5",
+            &[(b":status", b"200"), (b"content-length", b"+5")],
+        ),
         ("empty", &[(b":status", b"200"), (b"content-length", b"")]),
         (
             "conflicting duplicates",
@@ -2065,10 +2072,8 @@ async fn rejects_content_length_malformed_conflicting_underflow_and_overflow() {
 
     for &(label, hdrs) in bad_cls {
         let (client_io, server_io) = tokio::io::duplex(65_536);
-        let owned: Vec<(Vec<u8>, Vec<u8>)> = hdrs
-            .iter()
-            .map(|(k, v)| (k.to_vec(), v.to_vec()))
-            .collect();
+        let owned: Vec<(Vec<u8>, Vec<u8>)> =
+            hdrs.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
         tokio::spawn(async move {
             let mut peer = MockH2Peer::new(server_io);
             peer.handshake(&[]).await.unwrap();
@@ -2098,9 +2103,13 @@ async fn rejects_content_length_malformed_conflicting_underflow_and_overflow() {
             let mut peer = MockH2Peer::new(server_io);
             peer.handshake(&[]).await.unwrap();
             let _ = peer.read_non_control_frame().await.unwrap();
-            peer.send_headers(1, &[(b":status", b"200"), (b"content-length", b"10")], false)
-                .await
-                .unwrap();
+            peer.send_headers(
+                1,
+                &[(b":status", b"200"), (b"content-length", b"10")],
+                false,
+            )
+            .await
+            .unwrap();
             peer.send_data(1, b"1234", true).await.unwrap();
         });
 
@@ -2772,5 +2781,3 @@ async fn control_frame_and_empty_data_flood_triggers_enhance_your_calm() {
         );
     }
 }
-
-

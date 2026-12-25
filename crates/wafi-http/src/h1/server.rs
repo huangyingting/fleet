@@ -284,7 +284,8 @@ where
         let method = match Method::from_bytes(head.method(filled)) {
             Ok(m) => m,
             Err(_) => {
-                let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
+                let _ =
+                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
                 return Ok(());
             }
@@ -293,7 +294,8 @@ where
         let uri: http::Uri = match raw_target.try_into() {
             Ok(u) => u,
             Err(_) => {
-                let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
+                let _ =
+                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
                 return Ok(());
             }
@@ -301,7 +303,8 @@ where
         let header_map = match parsed_headers.to_header_map(filled) {
             Ok(m) => m,
             Err(_) => {
-                let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
+                let _ =
+                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
                 return Ok(());
             }
@@ -312,9 +315,8 @@ where
         if method != Method::CONNECT {
             if raw_target == b"*" {
                 if method != Method::OPTIONS {
-                    let _ =
-                        write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
-                            .await;
+                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                        .await;
                     let _ = io.shutdown().await;
                     return Ok(());
                 }
@@ -322,18 +324,19 @@ where
                 // Authority-form is only valid for CONNECT; non-origin targets
                 // must be absolute-form with scheme + authority matching Host.
                 let (Some(_scheme), Some(auth)) = (uri.scheme(), uri.authority()) else {
-                    let _ =
-                        write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
-                            .await;
+                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                        .await;
                     let _ = io.shutdown().await;
                     return Ok(());
                 };
                 if let Some(host_hdr) = header_map.get(http::header::HOST)
-                    && !auth.as_str().as_bytes().eq_ignore_ascii_case(host_hdr.as_bytes())
+                    && !auth
+                        .as_str()
+                        .as_bytes()
+                        .eq_ignore_ascii_case(host_hdr.as_bytes())
                 {
-                    let _ =
-                        write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
-                            .await;
+                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                        .await;
                     let _ = io.shutdown().await;
                     return Ok(());
                 }
@@ -388,11 +391,15 @@ where
                     size_hint: SizeHint::new(),
                     done: false,
                 });
-                (body, Some((tx, notify, PumpMode::Chunked(ChunkDecoder::new()))))
+                (
+                    body,
+                    Some((tx, notify, PumpMode::Chunked(ChunkDecoder::new()))),
+                )
             }
             BodyFraming::UntilEof => {
                 // Requests never have UntilEof framing (RFC 9112 §6.3).
-                let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
+                let _ =
+                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
                 return Ok(());
             }
@@ -541,7 +548,8 @@ where
                 Ok(ParseStatus::Incomplete) => {
                     // Partial request bytes received: arm the Slowloris header timeout.
                     if header_deadline.is_none() {
-                        header_deadline = Some(tokio::time::Instant::now() + cfg.header_read_timeout);
+                        header_deadline =
+                            Some(tokio::time::Instant::now() + cfg.header_read_timeout);
                     }
                 }
                 Err(e) => return Ok(ReadHeadOutcome::ProtocolError(error_status(e))),

@@ -256,7 +256,8 @@ impl Drop for H2ClientBody {
             rx.close();
             while let Ok(ev) = rx.try_recv() {
                 if let BodyEvent::Data { data, .. } = ev {
-                    dropped_bytes = dropped_bytes.saturating_add(data.len().min(u32::MAX as usize) as u32);
+                    dropped_bytes =
+                        dropped_bytes.saturating_add(data.len().min(u32::MAX as usize) as u32);
                     dropped_chunks += 1;
                 }
             }
@@ -587,15 +588,13 @@ impl H2Connection {
 
     /// Sends an HTTP/2 request over this connection and returns the response once
     /// final response headers arrive.
-    pub async fn request<B>(
-        &self,
-        req: Request<B>,
-    ) -> Result<Response<H2ClientBody>, H2ClientError>
+    pub async fn request<B>(&self, req: Request<B>) -> Result<Response<H2ClientBody>, H2ClientError>
     where
         B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.shared.closed.load(Ordering::Acquire) || self.shared.draining.load(Ordering::Acquire)
+        if self.shared.closed.load(Ordering::Acquire)
+            || self.shared.draining.load(Ordering::Acquire)
         {
             return Err(self.shared.fatal_error());
         }
@@ -745,10 +744,7 @@ impl H2Client {
 
     /// Sends an HTTP/2 request, reusing an existing multiplexed connection from
     /// the pool when available or establishing a new one transparently.
-    pub async fn request<B>(
-        &self,
-        req: Request<B>,
-    ) -> Result<Response<H2ClientBody>, H2ClientError>
+    pub async fn request<B>(&self, req: Request<B>) -> Result<Response<H2ClientBody>, H2ClientError>
     where
         B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -828,29 +824,25 @@ impl H2Client {
 
             match action {
                 Action::Use(conn, permit) => return Ok((conn, permit)),
-                Action::WaitDial(mut rx) => {
-                    loop {
-                        let state = rx.borrow().clone();
-                        match state {
-                            DialState::InProgress => {
-                                if rx.changed().await.is_err() {
-                                    break;
-                                }
-                            }
-                            DialState::Ready(conn) => {
-                                if let Some(permit) = conn.try_reserve_for_pool(idle_timeout) {
-                                    return Ok((conn, permit));
-                                }
+                Action::WaitDial(mut rx) => loop {
+                    let state = rx.borrow().clone();
+                    match state {
+                        DialState::InProgress => {
+                            if rx.changed().await.is_err() {
                                 break;
                             }
-                            DialState::Failed(reason) => {
-                                return Err(H2ClientError::Connect(io::Error::other(
-                                    reason.as_str(),
-                                )));
+                        }
+                        DialState::Ready(conn) => {
+                            if let Some(permit) = conn.try_reserve_for_pool(idle_timeout) {
+                                return Ok((conn, permit));
                             }
+                            break;
+                        }
+                        DialState::Failed(reason) => {
+                            return Err(H2ClientError::Connect(io::Error::other(reason.as_str())));
                         }
                     }
-                }
+                },
                 Action::Dial(tx) => {
                     let mut guard = DialGuard {
                         inner: self.inner.clone(),
@@ -896,8 +888,9 @@ impl H2Client {
             let _ = tcp.set_nodelay(true);
 
             if is_https {
-                let server_name = ServerName::try_from(host_owned.clone())
-                    .map_err(|_| H2ClientError::InvalidUri(format!("invalid TLS host: {host_owned}")))?;
+                let server_name = ServerName::try_from(host_owned.clone()).map_err(|_| {
+                    H2ClientError::InvalidUri(format!("invalid TLS host: {host_owned}"))
+                })?;
                 let tls_stream = tls
                     .connect(server_name, tcp)
                     .await
@@ -1044,7 +1037,9 @@ fn parse_client_uri(uri: &Uri) -> Result<(PoolKey, String, RequestTarget), H2Cli
     if raw_host.is_empty() {
         return Err(H2ClientError::InvalidUri("empty URI host".to_string()));
     }
-    let port = authority.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+    let port = authority
+        .port_u16()
+        .unwrap_or(if is_https { 443 } else { 80 });
     let connect_host = strip_ipv6_brackets(raw_host).to_string();
     if connect_host.is_empty() {
         return Err(H2ClientError::InvalidUri("empty URI host".to_string()));
@@ -1121,11 +1116,9 @@ fn is_hop_by_hop_request_header(name: &[u8]) -> bool {
 #[inline]
 fn is_forbidden_response_header(name: &[u8], value: &[u8]) -> bool {
     match name {
-        b"connection"
-        | b"keep-alive"
-        | b"proxy-connection"
-        | b"transfer-encoding"
-        | b"upgrade" => true,
+        b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade" => {
+            true
+        }
         b"te" => !value.eq_ignore_ascii_case(b"trailers"),
         _ => false,
     }
@@ -1178,9 +1171,8 @@ fn parse_status_code(val: &[u8]) -> Option<StatusCode> {
     if val.len() != 3 || !val.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let code = ((val[0] - b'0') as u16) * 100
-        + ((val[1] - b'0') as u16) * 10
-        + ((val[2] - b'0') as u16);
+    let code =
+        ((val[0] - b'0') as u16) * 100 + ((val[1] - b'0') as u16) * 10 + ((val[2] - b'0') as u16);
     if !(100..=599).contains(&code) {
         return None;
     }
@@ -1265,9 +1257,7 @@ fn validate_response_trailers(fields: &[(Bytes, Bytes)]) -> Result<HeaderMap, Er
         if !is_valid_regular_header_name(name) || !is_valid_header_value(value) {
             return Err(ErrorCode::ProtocolError);
         }
-        if is_forbidden_response_header(name, value)
-            || crate::headers::is_forbidden_trailer(name)
-        {
+        if is_forbidden_response_header(name, value) || crate::headers::is_forbidden_trailer(name) {
             return Err(ErrorCode::ProtocolError);
         }
         let hname = HeaderName::from_bytes(name).map_err(|_| ErrorCode::ProtocolError)?;
@@ -1616,9 +1606,8 @@ where
         }
 
         // Fail all active streams.
-        let active: Vec<(u32, StreamState)> = std::mem::take(&mut self.streams)
-            .into_iter()
-            .collect();
+        let active: Vec<(u32, StreamState)> =
+            std::mem::take(&mut self.streams).into_iter().collect();
         for (_, mut st) in active {
             if let Some(tx) = st.resp_tx.take() {
                 let _ = tx.send(Err(reason.to_client_error()));
@@ -1704,7 +1693,9 @@ where
                     Poll::Ready(Some(cmd)) => {
                         progressed = true;
                         if self.goaway_received {
-                            let _ = cmd.resp_tx.send(Err(H2ClientError::GoAway(self.goaway_code)));
+                            let _ = cmd
+                                .resp_tx
+                                .send(Err(H2ClientError::GoAway(self.goaway_code)));
                         } else {
                             self.pending_streams.push_back(cmd);
                         }
@@ -1723,7 +1714,9 @@ where
         {
             if self.goaway_received {
                 if let Some(cmd) = self.pending_streams.pop_front() {
-                    let _ = cmd.resp_tx.send(Err(H2ClientError::GoAway(self.goaway_code)));
+                    let _ = cmd
+                        .resp_tx
+                        .send(Err(H2ClientError::GoAway(self.goaway_code)));
                 }
                 continue;
             }
@@ -1751,17 +1744,26 @@ where
             }
 
             self.header_scratch.clear();
-            self.hpack_encoder
-                .encode_header(b":method", cmd.method.as_bytes(), &mut self.header_scratch);
-            self.hpack_encoder
-                .encode_header(b":scheme", cmd.scheme.as_bytes(), &mut self.header_scratch);
+            self.hpack_encoder.encode_header(
+                b":method",
+                cmd.method.as_bytes(),
+                &mut self.header_scratch,
+            );
+            self.hpack_encoder.encode_header(
+                b":scheme",
+                cmd.scheme.as_bytes(),
+                &mut self.header_scratch,
+            );
             self.hpack_encoder.encode_header(
                 b":authority",
                 cmd.authority.as_bytes(),
                 &mut self.header_scratch,
             );
-            self.hpack_encoder
-                .encode_header(b":path", cmd.path.as_bytes(), &mut self.header_scratch);
+            self.hpack_encoder.encode_header(
+                b":path",
+                cmd.path.as_bytes(),
+                &mut self.header_scratch,
+            );
             for (name, val) in &cmd.headers {
                 self.hpack_encoder
                     .encode_header(name, val, &mut self.header_scratch);
@@ -2067,7 +2069,10 @@ where
         // 1. RFC 9113 §3.5: Server's first frame MUST be a non-ACK SETTINGS frame.
         if !self.server_settings_received {
             match frame {
-                Frame::Settings { ack: false, settings } => {
+                Frame::Settings {
+                    ack: false,
+                    settings,
+                } => {
                     self.server_settings_received = true;
                     return self.apply_peer_settings(&settings);
                 }
@@ -2148,9 +2153,7 @@ where
                             self.config.keepalive_interval.filter(|d| !d.is_zero())
                             && let Some(timer) = self.keepalive_timer.as_mut()
                         {
-                            timer
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + interval);
+                            timer.as_mut().reset(tokio::time::Instant::now() + interval);
                         }
                     } else {
                         self.consecutive_control_frames += 1;
@@ -2334,10 +2337,11 @@ where
     ) -> Result<(), ConnFailure> {
         // Always decode HPACK to keep dynamic table synchronized across streams.
         self.decoded_headers.clear();
-        if let Err(err) =
-            self.hpack_decoder
-                .decode(block, self.config.max_header_list_size, &mut self.decoded_headers)
-        {
+        if let Err(err) = self.hpack_decoder.decode(
+            block,
+            self.config.max_header_list_size,
+            &mut self.decoded_headers,
+        ) {
             return match err {
                 HpackError::HeaderListTooLarge => Err(ConnFailure::HeaderListTooLarge),
                 _ => Err(ConnFailure::Protocol(ErrorCode::CompressionError)),
@@ -2658,11 +2662,7 @@ where
         Ok(())
     }
 
-    fn handle_window_update(
-        &mut self,
-        stream_id: u32,
-        increment: u32,
-    ) -> Result<(), ConnFailure> {
+    fn handle_window_update(&mut self, stream_id: u32, increment: u32) -> Result<(), ConnFailure> {
         if stream_id == 0 {
             if increment < 1024 {
                 self.consecutive_control_frames += 1;
@@ -2982,4 +2982,3 @@ where
         Poll::Pending
     }
 }
-

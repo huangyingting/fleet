@@ -1421,12 +1421,9 @@ mod tests {
         let mut completion = json!({
             "choices": [{"message": {"role": "assistant", "content": "c".repeat(11 * 10_000)}}]
         });
-        let report = g_harm_only
-            .inspect_completion(&mut completion, &imds)
-            .await;
+        let report = g_harm_only.inspect_completion(&mut completion, &imds).await;
         assert_eq!(
-            completion["choices"][0]["finish_reason"],
-            "content_filter",
+            completion["choices"][0]["finish_reason"], "content_filter",
             "oversized completion must be withheld"
         );
         assert_eq!(completion["choices"][0]["message"]["content"], "");
@@ -1463,11 +1460,12 @@ mod tests {
         });
         let err = guard.inspect_request(&mut pretok, &imds).await.unwrap_err();
         assert_eq!(err.status, 400);
-        assert!(err
-            .report
-            .findings
-            .iter()
-            .any(|f| f == "block:uninspectable_prompt"));
+        assert!(
+            err.report
+                .findings
+                .iter()
+                .any(|f| f == "block:uninspectable_prompt")
+        );
 
         // 2. Injections in system, assistant, message.name, tool_calls.function.name,
         //    and top-level tools[].function.description / nested schema descriptions are blocked.

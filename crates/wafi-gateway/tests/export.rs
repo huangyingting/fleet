@@ -20,14 +20,7 @@ type Seen = Arc<Mutex<Vec<(String, HeaderMap, String)>>>;
 async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -199,7 +192,9 @@ async fn azure_monitor_logs_ingestion() {
                     .lock()
                     .unwrap()
                     .push((uri.to_string(), headers, String::new()));
-                wafi_http::router::Json(serde_json::json!({"access_token": "mi-token", "expires_in": "3600"}))
+                wafi_http::router::Json(
+                    serde_json::json!({"access_token": "mi-token", "expires_in": "3600"}),
+                )
             }
         },
     ))

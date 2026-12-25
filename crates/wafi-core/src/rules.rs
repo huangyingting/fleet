@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
-use wafi_http::router::{ConnectInfo, Request, State};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use wafi_http::router::middleware::Next;
+use wafi_http::router::{ConnectInfo, Request, State};
 use wafi_http::router::{IntoResponse, Response};
 
 use crate::config::{Cors, HeaderOps, HeaderRules, Redirect, Rewrite};
@@ -597,7 +597,11 @@ impl ResponseRuleContext {
     }
 
     pub(crate) fn apply(&self, site: &crate::sites::Site, response: &mut Response) {
-        if response.extensions().get::<ResponseRulesApplied>().is_some() {
+        if response
+            .extensions()
+            .get::<ResponseRulesApplied>()
+            .is_some()
+        {
             return;
         }
         let vars = Vars {

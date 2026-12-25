@@ -53,9 +53,9 @@ pub mod xdp;
 
 use std::sync::Arc;
 
-use wafi_http::router::Router;
-use wafi_http::router::ConnectInfo;
 use http::StatusCode;
+use wafi_http::router::ConnectInfo;
+use wafi_http::router::Router;
 use wafi_http::router::{get, post, put};
 
 use crate::config::Config;
@@ -315,7 +315,8 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
     let (rules, compress) = stages(&app.config);
     let handler_gw = gw.clone();
     let mut router = Router::new().fallback(
-        move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, req: wafi_http::router::Request| {
+        move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+              req: wafi_http::router::Request| {
             serve_request(handler_gw.clone(), peer, req)
         },
     );
@@ -328,11 +329,9 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
     if app.config.http3 {
         // HTTP/3 offered on the same port, for a day; not for sites with
         // client certificates (HTTP/3 does not ask for them).
-        let alt_svc = http::HeaderValue::from_str(&format!(
-            "h3=\":{}\"; ma=86400",
-            app.config.listen.port()
-        ))
-        .ok();
+        let alt_svc =
+            http::HeaderValue::from_str(&format!("h3=\":{}\"; ma=86400", app.config.listen.port()))
+                .ok();
         let app = app.clone();
         router = router.layer(wafi_http::router::middleware::from_fn(
             move |req: wafi_http::router::Request, next: wafi_http::router::middleware::Next| {
@@ -345,9 +344,7 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                 async move {
                     let mut response = next.run(req).await;
                     if let Some(value) = alt_svc {
-                        response
-                            .headers_mut()
-                            .insert(http::header::ALT_SVC, value);
+                        response.headers_mut().insert(http::header::ALT_SVC, value);
                     }
                     response
                 }
@@ -506,7 +503,10 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             "/admin/v1/security/enforcement/stream",
             get(admin::enforcement_stream),
         )
-        .route("/admin/v1/cache", wafi_http::router::delete(admin::purge_cache))
+        .route(
+            "/admin/v1/cache",
+            wafi_http::router::delete(admin::purge_cache),
+        )
         .route("/admin/v1/security/geo_networks", get(admin::geo_networks))
         .route("/admin/v1/debug/upstreams", get(admin::debug_upstreams))
         .route("/admin/v1/debug/runtime", get(admin::debug_runtime))

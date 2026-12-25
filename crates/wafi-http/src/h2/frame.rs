@@ -953,7 +953,17 @@ mod tests {
 
     #[test]
     fn frame_header_masks_reserved_bit() {
-        let raw = [0x00, 0x00, 0x10, frame_type::DATA, flags::END_STREAM, 0x80, 0x00, 0x00, 0x05];
+        let raw = [
+            0x00,
+            0x00,
+            0x10,
+            frame_type::DATA,
+            flags::END_STREAM,
+            0x80,
+            0x00,
+            0x00,
+            0x05,
+        ];
         let hdr = FrameHeader::parse(&raw);
         assert_eq!(hdr.length, 16);
         assert_eq!(hdr.frame_type, frame_type::DATA);
@@ -963,7 +973,20 @@ mod tests {
         let mut out = Vec::new();
         hdr.write(&mut out);
         // Reserved bit must be cleared on write.
-        assert_eq!(out, [0x00, 0x00, 0x10, frame_type::DATA, flags::END_STREAM, 0x00, 0x00, 0x00, 0x05]);
+        assert_eq!(
+            out,
+            [
+                0x00,
+                0x00,
+                0x10,
+                frame_type::DATA,
+                flags::END_STREAM,
+                0x00,
+                0x00,
+                0x00,
+                0x05
+            ]
+        );
     }
 
     #[test]
@@ -1017,7 +1040,11 @@ mod tests {
             stream_id: 1,
         };
         assert_eq!(
-            parse_frame(hdr_pad, Bytes::from_static(&[3, b'h', b'i', 0, 0, 0]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_pad,
+                Bytes::from_static(&[3, b'h', b'i', 0, 0, 0]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Ok(Frame::Data {
                 stream_id: 1,
                 end_stream: false,
@@ -1051,7 +1078,11 @@ mod tests {
             stream_id: 1,
         };
         assert_eq!(
-            parse_frame(hdr_bad_pad, Bytes::from_static(&[4, 0, 0, 0]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_bad_pad,
+                Bytes::from_static(&[4, 0, 0, 0]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
@@ -1127,7 +1158,11 @@ mod tests {
             stream_id: 3,
         };
         assert_eq!(
-            parse_frame(hdr_self, Bytes::from_static(&[0, 0, 0, 3, 16, 0x82]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_self,
+                Bytes::from_static(&[0, 0, 0, 3, 16, 0x82]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
@@ -1139,7 +1174,11 @@ mod tests {
             stream_id: 3,
         };
         assert_eq!(
-            parse_frame(hdr_pad_ovf, Bytes::from_static(&[1, 0, 0, 0, 1, 16]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_pad_ovf,
+                Bytes::from_static(&[1, 0, 0, 0, 1, 16]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
@@ -1151,7 +1190,11 @@ mod tests {
             stream_id: 3,
         };
         assert_eq!(
-            parse_frame(hdr_short_prio, Bytes::from_static(&[0, 0, 0, 1]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_short_prio,
+                Bytes::from_static(&[0, 0, 0, 1]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::FrameSizeError))
         );
     }
@@ -1166,7 +1209,11 @@ mod tests {
             stream_id: 5,
         };
         assert_eq!(
-            parse_frame(hdr, Bytes::from_static(&[0x80, 0, 0, 3, 42]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr,
+                Bytes::from_static(&[0x80, 0, 0, 3, 42]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Ok(Frame::Priority {
                 stream_id: 5,
                 priority: PrioritySpec {
@@ -1185,7 +1232,11 @@ mod tests {
             stream_id: 0,
         };
         assert_eq!(
-            parse_frame(hdr0, Bytes::from_static(&[0, 0, 0, 1, 10]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr0,
+                Bytes::from_static(&[0, 0, 0, 1, 10]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
@@ -1197,13 +1248,21 @@ mod tests {
             stream_id: 5,
         };
         assert_eq!(
-            parse_frame(hdr_len, Bytes::from_static(&[0, 0, 0, 1]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_len,
+                Bytes::from_static(&[0, 0, 0, 1]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::stream(5, ErrorCode::FrameSizeError))
         );
 
         // Self-dependency -> Stream ProtocolError.
         assert_eq!(
-            parse_frame(hdr, Bytes::from_static(&[0, 0, 0, 5, 10]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr,
+                Bytes::from_static(&[0, 0, 0, 5, 10]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::stream(5, ErrorCode::ProtocolError))
         );
     }
@@ -1228,7 +1287,11 @@ mod tests {
             stream_id: 0,
         };
         assert_eq!(
-            parse_frame(hdr0, Bytes::from_static(&[0, 0, 0, 8]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr0,
+                Bytes::from_static(&[0, 0, 0, 8]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
@@ -1240,7 +1303,11 @@ mod tests {
             stream_id: 9,
         };
         assert_eq!(
-            parse_frame(hdr_bad, Bytes::from_static(&[0, 0, 8]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_bad,
+                Bytes::from_static(&[0, 0, 8]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::FrameSizeError))
         );
     }
@@ -1274,7 +1341,11 @@ mod tests {
             stream_id: 0,
         };
         assert_eq!(
-            parse_frame(hdr_unk, Bytes::from_static(&[0x99, 0x99, 0, 0, 0, 1]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_unk,
+                Bytes::from_static(&[0x99, 0x99, 0, 0, 0, 1]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Ok(Frame::Settings {
                 ack: false,
                 settings: Vec::new(),
@@ -1312,7 +1383,11 @@ mod tests {
             stream_id: 0,
         };
         assert_eq!(
-            parse_frame(hdr_ack_bad, Bytes::from_static(&[0, 1, 0, 0, 0, 0]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_ack_bad,
+                Bytes::from_static(&[0, 1, 0, 0, 0, 0]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::FrameSizeError))
         );
 
@@ -1324,7 +1399,11 @@ mod tests {
             stream_id: 0,
         };
         assert_eq!(
-            parse_frame(hdr_mod, Bytes::from_static(&[0, 1, 0, 0, 0]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_mod,
+                Bytes::from_static(&[0, 1, 0, 0, 0]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::FrameSizeError))
         );
 
@@ -1336,25 +1415,41 @@ mod tests {
             stream_id: 0,
         };
         assert_eq!(
-            parse_frame(hdr6, Bytes::from_static(&[0, 2, 0, 0, 0, 2]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr6,
+                Bytes::from_static(&[0, 2, 0, 0, 0, 2]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
         // Invalid INITIAL_WINDOW_SIZE = 0x8000_0000 -> FlowControlError.
         assert_eq!(
-            parse_frame(hdr6, Bytes::from_static(&[0, 4, 0x80, 0, 0, 0]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr6,
+                Bytes::from_static(&[0, 4, 0x80, 0, 0, 0]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::FlowControlError))
         );
 
         // Invalid MAX_FRAME_SIZE < 16384 -> ProtocolError.
         assert_eq!(
-            parse_frame(hdr6, Bytes::from_static(&[0, 5, 0, 0, 0x3f, 0xff]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr6,
+                Bytes::from_static(&[0, 5, 0, 0, 0x3f, 0xff]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
         // Invalid MAX_FRAME_SIZE > 16777215 -> ProtocolError.
         assert_eq!(
-            parse_frame(hdr6, Bytes::from_static(&[0, 5, 0x01, 0, 0, 0]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr6,
+                Bytes::from_static(&[0, 5, 0x01, 0, 0, 0]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
@@ -1406,7 +1501,11 @@ mod tests {
             stream_id: 0,
         };
         assert_eq!(
-            parse_frame(hdr0, Bytes::from_static(&[0, 0, 0, 2]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr0,
+                Bytes::from_static(&[0, 0, 0, 2]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
@@ -1418,7 +1517,11 @@ mod tests {
             stream_id: 1,
         };
         assert_eq!(
-            parse_frame(hdr_p0, Bytes::from_static(&[0, 0, 0, 0]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_p0,
+                Bytes::from_static(&[0, 0, 0, 0]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
 
@@ -1430,7 +1533,11 @@ mod tests {
             stream_id: 1,
         };
         assert_eq!(
-            parse_frame(hdr_pad, Bytes::from_static(&[1, 0, 0, 0, 2]), DEFAULT_MAX_FRAME_SIZE),
+            parse_frame(
+                hdr_pad,
+                Bytes::from_static(&[1, 0, 0, 0, 2]),
+                DEFAULT_MAX_FRAME_SIZE
+            ),
             Err(FrameError::connection(ErrorCode::ProtocolError))
         );
     }

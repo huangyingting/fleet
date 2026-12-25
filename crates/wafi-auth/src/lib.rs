@@ -21,9 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, ensure};
-use http::{HeaderValue, StatusCode};
-use wafi_http::router::{IntoResponse, Request, Response, Router, State, post};
 use futures_util::future::BoxFuture;
+use http::{HeaderValue, StatusCode};
 use wafi_common::cli::{Arg, Command, Matches};
 use wafi_core::App;
 use wafi_core::config::Config;
@@ -34,6 +33,7 @@ use wafi_core::ext::{
 use wafi_core::security::RequestContext;
 use wafi_core::security::policy::Policy;
 use wafi_core::sites::Site;
+use wafi_http::router::{IntoResponse, Request, Response, Router, State, post};
 
 use crate::authenticate::{AuthError, Methods};
 use crate::config::{AuthConfig, CONFIG_KEYS, SiteAuth};

@@ -175,9 +175,15 @@ upstreams = ["{tcp_up}"]
     let (st_shed, _) = http_request(public_addr, "app.test", "/api", None).await;
     assert_eq!(st_shed, 503);
     let (st_cached_shed, _) = http_request(public_addr, "app.test", "/data", None).await;
-    assert_eq!(st_cached_shed, 503, "cached routes must also shed under hard RSS pressure");
+    assert_eq!(
+        st_cached_shed, 503,
+        "cached routes must also shed under hard RSS pressure"
+    );
     let (st_health, _) = http_request(public_addr, "app.test", "/healthz", None).await;
-    assert_eq!(st_health, 200, "GET /healthz must remain exempt under RSS pressure");
+    assert_eq!(
+        st_health, 200,
+        "GET /healthz must remain exempt under RSS pressure"
+    );
 
     let mut tcp_shed = TcpStream::connect(tcp_addr).await.unwrap();
     let mut tcp_buf = Vec::new();
@@ -211,7 +217,10 @@ upstreams = ["{tcp_up}"]
     assert_eq!(st_up, 200);
     let up_json: serde_json::Value = serde_json::from_str(&body_up).unwrap();
     assert_eq!(up_json["sites"][0]["site"], "app.test");
-    assert_eq!(up_json["sites"][0]["routes"][0]["upstreams"][0]["healthy"], true);
+    assert_eq!(
+        up_json["sites"][0]["routes"][0]["upstreams"][0]["healthy"],
+        true
+    );
 
     let (st_tcp, body_tcp) = http_request(
         admin_addr,
@@ -223,7 +232,10 @@ upstreams = ["{tcp_up}"]
     assert_eq!(st_tcp, 200);
     let tcp_json: serde_json::Value = serde_json::from_str(&body_tcp).unwrap();
     assert_eq!(tcp_json["listeners"][0]["name"], "db");
-    assert_eq!(tcp_json["listeners"][0]["pools"][0]["upstreams"][0]["healthy"], true);
+    assert_eq!(
+        tcp_json["listeners"][0]["pools"][0]["upstreams"][0]["healthy"],
+        true
+    );
 
     // 5. Recovery restores both HTTP and TCP traffic immediately.
     app.rss_guard.set_test_override_rss_bytes(500);

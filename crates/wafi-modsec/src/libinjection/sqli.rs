@@ -28,10 +28,10 @@
 #![allow(clippy::if_same_then_else)]
 
 use super::sqli_data::{CHAR_PARSE_MAP, SQL_KEYWORDS};
+use super::DetectionResult;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
-use super::DetectionResult;
 
 const TOKEN_SIZE: usize = 32;
 const MAX_TOKENS: usize = 5;
@@ -1619,7 +1619,17 @@ mod tests {
             words.push(k[..k.len() - 1].to_vec());
             words.push([*k, b"\0"].concat());
         }
-        words.extend([&b""[..], b"\0", b"a\0b", b"\xff", b"SELECT\xe9", &[b'A'; 40]].map(<[u8]>::to_vec));
+        words.extend(
+            [
+                &b""[..],
+                b"\0",
+                b"a\0b",
+                b"\xff",
+                b"SELECT\xe9",
+                &[b'A'; 40],
+            ]
+            .map(<[u8]>::to_vec),
+        );
         for word in &words {
             for len in 0..=word.len() + 1 {
                 assert_eq!(

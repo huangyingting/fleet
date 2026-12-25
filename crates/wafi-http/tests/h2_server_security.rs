@@ -134,9 +134,15 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawH2Client<IO> {
         let mut server_settings = None;
         let mut got_ack = false;
         while server_settings.is_none() || !got_ack {
-            let f = self.read_frame().await.expect("server frame during handshake");
+            let f = self
+                .read_frame()
+                .await
+                .expect("server frame during handshake");
             match f {
-                Frame::Settings { ack: false, settings } => {
+                Frame::Settings {
+                    ack: false,
+                    settings,
+                } => {
                     server_settings = Some(settings);
                     let mut out = Vec::new();
                     frame::write_settings_ack(&mut out);
@@ -170,8 +176,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawH2Client<IO> {
                 .expect("timed out reading frame payload")
                 .expect("read frame payload");
         }
-        let f = frame::parse_frame(hdr, Bytes::from(payload), self.max_frame_size.max(hdr.length))
-            .expect("server emitted invalid HTTP/2 frame");
+        let f = frame::parse_frame(
+            hdr,
+            Bytes::from(payload),
+            self.max_frame_size.max(hdr.length),
+        )
+        .expect("server emitted invalid HTTP/2 frame");
         Some(f)
     }
 
@@ -213,12 +223,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawH2Client<IO> {
         block
     }
 
-    async fn send_headers(
-        &mut self,
-        stream_id: u32,
-        fields: &[(&[u8], &[u8])],
-        end_stream: bool,
-    ) {
+    async fn send_headers(&mut self, stream_id: u32, fields: &[(&[u8], &[u8])], end_stream: bool) {
         let block = self.encode_headers_block(fields);
         let mut out = Vec::new();
         frame::write_headers_frame(&mut out, stream_id, &block, end_stream, true);
@@ -252,7 +257,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawH2Client<IO> {
     async fn read_complete_response(
         &mut self,
         target_stream: u32,
-    ) -> (Vec<(String, String)>, Vec<u8>, Option<Vec<(String, String)>>) {
+    ) -> (
+        Vec<(String, String)>,
+        Vec<u8>,
+        Option<Vec<(String, String)>>,
+    ) {
         let mut resp_headers: Option<Vec<(String, String)>> = None;
         let mut resp_trailers: Option<Vec<(String, String)>> = None;
         let mut body = Vec::new();
@@ -327,11 +336,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawH2Client<IO> {
                 } if stream_id == target_stream => {
                     panic!("unexpected RST_STREAM({stream_id}, {error_code:?})");
                 }
-                other => panic!("unexpected frame while waiting for stream {target_stream}: {other:?}"),
+                other => {
+                    panic!("unexpected frame while waiting for stream {target_stream}: {other:?}")
+                }
             }
         }
 
-        (resp_headers.expect("missing response headers"), body, resp_trailers)
+        (
+            resp_headers.expect("missing response headers"),
+            body,
+            resp_trailers,
+        )
     }
 }
 
@@ -457,9 +472,10 @@ where
 {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (drain_tx, drain_rx) = watch::channel(false);
-    let task = tokio::spawn(async move {
-        serve(server_io, &prefix, config, drain_rx, hooks, handler).await
-    });
+    let task =
+        tokio::spawn(
+            async move { serve(server_io, &prefix, config, drain_rx, hooks, handler).await },
+        );
     (client_io, drain_tx, task)
 }
 
@@ -471,8 +487,12 @@ where
 #[tokio::test]
 async fn basic_get_post_multiplexing_and_hop_by_hop_stripping() {
     let hooks = SharedHooks::new();
-    let (io, _drain, server_task) =
-        spawn_server(H2ServerConfig::default(), vec![], hooks.clone(), echo_handler);
+    let (io, _drain, server_task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        hooks.clone(),
+        echo_handler,
+    );
     let mut client = RawH2Client::new(io);
     client.handshake().await;
 
@@ -550,7 +570,10 @@ async fn basic_get_post_multiplexing_and_hop_by_hop_stripping() {
     let mut sent = HashMap::new();
     for i in 0..8u32 {
         let sid = 5 + i * 2;
-        let msg = format!("stream-{sid}-payload-{}", "x".repeat((i as usize + 1) * 100));
+        let msg = format!(
+            "stream-{sid}-payload-{}",
+            "x".repeat((i as usize + 1) * 100)
+        );
         client
             .send_headers(
                 sid,
@@ -597,7 +620,10 @@ async fn basic_get_post_multiplexing_and_hop_by_hop_stripping() {
                 data,
                 ..
             } => {
-                received.entry(stream_id).or_default().extend_from_slice(&data);
+                received
+                    .entry(stream_id)
+                    .or_default()
+                    .extend_from_slice(&data);
                 if end_stream {
                     completed += 1;
                 }
@@ -747,8 +773,12 @@ async fn head_204_304_connect_and_options_star() {
         }
     };
 
-    let (io, _drain, task) =
-        spawn_server(H2ServerConfig::default(), vec![], SharedHooks::new(), handler);
+    let (io, _drain, task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        SharedHooks::new(),
+        handler,
+    );
     let mut client = RawH2Client::new(io);
     client.handshake().await;
 
@@ -772,10 +802,15 @@ async fn head_204_304_connect_and_options_star() {
             ..
         } => {
             let mut fields = Vec::new();
-            client.dec.decode_fields(&header_block, 65536, &mut fields).unwrap();
-            assert!(fields
-                .iter()
-                .any(|f| f.name.as_ref() == b"content-length" && f.value.as_ref() == b"12345"));
+            client
+                .dec
+                .decode_fields(&header_block, 65536, &mut fields)
+                .unwrap();
+            assert!(
+                fields
+                    .iter()
+                    .any(|f| f.name.as_ref() == b"content-length" && f.value.as_ref() == b"12345")
+            );
         }
         other => panic!("expected HEAD HEADERS(END_STREAM), got {other:?}"),
     }
@@ -800,10 +835,15 @@ async fn head_204_304_connect_and_options_star() {
             ..
         } => {
             let mut fields = Vec::new();
-            client.dec.decode_fields(&header_block, 65536, &mut fields).unwrap();
-            assert!(fields
-                .iter()
-                .any(|f| f.name.as_ref() == b":status" && f.value.as_ref() == b"204"));
+            client
+                .dec
+                .decode_fields(&header_block, 65536, &mut fields)
+                .unwrap();
+            assert!(
+                fields
+                    .iter()
+                    .any(|f| f.name.as_ref() == b":status" && f.value.as_ref() == b"204")
+            );
             assert!(!fields.iter().any(|f| f.name.as_ref() == b"content-length"));
         }
         other => panic!("expected 204 HEADERS(END_STREAM), got {other:?}"),
@@ -950,7 +990,9 @@ async fn invalid_preface_and_first_frame_not_settings() {
             SharedHooks::new(),
             echo_handler,
         );
-        io.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+        io.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
         let mut buf = [0u8; 64];
         let n = io.read(&mut buf).await.unwrap();
         assert_eq!(n, 0, "server must close immediately on non-H2 preface");
@@ -999,7 +1041,9 @@ async fn invalid_preface_and_first_frame_not_settings() {
 #[tokio::test]
 async fn large_streaming_request_and_response_with_small_windows() {
     let total_size: usize = 320 * 1024; // > 256 KiB
-    let expected: Vec<u8> = (0..total_size).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+    let expected: Vec<u8> = (0..total_size)
+        .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+        .collect();
 
     let cfg = H2ServerConfig {
         initial_window_size: 16_384,
@@ -1099,12 +1143,22 @@ async fn large_streaming_request_and_response_with_small_windows() {
         }
 
         // Read frames from server (DATA, HEADERS, WINDOW_UPDATE).
-        match client.read_frame().await.expect("frame during large stream") {
-            Frame::WindowUpdate { stream_id: 0, increment } => {
+        match client
+            .read_frame()
+            .await
+            .expect("frame during large stream")
+        {
+            Frame::WindowUpdate {
+                stream_id: 0,
+                increment,
+            } => {
                 saw_server_conn_wu = true;
                 peer_conn_win += increment as usize;
             }
-            Frame::WindowUpdate { stream_id: 1, increment } => {
+            Frame::WindowUpdate {
+                stream_id: 1,
+                increment,
+            } => {
                 saw_server_stream_wu = true;
                 peer_stream_win += increment as usize;
             }
@@ -1137,7 +1191,9 @@ async fn large_streaming_request_and_response_with_small_windows() {
                     client_recv_stream_consumed = 0;
                 }
                 if client_recv_conn_consumed >= 32_768 && !end_stream {
-                    client.send_window_update(0, client_recv_conn_consumed).await;
+                    client
+                        .send_window_update(0, client_recv_conn_consumed)
+                        .await;
                     client_recv_conn_consumed = 0;
                 }
                 if end_stream {
@@ -1150,7 +1206,10 @@ async fn large_streaming_request_and_response_with_small_windows() {
 
     assert_eq!(sent_offset, total_size);
     assert_eq!(resp_data, expected);
-    assert!(saw_server_stream_wu, "server must send stream WINDOW_UPDATE");
+    assert!(
+        saw_server_stream_wu,
+        "server must send stream WINDOW_UPDATE"
+    );
     assert!(saw_server_conn_wu, "server must send conn WINDOW_UPDATE");
     assert!(
         hooks.waiting_true() > 0,
@@ -1228,7 +1287,10 @@ async fn request_response_trailers_and_grpc_trailers_only() {
                 .unwrap()
         } else {
             resp_tr.insert("grpc-status", HeaderValue::from_static("0"));
-            resp_tr.insert("x-echo-trailer", HeaderValue::from_str(&saw_req_tr).unwrap());
+            resp_tr.insert(
+                "x-echo-trailer",
+                HeaderValue::from_str(&saw_req_tr).unwrap(),
+            );
             Response::builder()
                 .status(StatusCode::OK)
                 .body(DataThenTrailersBody {
@@ -1239,8 +1301,12 @@ async fn request_response_trailers_and_grpc_trailers_only() {
         }
     };
 
-    let (io, _drain, task) =
-        spawn_server(H2ServerConfig::default(), vec![], SharedHooks::new(), handler);
+    let (io, _drain, task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        SharedHooks::new(),
+        handler,
+    );
     let mut client = RawH2Client::new(io);
     client.handshake().await;
 
@@ -1629,12 +1695,7 @@ async fn control_frame_floods_all_vectors() {
         client.handshake().await;
         let mut wire = Vec::new();
         for _ in 0..20 {
-            wire.extend_from_slice(&raw_frame(
-                frame_type::PRIORITY,
-                0,
-                1,
-                &[0, 0, 0, 0, 16],
-            ));
+            wire.extend_from_slice(&raw_frame(frame_type::PRIORITY, 0, 1, &[0, 0, 0, 0, 16]));
         }
         client.send_raw(&wire).await;
         let (_, code) = client.read_until_goaway().await;
@@ -1835,7 +1896,10 @@ async fn hpack_bomb_and_compression_errors() {
 
         let (_, code) = client.read_until_goaway().await;
         assert!(
-            matches!(code, ErrorCode::EnhanceYourCalm | ErrorCode::CompressionError),
+            matches!(
+                code,
+                ErrorCode::EnhanceYourCalm | ErrorCode::CompressionError
+            ),
             "expected ENHANCE_YOUR_CALM or COMPRESSION_ERROR, got {code:?}"
         );
         task.await.unwrap().unwrap();
@@ -1892,9 +1956,18 @@ async fn hpack_bomb_and_compression_errors() {
 async fn pseudo_header_smuggling_rejected() {
     type HeaderPair = (&'static [u8], &'static [u8]);
     let cases: Vec<(&str, Vec<HeaderPair>)> = vec![
-        ("missing :method", vec![(b":scheme", b"https"), (b":path", b"/")]),
-        ("missing :scheme", vec![(b":method", b"GET"), (b":path", b"/")]),
-        ("missing :path", vec![(b":method", b"GET"), (b":scheme", b"https")]),
+        (
+            "missing :method",
+            vec![(b":scheme", b"https"), (b":path", b"/")],
+        ),
+        (
+            "missing :scheme",
+            vec![(b":method", b"GET"), (b":path", b"/")],
+        ),
+        (
+            "missing :path",
+            vec![(b":method", b"GET"), (b":scheme", b"https")],
+        ),
         (
             "duplicate :method",
             vec![
@@ -1942,7 +2015,11 @@ async fn pseudo_header_smuggling_rejected() {
         ),
         (
             "empty :path",
-            vec![(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"")],
+            vec![
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":path", b""),
+            ],
         ),
         (
             ":path no leading slash",
@@ -2129,8 +2206,12 @@ async fn content_length_validation_and_mismatch() {
         }
     };
 
-    let (io, _drain, task) =
-        spawn_server(H2ServerConfig::default(), vec![], SharedHooks::new(), handler);
+    let (io, _drain, task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        SharedHooks::new(),
+        handler,
+    );
     let mut client = RawH2Client::new(io);
     client.handshake().await;
 
@@ -2593,7 +2674,12 @@ async fn flow_control_attacks_and_overflows() {
         padded_payload.extend_from_slice(&[b'z'; 10]); // data = 10
         padded_payload.extend_from_slice(&[0u8; 20]); // padding = 20
         client
-            .send_raw(&raw_frame(frame_type::DATA, flags::PADDED, 9, &padded_payload))
+            .send_raw(&raw_frame(
+                frame_type::DATA,
+                flags::PADDED,
+                9,
+                &padded_payload,
+            ))
             .await;
 
         let (_, code) = client.read_until_goaway().await;
@@ -2710,9 +2796,7 @@ async fn flow_control_attacks_and_overflows() {
             )
             .await;
         // Stream 1 send window is 65,535. Bump it to exact MAX_WINDOW_SIZE.
-        client
-            .send_window_update(1, MAX_WINDOW_SIZE - 65_535)
-            .await;
+        client.send_window_update(1, MAX_WINDOW_SIZE - 65_535).await;
         // Now increase SETTINGS_INITIAL_WINDOW_SIZE by +1 -> delta +1 overflows stream 1!
         let mut wire = Vec::new();
         frame::write_settings(&mut wire, &[Setting::InitialWindowSize(65_536)]);
@@ -2805,7 +2889,10 @@ async fn akamai_h2_fingerprint_with_and_without_window_update() {
         );
         let mut client = RawH2Client::new(io);
         client
-            .send_preface_and_settings(&[Setting::HeaderTableSize(65_536), Setting::EnablePush(false)])
+            .send_preface_and_settings(&[
+                Setting::HeaderTableSize(65_536),
+                Setting::EnablePush(false),
+            ])
             .await;
         let mut saw_ack = false;
         while !saw_ack {
@@ -3362,4 +3449,3 @@ async fn pass6_h2_tiny_data_flood_and_oversized_settings_rejected() {
         task.await.unwrap().unwrap();
     }
 }
-

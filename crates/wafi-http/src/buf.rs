@@ -278,13 +278,7 @@ where
     T: AsRef<[u8]>,
 {
     let total_slices = 1 + tail.len();
-    let slice_at = |i: usize| -> &[u8] {
-        if i == 0 {
-            head
-        } else {
-            tail[i - 1].as_ref()
-        }
-    };
+    let slice_at = |i: usize| -> &[u8] { if i == 0 { head } else { tail[i - 1].as_ref() } };
 
     let mut idx = 0usize;
     let mut offset = 0usize;
@@ -454,7 +448,10 @@ mod tests {
                 calls: 0,
             };
             write_all_slices(&mut sink, head, &chunks).await.unwrap();
-            assert_eq!(sink.out, expected, "mismatch for max_per_call={max_per_call}");
+            assert_eq!(
+                sink.out, expected,
+                "mismatch for max_per_call={max_per_call}"
+            );
         }
 
         // Empty head + non-empty tail.

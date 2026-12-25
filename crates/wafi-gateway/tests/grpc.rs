@@ -269,14 +269,7 @@ policy_file = "{dir}/policy.toml"
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = public_router(gw);
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     Gw { addr, secret, dir }
 }
 
@@ -629,13 +622,14 @@ async fn refuses_in_grpc_form_for_forward_auth() {
     // nope" is forbidden.
     let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let auth_addr = auth.local_addr().unwrap();
-    let service = wafi_http::router::Router::new().fallback(|headers: http::HeaderMap| async move {
-        match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-            Some("Bearer ok") => StatusCode::OK.into_response(),
-            Some("Bearer nope") => StatusCode::FORBIDDEN.into_response(),
-            _ => (StatusCode::FOUND, [("location", "https://login.test/")]).into_response(),
-        }
-    });
+    let service =
+        wafi_http::router::Router::new().fallback(|headers: http::HeaderMap| async move {
+            match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                Some("Bearer ok") => StatusCode::OK.into_response(),
+                Some("Bearer nope") => StatusCode::FORBIDDEN.into_response(),
+                _ => (StatusCode::FOUND, [("location", "https://login.test/")]).into_response(),
+            }
+        });
     use wafi_http::router::IntoResponse;
     tokio::spawn(async move { wafi_http::router::serve(auth, service).await.unwrap() });
     let dead = std::net::TcpListener::bind("127.0.0.1:0")
@@ -712,7 +706,10 @@ async fn pass6_rejects_non_post_http1_and_duplicate_ct_grpc_requests() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.headers().get("grpc-status").map(|v| v.as_bytes()), Some(&b"3"[..]));
+    assert_eq!(
+        r.headers().get("grpc-status").map(|v| v.as_bytes()),
+        Some(&b"3"[..])
+    );
     assert!(seen.lock().unwrap().is_empty());
 
     // 3. Duplicate Content-Type header rejected with 400 Bad Request at guard.

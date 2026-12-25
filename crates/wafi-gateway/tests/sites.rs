@@ -5,27 +5,20 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use http::{HeaderMap, StatusCode};
-use wafi_http::router::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
+use http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use wafi_auth::keys::KeyStore;
 use wafi_core::config::{Config, Site, SiteKind, SiteRoute};
 use wafi_core::public_router;
 use wafi_core::waf::{WafConfig, WafMode};
 use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
 
 async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -69,7 +62,9 @@ async fn upstream(name: &'static str) -> SocketAddr {
     };
     let ws = |mut req: wafi_http::router::Request| async move {
         use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key, protocol::Role};
+        use tokio_tungstenite::tungstenite::{
+            Message, handshake::derive_accept_key, protocol::Role,
+        };
         let key = req
             .headers()
             .get("sec-websocket-key")
@@ -1096,8 +1091,18 @@ async fn rejects_forged_websocket_101_accept_and_framing() {
 
     let gw = gateway(Config {
         sites: vec![
-            proxy_site("bad-accept.test", vec![format!("http://{bad_accept}")], vec![], None),
-            proxy_site("framed.test", vec![format!("http://{framed_101}")], vec![], None),
+            proxy_site(
+                "bad-accept.test",
+                vec![format!("http://{bad_accept}")],
+                vec![],
+                None,
+            ),
+            proxy_site(
+                "framed.test",
+                vec![format!("http://{framed_101}")],
+                vec![],
+                None,
+            ),
         ],
         ..Config::default()
     })

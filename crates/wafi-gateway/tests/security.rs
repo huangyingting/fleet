@@ -18,14 +18,7 @@ use wafi_gateway::{Settings, build};
 async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -51,7 +44,9 @@ async fn upstream() -> SocketAddr {
     let image = || async { ([("content-type", "image/png")], SQL_ERROR) };
     let ws = |mut req: wafi_http::router::Request| async move {
         use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key, protocol::Role};
+        use tokio_tungstenite::tungstenite::{
+            Message, handshake::derive_accept_key, protocol::Role,
+        };
         let key = req
             .headers()
             .get("sec-websocket-key")
@@ -1172,4 +1167,3 @@ async fn websocket_upgrade_with_body_cannot_bypass_waf_phase2() {
         );
     }
 }
-

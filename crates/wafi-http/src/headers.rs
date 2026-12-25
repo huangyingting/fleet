@@ -471,8 +471,10 @@ pub fn is_forbidden_trailer(name: &[u8]) -> bool {
                 || name.eq_ignore_ascii_case(b"content-range")
                 || name.eq_ignore_ascii_case(b"if-none-match")
         }
-        16 => name.eq_ignore_ascii_case(b"content-encoding")
-            || name.eq_ignore_ascii_case(b"www-authenticate"),
+        16 => {
+            name.eq_ignore_ascii_case(b"content-encoding")
+                || name.eq_ignore_ascii_case(b"www-authenticate")
+        }
         17 => name.eq_ignore_ascii_case(b"if-modified-since"),
         19 => name.eq_ignore_ascii_case(b"if-unmodified-since"),
         _ => false,

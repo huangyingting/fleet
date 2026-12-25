@@ -116,67 +116,67 @@ fn entry_size(name_len: usize, value_len: usize) -> usize {
 /// Complete 61-entry RFC 7541 Appendix A static table.
 /// Entry at slice index `i` corresponds to HPACK index `i + 1`.
 pub const STATIC_TABLE: [(&[u8], &[u8]); STATIC_TABLE_LEN] = [
-    (b":authority", b""),                        // 1
-    (b":method", b"GET"),                        // 2
-    (b":method", b"POST"),                       // 3
-    (b":path", b"/"),                            // 4
-    (b":path", b"/index.html"),                  // 5
-    (b":scheme", b"http"),                       // 6
-    (b":scheme", b"https"),                      // 7
-    (b":status", b"200"),                        // 8
-    (b":status", b"204"),                        // 9
-    (b":status", b"206"),                        // 10
-    (b":status", b"304"),                        // 11
-    (b":status", b"400"),                        // 12
-    (b":status", b"404"),                        // 13
-    (b":status", b"500"),                        // 14
-    (b"accept-charset", b""),                    // 15
-    (b"accept-encoding", b"gzip, deflate"),      // 16
-    (b"accept-language", b""),                   // 17
-    (b"accept-ranges", b""),                     // 18
-    (b"accept", b""),                            // 19
-    (b"access-control-allow-origin", b""),       // 20
-    (b"age", b""),                               // 21
-    (b"allow", b""),                             // 22
-    (b"authorization", b""),                     // 23
-    (b"cache-control", b""),                     // 24
-    (b"content-disposition", b""),               // 25
-    (b"content-encoding", b""),                  // 26
-    (b"content-language", b""),                  // 27
-    (b"content-length", b""),                    // 28
-    (b"content-location", b""),                  // 29
-    (b"content-range", b""),                     // 30
-    (b"content-type", b""),                      // 31
-    (b"cookie", b""),                            // 32
-    (b"date", b""),                              // 33
-    (b"etag", b""),                              // 34
-    (b"expect", b""),                            // 35
-    (b"expires", b""),                           // 36
-    (b"from", b""),                              // 37
-    (b"host", b""),                              // 38
-    (b"if-match", b""),                          // 39
-    (b"if-modified-since", b""),                 // 40
-    (b"if-none-match", b""),                     // 41
-    (b"if-range", b""),                          // 42
-    (b"if-unmodified-since", b""),               // 43
-    (b"last-modified", b""),                     // 44
-    (b"link", b""),                              // 45
-    (b"location", b""),                          // 46
-    (b"max-forwards", b""),                      // 47
-    (b"proxy-authenticate", b""),                // 48
-    (b"proxy-authorization", b""),               // 49
-    (b"range", b""),                             // 50
-    (b"referer", b""),                           // 51
-    (b"refresh", b""),                           // 52
-    (b"retry-after", b""),                       // 53
-    (b"server", b""),                            // 54
-    (b"set-cookie", b""),                        // 55
-    (b"strict-transport-security", b""),         // 56
-    (b"transfer-encoding", b""),                 // 57
-    (b"user-agent", b""),                        // 58
-    (b"vary", b""),                              // 59
-    (b"via", b""),                               // 60
-    (b"www-authenticate", b""),                  // 61
+    (b":authority", b""),                   // 1
+    (b":method", b"GET"),                   // 2
+    (b":method", b"POST"),                  // 3
+    (b":path", b"/"),                       // 4
+    (b":path", b"/index.html"),             // 5
+    (b":scheme", b"http"),                  // 6
+    (b":scheme", b"https"),                 // 7
+    (b":status", b"200"),                   // 8
+    (b":status", b"204"),                   // 9
+    (b":status", b"206"),                   // 10
+    (b":status", b"304"),                   // 11
+    (b":status", b"400"),                   // 12
+    (b":status", b"404"),                   // 13
+    (b":status", b"500"),                   // 14
+    (b"accept-charset", b""),               // 15
+    (b"accept-encoding", b"gzip, deflate"), // 16
+    (b"accept-language", b""),              // 17
+    (b"accept-ranges", b""),                // 18
+    (b"accept", b""),                       // 19
+    (b"access-control-allow-origin", b""),  // 20
+    (b"age", b""),                          // 21
+    (b"allow", b""),                        // 22
+    (b"authorization", b""),                // 23
+    (b"cache-control", b""),                // 24
+    (b"content-disposition", b""),          // 25
+    (b"content-encoding", b""),             // 26
+    (b"content-language", b""),             // 27
+    (b"content-length", b""),               // 28
+    (b"content-location", b""),             // 29
+    (b"content-range", b""),                // 30
+    (b"content-type", b""),                 // 31
+    (b"cookie", b""),                       // 32
+    (b"date", b""),                         // 33
+    (b"etag", b""),                         // 34
+    (b"expect", b""),                       // 35
+    (b"expires", b""),                      // 36
+    (b"from", b""),                         // 37
+    (b"host", b""),                         // 38
+    (b"if-match", b""),                     // 39
+    (b"if-modified-since", b""),            // 40
+    (b"if-none-match", b""),                // 41
+    (b"if-range", b""),                     // 42
+    (b"if-unmodified-since", b""),          // 43
+    (b"last-modified", b""),                // 44
+    (b"link", b""),                         // 45
+    (b"location", b""),                     // 46
+    (b"max-forwards", b""),                 // 47
+    (b"proxy-authenticate", b""),           // 48
+    (b"proxy-authorization", b""),          // 49
+    (b"range", b""),                        // 50
+    (b"referer", b""),                      // 51
+    (b"refresh", b""),                      // 52
+    (b"retry-after", b""),                  // 53
+    (b"server", b""),                       // 54
+    (b"set-cookie", b""),                   // 55
+    (b"strict-transport-security", b""),    // 56
+    (b"transfer-encoding", b""),            // 57
+    (b"user-agent", b""),                   // 58
+    (b"vary", b""),                         // 59
+    (b"via", b""),                          // 60
+    (b"www-authenticate", b""),             // 61
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -692,7 +692,10 @@ const fn build_huffman_decode_table() -> [[DecodeEntry; 16]; 256] {
         }
         sym += 1;
     }
-    assert!(next_node == 256, "Huffman tree must have 256 internal nodes");
+    assert!(
+        next_node == 256,
+        "Huffman tree must have 256 internal nodes"
+    );
 
     // Valid terminal states: root (0 padding bits) and depths 1..=7 along the
     // all-ones EOS prefix spine (RFC 7541 §5.2).
@@ -1557,10 +1560,7 @@ mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        let bytes: Vec<u8> = s
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
+        let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
         assert_eq!(bytes.len() % 2, 0, "odd hex length");
         bytes
             .as_chunks::<2>()
@@ -1585,7 +1585,12 @@ mod tests {
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(Bytes, Bytes)> {
         list.iter()
-            .map(|(k, v)| (Bytes::copy_from_slice(k.as_bytes()), Bytes::copy_from_slice(v.as_bytes())))
+            .map(|(k, v)| {
+                (
+                    Bytes::copy_from_slice(k.as_bytes()),
+                    Bytes::copy_from_slice(v.as_bytes()),
+                )
+            })
             .collect()
     }
 
@@ -1717,7 +1722,10 @@ mod tests {
 
         // 2. Padding > 7 bits: single 0xff byte (8 bits of 1s).
         out.clear();
-        assert_eq!(huffman_decode(&[0xff], &mut out), Err(HpackError::InvalidHuffman));
+        assert_eq!(
+            huffman_decode(&[0xff], &mut out),
+            Err(HpackError::InvalidHuffman)
+        );
 
         // Valid "302" (0x64, 0x02) ends on byte boundary; appending 0xff adds 8 padding bits.
         out.clear();
@@ -1796,17 +1804,26 @@ mod tests {
         // Value > u32::MAX (e.g. 0x1f followed by 5 continuation bytes with high bits set).
         let overflow = [0x1f, 0xff, 0xff, 0xff, 0xff, 0x10];
         let mut pos = 0;
-        assert_eq!(decode_int(&overflow, &mut pos, 5), Err(HpackError::IntegerOverflow));
+        assert_eq!(
+            decode_int(&overflow, &mut pos, 5),
+            Err(HpackError::IntegerOverflow)
+        );
 
         // Overlong zero continuation sequence (DoS vector).
         let overlong = [0x1f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
         pos = 0;
-        assert_eq!(decode_int(&overlong, &mut pos, 5), Err(HpackError::IntegerOverflow));
+        assert_eq!(
+            decode_int(&overlong, &mut pos, 5),
+            Err(HpackError::IntegerOverflow)
+        );
 
         // Truncated varint.
         let truncated = [0x1f, 0x9a];
         pos = 0;
-        assert_eq!(decode_int(&truncated, &mut pos, 5), Err(HpackError::UnexpectedEof));
+        assert_eq!(
+            decode_int(&truncated, &mut pos, 5),
+            Err(HpackError::UnexpectedEof)
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2003,13 +2020,11 @@ mod tests {
         let mut out = Vec::new();
 
         // C.5.1 First Response
-        let b1 = hex(
-            "4803 3330 3258 0770 7269 7661 7465 611d \
+        let b1 = hex("4803 3330 3258 0770 7269 7661 7465 611d \
              4d6f 6e2c 2032 3120 4f63 7420 3230 3133 \
              2032 303a 3133 3a32 3120 474d 546e 1768 \
              7474 7073 3a2f 2f77 7777 2e65 7861 6d70 \
-             6c65 2e63 6f6d",
-        );
+             6c65 2e63 6f6d");
         dec.decode(&b1, usize::MAX, &mut out).unwrap();
         assert_eq!(
             out,
@@ -2045,15 +2060,13 @@ mod tests {
 
         // C.5.3 Third Response (multiple evictions)
         out.clear();
-        let b3 = hex(
-            "88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 \
+        let b3 = hex("88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 \
              3230 3133 2032 303a 3133 3a32 3220 474d \
              54c0 5a04 677a 6970 7738 666f 6f3d 4153 \
              444a 4b48 514b 425a 584f 5157 454f 5049 \
              5541 5851 5745 4f49 553b 206d 6178 2d61 \
              6765 3d33 3630 303b 2076 6572 7369 6f6e \
-             3d31",
-        );
+             3d31");
         dec.decode(&b3, usize::MAX, &mut out).unwrap();
         assert_eq!(
             out,
@@ -2084,7 +2097,10 @@ mod tests {
         );
         assert_eq!(
             dec.dynamic_entry(2),
-            Some((b"date".as_slice(), b"Mon, 21 Oct 2013 20:13:22 GMT".as_slice()))
+            Some((
+                b"date".as_slice(),
+                b"Mon, 21 Oct 2013 20:13:22 GMT".as_slice()
+            ))
         );
     }
 
@@ -2098,12 +2114,10 @@ mod tests {
         let mut out = Vec::new();
 
         // C.6.1 First Response
-        let b1 = hex(
-            "4882 6402 5885 aec3 771a 4b61 96d0 7abe \
+        let b1 = hex("4882 6402 5885 aec3 771a 4b61 96d0 7abe \
              9410 54d4 44a8 2005 9504 0b81 66e0 82a6 \
              2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 \
-             e9ae 82ae 43d3",
-        );
+             e9ae 82ae 43d3");
         dec.decode(&b1, usize::MAX, &mut out).unwrap();
         assert_eq!(
             out,
@@ -2135,13 +2149,11 @@ mod tests {
 
         // C.6.3 Third Response
         out.clear();
-        let b3 = hex(
-            "88c1 6196 d07a be94 1054 d444 a820 0595 \
+        let b3 = hex("88c1 6196 d07a be94 1054 d444 a820 0595 \
              040b 8166 e084 a62d 1bff c05a 839b d9ab \
              77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b \
              3960 d5af 2708 7f36 72c1 ab27 0fb5 291f \
-             9587 3160 65c0 03ed 4ee5 b106 3d50 07",
-        );
+             9587 3160 65c0 03ed 4ee5 b106 3d50 07");
         dec.decode(&b3, usize::MAX, &mut out).unwrap();
         assert_eq!(
             out,
@@ -2187,7 +2199,11 @@ mod tests {
         let err = dec.decode(&bomb, 16_384, &mut out).unwrap_err();
         assert_eq!(err, HpackError::HeaderListTooLarge);
         // Must have stopped after at most 4 headers (4 * 4033 = 16132 <= 16384; 5th fails).
-        assert!(out.len() <= 4, "bomb allocated too many headers: {}", out.len());
+        assert!(
+            out.len() <= 4,
+            "bomb allocated too many headers: {}",
+            out.len()
+        );
     }
 
     #[test]
@@ -2224,8 +2240,14 @@ mod tests {
         );
 
         // Invalid: index 0 or out-of-bounds index.
-        assert_eq!(dec.decode(&[0x80], 1024, &mut out), Err(HpackError::InvalidIndex));
-        assert_eq!(dec.decode(&[0xbe], 1024, &mut out), Err(HpackError::InvalidIndex));
+        assert_eq!(
+            dec.decode(&[0x80], 1024, &mut out),
+            Err(HpackError::InvalidIndex)
+        );
+        assert_eq!(
+            dec.decode(&[0xbe], 1024, &mut out),
+            Err(HpackError::InvalidIndex)
+        );
     }
 
     #[test]
@@ -2309,7 +2331,11 @@ mod tests {
             let mut wire = Vec::new();
             enc.encode_response_status(status, &mut wire);
             if matches!(status, 200 | 204 | 206 | 304 | 400 | 404 | 500) {
-                assert_eq!(wire.len(), 1, "static status {status} must encode in 1 byte");
+                assert_eq!(
+                    wire.len(),
+                    1,
+                    "static status {status} must encode in 1 byte"
+                );
             }
             enc.encode_header(b"content-type", b"text/plain", &mut wire);
 
@@ -2318,7 +2344,10 @@ mod tests {
             let expected_status = status.to_string();
             assert_eq!(
                 out,
-                pairs(&[(":status", &expected_status), ("content-type", "text/plain")])
+                pairs(&[
+                    (":status", &expected_status),
+                    ("content-type", "text/plain")
+                ])
             );
             assert_eq!(enc.dynamic_table_len(), 0);
             assert_eq!(dec.dynamic_table_len(), 0);
@@ -2387,7 +2416,11 @@ mod tests {
         // Static index 55 = 15 + 40 -> 2 bytes (0x1f, 0x28); value length byte is sc_wire[2].
         assert_eq!(sc_wire[0], 0x1f);
         assert_eq!(sc_wire[1], 40);
-        assert_eq!(sc_wire[2] & 0x80, 0, "sensitive value should not use Huffman");
+        assert_eq!(
+            sc_wire[2] & 0x80,
+            0,
+            "sensitive value should not use Huffman"
+        );
     }
 
     #[test]
@@ -2417,6 +2450,9 @@ mod tests {
         assert_eq!(out, pairs(&[(":status", "200"), ("server", "wafi")]));
         // Previous `x-custom` entry was evicted by intermediate 0 update; only `server: wafi` remains.
         assert_eq!(dec.dynamic_table_len(), 1);
-        assert_eq!(dec.dynamic_entry(0), Some((b"server".as_slice(), b"wafi".as_slice())));
+        assert_eq!(
+            dec.dynamic_entry(0),
+            Some((b"server".as_slice(), b"wafi".as_slice()))
+        );
     }
 }

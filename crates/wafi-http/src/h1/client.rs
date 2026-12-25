@@ -87,7 +87,9 @@ pub fn configure_tcp_socket(tcp: &TcpStream, policy: PoolPolicy) {
     if let Some(idle) = policy.tcp_keepalive
         && !idle.is_zero()
     {
-        let interval = Duration::from_secs(15).min(idle).max(Duration::from_secs(1));
+        let interval = Duration::from_secs(15)
+            .min(idle)
+            .max(Duration::from_secs(1));
         let ka = socket2::TcpKeepalive::new()
             .with_time(idle)
             .with_interval(interval);
@@ -258,7 +260,10 @@ impl UpstreamStream {
             Self::Tls(tls) => {
                 let mut cx = Context::from_waker(std::task::Waker::noop());
                 let mut read_buf = ReadBuf::new(&mut probe);
-                matches!(Pin::new(tls.as_mut()).poll_read(&mut cx, &mut read_buf), Poll::Pending)
+                matches!(
+                    Pin::new(tls.as_mut()).poll_read(&mut cx, &mut read_buf),
+                    Poll::Pending
+                )
             }
         }
     }
@@ -356,18 +361,16 @@ impl UpstreamConn {
                     format!("invalid TLS server name: {host}"),
                 ))
             })?;
-            let tls = tokio::time::timeout(
-                client.connect_timeout,
-                client.tls.connect(server_name, tcp),
-            )
-            .await
-            .map_err(|_| {
-                Error::Connect(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "TLS handshake timeout",
-                ))
-            })?
-            .map_err(Error::Connect)?;
+            let tls =
+                tokio::time::timeout(client.connect_timeout, client.tls.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| {
+                        Error::Connect(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "TLS handshake timeout",
+                        ))
+                    })?
+                    .map_err(Error::Connect)?;
             UpstreamStream::Tls(Box::new(tls))
         } else {
             UpstreamStream::Tcp(tcp)
@@ -733,7 +736,10 @@ impl HttpBody for StreamingBody {
                     }
                     // Read directly from the upstream socket into `conn.read_buf` without stack zeroing.
                     let want = (*remaining).min(16 * 1024) as usize;
-                    match conn.read_buf.poll_read_more(cx, &mut conn.io, want.max(4096)) {
+                    match conn
+                        .read_buf
+                        .poll_read_more(cx, &mut conn.io, want.max(4096))
+                    {
                         Poll::Pending => return this.poll_pending_timeout(cx),
                         Poll::Ready(Err(e)) => {
                             this.finish(false);
@@ -916,7 +922,8 @@ where
                 if let Some(buf) = multi.as_mut() {
                     buf.extend_from_slice(&data);
                 } else if let Some(first) = single.take() {
-                    let mut buf = Vec::with_capacity((exact as usize).max(first.len() + data.len()));
+                    let mut buf =
+                        Vec::with_capacity((exact as usize).max(first.len() + data.len()));
                     buf.extend_from_slice(&first);
                     buf.extend_from_slice(&data);
                     multi = Some(buf);
@@ -1178,14 +1185,17 @@ where
         }
     } else if let Some(stream) = streaming_body.as_mut() {
         if let Some(wt) = write_timeout {
-            tokio::time::timeout(wt, Box::pin(write_streaming_body(conn, stream, streaming_len)))
-                .await
-                .map_err(|_| {
-                    SendConnError::Fatal(
-                        io::Error::new(io::ErrorKind::TimedOut, "upstream request write timeout")
-                            .into(),
-                    )
-                })??;
+            tokio::time::timeout(
+                wt,
+                Box::pin(write_streaming_body(conn, stream, streaming_len)),
+            )
+            .await
+            .map_err(|_| {
+                SendConnError::Fatal(
+                    io::Error::new(io::ErrorKind::TimedOut, "upstream request write timeout")
+                        .into(),
+                )
+            })??;
         } else {
             Box::pin(write_streaming_body(conn, stream, streaming_len)).await?;
         }
@@ -1370,7 +1380,11 @@ fn write_request_head(
     body_len: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let method = parts.method.as_str().as_bytes();
-    if method.is_empty() || !method.iter().all(|&b| crate::headers::TCHAR_LUT[b as usize]) {
+    if method.is_empty()
+        || !method
+            .iter()
+            .all(|&b| crate::headers::TCHAR_LUT[b as usize])
+    {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP method").into());
     }
     let target = parts
@@ -1426,12 +1440,7 @@ fn write_request_head(
 
     match body_len {
         Some(0) => {
-            if saw_cl
-                || matches!(
-                    parts.method,
-                    Method::POST | Method::PUT | Method::PATCH
-                )
-            {
+            if saw_cl || matches!(parts.method, Method::POST | Method::PUT | Method::PATCH) {
                 out.extend_from_slice(b"content-length: 0\r\n");
             }
         }
@@ -1552,9 +1561,7 @@ pub async fn upgrade(
     for (k, v) in headers {
         builder = builder.header(k, v);
     }
-    let req = builder
-        .body(())
-        .map_err(|e| Error::Failed(e.into()))?;
+    let req = builder.body(()).map_err(|e| Error::Failed(e.into()))?;
     let (parts, _) = req.into_parts();
 
     conn.write_buf.clear();
@@ -1578,8 +1585,8 @@ pub async fn upgrade(
                         conn.read_buf.consume(head.head_len);
                         continue;
                     }
-                    let status = StatusCode::from_u16(head.status)
-                        .map_err(|e| Error::Failed(e.into()))?;
+                    let status =
+                        StatusCode::from_u16(head.status).map_err(|e| Error::Failed(e.into()))?;
                     let header_map = parsed_headers
                         .to_header_map(conn.read_buf.filled())
                         .map_err(|e| Error::Failed(e.into()))?;

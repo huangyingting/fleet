@@ -622,9 +622,9 @@ macro_rules! host_fn {
 }
 
 fn header_map_bytes(pairs: &Pairs) -> usize {
-    pairs
-        .iter()
-        .fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()))
+    pairs.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    })
 }
 
 fn headers_within_limit(pairs: &Pairs) -> bool {
@@ -1789,7 +1789,8 @@ mod tests {
             "(module (table {} funcref) (memory (export \"memory\") 1))",
             MAX_TABLE_ELEMENTS + 1
         );
-        let module = wasmtime::Module::new(&engine, wat::parse_str(&big_table_wat).unwrap()).unwrap();
+        let module =
+            wasmtime::Module::new(&engine, wat::parse_str(&big_table_wat).unwrap()).unwrap();
         let linker = linker(&engine).unwrap();
         let pre = linker.instantiate_pre(&module).unwrap();
         assert!(

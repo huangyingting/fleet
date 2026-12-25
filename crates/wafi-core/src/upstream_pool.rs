@@ -6,8 +6,8 @@
 //! connection from this thread's idle deque, writes and parses inline, and
 //! returns it immediately on completion (or closes it on early drop / error).
 
-use wafi_http::Body;
 use http::{Request, Response};
+use wafi_http::Body;
 
 pub use wafi_http::h1::client::{
     ClientConfig as Connector, Error, Origin, PoolPolicy, ResponseBody, UpgradeOutcome,

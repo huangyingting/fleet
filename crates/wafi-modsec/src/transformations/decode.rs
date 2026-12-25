@@ -1,7 +1,7 @@
 //! Decoding transformations.
 
-use super::Transformation;
 use super::unicode_map::UnicodeMap;
+use super::Transformation;
 use std::borrow::Cow;
 use std::sync::Arc;
 

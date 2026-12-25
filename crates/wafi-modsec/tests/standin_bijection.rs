@@ -6,8 +6,8 @@
 //! byte where it sent three, and a digest holding `EF 9F xx` hex-encoded
 //! short.
 
-use wafi_modsec::ModSecurity;
 use wafi_modsec::transformations::{HexEncode, Md5, Sha1, Transformation};
+use wafi_modsec::ModSecurity;
 
 const RULES: &str = r#"
 SecRuleEngine On

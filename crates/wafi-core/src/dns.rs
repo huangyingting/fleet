@@ -217,7 +217,11 @@ impl Resolver {
         }
         let mut ips = Vec::new();
         let mut min_ttl: Option<u32> = None;
-        for (data, ttl) in v4.unwrap_or_default().into_iter().chain(v6.unwrap_or_default()) {
+        for (data, ttl) in v4
+            .unwrap_or_default()
+            .into_iter()
+            .chain(v6.unwrap_or_default())
+        {
             let ip = match data {
                 Data::A(a) => IpAddr::V4(a),
                 Data::Aaaa(a) => IpAddr::V6(a),
@@ -607,7 +611,10 @@ struct InFlightGuard<'a> {
 
 impl<'a> InFlightGuard<'a> {
     fn finish(mut self, res: CoalescedResult) {
-        self.map.lock().expect("dns in_flight lock").remove(&self.key);
+        self.map
+            .lock()
+            .expect("dns in_flight lock")
+            .remove(&self.key);
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(res));
         }
@@ -617,7 +624,10 @@ impl<'a> InFlightGuard<'a> {
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            self.map.lock().expect("dns in_flight lock").remove(&self.key);
+            self.map
+                .lock()
+                .expect("dns in_flight lock")
+                .remove(&self.key);
             let _ = tx.send(Some(Err("DNS lookup cancelled".into())));
         }
     }
@@ -803,7 +813,10 @@ impl CachingResolver {
         port: u16,
     ) -> anyhow::Result<Vec<SocketAddr>> {
         let ips = self.resolve(host).await?;
-        Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
     }
 
     fn spawn_refresh(self: &Arc<Self>, key: String) {

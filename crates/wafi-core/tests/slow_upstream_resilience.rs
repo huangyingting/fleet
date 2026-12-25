@@ -39,9 +39,7 @@ async fn raw_http_request(
 ) -> std::io::Result<(u16, String, Vec<u8>)> {
     let mut stream = TcpStream::connect(addr).await?;
     let req = if body.is_empty() {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-        )
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
     } else {
         format!(
             "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -168,7 +166,13 @@ async fn read_request_head(socket: &mut TcpStream) -> bool {
 async fn bulkhead_isolates_fast_site_from_saturated_slow_site() {
     let slow_hits = Arc::new(AtomicUsize::new(0));
     let fast_hits = Arc::new(AtomicUsize::new(0));
-    let slow_up = fixed_upstream(Duration::from_millis(350), 200, "slow-ok", slow_hits.clone()).await;
+    let slow_up = fixed_upstream(
+        Duration::from_millis(350),
+        200,
+        "slow-ok",
+        slow_hits.clone(),
+    )
+    .await;
     let fast_up = fixed_upstream(Duration::ZERO, 200, "fast-ok", fast_hits.clone()).await;
 
     let cfg = format!(
@@ -192,7 +196,9 @@ upstreams = ["http://{fast_up}"]
     for _ in 0..24 {
         slow_tasks.push(tokio::spawn(async move {
             let t0 = Instant::now();
-            let res = raw_http_request(gw, "slow.test", "GET", "/", &[]).await.unwrap();
+            let res = raw_http_request(gw, "slow.test", "GET", "/", &[])
+                .await
+                .unwrap();
             (res.0, res.1, t0.elapsed())
         }));
     }
@@ -204,7 +210,9 @@ upstreams = ["http://{fast_up}"]
     let mut fast_max = Duration::ZERO;
     for _ in 0..16 {
         let t0 = Instant::now();
-        let (code, _, body) = raw_http_request(gw, "fast.test", "GET", "/", &[]).await.unwrap();
+        let (code, _, body) = raw_http_request(gw, "fast.test", "GET", "/", &[])
+            .await
+            .unwrap();
         let elapsed = t0.elapsed();
         assert_eq!(code, 200);
         assert_eq!(body, b"fast-ok");
@@ -235,8 +243,14 @@ upstreams = ["http://{fast_up}"]
             other => panic!("unexpected status from slow.test: {other}"),
         }
     }
-    assert!((4..=8).contains(&ok_count), "unexpected slow ok_count={ok_count}");
-    assert!(shed_count >= 16, "expected bulkhead to shed excess, shed_count={shed_count}");
+    assert!(
+        (4..=8).contains(&ok_count),
+        "unexpected slow ok_count={ok_count}"
+    );
+    assert!(
+        shed_count >= 16,
+        "expected bulkhead to shed excess, shed_count={shed_count}"
+    );
 
     let metric = app
         .metrics
@@ -246,7 +260,9 @@ upstreams = ["http://{fast_up}"]
     assert_eq!(metric as usize, shed_count);
 
     // After in-flight slow requests finish, slow.test recovers cleanly.
-    let (code, _, body) = raw_http_request(gw, "slow.test", "GET", "/", &[]).await.unwrap();
+    let (code, _, body) = raw_http_request(gw, "slow.test", "GET", "/", &[])
+        .await
+        .unwrap();
     assert_eq!(code, 200);
     assert_eq!(body, b"slow-ok");
 }
@@ -296,7 +312,10 @@ queue_timeout_ms = 220
         }
     }
     assert!(ok >= 2, "expected at least 2 queued completions, got {ok}");
-    assert!(shed >= 1, "expected queue timeout shedding, got shed={shed}");
+    assert!(
+        shed >= 1,
+        "expected queue timeout shedding, got shed={shed}"
+    );
 }
 
 #[tokio::test]
@@ -425,7 +444,13 @@ total_ms = 220
 async fn per_upstream_bulkhead_spills_over_to_idle_peer() {
     let slow_hits = Arc::new(AtomicUsize::new(0));
     let fast_hits = Arc::new(AtomicUsize::new(0));
-    let slow_up = fixed_upstream(Duration::from_millis(350), 200, "from-slow", slow_hits.clone()).await;
+    let slow_up = fixed_upstream(
+        Duration::from_millis(350),
+        200,
+        "from-slow",
+        slow_hits.clone(),
+    )
+    .await;
     let fast_up = fixed_upstream(Duration::ZERO, 200, "from-fast", fast_hits.clone()).await;
 
     let cfg = format!(
@@ -503,7 +528,9 @@ tries = 1
 
     // Round 1 (3 requests across bad1, bad2, good): 1st 503 must NOT eject yet.
     for _ in 0..3 {
-        let _ = raw_http_request(gw, "cb.test", "GET", "/", &[]).await.unwrap();
+        let _ = raw_http_request(gw, "cb.test", "GET", "/", &[])
+            .await
+            .unwrap();
     }
     assert_eq!(bad1_hits.load(Ordering::Relaxed), 1);
     assert_eq!(bad2_hits.load(Ordering::Relaxed), 1);
@@ -520,7 +547,9 @@ tries = 1
     // Round 2: bad1 hits its 2nd consecutive 503 -> EJECTED!
     // bad2 also hits its 2nd consecutive 503 -> capped by max_ejection_percent=34 (1/3)!
     for _ in 0..3 {
-        let _ = raw_http_request(gw, "cb.test", "GET", "/", &[]).await.unwrap();
+        let _ = raw_http_request(gw, "cb.test", "GET", "/", &[])
+            .await
+            .unwrap();
     }
     let bad1_trips = app
         .metrics
@@ -532,7 +561,10 @@ tries = 1
         .upstream_circuit_trips
         .with_label_values(&["cb.test", &format!("http://{bad2}"), "5xx"])
         .get();
-    assert_eq!(bad1_trips, 1, "bad1 should be ejected after 2 consecutive 503s");
+    assert_eq!(
+        bad1_trips, 1,
+        "bad1 should be ejected after 2 consecutive 503s"
+    );
     assert_eq!(
         bad2_trips, 0,
         "max_ejection_percent=34 must prevent ejecting a 2nd upstream simultaneously"
@@ -541,7 +573,9 @@ tries = 1
     // Next 4 requests must skip ejected bad1 completely (only hitting bad2 & good).
     let bad1_before = bad1_hits.load(Ordering::Relaxed);
     for _ in 0..4 {
-        let _ = raw_http_request(gw, "cb.test", "GET", "/", &[]).await.unwrap();
+        let _ = raw_http_request(gw, "cb.test", "GET", "/", &[])
+            .await
+            .unwrap();
     }
     assert_eq!(
         bad1_hits.load(Ordering::Relaxed),
@@ -557,10 +591,8 @@ async fn global_memory_budget_sheds_concurrent_buffered_bodies_and_recovers() {
 
     // Enabling WAF detection forces request body buffering; global budget is
     // 1024 B so only one 700 B body can be buffered concurrently.
-    let rule_path = std::env::temp_dir().join(format!(
-        "wafi-membuf-test-{}.conf",
-        std::process::id()
-    ));
+    let rule_path =
+        std::env::temp_dir().join(format!("wafi-membuf-test-{}.conf", std::process::id()));
     std::fs::write(&rule_path, "SecRuleEngine DetectionOnly\n").unwrap();
     let cfg = format!(
         r#"
@@ -603,7 +635,10 @@ upstreams = ["http://{up}"]
         }
     }
     assert_eq!(ok, 1, "exactly one 700B body fits in 1024B global budget");
-    assert_eq!(shed, 2, "two concurrent 700B bodies should be shed with 503");
+    assert_eq!(
+        shed, 2,
+        "two concurrent 700B bodies should be shed with 503"
+    );
     assert_eq!(
         app.metrics
             .bulkhead_rejected
@@ -678,7 +713,9 @@ tries = 1
     let (gw, _) = start_gateway(&cfg).await;
 
     // Trip peer A with a single 503.
-    let (c1, _, _) = raw_http_request(gw, "ramp.test", "GET", "/", &[]).await.unwrap();
+    let (c1, _, _) = raw_http_request(gw, "ramp.test", "GET", "/", &[])
+        .await
+        .unwrap();
     assert_eq!(c1, 503);
 
     // Flip peer A back to healthy and wait for open_ms=120 to expire.
@@ -689,7 +726,9 @@ tries = 1
     hits_a.store(0, Ordering::Relaxed);
     hits_b.store(0, Ordering::Relaxed);
     for _ in 0..20 {
-        let (code, _, _) = raw_http_request(gw, "ramp.test", "GET", "/", &[]).await.unwrap();
+        let (code, _, _) = raw_http_request(gw, "ramp.test", "GET", "/", &[])
+            .await
+            .unwrap();
         assert_eq!(code, 200);
     }
     let a_ramp = hits_a.load(Ordering::Relaxed);
@@ -700,4 +739,3 @@ tries = 1
         "recovering peer A should receive ramped (<50%) traffic: a={a_ramp}, b={b_ramp}"
     );
 }
-

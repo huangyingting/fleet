@@ -11,26 +11,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::{HeaderMap, StatusCode, Uri};
-use wafi_http::router::{any, post};
-use wafi_http::router::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
+use wafi_http::router::{Json, Router};
+use wafi_http::router::{any, post};
 
 async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -73,14 +66,7 @@ async fn gateway(sites: &str) -> Gw {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = public_router(gw);
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     Gw { addr, secret }
 }
 
@@ -741,8 +727,8 @@ async fn binds_tokens_with_dpop() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let up = {
         let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
-        serve(Router::new().fallback(
-            move |method: http::Method, uri: Uri, headers: HeaderMap| {
+        serve(
+            Router::new().fallback(move |method: http::Method, uri: Uri, headers: HeaderMap| {
                 let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
                 async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
@@ -773,8 +759,8 @@ async fn binds_tokens_with_dpop() {
                     }
                     (StatusCode::OK, [("x-ok", "1"), ("x-ok2", "1")], "ok")
                 }
-            },
-        ))
+            }),
+        )
         .await
     };
     let dir = temp_dir();

@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use wafi_http::router::Json;
-use wafi_http::router::{Path, Request, State};
 use http::{StatusCode, header};
+use serde_json::json;
+use wafi_http::router::Json;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{IntoResponse, Response};
-use serde_json::json;
+use wafi_http::router::{Path, Request, State};
 
 use crate::App;
 use crate::ext::Gateway;
@@ -104,7 +104,9 @@ pub async fn require_admin(
 
 /// Who the caller is (the console shows it).
 pub async fn whoami(
-    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
 ) -> Response {
     Json(json!(operator)).into_response()
 }
@@ -683,8 +685,8 @@ pub async fn enforcement_stream(
     impl futures_util::Stream<Item = Result<wafi_http::sse::Event, std::convert::Infallible>>,
 > {
     use crate::security::state::Change;
-    use wafi_http::sse::{Event, KeepAlive, Sse};
     use tokio::sync::broadcast::error::RecvError;
+    use wafi_http::sse::{Event, KeepAlive, Sse};
     let security = gw.app.security.clone();
     let changes = security.state.subscribe();
     let snapshot = |security: &crate::security::Security| {
@@ -848,7 +850,9 @@ pub struct PublishQuery {
 /// ones); this instance applies it when its channel takes it.
 pub async fn publish_policy(
     State(gw): State<Arc<Gateway>>,
-    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     wafi_http::router::Query(q): wafi_http::router::Query<PublishQuery>,
     body: String,
 ) -> Response {
@@ -921,7 +925,9 @@ pub async fn policy_version(State(gw): State<Arc<Gateway>>, Path(version): Path<
 /// Publish an earlier version's text again, to every instance.
 pub async fn rollback_policy(
     State(gw): State<Arc<Gateway>>,
-    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     Path(version): Path<u64>,
 ) -> Response {
     let d = match distribution(&gw) {
@@ -1063,7 +1069,9 @@ pub async fn debug_tcp(State(gw): State<Arc<Gateway>>) -> Response {
 /// `dry_run` off, published as a new version.
 pub async fn promote_rule(
     State(gw): State<Arc<Gateway>>,
-    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     Path(rule): Path<String>,
 ) -> Response {
     let d = match distribution(&gw) {
@@ -1140,7 +1148,9 @@ fn default_patch_status() -> u16 {
 /// Put a virtual patch in force on every instance (validated first).
 pub async fn put_patch(
     State(gw): State<Arc<Gateway>>,
-    wafi_http::router::Extension(operator): wafi_http::router::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     Json(request): Json<PatchRequest>,
 ) -> Response {
     let security = gw.app.security.clone();

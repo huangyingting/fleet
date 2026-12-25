@@ -701,7 +701,9 @@ async fn least_conn_and_upstream_bulkhead_spillover_and_saturation() {
     );
     let m = gw.render_metrics();
     assert!(
-        m.contains("wafi_gateway_tcp_connections_total{listener=\"t\",outcome=\"upstream_saturated\"} 1"),
+        m.contains(
+            "wafi_gateway_tcp_connections_total{listener=\"t\",outcome=\"upstream_saturated\"} 1"
+        ),
         "{m}"
     );
 
@@ -874,7 +876,9 @@ async fn enforces_max_session_l4_rate_limit_and_fd_budget() {
     assert_eq!(exchange(rl_addr, b"3").await, b"");
     let rl_m = rl_gw.render_metrics();
     assert!(
-        rl_m.contains("wafi_gateway_tcp_connections_total{listener=\"t\",outcome=\"rate_limited\"} 1"),
+        rl_m.contains(
+            "wafi_gateway_tcp_connections_total{listener=\"t\",outcome=\"rate_limited\"} 1"
+        ),
         "{rl_m}"
     );
 

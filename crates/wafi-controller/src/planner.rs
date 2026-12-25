@@ -276,7 +276,8 @@ pub fn plan(
             if powered_down || rebooted || stale {
                 mem.draining = None;
                 if stale && !powered_down && !rebooted {
-                    mem.backoff_until = mem.backoff_until.max(now + timing.node_backoff_secs as f64);
+                    mem.backoff_until =
+                        mem.backoff_until.max(now + timing.node_backoff_secs as f64);
                 }
             }
         }
@@ -305,8 +306,8 @@ pub fn plan(
             });
         }
 
-        let is_ready = mem.draining.is_none()
-            && hb.is_some_and(|h| h.ready && h.eviction.is_none());
+        let is_ready =
+            mem.draining.is_none() && hb.is_some_and(|h| h.ready && h.eviction.is_none());
         ready.insert(&node.id, is_ready);
 
         if mem.selected_since.is_some() {
@@ -907,7 +908,11 @@ mod tests {
             },
         );
         let p1 = plan(&cfg, &obs, &mut state, 1000.0, &mut no_jitter());
-        assert!(p1.events.iter().any(|e| matches!(e, Event::Eviction { .. })));
+        assert!(
+            p1.events
+                .iter()
+                .any(|e| matches!(e, Event::Eviction { .. }))
+        );
         assert_eq!(state.backoffs["region:jpe"].level, 0);
         let initial_since = state.nodes["a1"].draining.as_ref().unwrap().since;
 
@@ -935,7 +940,10 @@ mod tests {
                 !p.events.iter().any(|e| matches!(e, Event::Eviction { .. })),
                 "rotated boot_id must not re-trigger eviction"
             );
-            assert_eq!(state.nodes["a1"].draining.as_ref().unwrap().since, initial_since);
+            assert_eq!(
+                state.nodes["a1"].draining.as_ref().unwrap().since,
+                initial_since
+            );
             assert_eq!(state.backoffs["region:jpe"].level, 0);
         }
 
@@ -947,13 +955,22 @@ mod tests {
             Observation {
                 power: Some(PowerState::Running),
                 power_observed_at: after_stale,
-                heartbeat: Some(heartbeat("a1", false, "boot-99", Some("Preempt"), after_stale)),
+                heartbeat: Some(heartbeat(
+                    "a1",
+                    false,
+                    "boot-99",
+                    Some("Preempt"),
+                    after_stale,
+                )),
                 ..Default::default()
             },
         );
         let p_stale = plan(&cfg, &obs, &mut state, after_stale, &mut no_jitter());
         assert!(state.nodes["a1"].draining.is_none());
-        assert_eq!(running(&p_stale, &nodes[0]), Some(DesiredPower::Deallocated));
+        assert_eq!(
+            running(&p_stale, &nodes[0]),
+            Some(DesiredPower::Deallocated)
+        );
 
         // Next tick with another rotated boot_id STILL cannot re-enter draining.
         obs.insert(
@@ -988,6 +1005,11 @@ mod tests {
         );
         let p_sim = plan(&cfg, &sim_obs, &mut sim_state, 1000.0, &mut no_jitter());
         assert!(sim_state.nodes["a1"].draining.is_none());
-        assert!(!p_sim.events.iter().any(|e| matches!(e, Event::Eviction { .. })));
+        assert!(
+            !p_sim
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Eviction { .. }))
+        );
     }
 }

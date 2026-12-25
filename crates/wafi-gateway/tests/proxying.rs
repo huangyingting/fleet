@@ -9,29 +9,22 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use wafi_http::router::Path as UrlPath;
 use http::{HeaderMap, Method, StatusCode, Uri};
-use wafi_http::router::IntoResponse;
-use wafi_http::router::{any, post};
-use wafi_http::router::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::Config;
 use wafi_core::{admin_router, public_router};
 use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
+use wafi_http::router::Path as UrlPath;
+use wafi_http::router::{Json, Router};
+use wafi_http::router::{any, post};
 
 async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 

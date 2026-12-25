@@ -33,7 +33,10 @@ async fn read_body_string(resp: Response) -> String {
 #[tokio::test]
 async fn static_and_dynamic_dispatch_405_allow_and_head_stripping() {
     let app = Router::new()
-        .route("/items", get(|| async { "list" }).post(|| async { "created" }))
+        .route(
+            "/items",
+            get(|| async { "list" }).post(|| async { "created" }),
+        )
         .route(
             "/items/{id}",
             get(|Path(id): Path<u64>| async move { format!("item:{id}") })
@@ -42,12 +45,16 @@ async fn static_and_dynamic_dispatch_405_allow_and_head_stripping() {
         .route("/any", any(|m: Method| async move { m.to_string() }));
 
     // Static GET
-    let resp = app.call(make_req(Method::GET, "/items", Body::empty())).await;
+    let resp = app
+        .call(make_req(Method::GET, "/items", Body::empty()))
+        .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(read_body_string(resp).await, "list");
 
     // Automatic HEAD on GET route strips body but preserves status & headers
-    let resp = app.call(make_req(Method::HEAD, "/items", Body::empty())).await;
+    let resp = app
+        .call(make_req(Method::HEAD, "/items", Body::empty()))
+        .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         resp.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -144,7 +151,11 @@ async fn path_param_rejects_traversal_nul_slashes_and_bad_percent_encoding() {
             "malicious path {path:?} must be rejected with 400"
         );
     }
-    assert_eq!(hits.load(Ordering::Relaxed), 0, "handler must never run for invalid params");
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        0,
+        "handler must never run for invalid params"
+    );
 
     // Valid IPv6 and percent-encoded UTF-8 work cleanly
     let resp = app
@@ -199,7 +210,11 @@ async fn middleware_scoping_prevents_auth_bypass_and_route_oracle() {
 
     // Unauthenticated access to unknown path -> 401 (no route enumeration via 404!)
     let resp = app
-        .call(make_req(Method::GET, "/admin/v1/nonexistent", Body::empty()))
+        .call(make_req(
+            Method::GET,
+            "/admin/v1/nonexistent",
+            Body::empty(),
+        ))
         .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
@@ -271,11 +286,7 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
         count: Arc::new(AtomicUsize::new(0)),
     };
 
-    async fn add_ext(
-        State(st): State<OuterState>,
-        mut req: Request,
-        next: Next,
-    ) -> Response {
+    async fn add_ext(State(st): State<OuterState>, mut req: Request, next: Next) -> Response {
         st.count.fetch_add(1, Ordering::Relaxed);
         req.extensions_mut().insert("operator-1".to_string());
         next.run(req).await
@@ -297,7 +308,10 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
                         q.limit,
                         q.tag,
                         uri.path(),
-                        headers.get("x-test").and_then(|v| v.to_str().ok()).unwrap_or("-")
+                        headers
+                            .get("x-test")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("-")
                     )
                 },
             ),
@@ -329,7 +343,10 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
     let resp = app.call(req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-layered").unwrap(), "yes");
-    assert_eq!(read_body_string(resp).await, "wafi:operator-1:25:waf:/info:ok");
+    assert_eq!(
+        read_body_string(resp).await,
+        "wafi:operator-1:25:waf:/info:ok"
+    );
     assert_eq!(outer.count.load(Ordering::Relaxed), 1);
 
     // Invalid query -> 400
@@ -356,8 +373,10 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
         "/+json",
     ] {
         let mut req = make_req(Method::POST, "/strict", Body::from(r#"{"ttl_secs":60}"#));
-        req.headers_mut()
-            .insert(header::CONTENT_TYPE, http::HeaderValue::from_str(bad_ct).unwrap());
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            http::HeaderValue::from_str(bad_ct).unwrap(),
+        );
         let resp = app.call(req).await;
         assert_eq!(
             resp.status(),
@@ -373,10 +392,16 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
         "application/problem+json",
     ] {
         let mut req = make_req(Method::POST, "/strict", Body::from(r#"{"ttl_secs":60}"#));
-        req.headers_mut()
-            .insert(header::CONTENT_TYPE, http::HeaderValue::from_str(good_ct).unwrap());
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            http::HeaderValue::from_str(good_ct).unwrap(),
+        );
         let resp = app.call(req).await;
-        assert_eq!(resp.status(), StatusCode::OK, "Content-Type {good_ct:?} should succeed");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "Content-Type {good_ct:?} should succeed"
+        );
     }
 
     // Json: syntax error -> 400, schema/type error -> 422
@@ -420,7 +445,11 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
 
     // Option<Json<T>>: non-empty body without Content-Type -> 415 (NOT silent None!)
     let resp = app
-        .call(make_req(Method::PUT, "/opt", Body::from(r#"{"ttl_secs":10}"#)))
+        .call(make_req(
+            Method::PUT,
+            "/opt",
+            Body::from(r#"{"ttl_secs":10}"#),
+        ))
         .await;
     assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
@@ -518,7 +547,10 @@ async fn sse_sanitizes_injection_splits_multiline_data_and_emits_keepalive() {
         "no-cache"
     );
     let body = read_body_string(resp).await;
-    assert!(body.contains("event: hello\ndata: one\n\n"), "got: {body:?}");
+    assert!(
+        body.contains("event: hello\ndata: one\n\n"),
+        "got: {body:?}"
+    );
     assert!(
         body.contains(": pingdata: spoof\n\n"),
         "keep-alive must fire and sanitize CRLF; got: {body:?}"
@@ -688,8 +720,5 @@ async fn router_specificity_catchall_disjoint_merge_head_cl_and_empty_json() {
         header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/json"),
     );
-    assert_eq!(
-        app.call(empty_json).await.status(),
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(app.call(empty_json).await.status(), StatusCode::BAD_REQUEST);
 }

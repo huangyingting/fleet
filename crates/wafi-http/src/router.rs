@@ -374,7 +374,9 @@ where
             .extensions
             .get::<ConnectInfo<T>>()
             .cloned()
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing ConnectInfo").into_response())
+            .ok_or_else(|| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "missing ConnectInfo").into_response()
+            })
     }
 }
 
@@ -455,7 +457,9 @@ impl<S: Sync> FromRequest<S, private::ViaRequest> for Bytes {
         Box::pin(async move {
             to_bytes(req.into_body(), DEFAULT_BODY_LIMIT)
                 .await
-                .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response())
+                .map_err(|_| {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response()
+                })
         })
     }
 }
@@ -486,7 +490,23 @@ fn is_json_content_type(headers: &HeaderMap) -> Option<bool> {
             !s.is_empty()
                 && s.bytes().all(|b| {
                     b.is_ascii_alphanumeric()
-                        || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+                        || matches!(
+                            b,
+                            b'!' | b'#'
+                                | b'$'
+                                | b'%'
+                                | b'&'
+                                | b'\''
+                                | b'*'
+                                | b'+'
+                                | b'-'
+                                | b'.'
+                                | b'^'
+                                | b'_'
+                                | b'`'
+                                | b'|'
+                                | b'~'
+                        )
                 })
         };
         if valid_token(ty)
@@ -754,12 +774,14 @@ impl<S: Clone + Send + Sync + 'static> MethodRouter<S> {
     }
 
     fn merge_disjoint(mut self, other: Self, path: &str) -> Self {
-        fn merge_slot<S>(dst: &mut Option<StateEndpoint<S>>, src: Option<StateEndpoint<S>>, method: &str, path: &str) {
+        fn merge_slot<S>(
+            dst: &mut Option<StateEndpoint<S>>,
+            src: Option<StateEndpoint<S>>,
+            method: &str,
+            path: &str,
+        ) {
             if let Some(h) = src {
-                assert!(
-                    dst.is_none(),
-                    "overlapping method route `{method} {path}`"
-                );
+                assert!(dst.is_none(), "overlapping method route `{method} {path}`");
                 *dst = Some(h);
             }
         }
@@ -946,8 +968,8 @@ pub trait Layer: Clone + Send + Sync + 'static {
 }
 
 pub mod middleware {
-    use super::*;
     pub use super::Next;
+    use super::*;
 
     /// Handler trait for middleware functions passed to [`from_fn`] / [`from_fn_with_state`].
     pub trait MiddlewareFn<T, S>: Clone + Send + Sync + 'static {
@@ -1024,7 +1046,15 @@ pub mod middleware {
         fn wrap(&self, next: Endpoint) -> Endpoint {
             let f = self.f.clone();
             let state = self.state.clone();
-            Arc::new(move |req| f.clone().call(req, Next { inner: next.clone() }, state.clone()))
+            Arc::new(move |req| {
+                f.clone().call(
+                    req,
+                    Next {
+                        inner: next.clone(),
+                    },
+                    state.clone(),
+                )
+            })
         }
     }
 
@@ -1749,7 +1779,10 @@ impl Router<()> {
                 } else if invalid_param {
                     req.extensions_mut().insert(InvalidPathParam);
                 }
-                self.inner.dynamic_routes[idx].slot.compiled.call_stateless(req)
+                self.inner.dynamic_routes[idx]
+                    .slot
+                    .compiled
+                    .call_stateless(req)
             } else if let Some(fb) = &self.inner.fallback {
                 fb.call_stateless(req)
             } else {

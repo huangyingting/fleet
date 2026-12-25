@@ -65,13 +65,12 @@ impl Settings {
     /// Loads `admin_token` from `core.admin_token_file` when that file exists;
     /// otherwise leaves `admin_token` empty so bearer admin auth fails closed.
     pub fn from_config(core: Config, keys: Arc<KeyStore>) -> anyhow::Result<Self> {
-        let admin_token = if !core.admin_token_file.as_os_str().is_empty()
-            && core.admin_token_file.exists()
-        {
-            wafi_common::util::read_secret(&core.admin_token_file)?
-        } else {
-            String::new()
-        };
+        let admin_token =
+            if !core.admin_token_file.as_os_str().is_empty() && core.admin_token_file.exists() {
+                wafi_common::util::read_secret(&core.admin_token_file)?
+            } else {
+                String::new()
+            };
         Ok(Self {
             auth: core.section(wafi_auth::config::CONFIG_KEYS)?,
             llm: core.section(wafi_llm::config::CONFIG_KEYS)?,

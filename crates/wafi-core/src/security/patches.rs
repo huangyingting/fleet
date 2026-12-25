@@ -68,8 +68,7 @@ impl Patch {
         let has_forbidden_char = trimmed.chars().any(|c| {
             matches!(
                 c,
-                '\n' | '\r' | '\0' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}'
-                    | '\u{2029}'
+                '\n' | '\r' | '\0' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
             ) || (c.is_control() && c != '\t')
         });
         ensure!(

@@ -817,7 +817,11 @@ pub struct TrustedPolicyRefs {
     pub ext_sensitive: BTreeMap<String, toml::Value>,
 }
 
-fn collect_ext_sensitive(prefix: &str, value: &toml::Value, out: &mut BTreeMap<String, toml::Value>) {
+fn collect_ext_sensitive(
+    prefix: &str,
+    value: &toml::Value,
+    out: &mut BTreeMap<String, toml::Value>,
+) {
     match value {
         toml::Value::Table(map) => {
             for (k, v) in map {
@@ -1046,8 +1050,7 @@ impl Policy {
                         .with_context(|| format!("ip_sets.{name}: bearer_token_file"))?;
                     headers.push(("authorization".into(), format!("Bearer {token}")));
                 }
-                let public_only =
-                    trusted_feed_urls.is_some_and(|trusted| !trusted.contains(url));
+                let public_only = trusted_feed_urls.is_some_and(|trusted| !trusted.contains(url));
                 set_feeds.push(feeds.register_with_policy(
                     url,
                     source.refresh_secs,

@@ -330,9 +330,18 @@ mod tests {
         );
         let out = p.push(multiline.as_bytes()).unwrap();
         let text = String::from_utf8(out.to_vec()).unwrap();
-        assert!(text.contains("event: message\n"), "metadata preserved: {text}");
-        assert!(!text.contains("alice@example.com"), "PII must be redacted: {text}");
-        assert!(text.contains("[REDACTED:email]"), "expected redaction placeholder: {text}");
+        assert!(
+            text.contains("event: message\n"),
+            "metadata preserved: {text}"
+        );
+        assert!(
+            !text.contains("alice@example.com"),
+            "PII must be redacted: {text}"
+        );
+        assert!(
+            text.contains("[REDACTED:email]"),
+            "expected redaction placeholder: {text}"
+        );
 
         // 2. Non-JSON data payload fails closed when output filter is active.
         assert!(
@@ -363,7 +372,10 @@ mod tests {
         let out = p.push(secret_and_trailing.as_bytes()).unwrap();
         let text = String::from_utf8(out.to_vec()).unwrap();
         assert!(p.stopped());
-        assert!(!text.contains("PRIVATE KEY"), "secret must not leak: {text}");
+        assert!(
+            !text.contains("PRIVATE KEY"),
+            "secret must not leak: {text}"
+        );
         assert!(
             !text.contains("trailing leaked text"),
             "events buffered after stop must be dropped: {text}"

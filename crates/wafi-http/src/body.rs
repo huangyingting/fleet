@@ -111,7 +111,9 @@ impl Body {
     }
 
     /// Construct a streaming body from a channel receiver of data/trailer frames.
-    pub fn from_frame_channel(rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, Error>>) -> Self {
+    pub fn from_frame_channel(
+        rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, Error>>,
+    ) -> Self {
         Self {
             repr: Repr::Boxed(Box::pin(ChannelFrameBody { rx })),
         }

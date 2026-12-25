@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::{HeaderValue, StatusCode, header};
 use wafi_http::Body;
 use wafi_http::router::Request;
-use http::{HeaderValue, StatusCode, header};
 use wafi_http::router::{IntoResponse, Response};
 
 use crate::App;
@@ -57,7 +57,9 @@ where
     let mut buffered = if wants_body {
         let body = std::mem::take(&mut body);
         let limit = Duration::from_millis(app.config.edge.body_read_timeout_ms);
-        match tokio::time::timeout(limit, wafi_http::body::to_bytes(body, site.max_body_bytes)).await {
+        match tokio::time::timeout(limit, wafi_http::body::to_bytes(body, site.max_body_bytes))
+            .await
+        {
             Ok(Ok(bytes)) => Some(bytes),
             Ok(Err(_)) => {
                 return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
@@ -74,7 +76,9 @@ where
         None
     };
     let mut body = Some(body);
-    parts.extensions.insert(crate::ext::RequestHasBody(has_body));
+    parts
+        .extensions
+        .insert(crate::ext::RequestHasBody(has_body));
     for (filter, stream) in filters.iter().zip(streams.iter_mut()) {
         let view = if filter.wants_request_body() {
             buffered.as_mut()

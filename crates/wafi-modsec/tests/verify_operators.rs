@@ -6,8 +6,8 @@
 
 mod common;
 
-use wafi_modsec::ModSecurity;
 use wafi_modsec::operators::{Operator, VerifyCpfOperator, VerifySsnOperator};
+use wafi_modsec::ModSecurity;
 
 /// Whether `@<operator> <pattern>` matches the argument `a=<value>`, and
 /// the `TX:0` it captures.

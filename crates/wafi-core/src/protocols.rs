@@ -152,9 +152,7 @@ impl CompiledProtocolPolicy {
         // Dynamic SQL execution (`PREPARE`/`EXECUTE`/`DO`) can execute
         // arbitrary SQL built at runtime (e.g., `PREPARE s FROM @q`), which
         // inherently bypasses static `blocked_commands` filtering.
-        if !self.blocked_commands.is_empty()
-            && matches!(verb_upper, "PREPARE" | "EXECUTE" | "DO")
-        {
+        if !self.blocked_commands.is_empty() && matches!(verb_upper, "PREPARE" | "EXECUTE" | "DO") {
             return true;
         }
         false
@@ -427,16 +425,16 @@ const MAX_MYSQL_COND_COMBINATIONS: usize = 16;
 /// `(is_mariadb, version, body_start)`. Returns `Err` if a conditional comment
 /// uses an ambiguous non-standard digit length (1..=4 or >= 7 digits).
 #[inline]
-fn parse_mysql_cond_opener(bytes: &[u8], i: usize) -> Result<Option<(bool, u32, usize)>, &'static str> {
+fn parse_mysql_cond_opener(
+    bytes: &[u8],
+    i: usize,
+) -> Result<Option<(bool, u32, usize)>, &'static str> {
     if i + 2 >= bytes.len() || bytes[i] != b'/' || bytes[i + 1] != b'*' {
         return Ok(None);
     }
     let (is_mariadb, dig_start) = if bytes[i + 2] == b'!' {
         (false, i + 3)
-    } else if i + 3 < bytes.len()
-        && matches!(bytes[i + 2], b'M' | b'm')
-        && bytes[i + 3] == b'!'
-    {
+    } else if i + 3 < bytes.len() && matches!(bytes[i + 2], b'M' | b'm') && bytes[i + 3] == b'!' {
         (true, i + 4)
     } else {
         return Ok(None);
@@ -536,7 +534,10 @@ fn collect_mysql_cond_configs(sql: &str) -> Result<Vec<MysqlCondConfig>, &'stati
 /// - Every monotonic `(mysql_version, mariadb_version)` conditional-comment
 ///   threshold combination so mixed-version payloads like
 ///   `/*!99999 ' */ /*!50000 DROP TABLE users */ /*!99999 ' */` are caught.
-fn sql_lex_verbs_multi(sql: &str, dialect: SqlDialect) -> Result<(Vec<String>, bool), &'static str> {
+fn sql_lex_verbs_multi(
+    sql: &str,
+    dialect: SqlDialect,
+) -> Result<(Vec<String>, bool), &'static str> {
     let primary_bs = dialect == SqlDialect::Mysql;
     let has_bs = sql.as_bytes().contains(&b'\\');
     let cond_configs = if dialect == SqlDialect::Mysql {
@@ -667,7 +668,10 @@ fn sql_lex_verbs(
             i += 2;
             continue;
         }
-        if (dialect == SqlDialect::Postgres && i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-')
+        if (dialect == SqlDialect::Postgres
+            && i + 1 < len
+            && bytes[i] == b'-'
+            && bytes[i + 1] == b'-')
             || (dialect == SqlDialect::Mysql && is_mysql_dash_comment(bytes, i))
         {
             i += 2;
@@ -1289,10 +1293,8 @@ fn pg_options_contains_blocked_guc(val: &str) -> bool {
 
 /// Build a valid PostgreSQL v3 `ErrorResponse` (`'E'`) wire message.
 pub fn pg_error_response(severity: &str, sqlstate: &str, message: &str) -> Bytes {
-    let body_len = (1 + severity.len() + 1)
-        + (1 + sqlstate.len() + 1)
-        + (1 + message.len() + 1)
-        + 1;
+    let body_len =
+        (1 + severity.len() + 1) + (1 + sqlstate.len() + 1) + (1 + message.len() + 1) + 1;
     let total_len = (4 + body_len) as u32;
     let mut buf = BytesMut::with_capacity(1 + 4 + body_len);
     buf.put_u8(b'E');
@@ -1571,7 +1573,9 @@ where
         return Ok(PreConnectOutcome::Continue {
             route_key,
             prefetched: Bytes::from(raw),
-            inspector: Box::new(PostgresInspector::new(peer, user, database, policy, metrics)),
+            inspector: Box::new(PostgresInspector::new(
+                peer, user, database, policy, metrics,
+            )),
         });
     }
 }
@@ -1635,10 +1639,7 @@ impl PostgresInspector {
         if enforce && pg_query_may_change_session_params(&verbs, sql) {
             self.awaiting_param_ready = true;
         }
-        let bucket = verbs
-            .first()
-            .map(|v| sql_verb_bucket(v))
-            .unwrap_or("other");
+        let bucket = verbs.first().map(|v| sql_verb_bucket(v)).unwrap_or("other");
         self.metrics
             .commands
             .with_label_values(&[self.policy.listener.as_str(), "postgres", bucket])
@@ -2124,7 +2125,10 @@ fn postgres_changes_encoding_unsafely(sql: &str) -> bool {
         let norm = sql.replace('=', " = ");
         let tokens: Vec<String> = norm
             .split_whitespace()
-            .map(|t| t.trim_matches(|c| matches!(c, '\'' | '"')).to_ascii_lowercase())
+            .map(|t| {
+                t.trim_matches(|c| matches!(c, '\'' | '"'))
+                    .to_ascii_lowercase()
+            })
             .collect();
         let safe_set = match tokens.as_slice() {
             [s, n, enc] if s == "set" && n == "names" && is_safe_pg_client_encoding(enc) => true,
@@ -2174,11 +2178,7 @@ fn postgres_changes_encoding_unsafely(sql: &str) -> bool {
     idents.iter().any(|id| {
         matches!(
             id.as_str(),
-            "client_encoding"
-                | "names"
-                | "standard_conforming_strings"
-                | "backslash_quote"
-                | "all"
+            "client_encoding" | "names" | "standard_conforming_strings" | "backslash_quote" | "all"
         )
     })
 }
@@ -2536,9 +2536,7 @@ fn read_mysql_lenenc_int(data: &[u8]) -> Option<(usize, usize)> {
     let first = *data.first()?;
     match first {
         0..=0xfa => Some((first as usize, 1)),
-        0xfc if data.len() >= 3 => {
-            Some((u16::from_le_bytes([data[1], data[2]]) as usize, 3))
-        }
+        0xfc if data.len() >= 3 => Some((u16::from_le_bytes([data[1], data[2]]) as usize, 3)),
         0xfd if data.len() >= 4 => {
             let v = (data[1] as usize) | ((data[2] as usize) << 8) | ((data[3] as usize) << 16);
             Some((v, 4))
@@ -2684,9 +2682,7 @@ impl ProtocolInspector for MysqlInspector {
                 // SQL/DB/admin command frames when any MySQL policy is active.
                 if matches!(
                     self.phase,
-                    MysqlPhase::Handshake
-                        | MysqlPhase::AuthWaitServer
-                        | MysqlPhase::AuthWaitClient
+                    MysqlPhase::Handshake | MysqlPhase::AuthWaitServer | MysqlPhase::AuthWaitClient
                 ) && self.policy.has_mysql_policy()
                 {
                     self.metrics
@@ -3329,9 +3325,8 @@ impl ProtocolInspector for MysqlInspector {
                                             "command",
                                         ])
                                         .inc();
-                                    let msg = format!(
-                                        "SQL query '{reason}' blocked by gateway policy"
-                                    );
+                                    let msg =
+                                        format!("SQL query '{reason}' blocked by gateway policy");
                                     reply.put_slice(&mysql_err_packet(
                                         seq_id.wrapping_add(1),
                                         1142,
@@ -3391,10 +3386,8 @@ impl ProtocolInspector for MysqlInspector {
                                 ));
                                 continue;
                             }
-                            let bucket = verbs
-                                .first()
-                                .map(|v| sql_verb_bucket(v))
-                                .unwrap_or("other");
+                            let bucket =
+                                verbs.first().map(|v| sql_verb_bucket(v)).unwrap_or("other");
                             self.metrics
                                 .commands
                                 .with_label_values(&[
@@ -3806,9 +3799,7 @@ fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<String>, ()> {
     if inq || insq {
         return Err(());
     }
-    Ok(Some(
-        String::from_utf8_lossy(&token).to_ascii_uppercase(),
-    ))
+    Ok(Some(String::from_utf8_lossy(&token).to_ascii_uppercase()))
 }
 
 /// Try to parse one complete RESP2 client command (multibulk `*N\r\n...` or
@@ -3890,10 +3881,16 @@ fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, Option<String>)>, ()
 
 #[derive(Debug, PartialEq, Eq)]
 enum RedisReplyParse {
-    Complete { len: usize, is_err: bool },
+    Complete {
+        len: usize,
+        is_err: bool,
+    },
     /// Top-level bulk string/error/verbatim reply larger than `MAX_INSPECT_FRAME`:
     /// stream through via `upstream_skip` without losing framing or disabling policies.
-    LargeBulk { total: usize, is_err: bool },
+    LargeBulk {
+        total: usize,
+        is_err: bool,
+    },
     Incomplete,
 }
 
@@ -4158,11 +4155,7 @@ impl ProtocolInspector for RedisInspector {
                     if self.policy.redis_cmd_blocked(&cmd) {
                         self.metrics
                             .blocked
-                            .with_label_values(&[
-                                self.policy.listener.as_str(),
-                                "redis",
-                                "command",
-                            ])
+                            .with_label_values(&[self.policy.listener.as_str(), "redis", "command"])
                             .inc();
                         tracing::warn!(
                             listener = %self.policy.listener,
@@ -4220,11 +4213,7 @@ impl ProtocolInspector for RedisInspector {
                         let bucket = redis_cmd_bucket(&cmd);
                         self.metrics
                             .commands
-                            .with_label_values(&[
-                                self.policy.listener.as_str(),
-                                "redis",
-                                bucket,
-                            ])
+                            .with_label_values(&[self.policy.listener.as_str(), "redis", bucket])
                             .inc();
                         // Pub/Sub or MONITOR switches upstream into server-pushed frames.
                         // When any Redis policy is active, NEVER disable client-side
@@ -4621,11 +4610,11 @@ mod tests {
         let policy = CompiledProtocolPolicy::compile("redis-test", TcpProtocol::Redis, &raw);
         let metrics = Metrics::new();
         let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        let mut insp =
-            RedisInspector::new(peer, policy, ProtocolMetrics::from_metrics(&metrics));
+        let mut insp = RedisInspector::new(peer, policy, ProtocolMetrics::from_metrics(&metrics));
 
         // Pipeline: PING, FLUSHALL (blocked!), GET k
-        let pipeline = b"*1\r\n$4\r\nPING\r\n*1\r\n$8\r\nFLUSHALL\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
+        let pipeline =
+            b"*1\r\n$4\r\nPING\r\n*1\r\n$8\r\nFLUSHALL\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
         let act = insp.on_client(pipeline);
         // Only PING and GET should be forwarded to Redis; FLUSHALL must NOT be forwarded!
         assert_eq!(
@@ -4639,7 +4628,9 @@ mod tests {
         let up = insp.on_upstream(b"+PONG\r\n$3\r\nval\r\n");
         let s = std::str::from_utf8(&up.forward).unwrap();
         assert!(
-            s.starts_with("+PONG\r\n-ERR command 'FLUSHALL' blocked by gateway policy\r\n$3\r\nval\r\n"),
+            s.starts_with(
+                "+PONG\r\n-ERR command 'FLUSHALL' blocked by gateway policy\r\n$3\r\nval\r\n"
+            ),
             "unexpected pipelined reply order: {s:?}"
         );
         assert_eq!(
@@ -4682,15 +4673,21 @@ mod tests {
     #[test]
     fn sql_dialect_closes_pg_backslash_mysql_conditional_comment_and_cte_bypasses() {
         // Postgres standard_conforming_strings=on: `\'` ends the literal, so DROP is a statement!
-        let pg_verbs = sql_statement_verbs_for("SELECT '\\'; DROP TABLE users;--'", SqlDialect::Postgres);
+        let pg_verbs =
+            sql_statement_verbs_for("SELECT '\\'; DROP TABLE users;--'", SqlDialect::Postgres);
         assert!(pg_verbs.contains(&"DROP".to_string()), "got {pg_verbs:?}");
         // Postgres E'...' DOES treat `\'` as escaped, so DROP stays inside the string.
-        let pg_e_verbs = sql_statement_verbs_for("SELECT E'\\'; DROP TABLE users'", SqlDialect::Postgres);
+        let pg_e_verbs =
+            sql_statement_verbs_for("SELECT E'\\'; DROP TABLE users'", SqlDialect::Postgres);
         assert_eq!(pg_e_verbs, vec!["SELECT"]);
 
         // MySQL executable conditional comments must be inspected, not skipped.
-        let mysql_verbs = sql_statement_verbs_for("/*!50000 DROP TABLE users */", SqlDialect::Mysql);
-        assert!(mysql_verbs.contains(&"DROP".to_string()), "got {mysql_verbs:?}");
+        let mysql_verbs =
+            sql_statement_verbs_for("/*!50000 DROP TABLE users */", SqlDialect::Mysql);
+        assert!(
+            mysql_verbs.contains(&"DROP".to_string()),
+            "got {mysql_verbs:?}"
+        );
 
         // Embedded mutating verbs in CTE / EXPLAIN ANALYZE / PREPARE.
         assert!(
@@ -4726,7 +4723,11 @@ mod tests {
         let policy = CompiledProtocolPolicy::compile("redis-sec", TcpProtocol::Redis, &raw);
         let metrics = Metrics::new();
         let peer: SocketAddr = "127.0.0.1:22222".parse().unwrap();
-        let mut insp = RedisInspector::new(peer, policy.clone(), ProtocolMetrics::from_metrics(&metrics));
+        let mut insp = RedisInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
 
         // Inline quoted command cannot bypass blocked list.
         let quoted = insp.on_client(b"\"FLUSHALL\"\r\n");
@@ -4735,7 +4736,10 @@ mod tests {
 
         // Newly added mutating commands blocked under read_only.
         for cmd in ["SETBIT", "PFADD", "BLPOP", "ZINTERSTORE", "BITOP"] {
-            assert!(policy.redis_cmd_blocked(cmd), "{cmd} must be blocked in read_only");
+            assert!(
+                policy.redis_cmd_blocked(cmd),
+                "{cmd} must be blocked in read_only"
+            );
         }
 
         // Malformed frame under active policy must FAIL CLOSED (not passthrough!).
@@ -4760,12 +4764,20 @@ mod tests {
         // Postgres: must_reject_postgres_ssl automatically engages when any policy or route exists,
         // even if postgres_reject_ssl was left at its default (false).
         let bare = ProtocolPolicy::default();
-        let no_policy_no_routes =
-            CompiledProtocolPolicy::compile_with_routes("pg-bare", TcpProtocol::Postgres, &bare, false);
+        let no_policy_no_routes = CompiledProtocolPolicy::compile_with_routes(
+            "pg-bare",
+            TcpProtocol::Postgres,
+            &bare,
+            false,
+        );
         assert!(!no_policy_no_routes.must_reject_postgres_ssl());
 
-        let with_routes =
-            CompiledProtocolPolicy::compile_with_routes("pg-routed", TcpProtocol::Postgres, &bare, true);
+        let with_routes = CompiledProtocolPolicy::compile_with_routes(
+            "pg-routed",
+            TcpProtocol::Postgres,
+            &bare,
+            true,
+        );
         assert!(with_routes.must_reject_postgres_ssl());
 
         let with_ro = CompiledProtocolPolicy::compile(
@@ -4791,11 +4803,8 @@ mod tests {
         );
         let metrics = Metrics::new();
         let peer: SocketAddr = "127.0.0.1:33061".parse().unwrap();
-        let mut insp = MysqlInspector::new(
-            peer,
-            mysql_policy,
-            ProtocolMetrics::from_metrics(&metrics),
-        );
+        let mut insp =
+            MysqlInspector::new(peer, mysql_policy, ProtocolMetrics::from_metrics(&metrics));
 
         // Build a synthetic MySQL v10 Initial Handshake packet advertising all forbidden caps.
         let caps: u32 = MYSQL_CLIENT_SSL
@@ -4856,7 +4865,12 @@ mod tests {
                 hs.push(0);
             }
             let len = hs.len();
-            let mut pkt = vec![(len & 0xff) as u8, ((len >> 8) & 0xff) as u8, ((len >> 16) & 0xff) as u8, 1];
+            let mut pkt = vec![
+                (len & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                ((len >> 16) & 0xff) as u8,
+                1,
+            ];
             pkt.extend_from_slice(&hs);
             pkt
         };
@@ -4950,11 +4964,8 @@ mod tests {
         assert_eq!(cu_act.reply_to_client[4], 0xff);
 
         // COM_CHANGE_USER (0x11) to disallowed database -> blocked and closed!
-        let mut insp_cu2 = MysqlInspector::new(
-            peer,
-            policy,
-            ProtocolMetrics::from_metrics(&metrics),
-        );
+        let mut insp_cu2 =
+            MysqlInspector::new(peer, policy, ProtocolMetrics::from_metrics(&metrics));
         assert!(!insp_cu2.on_client(&ok_hs).close);
         let _ = insp_cu2.on_upstream(&[7, 0, 0, 0, 0x0a, b'8', 0, 0, 0, 0, 0]);
         let _ = insp_cu2.on_upstream(&[7, 0, 0, 2, 0x00, 0, 0, 2, 0, 0, 0]);
@@ -5015,11 +5026,7 @@ mod tests {
         assert!(!insp2.is_passthrough());
 
         // 3. Large top-level bulk reply (> MAX_INSPECT_FRAME) streams cleanly while preserving framing.
-        let mut insp3 = RedisInspector::new(
-            peer,
-            policy,
-            ProtocolMetrics::from_metrics(&metrics),
-        );
+        let mut insp3 = RedisInspector::new(peer, policy, ProtocolMetrics::from_metrics(&metrics));
         let pipe = b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n*1\r\n$8\r\nFLUSHALL\r\n";
         let c = insp3.on_client(pipe);
         assert_eq!(c.forward.as_ref(), b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n");
@@ -5146,17 +5153,12 @@ mod tests {
         );
         assert!(cte.contains(&"DELETE".to_string()), "got {cte:?}");
 
-        let semi = sql_statement_verbs_for(
-            "SELECT 1 AS a$$; DROP TABLE users;",
-            SqlDialect::Postgres,
-        );
+        let semi =
+            sql_statement_verbs_for("SELECT 1 AS a$$; DROP TABLE users;", SqlDialect::Postgres);
         assert!(semi.contains(&"DROP".to_string()), "got {semi:?}");
 
         // Parameter placeholder `$1` must NOT start a dollar-quote tag.
-        let param = sql_statement_verbs_for(
-            "SELECT $1; DROP TABLE users;",
-            SqlDialect::Postgres,
-        );
+        let param = sql_statement_verbs_for("SELECT $1; DROP TABLE users;", SqlDialect::Postgres);
         assert!(param.contains(&"DROP".to_string()), "got {param:?}");
 
         // Valid dollar-quoted string still masks keywords inside the literal.
@@ -5167,7 +5169,9 @@ mod tests {
         assert_eq!(valid_dq, vec!["SELECT"]);
 
         // Unterminated dollar-quote fails closed when SQL policy is active.
-        assert!(inspect_sql_verbs("SELECT $$ ; DROP TABLE users", SqlDialect::Postgres, true).is_err());
+        assert!(
+            inspect_sql_verbs("SELECT $$ ; DROP TABLE users", SqlDialect::Postgres, true).is_err()
+        );
 
         let policy = CompiledProtocolPolicy::compile(
             "pg-dq",
@@ -5206,10 +5210,7 @@ mod tests {
         );
 
         // 2. Dual-pass backslash scanning catches NO_BACKSLASH_ESCAPES breakout while keeping safe strings clean.
-        let bs = sql_statement_verbs_for(
-            "SELECT '\\'; DROP TABLE users; -- '",
-            SqlDialect::Mysql,
-        );
+        let bs = sql_statement_verbs_for("SELECT '\\'; DROP TABLE users; -- '", SqlDialect::Mysql);
         assert!(bs.contains(&"DROP".to_string()), "got {bs:?}");
         let safe_bs = sql_statement_verbs_for("SELECT 'hello\\\\world'", SqlDialect::Mysql);
         assert_eq!(safe_bs, vec!["SELECT"]);
@@ -5236,7 +5237,10 @@ mod tests {
             },
         );
         for verb in ["PREPARE", "EXECUTE", "DO"] {
-            assert!(ro_policy.sql_verb_blocked(verb), "{verb} blocked in read_only");
+            assert!(
+                ro_policy.sql_verb_blocked(verb),
+                "{verb} blocked in read_only"
+            );
             assert!(
                 drop_only_policy.sql_verb_blocked(verb),
                 "{verb} blocked when blocked_commands is non-empty"
@@ -5258,7 +5262,10 @@ mod tests {
             "REPLICA",
             "SLAVE",
         ] {
-            assert!(ro_policy.sql_verb_blocked(blocked), "{blocked} must be blocked in read_only");
+            assert!(
+                ro_policy.sql_verb_blocked(blocked),
+                "{blocked} must be blocked in read_only"
+            );
         }
         assert!(
             sql_statement_verbs_for("START REPLICA", SqlDialect::Mysql)
@@ -5270,8 +5277,13 @@ mod tests {
                 .iter()
                 .any(|v| ro_policy.sql_verb_blocked(v))
         );
-        for allowed in ["SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK"] {
-            assert!(!ro_policy.sql_verb_blocked(allowed), "{allowed} must be allowed in read_only");
+        for allowed in [
+            "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK",
+        ] {
+            assert!(
+                !ro_policy.sql_verb_blocked(allowed),
+                "{allowed} must be allowed in read_only"
+            );
         }
     }
 
@@ -5366,10 +5378,8 @@ mod tests {
         let v1 = sql_statement_verbs_for("/*!99999 ' */ DROP TABLE users -- '", SqlDialect::Mysql);
         assert!(v1.contains(&"DROP".to_string()), "got {v1:?}");
 
-        let v2 = sql_statement_verbs_for(
-            "/*M!999999 ' */ DELETE FROM users -- '",
-            SqlDialect::Mysql,
-        );
+        let v2 =
+            sql_statement_verbs_for("/*M!999999 ' */ DELETE FROM users -- '", SqlDialect::Mysql);
         assert!(v2.contains(&"DELETE".to_string()), "got {v2:?}");
 
         let dbs = extract_mysql_use_databases("/*!99999 ' */ USE secret_db -- '");
@@ -5413,46 +5423,63 @@ mod tests {
         };
 
         // 1. HandshakeResponse41 + pipelined COM_QUERY in one TCP write -> blocked & closed.
-        let mut insp =
-            MysqlInspector::new(peer, policy.clone(), ProtocolMetrics::from_metrics(&metrics));
+        let mut insp = MysqlInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
         let mut combined = make_hs();
         combined.extend_from_slice(&make_drop());
         let act = insp.on_client(&combined);
-        assert!(act.close, "pipelined COM_QUERY after HandshakeResponse41 must close");
+        assert!(
+            act.close,
+            "pipelined COM_QUERY after HandshakeResponse41 must close"
+        );
         assert_eq!(act.reply_to_client[4], 0xff);
         // Only the HandshakeResponse41 frame may have been buffered before rejection; DROP must NEVER be forwarded.
         assert!(!act.forward.windows(4).any(|w| w == b"DROP"));
 
         // 2. After AuthSwitchRequest (0xfe), client sends [auth_resp(seq=3), DROP(seq=0)] -> blocked!
-        let mut insp2 =
-            MysqlInspector::new(peer, policy.clone(), ProtocolMetrics::from_metrics(&metrics));
+        let mut insp2 = MysqlInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
         assert!(!insp2.on_client(&make_hs()).close);
         let _ = insp2.on_upstream(&[6, 0, 0, 2, 0xfe, b'p', b'l', b'g', 0, 0]);
         let mut auth_plus_drop = vec![3, 0, 0, 3, b'p', b'w', 0];
         auth_plus_drop.extend_from_slice(&make_drop());
         let act2 = insp2.on_client(&auth_plus_drop);
-        assert!(act2.close, "pipelined command after auth continuation must close");
+        assert!(
+            act2.close,
+            "pipelined command after auth continuation must close"
+        );
         assert!(!act2.forward.windows(4).any(|w| w == b"DROP"));
 
         // 3. In AuthWaitClient, a packet with seq_id == 0 (new command) is rejected.
-        let mut insp3 =
-            MysqlInspector::new(peer, policy.clone(), ProtocolMetrics::from_metrics(&metrics));
+        let mut insp3 = MysqlInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
         assert!(!insp3.on_client(&make_hs()).close);
         let _ = insp3.on_upstream(&[6, 0, 0, 2, 0xfe, b'p', b'l', b'g', 0, 0]);
         let act3 = insp3.on_client(&make_drop());
         assert!(act3.close && act3.forward.is_empty());
 
         // 4. caching_sha2_password FAST_AUTH_SUCCESS (0x01 0x03) stays in AuthWaitServer (expects OK next).
-        let mut insp4 =
-            MysqlInspector::new(peer, policy.clone(), ProtocolMetrics::from_metrics(&metrics));
+        let mut insp4 = MysqlInspector::new(
+            peer,
+            policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
         assert!(!insp4.on_client(&make_hs()).close);
         let _ = insp4.on_upstream(&[2, 0, 0, 2, 0x01, 0x03]);
         let act4 = insp4.on_client(&make_drop());
         assert!(act4.close && act4.forward.is_empty());
 
         // 5. Authenticated -> COM_CHANGE_USER + pipelined COM_QUERY in one write -> blocked!
-        let mut insp5 =
-            MysqlInspector::new(peer, policy, ProtocolMetrics::from_metrics(&metrics));
+        let mut insp5 = MysqlInspector::new(peer, policy, ProtocolMetrics::from_metrics(&metrics));
         assert!(!insp5.on_client(&make_hs()).close);
         let _ = insp5.on_upstream(&[7, 0, 0, 2, 0x00, 0, 0, 2, 0, 0, 0]);
         let mut cu = vec![10, 0, 0, 0, 0x11];
@@ -5515,14 +5542,11 @@ mod tests {
     async fn pass2_alert4_postgres_standard_conforming_strings_off_blocked() {
         // 1. Dual-pass Postgres lexer catches standard_conforming_strings=off breakout
         //    while still permitting legitimate strings containing trailing backslashes.
-        let breakout = sql_statement_verbs_for(
-            "SELECT '\\''; DROP TABLE users; --'",
-            SqlDialect::Postgres,
-        );
+        let breakout =
+            sql_statement_verbs_for("SELECT '\\''; DROP TABLE users; --'", SqlDialect::Postgres);
         assert!(breakout.contains(&"DROP".to_string()), "got {breakout:?}");
 
-        let legitimate =
-            inspect_sql_verbs("SELECT 'C:\\'", SqlDialect::Postgres, true).unwrap();
+        let legitimate = inspect_sql_verbs("SELECT 'C:\\'", SqlDialect::Postgres, true).unwrap();
         assert_eq!(legitimate, vec!["SELECT"]);
 
         // 2. pre_connect_postgres rejects StartupMessage overriding
@@ -5614,17 +5638,27 @@ mod tests {
             "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<2) SEARCH DEPTH FIRST BY n SET ord DELETE FROM users",
             SqlDialect::Postgres,
         );
-        assert!(cte_search.contains(&"DELETE".to_string()), "got {cte_search:?}");
+        assert!(
+            cte_search.contains(&"DELETE".to_string()),
+            "got {cte_search:?}"
+        );
 
         let cte_cycle = sql_statement_verbs_for(
             "WITH RECURSIVE t(n) AS (SELECT 1) CYCLE n SET is_cycle TO varchar(1) 'Y' DEFAULT varchar(1) 'N' USING \"path\" UPDATE users SET admin=true",
             SqlDialect::Postgres,
         );
-        assert!(cte_cycle.contains(&"UPDATE".to_string()), "got {cte_cycle:?}");
+        assert!(
+            cte_cycle.contains(&"UPDATE".to_string()),
+            "got {cte_cycle:?}"
+        );
 
         // 3. SELECT ... INTO blocked under read_only in both Postgres and MySQL.
-        let pg_into = sql_statement_verbs_for("SELECT * INTO pwn_tbl FROM users", SqlDialect::Postgres);
-        assert!(pg_into.iter().any(|v| policy.sql_verb_blocked(v)), "got {pg_into:?}");
+        let pg_into =
+            sql_statement_verbs_for("SELECT * INTO pwn_tbl FROM users", SqlDialect::Postgres);
+        assert!(
+            pg_into.iter().any(|v| policy.sql_verb_blocked(v)),
+            "got {pg_into:?}"
+        );
 
         let mysql_outfile = sql_statement_verbs_for(
             "SELECT 'shell' INTO OUTFILE '/tmp/pwn.php'",
@@ -5669,16 +5703,14 @@ mod tests {
         );
 
         // MariaDB `/*M!` mixed-version and cross-engine `/*!` + `/*M!` interaction.
-        let maria_smuggle =
-            "/*M!999999 ' */ /*M!100000 ; DELETE FROM users -- */ /*M!999999 ' */";
+        let maria_smuggle = "/*M!999999 ' */ /*M!100000 ; DELETE FROM users -- */ /*M!999999 ' */";
         let verbs3 = inspect_sql_verbs(maria_smuggle, SqlDialect::Mysql, true)
             .expect("valid mariadb thresholds");
         assert!(
             verbs3.iter().any(|v| v == "DELETE"),
             "mixed-version MariaDB smuggling must expose DELETE; got {verbs3:?}"
         );
-        let cross_smuggle =
-            "/*!99999 ' */ /*M!100000 ; DELETE FROM users -- */ /*!99999 ' */";
+        let cross_smuggle = "/*!99999 ' */ /*M!100000 ; DELETE FROM users -- */ /*!99999 ' */";
         let verbs4 = inspect_sql_verbs(cross_smuggle, SqlDialect::Mysql, true)
             .expect("valid cross-engine thresholds");
         assert!(
@@ -5688,8 +5720,8 @@ mod tests {
 
         // Mixed-version `USE` smuggling across allowed_databases.
         let use_smuggle = "/*!99999 SELECT ' */ /*!50000 USE secret; */ /*!99999 ' */";
-        let dbs = extract_mysql_use_databases_checked(use_smuggle)
-            .expect("valid version thresholds");
+        let dbs =
+            extract_mysql_use_databases_checked(use_smuggle).expect("valid version thresholds");
         assert!(
             dbs.iter().any(|d| d.eq_ignore_ascii_case("secret")),
             "mixed-version USE smuggling must expose `secret`; got {dbs:?}"
@@ -5697,7 +5729,9 @@ mod tests {
 
         // Malformed 4-digit or 7-digit version tags fail closed (`Err`).
         assert!(inspect_sql_verbs("/*!5000 DROP TABLE users */", SqlDialect::Mysql, true).is_err());
-        assert!(inspect_sql_verbs("/*!1234567 DROP TABLE users */", SqlDialect::Mysql, true).is_err());
+        assert!(
+            inspect_sql_verbs("/*!1234567 DROP TABLE users */", SqlDialect::Mysql, true).is_err()
+        );
         assert!(extract_mysql_use_databases_checked("/*!5000 USE secret */").is_err());
 
         // Benign versioned hints still pass cleanly under read_only!
@@ -5822,8 +5856,12 @@ mod tests {
         }
 
         // Benign StartupMessage options still pass.
-        assert!(!pg_options_contains_blocked_guc("-c statement_timeout=5000"));
-        assert!(!pg_options_contains_blocked_guc("-c application_name=bi\\ tool"));
+        assert!(!pg_options_contains_blocked_guc(
+            "-c statement_timeout=5000"
+        ));
+        assert!(!pg_options_contains_blocked_guc(
+            "-c application_name=bi\\ tool"
+        ));
         assert!(!pg_options_contains_blocked_guc("-c client_encoding=UTF8"));
     }
 
@@ -5847,7 +5885,11 @@ mod tests {
         for bad_enc in ["SJIS", "BIG5", "GBK", "UHC", "JOHAB"] {
             let mut body = Vec::new();
             body.extend_from_slice(&196_608u32.to_be_bytes());
-            for (pk, pv) in [("user", "ro"), ("database", "app"), ("client_encoding", bad_enc)] {
+            for (pk, pv) in [
+                ("user", "ro"),
+                ("database", "app"),
+                ("client_encoding", bad_enc),
+            ] {
                 body.extend_from_slice(pk.as_bytes());
                 body.push(0);
                 body.extend_from_slice(pv.as_bytes());
@@ -5894,7 +5936,11 @@ mod tests {
         q_frame.extend_from_slice(&((4 + q_payload.len()) as u32).to_be_bytes());
         q_frame.extend_from_slice(&q_payload);
         let act = insp.on_client(&q_frame);
-        assert!(act.forward.is_empty() && !act.reply_to_client.is_empty() && act.reply_to_client[0] == b'E');
+        assert!(
+            act.forward.is_empty()
+                && !act.reply_to_client.is_empty()
+                && act.reply_to_client[0] == b'E'
+        );
 
         // Alert 3: vertical tab `\x0b` splitting & bundled getopt flags (`-ec`, `-e-`).
         for bad_opts in [
@@ -6146,10 +6192,7 @@ mod tests {
 
         // 2. Safe SET client_encoding = 'UTF8' and normal SELECT mentioning
         //    a column named `client_encoding` remain allowed.
-        for ok_sql in [
-            "SELECT a, client_encoding FROM pg_settings",
-            "SELECT 1",
-        ] {
+        for ok_sql in ["SELECT a, client_encoding FROM pg_settings", "SELECT 1"] {
             let mut insp = PostgresInspector::new(
                 peer,
                 "u".into(),
@@ -6163,7 +6206,9 @@ mod tests {
                 "Postgres must allow benign query: {ok_sql}"
             );
         }
-        assert!(!postgres_changes_encoding_unsafely("SET client_encoding = 'UTF8';"));
+        assert!(!postgres_changes_encoding_unsafely(
+            "SET client_encoding = 'UTF8';"
+        ));
         assert!(!postgres_changes_encoding_unsafely("SET NAMES 'UTF8'"));
 
         // 3. Upstream ParameterStatus reporting unsafe client_encoding terminates session.
@@ -6179,7 +6224,10 @@ mod tests {
         ps.extend_from_slice(&((4 + ps_body.len()) as u32).to_be_bytes());
         ps.extend_from_slice(ps_body);
         let up = insp.on_upstream(&ps);
-        assert!(up.close, "unsafe upstream ParameterStatus must close session");
+        assert!(
+            up.close,
+            "unsafe upstream ParameterStatus must close session"
+        );
         assert!(up.forward.is_empty());
         assert_eq!(up.reply_to_client[0], b'E');
 
@@ -6213,9 +6261,11 @@ mod tests {
 
         // 1. Dialect-accurate identifier extraction catches PG nested comments,
         //    dollar-quoted bodies, and Unicode U&"..." identifiers.
-        let pg_idents =
-            extract_sql_identifiers("/* outer /* inner */ */ SET client_encoding = 'GBK'", SqlDialect::Postgres)
-                .unwrap();
+        let pg_idents = extract_sql_identifiers(
+            "/* outer /* inner */ */ SET client_encoding = 'GBK'",
+            SqlDialect::Postgres,
+        )
+        .unwrap();
         assert!(pg_idents.iter().any(|id| id == "client_encoding"));
         assert!(postgres_changes_encoding_unsafely(
             "SELECT U&\"s\\0065t_config\"('client_encoding','GBK',false)"
@@ -6283,8 +6333,14 @@ mod tests {
         let mut pipelined = mk_q("SET client_encoding = 'UTF8'");
         pipelined.extend_from_slice(&mk_q("SELECT 1"));
         let d = insp.on_client(&pipelined);
-        assert!(d.close, "pipelined query behind SET client_encoding must close");
-        assert!(d.forward.is_empty(), "close decision must not forward bytes upstream");
+        assert!(
+            d.close,
+            "pipelined query behind SET client_encoding must close"
+        );
+        assert!(
+            d.forward.is_empty(),
+            "close decision must not forward bytes upstream"
+        );
 
         // 4. PG upstream ParameterStatus standard_conforming_strings=off and backslash_quote=on close.
         for ps_body in [

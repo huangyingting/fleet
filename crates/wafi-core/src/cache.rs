@@ -24,11 +24,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use dashmap::DashMap;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use wafi_http::Body;
 use wafi_http::router::Request;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use wafi_http::router::Response;
-use dashmap::DashMap;
 
 const MAX_VARIANTS: usize = 8;
 /// Stale entries with validators are kept this long for revalidation.
@@ -1072,7 +1072,9 @@ mod tests {
                         .unwrap()
                 })
                 .await;
-            let _ = wafi_http::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            let _ = wafi_http::body::to_bytes(resp.into_body(), 1024)
+                .await
+                .unwrap();
         }
         cache.purge(Some("/a"));
         let check_a = cache
@@ -1093,7 +1095,12 @@ mod tests {
                 },
             )
             .await;
-        assert!(check_a.headers()["cache-status"].to_str().unwrap().contains("fwd=miss"));
+        assert!(
+            check_a.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("fwd=miss")
+        );
         let check_b = cache
             .serve(
                 http::Request::builder()
@@ -1112,7 +1119,12 @@ mod tests {
                 },
             )
             .await;
-        assert!(check_b.headers()["cache-status"].to_str().unwrap().contains("hit"));
+        assert!(
+            check_b.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("hit")
+        );
 
         // Upgrade requests must never hit or populate the cache.
         let ws_req = || {
@@ -1134,7 +1146,13 @@ mod tests {
             })
             .await;
         assert!(r1.headers().get("cache-status").is_none());
-        assert_eq!(wafi_http::body::to_bytes(r1.into_body(), 1024).await.unwrap().as_ref(), b"v1");
+        assert_eq!(
+            wafi_http::body::to_bytes(r1.into_body(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"v1"
+        );
         let r2 = cache
             .serve(ws_req(), false, |_| async {
                 http::Response::builder()
@@ -1145,7 +1163,13 @@ mod tests {
             })
             .await;
         assert!(r2.headers().get("cache-status").is_none());
-        assert_eq!(wafi_http::body::to_bytes(r2.into_body(), 1024).await.unwrap().as_ref(), b"v2");
+        assert_eq!(
+            wafi_http::body::to_bytes(r2.into_body(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"v2"
+        );
         let normal_ws = cache
             .serve(
                 http::Request::builder()
@@ -1164,6 +1188,11 @@ mod tests {
                 },
             )
             .await;
-        assert!(normal_ws.headers()["cache-status"].to_str().unwrap().contains("fwd=miss"));
+        assert!(
+            normal_ws.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("fwd=miss")
+        );
     }
 }

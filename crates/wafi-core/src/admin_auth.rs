@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use aws_lc_rs::hmac;
-use http::Method;
 use futures_util::future::BoxFuture;
+use http::Method;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -360,10 +360,7 @@ mod tests {
     #[test]
     fn cookies_from_headers() {
         let mut h = http::HeaderMap::new();
-        h.append(
-            http::header::COOKIE,
-            "a=1; wafi_admin=xyz".parse().unwrap(),
-        );
+        h.append(http::header::COOKIE, "a=1; wafi_admin=xyz".parse().unwrap());
         assert_eq!(cookie(&h, COOKIE), Some("xyz"));
         assert_eq!(cookie(&h, "b"), None);
     }

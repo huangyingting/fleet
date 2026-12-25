@@ -17,14 +17,7 @@ use wafi_gateway::{Settings, build};
 async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -43,22 +36,20 @@ async fn upstream() -> SocketAddr {
             )
             .route(
                 "/echo-origin",
-                wafi_http::router::get(
-                    |uri: http::Uri, headers: http::HeaderMap| async move {
-                        let h = |n: &str| {
-                            headers
-                                .get(n)
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_string()
-                        };
-                        wafi_http::router::Json(json!({
-                            "origin": h("x-wafi-origin"),
-                            "host": h("host"),
-                            "path": uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
-                        }))
-                    },
-                ),
+                wafi_http::router::get(|uri: http::Uri, headers: http::HeaderMap| async move {
+                    let h = |n: &str| {
+                        headers
+                            .get(n)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    wafi_http::router::Json(json!({
+                        "origin": h("x-wafi-origin"),
+                        "host": h("host"),
+                        "path": uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
+                    }))
+                }),
             )
             .fallback(|| async { "ok" }),
     )

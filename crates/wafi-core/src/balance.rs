@@ -129,7 +129,10 @@ impl Balancer {
             } else {
                 self.select_masked(upstreams, effective_mask, pick)
             }
-        } else if upstreams.iter().all(|u| u.healthy() && u.has_bulkhead_capacity()) {
+        } else if upstreams
+            .iter()
+            .all(|u| u.healthy() && u.has_bulkhead_capacity())
+        {
             self.select_all(upstreams, pick)
         } else {
             let ready: Vec<usize> = (0..n)
@@ -415,13 +418,12 @@ impl Balancer {
     fn least_conn_load(&self, upstreams: &[Arc<Upstream>], i: usize) -> u64 {
         let w = self.effective_weight(upstreams, i).max(1) as u64;
         let active = upstreams[i].in_flight() as u64;
-        let eff_active = if self.slow_start_ms > 0
-            && upstreams[i].slow_start_factor(self.slow_start_ms) < 100
-        {
-            active + 1
-        } else {
-            active
-        };
+        let eff_active =
+            if self.slow_start_ms > 0 && upstreams[i].slow_start_factor(self.slow_start_ms) < 100 {
+                active + 1
+            } else {
+                active
+            };
         eff_active * 100_000 / w
     }
 

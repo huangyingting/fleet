@@ -102,8 +102,10 @@ impl ControlLoop {
         state_path: PathBuf,
         persisted: Persisted,
     ) -> anyhow::Result<Self> {
-        let is_loopback =
-            crate::config::validate_service_url("gateway_admin_url", &shared.config.gateway_admin_url)?;
+        let is_loopback = crate::config::validate_service_url(
+            "gateway_admin_url",
+            &shared.config.gateway_admin_url,
+        )?;
         let fast_poll = actuators
             .iter()
             .map(|a| (a.name.clone(), Arc::new(AtomicBool::new(true))))

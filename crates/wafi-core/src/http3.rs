@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use wafi_http::router::Router;
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
+use wafi_http::router::Router;
 
 use crate::App;
 use crate::edge::ConnectionLimiter;
@@ -223,7 +223,10 @@ fn validate_h3_request_headers(req: &http::Request<()>) -> Result<Option<u64>, &
     }
     if let Some(auth) = req.uri().authority() {
         for host in headers.get_all(http::header::HOST) {
-            if !host.as_bytes().eq_ignore_ascii_case(auth.as_str().as_bytes()) {
+            if !host
+                .as_bytes()
+                .eq_ignore_ascii_case(auth.as_str().as_bytes())
+            {
                 return Err("conflicting authority and Host header");
             }
         }

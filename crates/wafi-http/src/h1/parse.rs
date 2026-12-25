@@ -285,11 +285,11 @@ pub fn parse_response_head(
         return Ok(ParseStatus::Incomplete);
     }
 
-    let line_end =
-        match find_crlf_line(buf, limits.max_header_bytes, ParseError::HeadersTooLarge)? {
-            ParseStatus::Complete(end) => end,
-            ParseStatus::Incomplete => return Ok(ParseStatus::Incomplete),
-        };
+    let line_end = match find_crlf_line(buf, limits.max_header_bytes, ParseError::HeadersTooLarge)?
+    {
+        ParseStatus::Complete(end) => end,
+        ParseStatus::Incomplete => return Ok(ParseStatus::Incomplete),
+    };
     let line = &buf[..line_end];
 
     // HTTP/1.x SP DDD [SP reason-phrase]
@@ -321,8 +321,7 @@ pub fn parse_response_head(
     };
 
     let framing = resolve_response_framing(req_is_head, status, buf, headers)?;
-    let keep_alive =
-        framing != BodyFraming::UntilEof && resolve_keep_alive(buf, headers, version);
+    let keep_alive = framing != BodyFraming::UntilEof && resolve_keep_alive(buf, headers, version);
 
     Ok(ParseStatus::Complete(ResponseHead {
         version,
@@ -906,25 +905,23 @@ impl ChunkDecoder {
                             ChunkStep::NeedMore
                         });
                     }
-                    let line_end = match find_crlf_line(
-                        rem,
-                        MAX_CHUNK_LINE_BYTES,
-                        ParseError::InvalidChunked,
-                    ) {
-                        Ok(ParseStatus::Complete(end)) => end,
-                        Ok(ParseStatus::Incomplete) => {
-                            return Ok(if off > 0 {
-                                ChunkStep::Data {
-                                    start: 0,
-                                    end: 0,
-                                    consumed: off,
-                                }
-                            } else {
-                                ChunkStep::NeedMore
-                            });
-                        }
-                        Err(_) => return Err(ParseError::InvalidChunked),
-                    };
+                    let line_end =
+                        match find_crlf_line(rem, MAX_CHUNK_LINE_BYTES, ParseError::InvalidChunked)
+                        {
+                            Ok(ParseStatus::Complete(end)) => end,
+                            Ok(ParseStatus::Incomplete) => {
+                                return Ok(if off > 0 {
+                                    ChunkStep::Data {
+                                        start: 0,
+                                        end: 0,
+                                        consumed: off,
+                                    }
+                                } else {
+                                    ChunkStep::NeedMore
+                                });
+                            }
+                            Err(_) => return Err(ParseError::InvalidChunked),
+                        };
                     let size = parse_chunk_size_line(&rem[..line_end])?;
                     off += line_end + 2;
                     if size == 0 {

@@ -173,7 +173,8 @@ impl Bulkhead {
     ) -> Arc<Self> {
         let max_in_flight = max_in_flight.max(1);
         let semaphore = (!queue_timeout.is_zero()).then(|| Arc::new(Semaphore::new(max_in_flight)));
-        let adaptive_state = adaptive.then(|| AdaptiveState::new(adaptive_min_limit, max_in_flight));
+        let adaptive_state =
+            adaptive.then(|| AdaptiveState::new(adaptive_min_limit, max_in_flight));
         Arc::new(Self {
             max_in_flight,
             queue_timeout,
@@ -371,11 +372,8 @@ impl MemoryPermit {
 impl Drop for MemoryPermit {
     fn drop(&mut self) {
         if self.reserved > 0 {
-            let remaining = self
-                .budget
-                .used
-                .fetch_sub(self.reserved, Ordering::AcqRel)
-                - self.reserved;
+            let remaining =
+                self.budget.used.fetch_sub(self.reserved, Ordering::AcqRel) - self.reserved;
             if let Some(g) = &self.budget.gauge {
                 g.set(remaining as i64);
             }

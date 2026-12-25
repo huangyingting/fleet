@@ -1085,7 +1085,11 @@ fn stock_crs_blocks_an_attack_at_every_paranoia_level() {
 
 /// Every file under `dir`, depth first, in name order.
 fn yaml_files(dir: &std::path::Path) -> Vec<std::fs::DirEntry> {
-    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir).into_iter().flatten().flatten().collect();
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
     entries.sort_by_key(|e| e.file_name());
     let mut out = Vec::new();
     for entry in entries {

@@ -1882,10 +1882,7 @@ mod tests {
     async fn pass6_alert13_api_policy_provenance_survives_restart() {
         use sha2::Digest;
 
-        let dir = std::env::temp_dir().join(format!(
-            "wafi-prov-{}",
-            wafi_common::rand::u64(..)
-        ));
+        let dir = std::env::temp_dir().join(format!("wafi-prov-{}", wafi_common::rand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         let policy_path = dir.join("policy.toml");
         let state_dir = dir.join("state");
@@ -1919,7 +1916,11 @@ when = { path = ["/api-added"] }
 "#;
         let orig = Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap();
         let orig_trusted = orig.trusted_refs.lock().unwrap().clone();
-        assert!(orig_trusted.feed_urls.contains("https://partner.internal/feed"));
+        assert!(
+            orig_trusted
+                .feed_urls
+                .contains("https://partner.internal/feed")
+        );
         let prov = PolicyProvenance {
             api_policy_sha256: sha2::Sha256::digest(api_policy.as_bytes()).into(),
             trusted_refs: orig_trusted.clone(),
@@ -1931,8 +1932,7 @@ when = { path = ["/api-added"] }
         // Restarting Security::new with the API-written policy on disk MUST
         // preserve the original disk-trusted refs (not drop or promote the API text)
         // and continue enforcing remote submission checks.
-        let restarted =
-            Arc::new(Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap());
+        let restarted = Arc::new(Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap());
         assert_eq!(
             *restarted.last_api_policy_hash.lock().unwrap(),
             Some(prov.api_policy_sha256)

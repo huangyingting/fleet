@@ -18,11 +18,8 @@ pub mod validate;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use http::StatusCode;
-use wafi_http::router::{
-    FromRef, IntoResponse, Json, Request, Response, Router, State, get, post, put,
-};
 use futures_util::future::BoxFuture;
+use http::StatusCode;
 use serde_json::json;
 use wafi_common::cli::{Arg, Command, Matches};
 use wafi_common::gateway::NodeTable;
@@ -32,6 +29,9 @@ use wafi_core::ext::{ErrorInfo, Extension, Module, PolicyPart, SiteHandler};
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::policy::Policy;
 use wafi_core::sites::Site;
+use wafi_http::router::{
+    FromRef, IntoResponse, Json, Request, Response, Router, State, get, post, put,
+};
 
 use crate::config::{CONFIG_KEYS, LlmConfig};
 use crate::limits::Limiter;

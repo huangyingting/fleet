@@ -4984,7 +4984,10 @@ mod tests {
             "[1000000000000000000000, 1e21]",
         ] {
             let v = Value::parse(dup).unwrap();
-            assert!(!schema.is_valid(&v), "must detect duplicate numbers in {dup}");
+            assert!(
+                !schema.is_valid(&v),
+                "must detect duplicate numbers in {dup}"
+            );
         }
         // Large array of f64-colliding big integers must finish without quadratic blowup.
         let mut raw = String::from("[");

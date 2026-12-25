@@ -82,9 +82,7 @@ impl IpSet {
                 Err(_) => entry
                     .parse::<IpAddr>()
                     .map(ipnet::IpNet::from)
-                    .with_context(|| {
-                        format!("entry {}: not an IP address or CIDR", idx + 1)
-                    })?,
+                    .with_context(|| format!("entry {}: not an IP address or CIDR", idx + 1))?,
             };
             match net {
                 ipnet::IpNet::V4(n) => v4.push((u32::from(n.network()), u32::from(n.broadcast()))),

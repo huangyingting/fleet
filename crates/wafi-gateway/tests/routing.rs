@@ -6,14 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::{KeyPair, RsaKeyPair};
-use wafi_http::router::Json;
 use http::{HeaderMap, StatusCode};
-use wafi_http::router::IntoResponse;
 use serde_json::{Value, json};
 use wafi_auth::config::{AuthConfig, Entra, OAuth};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
+use wafi_http::router::Json;
 use wafi_llm::config::{
     LlmConfig, ModelRoute, Provider, ProviderAuth, StaticPool, Strategy, Target,
 };
@@ -35,14 +35,7 @@ const AUDIENCE: &str = "https://cognitiveservices.azure.com";
 async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -92,7 +85,11 @@ async fn mock_provider(log: Arc<Mutex<ProviderLog>>) -> SocketAddr {
             .into_response()
         }
     };
-    serve(wafi_http::router::Router::new().route("/v1/chat/completions", wafi_http::router::post(handler))).await
+    serve(
+        wafi_http::router::Router::new()
+            .route("/v1/chat/completions", wafi_http::router::post(handler)),
+    )
+    .await
 }
 
 struct Issuer {

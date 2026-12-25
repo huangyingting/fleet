@@ -56,7 +56,12 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     let is_ula = (segs[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
     let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
-    !(ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() || is_ula || is_link_local || is_doc)
+    !(ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || is_ula
+        || is_link_local
+        || is_doc)
 }
 
 /// Parse an `https://` feed URL, reject userinfo/internal hostnames/private IPs,
@@ -91,7 +96,10 @@ pub fn validate_public_feed_url(url: &str) -> anyhow::Result<(String, Vec<Socket
     } else {
         (authority.to_string(), 443)
     };
-    anyhow::ensure!(!host.is_empty() && port != 0, "remote feed url missing host");
+    anyhow::ensure!(
+        !host.is_empty() && port != 0,
+        "remote feed url missing host"
+    );
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     anyhow::ensure!(
         lower != "localhost"
@@ -111,7 +119,10 @@ pub fn validate_public_feed_url(url: &str) -> anyhow::Result<(String, Vec<Socket
         .to_socket_addrs()
         .map_err(|_| anyhow::anyhow!("remote feed host could not be resolved"))?
         .collect();
-    anyhow::ensure!(!addrs.is_empty(), "remote feed host resolved to no addresses");
+    anyhow::ensure!(
+        !addrs.is_empty(),
+        "remote feed host resolved to no addresses"
+    );
     for addr in &addrs {
         anyhow::ensure!(
             is_public_ip(addr.ip()),
@@ -275,9 +286,10 @@ async fn fetch(
     let pinned_client;
     let effective_client = if public_only {
         let url_owned = url.to_string();
-        let (host, addrs) = tokio::task::spawn_blocking(move || validate_public_feed_url(&url_owned))
-            .await
-            .map_err(|e| anyhow::anyhow!("feed DNS validation task failed: {e}"))??;
+        let (host, addrs) =
+            tokio::task::spawn_blocking(move || validate_public_feed_url(&url_owned))
+                .await
+                .map_err(|e| anyhow::anyhow!("feed DNS validation task failed: {e}"))??;
         pinned_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(&host, &addrs)

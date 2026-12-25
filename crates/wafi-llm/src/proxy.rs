@@ -16,12 +16,12 @@ use wafi_auth::keys::KeyEntry;
 use wafi_core::App;
 use wafi_core::ext::Principal;
 use wafi_core::guard::{WafDetected, context, denial_error, http_version, waf_verdict};
-use wafi_http::Body;
-use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, State};
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::Denial;
 use wafi_core::security::audit::SecurityEvent;
 use wafi_core::waf::{PendingHead, RequestHead, WafMode};
+use wafi_http::Body;
+use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, State};
 
 use crate::Llm;
 use crate::error::{openai_error, with_retry_after};

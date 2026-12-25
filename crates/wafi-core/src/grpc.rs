@@ -15,13 +15,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use wafi_http::Body;
-use wafi_http::router::Request;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
-use wafi_http::router::Response;
 use http_body::Frame;
 use http_body_util::BodyExt;
+use wafi_http::Body;
 use wafi_http::h2::client::{H2Client, H2ClientConfig};
+use wafi_http::router::Request;
+use wafi_http::router::Response;
 
 /// gRPC status codes the gateway answers with.
 pub mod code {

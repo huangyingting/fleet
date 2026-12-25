@@ -222,8 +222,8 @@ fn fold_ascii_case(hir: &Hir) -> Hir {
 /// [`required_literals`] of `hir`, with its shortest string's length,
 /// looking `depth` groups deep.
 fn literal_set(hir: &Hir, depth: usize) -> Option<(usize, Vec<Box<[u8]>>)> {
-    use regex_syntax::hir::HirKind;
     use regex_syntax::hir::literal::{ExtractKind, Extractor};
+    use regex_syntax::hir::HirKind;
     let mut candidates: Vec<Vec<Box<[u8]>>> = [ExtractKind::Prefix, ExtractKind::Suffix]
         .into_iter()
         .filter_map(|kind| {
@@ -941,11 +941,9 @@ mod tests {
             .map(|l| &**l)
             .collect();
         assert_eq!(set, [&b"admin"[..], b"root"]);
-        assert!(
-            PmOperator::new("caf\u{e9}")
-                .unwrap()
-                .required_literals()
-                .is_none()
-        );
+        assert!(PmOperator::new("caf\u{e9}")
+            .unwrap()
+            .required_literals()
+            .is_none());
     }
 }

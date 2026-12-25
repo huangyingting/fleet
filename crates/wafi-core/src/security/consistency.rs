@@ -151,10 +151,7 @@ mod tests {
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
         for (k, v) in pairs {
-            h.insert(
-                http::HeaderName::try_from(*k).unwrap(),
-                v.parse().unwrap(),
-            );
+            h.insert(http::HeaderName::try_from(*k).unwrap(), v.parse().unwrap());
         }
         h
     }

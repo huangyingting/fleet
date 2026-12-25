@@ -621,8 +621,7 @@ impl Validator {
         let input = &token.as_bytes()[..h.len() + 1 + p.len()];
         let mut result = Err(TokenError::Issuer);
         for entry in self.entries.iter().filter(|e| {
-            Self::entry_allowed(e, allowed_providers)
-                && e.provider.issuers.iter().any(|i| i == iss)
+            Self::entry_allowed(e, allowed_providers) && e.provider.issuers.iter().any(|i| i == iss)
         }) {
             let Some(set) = &entry.keys else { continue };
             let verified = match Self::verify_signature(set, kid, alg, input, &signature) {

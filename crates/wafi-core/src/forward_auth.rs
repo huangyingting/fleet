@@ -8,10 +8,10 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use wafi_http::Body;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
-use wafi_http::router::Response;
 use futures_util::StreamExt;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
+use wafi_http::Body;
+use wafi_http::router::Response;
 
 use crate::App;
 use crate::config::ForwardAuth;

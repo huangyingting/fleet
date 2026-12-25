@@ -267,10 +267,7 @@ mod tests {
                 destination: "[2001:db8::2]:22".parse().unwrap(),
             }
         );
-        assert_eq!(
-            parse_v1(b"PROXY UNKNOWN\r\n").unwrap(),
-            ProxyHeader::Local
-        );
+        assert_eq!(parse_v1(b"PROXY UNKNOWN\r\n").unwrap(), ProxyHeader::Local);
         assert!(parse_v1(b"PROXY TCP4 1.2.3.4 5.6.7.8 80 80\n").is_err());
         assert!(parse_v1(b"GET / HTTP/1.1\r\n").is_err());
     }

@@ -277,20 +277,20 @@ fn chunked_decoder_handles_valid_streams_and_rejects_smuggling() {
 
     // Smuggling / malformed chunk attacks
     let bad_chunks: &[&[u8]] = &[
-        b" 5\r\nhello\r\n0\r\n\r\n",                             // leading space
-        b"+5\r\nhello\r\n0\r\n\r\n",                             // leading sign
-        b"-5\r\nhello\r\n0\r\n\r\n",                             // negative sign
-        b"0x5\r\nhello\r\n0\r\n\r\n",                            // 0x prefix
-        b"5 \r\nhello\r\n0\r\n\r\n",                             // trailing space without ';'
-        b"5\nhello\r\n0\r\n\r\n",                                // bare LF after size
-        b"5\r\nhello\n0\r\n\r\n",                                // bare LF after data
-        b"5\r\nhelloXX0\r\n\r\n",                                // missing CRLF after data
-        b"10000000000000000\r\n",                                // >16 hex digits / u64 overflow
-        b"0\r\nTransfer-Encoding: chunked\r\n\r\n",              // forbidden framing trailer
-        b"0\r\nContent-Length: 5\r\n\r\n",                       // forbidden CL trailer
-        b"0\r\nHost: evil.test\r\n\r\n",                         // forbidden Host trailer
-        b"0\r\nAuthorization: Bearer x\r\n\r\n",                 // forbidden auth trailer
-        b"0\r\nX-Fold: a\r\n b\r\n\r\n",                         // obs-fold in trailer
+        b" 5\r\nhello\r\n0\r\n\r\n",                // leading space
+        b"+5\r\nhello\r\n0\r\n\r\n",                // leading sign
+        b"-5\r\nhello\r\n0\r\n\r\n",                // negative sign
+        b"0x5\r\nhello\r\n0\r\n\r\n",               // 0x prefix
+        b"5 \r\nhello\r\n0\r\n\r\n",                // trailing space without ';'
+        b"5\nhello\r\n0\r\n\r\n",                   // bare LF after size
+        b"5\r\nhello\n0\r\n\r\n",                   // bare LF after data
+        b"5\r\nhelloXX0\r\n\r\n",                   // missing CRLF after data
+        b"10000000000000000\r\n",                   // >16 hex digits / u64 overflow
+        b"0\r\nTransfer-Encoding: chunked\r\n\r\n", // forbidden framing trailer
+        b"0\r\nContent-Length: 5\r\n\r\n",          // forbidden CL trailer
+        b"0\r\nHost: evil.test\r\n\r\n",            // forbidden Host trailer
+        b"0\r\nAuthorization: Bearer x\r\n\r\n",    // forbidden auth trailer
+        b"0\r\nX-Fold: a\r\n b\r\n\r\n",            // obs-fold in trailer
     ];
     for raw in bad_chunks {
         let mut dec = ChunkDecoder::new();
@@ -412,7 +412,15 @@ async fn inline_client_reuses_connections_handles_chunked_head_and_early_drop() 
         .unwrap();
     let head_resp = send(&client, &origin, head_req).await.unwrap();
     assert_eq!(head_resp.status(), 200);
-    assert!(head_resp.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert!(
+        head_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
     // 2. Dropping an unread streaming body MUST close the connection (never poison pool!).
@@ -890,17 +898,21 @@ async fn server_rejects_upgrade_without_connection_token_or_with_body() {
 
     // Missing Connection: upgrade -> no OnUpgrade, and forced 101 turns into 502.
     let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-    sock.write_all(b"GET /check HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
+    sock.write_all(
+        b"GET /check HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut out = Vec::new();
     sock.read_to_end(&mut out).await.unwrap();
     assert!(String::from_utf8_lossy(&out).ends_with("\r\n\r\nupgrade=false"));
 
     let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-    sock.write_all(b"GET /force101 HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
+    sock.write_all(
+        b"GET /force101 HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut out = Vec::new();
     sock.read_to_end(&mut out).await.unwrap();
     assert!(
@@ -1011,7 +1023,9 @@ async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
             conns_srv.fetch_add(1, Ordering::SeqCst);
             let _ = s2.read(&mut buf).await;
             let _ = s2
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry")
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry",
+                )
                 .await;
         }
     });
@@ -1153,15 +1167,23 @@ async fn upgrade_101_forbids_framing_headers_in_parser_and_server() {
     .await;
 
     let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-    sock.write_all(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
-        .await
-        .unwrap();
+    sock.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut out = Vec::new();
     sock.read_to_end(&mut out).await.unwrap();
     let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
     assert!(text.starts_with("http/1.1 101 switching protocols\r\n"));
-    assert!(!text.contains("content-length:"), "101 must strip Content-Length: {text:?}");
-    assert!(!text.contains("transfer-encoding:"), "101 must strip Transfer-Encoding: {text:?}");
+    assert!(
+        !text.contains("content-length:"),
+        "101 must strip Content-Length: {text:?}"
+    );
+    assert!(
+        !text.contains("transfer-encoding:"),
+        "101 must strip Transfer-Encoding: {text:?}"
+    );
 }
 
 #[test]
@@ -1247,7 +1269,9 @@ async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
     // Chunked body that stalls mid-stream
     let mut s_chunk = tokio::net::TcpStream::connect(addr).await.unwrap();
     s_chunk
-        .write_all(b"POST /slow HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n")
+        .write_all(
+            b"POST /slow HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n",
+        )
         .await
         .unwrap();
     let mut out2 = Vec::new();
@@ -1271,5 +1295,3 @@ async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
         .unwrap();
     assert_eq!(n, 0);
 }
-
-

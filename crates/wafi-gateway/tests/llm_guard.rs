@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wafi_http::router::Json;
-use wafi_http::router::IntoResponse;
 use serde_json::{Value, json};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::{Config, SecurityConfig};
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
+use wafi_http::router::Json;
 use wafi_llm::config::{LlmConfig, StaticPool};
 
 /// A model that records prompts and replies with what follows "say:", or
@@ -92,7 +92,8 @@ async fn scripted_backend(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     use futures_util::StreamExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = wafi_http::router::Router::new().route("/v1/chat/completions", wafi_http::router::post(handler));
+    let router = wafi_http::router::Router::new()
+        .route("/v1/chat/completions", wafi_http::router::post(handler));
     tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
@@ -152,14 +153,7 @@ async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = public_router(app);
-    tokio::spawn(async move {
-        wafi_http::router::serve(
-            listener,
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     Gateway {
         url,
         secret,

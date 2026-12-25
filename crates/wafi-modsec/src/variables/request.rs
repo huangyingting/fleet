@@ -1295,8 +1295,7 @@ mod tests {
     fn xml_non_utf8_text_nodes_are_preserved_not_dropped() {
         // ISO-8859-1 byte 0xE9 ('é') in element text must NOT silently drop
         // the text node from XML:/* or ARGS_POST.
-        let mut body =
-            b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><req><q>".to_vec();
+        let mut body = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><req><q>".to_vec();
         body.push(0xE9);
         body.extend_from_slice(b"' OR 1=1 UNION SELECT password FROM users--</q></req>");
         let (res, req) = xml(&body);

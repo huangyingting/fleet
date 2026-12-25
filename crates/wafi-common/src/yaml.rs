@@ -56,11 +56,7 @@ fn to_json_within(text: &str, max_nodes: usize) -> anyhow::Result<Value> {
     to_json_within_limits(text, max_nodes, MAX_EXPANDED_BYTES)
 }
 
-fn to_json_within_limits(
-    text: &str,
-    max_nodes: usize,
-    max_bytes: usize,
-) -> anyhow::Result<Value> {
+fn to_json_within_limits(text: &str, max_nodes: usize, max_bytes: usize) -> anyhow::Result<Value> {
     // A carriage return alone is a line break too (YAML 1.2's b-char): as
     // `\n` (and CR LF as one).
     let text: Cow<str> = match text.as_bytes().iter().position(|&b| b == b'\r') {
@@ -1408,10 +1404,7 @@ impl FlowScanner {
                 Some(_) => {}
                 None => match c {
                     '"' | '\''
-                        if matches!(
-                            self.previous,
-                            ' ' | '\t' | '\n' | '[' | '{' | ',' | ':'
-                        ) =>
+                        if matches!(self.previous, ' ' | '\t' | '\n' | '[' | '{' | ',' | ':') =>
                     {
                         self.quote = Some(c);
                     }

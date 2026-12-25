@@ -1506,13 +1506,21 @@ mod tests {
         pool.upstreams[0].active.store(5, Ordering::Relaxed);
         pool.upstreams[1].active.store(1, Ordering::Relaxed);
         pool.upstreams[2].active.store(3, Ordering::Relaxed);
-        let order: Vec<String> = pool.ordered(ip).into_iter().map(|u| u.spec.clone()).collect();
+        let order: Vec<String> = pool
+            .ordered(ip)
+            .into_iter()
+            .map(|u| u.spec.clone())
+            .collect();
         assert_eq!(order, ["b:2", "c:3", "a:1"]);
 
         // Trip b:2 after 2 failures -> skipped completely while healthy peers exist.
         assert!(!pool.upstreams[1].record_failure(60_000, 2));
         assert!(pool.upstreams[1].record_failure(60_000, 2));
-        let order: Vec<String> = pool.ordered(ip).into_iter().map(|u| u.spec.clone()).collect();
+        let order: Vec<String> = pool
+            .ordered(ip)
+            .into_iter()
+            .map(|u| u.spec.clone())
+            .collect();
         assert_eq!(order, ["c:3", "a:1"]);
     }
 
@@ -1550,7 +1558,9 @@ mod tests {
             .collect();
         pool.upstreams[1].record_failure(60_000, 1); // trip b:2
         for (i, prev) in before.iter().enumerate() {
-            let now = pool.ordered(IpAddr::from([10, 0, 0, i as u8]))[0].spec.clone();
+            let now = pool.ordered(IpAddr::from([10, 0, 0, i as u8]))[0]
+                .spec
+                .clone();
             if prev != "b:2" {
                 assert_eq!(&now, prev, "unaffected client {i} must stay pinned");
             } else {

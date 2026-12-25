@@ -26,10 +26,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use bytes::Bytes;
-use wafi_http::Body;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
-use wafi_http::router::Response;
 use futures_util::future::BoxFuture;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use wafi_common::metrics::{
@@ -43,6 +41,8 @@ use wafi_core::ext::{
 };
 use wafi_core::security::policy::Policy;
 use wafi_core::sites::Site;
+use wafi_http::Body;
+use wafi_http::router::Response;
 use wasmtime::{Engine, InstancePre};
 
 use crate::abi::Pairs;

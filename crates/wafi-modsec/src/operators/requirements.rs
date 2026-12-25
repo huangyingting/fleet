@@ -10,7 +10,7 @@
 //! out, but a value it rules out has no match. Where the syntax gives no
 //! clear answer the requirement is left empty.
 
-use crate::bytes::{ByteSet, Profile, byte_set};
+use crate::bytes::{byte_set, ByteSet, Profile};
 use regex_syntax::hir::{Class, Hir, HirKind};
 
 /// Values longer than this are not scanned for their alphabet.

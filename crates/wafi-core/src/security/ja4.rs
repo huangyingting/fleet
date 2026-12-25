@@ -382,9 +382,7 @@ pub async fn peek_hello(stream: &tokio::net::TcpStream) -> Option<Vec<u8>> {
     peek_hello_inner(stream).await.ok().flatten()
 }
 
-async fn peek_hello_inner(
-    stream: &tokio::net::TcpStream,
-) -> Result<Option<Vec<u8>>, &'static str> {
+async fn peek_hello_inner(stream: &tokio::net::TcpStream) -> Result<Option<Vec<u8>>, &'static str> {
     use std::os::fd::AsRawFd;
     let mut buf = vec![0u8; MAX_HELLO];
     let fd = stream.as_raw_fd();
@@ -568,7 +566,10 @@ pub(crate) mod tests {
             fragmented.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
             fragmented.extend_from_slice(chunk);
         }
-        assert_eq!(fingerprint(&fragmented).as_deref(), Some(expected_fp.as_str()));
+        assert_eq!(
+            fingerprint(&fragmented).as_deref(),
+            Some(expected_fp.as_str())
+        );
         assert_eq!(server_name(&fragmented).as_deref(), Some("example.com"));
 
         // Verify `peek_strict` reassembles over a real TCP stream without consuming bytes.

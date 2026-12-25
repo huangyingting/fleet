@@ -119,10 +119,7 @@ impl RssGuard {
             match read_process_rss_bytes() {
                 Some(bytes) => bytes,
                 None => {
-                    return (
-                        self.rss_bytes.load(Ordering::Relaxed),
-                        self.pressure(),
-                    );
+                    return (self.rss_bytes.load(Ordering::Relaxed), self.pressure());
                 }
             }
         };
@@ -130,13 +127,11 @@ impl RssGuard {
         let hard_recover = self.hard_limit_bytes.saturating_mul(9) / 10;
         let soft_recover = self.soft_limit_bytes.saturating_mul(9) / 10;
         let level = if self.hard_limit_bytes > 0
-            && (rss >= self.hard_limit_bytes
-                || (prev == RssPressure::Hard && rss >= hard_recover))
+            && (rss >= self.hard_limit_bytes || (prev == RssPressure::Hard && rss >= hard_recover))
         {
             RssPressure::Hard
         } else if self.soft_limit_bytes > 0
-            && (rss >= self.soft_limit_bytes
-                || (prev >= RssPressure::Soft && rss >= soft_recover))
+            && (rss >= self.soft_limit_bytes || (prev >= RssPressure::Soft && rss >= soft_recover))
         {
             RssPressure::Soft
         } else {

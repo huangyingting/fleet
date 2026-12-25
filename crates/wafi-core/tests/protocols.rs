@@ -209,7 +209,10 @@ postgres_reject_ssl = true
     assert_eq!(read_pg_message(&mut client).await.0, b'Z');
 
     // Allowed SELECT goes to analytics and triggers slow_command_ms (55ms >= 40ms).
-    client.write_all(&pg_simple_query("SELECT 1")).await.unwrap();
+    client
+        .write_all(&pg_simple_query("SELECT 1"))
+        .await
+        .unwrap();
     let (kind, body) = read_pg_message(&mut client).await;
     assert_eq!(kind, b'C');
     assert!(String::from_utf8_lossy(&body).starts_with("analytics:SELECT 1"));
@@ -226,7 +229,10 @@ postgres_reject_ssl = true
     assert_eq!(read_pg_message(&mut client).await.0, b'Z');
 
     // Subsequent SELECT on the SAME connection still works seamlessly!
-    client.write_all(&pg_simple_query("SELECT 2")).await.unwrap();
+    client
+        .write_all(&pg_simple_query("SELECT 2"))
+        .await
+        .unwrap();
     let (kind, body) = read_pg_message(&mut client).await;
     assert_eq!(kind, b'C');
     assert!(String::from_utf8_lossy(&body).starts_with("analytics:SELECT 2"));
@@ -349,7 +355,9 @@ async fn spawn_mock_mysql() -> SocketAddr {
                     return;
                 }
                 // OK_Packet (seq=2)
-                let _ = s.write_all(&mysql_packet(2, &[0x00, 0, 0, 2, 0, 0, 0])).await;
+                let _ = s
+                    .write_all(&mysql_packet(2, &[0x00, 0, 0, 2, 0, 0, 0]))
+                    .await;
 
                 loop {
                     let mut h = [0u8; 4];
@@ -442,14 +450,20 @@ slow_command_ms = 30
     // Slow SELECT -> OK + slow_commands incremented
     let mut q_slow = vec![0x03];
     q_slow.extend_from_slice(b"SELECT SLOW");
-    ok_client.write_all(&mysql_packet(0, &q_slow)).await.unwrap();
+    ok_client
+        .write_all(&mysql_packet(0, &q_slow))
+        .await
+        .unwrap();
     let (_, resp) = read_mysql_packet(&mut ok_client).await;
     assert_eq!(resp[0], 0x00);
 
     // Blocked DROP -> MySQL ERR_Packet (1142), connection stays alive!
     let mut q_drop = vec![0x03];
     q_drop.extend_from_slice(b"DROP TABLE orders");
-    ok_client.write_all(&mysql_packet(0, &q_drop)).await.unwrap();
+    ok_client
+        .write_all(&mysql_packet(0, &q_drop))
+        .await
+        .unwrap();
     let (_, resp) = read_mysql_packet(&mut ok_client).await;
     assert_eq!(resp[0], 0xff);
     assert_eq!(u16::from_le_bytes([resp[1], resp[2]]), 1142);

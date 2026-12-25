@@ -13,11 +13,11 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use wafi_http::router::{ConnectInfo, Request, State};
 use http::{HeaderMap, HeaderValue};
-use wafi_http::router::middleware::Next;
-use wafi_http::router::Response;
 use serde_json::{Value, json};
+use wafi_http::router::Response;
+use wafi_http::router::middleware::Next;
+use wafi_http::router::{ConnectInfo, Request, State};
 
 use crate::App;
 use crate::config::Tracing;

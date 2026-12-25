@@ -530,9 +530,10 @@ async fn grpc_handle(
                     .send(Ok(http_body::Frame::trailers(status_trailers("0", ""))))
                     .await;
             });
-            let stream = http_body_util::StreamBody::new(futures_util::stream::poll_fn(move |cx| {
-                rx.poll_recv(cx)
-            }));
+            let stream =
+                http_body_util::StreamBody::new(futures_util::stream::poll_fn(move |cx| {
+                    rx.poll_recv(cx)
+                }));
             make_resp(Some(("x-server", "test")), wafi_http::Body::new(stream))
         }
         _ => {

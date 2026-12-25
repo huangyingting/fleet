@@ -351,7 +351,9 @@ async fn slot_upstream() -> SocketAddr {
     };
     let ws = |mut req: wafi_http::router::Request| async move {
         use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key, protocol::Role};
+        use tokio_tungstenite::tungstenite::{
+            Message, handshake::derive_accept_key, protocol::Role,
+        };
         let key = req
             .headers()
             .get("sec-websocket-key")

@@ -110,7 +110,13 @@ impl TlsClients {
         write_timeout: Option<Duration>,
     ) -> anyhow::Result<Self> {
         let contents = read_all(settings)?;
-        let clients = build(settings, connect_timeout, pool_policy, write_timeout, &contents)?;
+        let clients = build(
+            settings,
+            connect_timeout,
+            pool_policy,
+            write_timeout,
+            &contents,
+        )?;
         Ok(Self {
             settings: settings.clone(),
             connect_timeout,

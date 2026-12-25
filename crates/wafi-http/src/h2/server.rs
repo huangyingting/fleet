@@ -817,9 +817,10 @@ where
         let drain_fut = if already_draining {
             None
         } else {
-            Some(Box::pin(async move {
-                drain.wait_for(|v| *v).await.is_ok()
-            }) as Pin<Box<dyn Future<Output = bool> + Send>>)
+            Some(
+                Box::pin(async move { drain.wait_for(|v| *v).await.is_ok() })
+                    as Pin<Box<dyn Future<Output = bool> + Send>>,
+            )
         };
 
         let mut conn = Self {
@@ -1018,7 +1019,9 @@ where
                     progressed = true;
                 } else {
                     if *armed_deadline != Some(deadline) {
-                        timer.as_mut().reset(tokio::time::Instant::from_std(deadline));
+                        timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::from_std(deadline));
                         *armed_deadline = Some(deadline);
                     }
                     if timer.as_mut().poll(cx).is_ready() {
@@ -1058,9 +1061,7 @@ where
             );
             let flush_fut = async {
                 if self.write_pos < self.write_buf.len() {
-                    self.io
-                        .write_all(&self.write_buf[self.write_pos..])
-                        .await?;
+                    self.io.write_all(&self.write_buf[self.write_pos..]).await?;
                     self.write_buf.clear();
                     self.write_pos = 0;
                 }
@@ -1355,7 +1356,12 @@ where
         let phase2_deadline = now + phase2_wait;
         let final_deadline = now + self.config.drain_grace;
 
-        frame::write_goaway(&mut self.write_buf, MAX_WINDOW_SIZE, ErrorCode::NoError, b"");
+        frame::write_goaway(
+            &mut self.write_buf,
+            MAX_WINDOW_SIZE,
+            ErrorCode::NoError,
+            b"",
+        );
         frame::write_ping(&mut self.write_buf, DRAIN_PING_OPAQUE, false);
 
         self.drain_state = DrainState::Phase1 {
@@ -1369,12 +1375,7 @@ where
             return;
         }
         let last_stream_id = self.max_client_stream_id;
-        frame::write_goaway(
-            &mut self.write_buf,
-            last_stream_id,
-            ErrorCode::NoError,
-            b"",
-        );
+        frame::write_goaway(&mut self.write_buf, last_stream_id, ErrorCode::NoError, b"");
         self.drain_state = DrainState::Phase2 {
             last_stream_id,
             final_deadline,
@@ -1421,10 +1422,7 @@ where
                     return true;
                 }
                 if pending.continuation_count + 1 > self.config.max_continuation_frames
-                    || pending
-                        .buf
-                        .len()
-                        .saturating_add(hdr.length as usize)
+                    || pending.buf.len().saturating_add(hdr.length as usize)
                         > pending.max_encoded_bytes
                 {
                     self.hooks.on_h2_flood();
@@ -2366,7 +2364,11 @@ where
             }
             StreamEvent::ResponseError { stream_id } => {
                 if self.active_streams.contains_key(&stream_id) {
-                    frame::write_rst_stream(&mut self.write_buf, stream_id, ErrorCode::InternalError);
+                    frame::write_rst_stream(
+                        &mut self.write_buf,
+                        stream_id,
+                        ErrorCode::InternalError,
+                    );
                     let reason = if self
                         .active_streams
                         .get(&stream_id)
@@ -2431,9 +2433,8 @@ where
             if !st.headers_sent
                 && let Some(head) = st.pending_head.take()
             {
-                let end_stream_on_headers = st.body_finished
-                    && st.pending_data.is_empty()
-                    && st.pending_trailers.is_none();
+                let end_stream_on_headers =
+                    st.body_finished && st.pending_data.is_empty() && st.pending_trailers.is_none();
 
                 self.hpack_encode_buf.clear();
                 encode_response_headers(
@@ -2490,9 +2491,8 @@ where
                     head_part
                 };
 
-                let is_last = st.pending_data.is_empty()
-                    && st.body_finished
-                    && st.pending_trailers.is_none();
+                let is_last =
+                    st.pending_data.is_empty() && st.body_finished && st.pending_trailers.is_none();
 
                 frame::write_data_frame(&mut self.write_buf, sid, &send_bytes, is_last);
                 self.conn_send_window -= send_bytes.len() as i64;
@@ -2560,7 +2560,11 @@ where
                 && (st.pending_data.is_empty()
                     || (self.conn_send_window > 0 && st.send_window > 0));
 
-            if stream_wrote && !both_ended && !reset_dropped_upload && !self.streams_in_write_buf.contains(&sid) {
+            if stream_wrote
+                && !both_ended
+                && !reset_dropped_upload
+                && !self.streams_in_write_buf.contains(&sid)
+            {
                 self.streams_in_write_buf.push(sid);
             }
 
@@ -2920,9 +2924,7 @@ async fn drive_handler<F, Fut, B>(
 /// Performs a single non-blocking `poll_frame` using a no-op waker, erasing
 /// `B::Error` so it never lives across an `.await` boundary.
 #[inline]
-fn poll_frame_now<B: HttpBody>(
-    body: Pin<&mut B>,
-) -> Poll<Option<Result<BodyFrame<B::Data>, ()>>> {
+fn poll_frame_now<B: HttpBody>(body: Pin<&mut B>) -> Poll<Option<Result<BodyFrame<B::Data>, ()>>> {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     match body.poll_frame(&mut cx) {
@@ -3055,8 +3057,8 @@ fn validate_request_headers(
         let hval = HeaderValue::from_bytes(cookie_parts[0]).map_err(|_| ())?;
         headers.append(http::header::COOKIE, hval);
     } else if cookie_parts.len() > 1 {
-        let total = cookie_parts.iter().map(|c| c.len()).sum::<usize>()
-            + (cookie_parts.len() - 1) * 2;
+        let total =
+            cookie_parts.iter().map(|c| c.len()).sum::<usize>() + (cookie_parts.len() - 1) * 2;
         let mut joined = Vec::with_capacity(total);
         for (i, part) in cookie_parts.iter().enumerate() {
             if i > 0 {
@@ -3112,7 +3114,10 @@ fn validate_request_headers(
                     .build()
                     .map_err(|_| ())?
             } else {
-                Uri::builder().path_and_query(path).build().map_err(|_| ())?
+                Uri::builder()
+                    .path_and_query(path)
+                    .build()
+                    .map_err(|_| ())?
             }
         }
     };
@@ -3259,11 +3264,7 @@ fn encode_response_headers(
     }
 }
 
-fn encode_response_trailers(
-    encoder: &mut hpack::Encoder,
-    trailers: &HeaderMap,
-    dst: &mut Vec<u8>,
-) {
+fn encode_response_trailers(encoder: &mut hpack::Encoder, trailers: &HeaderMap, dst: &mut Vec<u8>) {
     for (name, val) in trailers {
         let nb = name.as_str().as_bytes();
         let vb = val.as_bytes();
@@ -3280,4 +3281,3 @@ fn encode_response_trailers(
         encoder.encode_header(nb, vb, dst);
     }
 }
-

@@ -7,9 +7,9 @@
 
 use std::time::{Duration, Instant};
 
-use wafi_modsec::ModSecurity;
 use wafi_modsec::libinjection::{sqli, xss};
 use wafi_modsec::transformations::create_transformation;
+use wafi_modsec::ModSecurity;
 
 const RULES: &str = r#"
 SecRuleEngine On
@@ -370,8 +370,7 @@ fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
         !tx2.matched_rules().iter().any(|r| r == "1002"),
         "parameter value containing application/json must not set REQBODY_PROCESSOR=JSON"
     );
-    tx2.append_request_body(b"plain text not json {{{")
-        .unwrap();
+    tx2.append_request_body(b"plain text not json {{{").unwrap();
     tx2.process_request_body().unwrap();
     assert!(
         !tx2.has_intervention(),
@@ -380,11 +379,8 @@ fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
 
     let mut tx2b = engine2.new_transaction();
     tx2b.process_uri("/json", "POST", "HTTP/1.1").unwrap();
-    tx2b.add_request_header(
-        "Content-Type",
-        "application/json; note=multipart/form-data",
-    )
-    .unwrap();
+    tx2b.add_request_header("Content-Type", "application/json; note=multipart/form-data")
+        .unwrap();
     tx2b.process_request_headers().unwrap();
     tx2b.append_request_body(br#"{"q":"evil"}"#).unwrap();
     tx2b.process_request_body().unwrap();
@@ -408,7 +404,8 @@ fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
     .unwrap();
     let mut tx3 = engine3.new_transaction();
     tx3.process_uri("/ctl", "POST", "HTTP/1.1").unwrap();
-    tx3.add_request_header("Content-Type", "text/plain").unwrap();
+    tx3.add_request_header("Content-Type", "text/plain")
+        .unwrap();
     tx3.process_request_headers().unwrap();
     tx3.append_request_body(&[b'x'; 64]).unwrap();
     tx3.process_request_body().unwrap();

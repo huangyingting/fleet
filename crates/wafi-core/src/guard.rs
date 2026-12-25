@@ -8,11 +8,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use wafi_http::router::{ConnectInfo, Request, State};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
-use wafi_http::router::middleware::Next;
-use wafi_http::router::{IntoResponse, Response};
 use tokio::time::timeout;
+use wafi_http::router::middleware::Next;
+use wafi_http::router::{ConnectInfo, Request, State};
+use wafi_http::router::{IntoResponse, Response};
 
 use crate::App;
 use crate::ext::{
@@ -440,7 +440,16 @@ where
         (query, content_type)
     });
     let response = next(req).await;
-    record_post_response(&gw.app, ip, &discover, &seen, observe, &method, &path, response.status().as_u16());
+    record_post_response(
+        &gw.app,
+        ip,
+        &discover,
+        &seen,
+        observe,
+        &method,
+        &path,
+        response.status().as_u16(),
+    );
     response
 }
 
@@ -632,7 +641,16 @@ async fn guarded_direct_slow(
     });
     let app = gw.app.clone();
     let response = crate::sites::dispatch_direct(gw, peer, peer_ip, site, ctx, policy, req).await;
-    record_post_response(&app, ip, &discover, &seen, observe, &method, &path, response.status().as_u16());
+    record_post_response(
+        &app,
+        ip,
+        &discover,
+        &seen,
+        observe,
+        &method,
+        &path,
+        response.status().as_u16(),
+    );
     response
 }
 
@@ -898,9 +916,9 @@ async fn guarded_inner(
     // Enforcement past the rules (allow rules exempt): throttles, flagged
     // networks, the under-attack mode, the reputation ladder.
     if let Decision::Pass { skip_waf: false } = decision
-        && let Some(enforced) = app
-            .security
-            .enforce_with_policy(ip, ctx.geo.asn, req.headers(), &policy)
+        && let Some(enforced) =
+            app.security
+                .enforce_with_policy(ip, ctx.geo.asn, req.headers(), &policy)
     {
         decision = enforced;
     }
@@ -1099,7 +1117,11 @@ async fn guarded_inner(
                         None,
                         started,
                     );
-                    return Err(as_grpc(grpc, response, "request not in the API description"));
+                    return Err(as_grpc(
+                        grpc,
+                        response,
+                        "request not in the API description",
+                    ));
                 }
             }
         }
@@ -1169,7 +1191,11 @@ async fn guarded_inner(
         (Decision::Challenge { rule }, _) => {
             ensure_request_id(&mut ctx);
             let response = challenge_response(app, &ctx, &req, &rule, handler);
-            return Err(as_grpc(grpc, response, "request blocked by security policy"));
+            return Err(as_grpc(
+                grpc,
+                response,
+                "request blocked by security policy",
+            ));
         }
         (Decision::Deny(denial), _) => {
             ensure_request_id(&mut ctx);
