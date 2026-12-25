@@ -334,6 +334,7 @@ fn is_sql_mutating(verb: &str) -> bool {
             | "BINLOG"
             | "XA"
             | "INTO"
+            | "REFRESH"
     )
 }
 
@@ -721,6 +722,8 @@ fn sql_lex_verbs(
     // cannot smuggle mutating DML/DDL past read-only or blocked-command policies.
     let mut inspect_nested = false;
     let mut nested_clause_ready = false;
+    let mut in_explain = false;
+    let mut explain_seeking_stmt = false;
     let mut in_with = false;
     let mut paren_depth = 0usize;
     let mut with_awaiting_main_query = false;
@@ -803,6 +806,8 @@ fn sql_lex_verbs(
             want_verb = true;
             inspect_nested = false;
             nested_clause_ready = false;
+            in_explain = false;
+            explain_seeking_stmt = false;
             in_with = false;
             paren_depth = 0;
             with_awaiting_main_query = false;
@@ -1000,14 +1005,24 @@ fn sql_lex_verbs(
             }
             let word = sql[start..i].to_ascii_uppercase();
             if want_verb {
-                if matches!(word.as_str(), "WITH" | "EXPLAIN" | "PREPARE") {
+                let is_explain = matches!(word.as_str(), "EXPLAIN" | "DESCRIBE" | "DESC");
+                if is_explain || matches!(word.as_str(), "WITH" | "PREPARE") {
                     inspect_nested = true;
-                    nested_clause_ready = word == "EXPLAIN";
+                    nested_clause_ready = is_explain;
                 }
+                in_explain = is_explain;
+                explain_seeking_stmt = is_explain;
                 in_with = word == "WITH";
                 in_select_or_with = matches!(
                     word.as_str(),
-                    "SELECT" | "WITH" | "EXPLAIN" | "PREPARE" | "TABLE" | "VALUES"
+                    "SELECT"
+                        | "WITH"
+                        | "EXPLAIN"
+                        | "DESCRIBE"
+                        | "DESC"
+                        | "PREPARE"
+                        | "TABLE"
+                        | "VALUES"
                 );
                 check_start_target = word == "START";
                 verbs.push(word);
@@ -1025,6 +1040,39 @@ fn sql_lex_verbs(
                     verbs.push("INTO".to_string());
                 }
                 if inspect_nested {
+                    // `EXPLAIN`/`DESCRIBE`/`DESC` may carry options (`FORMAT = TREE`,
+                    // `FOR SCHEMA db`, `(ANALYZE, BUFFERS)`) before the inner verb.
+                    // `ANALYZE`/`ANALYSE` actually executes the target statement,
+                    // so record `"ANALYZE"` (blocked under `read_only = true`) and
+                    // keep scanning until the inner statement verb is extracted.
+                    if in_explain && explain_seeking_stmt {
+                        if matches!(word.as_str(), "ANALYZE" | "ANALYSE") {
+                            if !verbs.iter().any(|v| v == "ANALYZE") {
+                                verbs.push("ANALYZE".to_string());
+                            }
+                            nested_clause_ready = true;
+                            continue;
+                        }
+                        if paren_depth == 0 {
+                            if word == "WITH" {
+                                in_with = true;
+                                explain_seeking_stmt = false;
+                                nested_clause_ready = false;
+                                continue;
+                            }
+                            if matches!(word.as_str(), "SELECT" | "TABLE" | "VALUES") {
+                                explain_seeking_stmt = false;
+                                nested_clause_ready = false;
+                                continue;
+                            }
+                            if is_sql_mutating(&word) {
+                                verbs.push(word);
+                                explain_seeking_stmt = false;
+                                nested_clause_ready = false;
+                                continue;
+                            }
+                        }
+                    }
                     // `EXPLAIN ANALYZE WITH ...` / `EXPLAIN (ANALYZE) WITH ...` /
                     // `PREPARE p AS WITH ...` start a top-level CTE after the
                     // leading verb; enable `in_with` so SEARCH/CYCLE clauses
@@ -4238,22 +4286,15 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// `\<char>`, `"..."`, `'...'`). Operates directly on raw bytes so non-UTF-8
 /// binary arguments later on the line never collapse the command token.
 ///
-/// Returns `Ok(None)` only for whitespace-only lines (ignored by Redis),
-/// `Ok(Some(UPPERCASE_CMD))` for a valid first token, or `Err(())` for
-/// malformed inline quoting (unterminated quote or non-space after closing quote).
-fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<String>, ()> {
-    // Redis passes inline lines to C `sdssplitargs(const char *)`, which stops
-    // at the first raw NUL byte (`0x00`). Reject any inline command carrying a
-    // raw NUL byte so `FLUSHALL\x00\r\n` or `\x00CMD\r\n` cannot smuggle
-    // commands or desync pipelined reply counts.
-    if trimmed.contains(&0) {
-        return Err(());
-    }
-    let mut i = 0;
+/// Parse one Redis inline token starting at `*pos`, matching Redis's
+/// `sdssplitargs` double-quoted (`\"`, `\xHH`, `\n`..) and single-quoted rules.
+fn parse_redis_inline_token(trimmed: &[u8], pos: &mut usize) -> Result<Option<String>, ()> {
+    let mut i = *pos;
     while i < trimmed.len() && is_redis_inline_space(trimmed[i]) {
         i += 1;
     }
     if i >= trimmed.len() {
+        *pos = i;
         return Ok(None);
     }
 
@@ -4293,6 +4334,7 @@ fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<String>, ()> {
                     return Err(());
                 }
                 inq = false;
+                i += 1;
                 break;
             } else {
                 token.push(b);
@@ -4307,6 +4349,7 @@ fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<String>, ()> {
                     return Err(());
                 }
                 insq = false;
+                i += 1;
                 break;
             } else {
                 token.push(b);
@@ -4329,15 +4372,38 @@ fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<String>, ()> {
     if inq || insq {
         return Err(());
     }
+    *pos = i;
     Ok(Some(String::from_utf8_lossy(&token).to_ascii_uppercase()))
+}
+
+/// Returns `Ok(None)` only for whitespace-only lines (ignored by Redis),
+/// `Ok(Some((UPPERCASE_CMD, optional_uppercase_subcmd)))` for a valid command,
+/// or `Err(())` for malformed inline quoting or embedded NUL bytes.
+fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<(String, Option<String>)>, ()> {
+    // Redis passes inline lines to C `sdssplitargs(const char *)`, which stops
+    // at the first raw NUL byte (`0x00`). Reject any inline command carrying a
+    // raw NUL byte so `FLUSHALL\x00\r\n` or `\x00CMD\r\n` cannot smuggle
+    // commands or desync pipelined reply counts.
+    if trimmed.contains(&0) {
+        return Err(());
+    }
+    let mut pos = 0;
+    let Some(cmd) = parse_redis_inline_token(trimmed, &mut pos)? else {
+        return Ok(None);
+    };
+    let subcmd = parse_redis_inline_token(trimmed, &mut pos)?;
+    Ok(Some((cmd, subcmd)))
 }
 
 /// Try to parse one complete RESP2 client command (multibulk `*N\r\n...` or
 /// inline `CMD arg\r\n`) from `buf`.
-/// Returns `Ok(Some((total_bytes, Some(uppercase_cmd))))` for a command,
+/// Returns `Ok(Some((total_bytes, Some((uppercase_cmd, optional_subcmd)))))`,
 /// `Ok(Some((total_bytes, None)))` for a blank inline line or empty multibulk,
 /// `Ok(None)` if incomplete, or `Err(())` if malformed / oversized.
-fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, Option<String>)>, ()> {
+#[allow(clippy::type_complexity)]
+fn parse_redis_command(
+    buf: &[u8],
+) -> Result<Option<(usize, Option<(String, Option<String>)>)>, ()> {
     if buf.is_empty() {
         return Ok(None);
     }
@@ -4371,6 +4437,7 @@ fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, Option<String>)>, ()
 
     let mut pos = first_crlf + 2;
     let mut cmd = String::new();
+    let mut subcmd = None;
     for idx in 0..count {
         if pos >= buf.len() {
             return Ok(None);
@@ -4403,10 +4470,12 @@ fn parse_redis_command(buf: &[u8]) -> Result<Option<(usize, Option<String>)>, ()
         }
         if idx == 0 {
             cmd = String::from_utf8_lossy(&buf[pos..pos + bulk_len]).to_ascii_uppercase();
+        } else if idx == 1 {
+            subcmd = Some(String::from_utf8_lossy(&buf[pos..pos + bulk_len]).to_ascii_uppercase());
         }
         pos += bulk_len + 2;
     }
-    Ok(Some((pos, Some(cmd))))
+    Ok(Some((pos, Some((cmd, subcmd)))))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4414,6 +4483,7 @@ enum RedisReplyParse {
     Complete {
         len: usize,
         is_err: bool,
+        is_push: bool,
     },
     /// Top-level bulk string/error/verbatim reply larger than `MAX_INSPECT_FRAME`:
     /// stream through via `upstream_skip` without losing framing or disabling policies.
@@ -4425,7 +4495,8 @@ enum RedisReplyParse {
 }
 
 /// Try to locate the exact byte length of one complete RESP2/RESP3 server reply
-/// in `buf`, plus whether it is a RESP error (`-` or `!`).
+/// in `buf`, plus whether it is a RESP error (`-` or `!`) or an out-of-band
+/// RESP3 push frame (`>`).
 fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
     if buf.is_empty() {
         return Ok(RedisReplyParse::Incomplete);
@@ -4447,6 +4518,7 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
             Ok(RedisReplyParse::Complete {
                 len: crlf + 2,
                 is_err: prefix == b'-',
+                is_push: false,
             })
         }
         // Bulk strings ($), blob errors (!), verbatim strings (=)
@@ -4465,6 +4537,7 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
                 return Ok(RedisReplyParse::Complete {
                     len: header_end,
                     is_err: prefix == b'!',
+                    is_push: false,
                 });
             }
             let total = header_end.saturating_add(n as usize).saturating_add(2);
@@ -4484,6 +4557,7 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
             Ok(RedisReplyParse::Complete {
                 len: total,
                 is_err: prefix == b'!',
+                is_push: false,
             })
         }
         // RESP3 attribute prefix (`|N\r\n` + 2*N key/val elements + wrapped reply).
@@ -4512,9 +4586,14 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
                 }
             }
             match parse_redis_reply(&buf[pos..], depth + 1)? {
-                RedisReplyParse::Complete { len, is_err } => Ok(RedisReplyParse::Complete {
+                RedisReplyParse::Complete {
+                    len,
+                    is_err,
+                    is_push,
+                } => Ok(RedisReplyParse::Complete {
                     len: pos + len,
                     is_err,
+                    is_push,
                 }),
                 RedisReplyParse::Incomplete => Ok(RedisReplyParse::Incomplete),
                 RedisReplyParse::LargeBulk { .. } => Err(()),
@@ -4536,6 +4615,7 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
                 return Ok(RedisReplyParse::Complete {
                     len: pos,
                     is_err: false,
+                    is_push: prefix == b'>',
                 });
             }
             let items = if prefix == b'%' {
@@ -4556,6 +4636,7 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
             Ok(RedisReplyParse::Complete {
                 len: pos,
                 is_err: false,
+                is_push: prefix == b'>',
             })
         }
         _ => Err(()),
@@ -4563,8 +4644,16 @@ fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
 }
 
 enum RedisReplySlot {
-    Upstream { started: Instant, is_auth: bool },
+    Upstream {
+        started: Instant,
+        is_auth: bool,
+    },
     Synthetic(Bytes),
+    /// Marker queued when a client transitions to unframed streaming/variable-reply
+    /// mode (Pub/Sub, MONITOR, SYNC/PSYNC, CLIENT REPLY) while earlier upstream
+    /// replies (such as pipelined AUTH attempts) are still pending. `on_upstream`
+    /// keeps framing until every prior slot is accounted for, then enters unframed mode.
+    EnterUnframed,
 }
 
 struct RedisInspector {
@@ -4577,11 +4666,19 @@ struct RedisInspector {
     flush_synthetics_after_skip: bool,
     reply_queue: VecDeque<RedisReplySlot>,
     auth_failures: u32,
+    pending_auth_cmds: u32,
+    /// True while inside a client-side `MULTI` transaction (cleared on `EXEC`,
+    /// `DISCARD`, or `RESET`). Prevents queueing `AUTH`/`HELLO` inside `MULTI`
+    /// where Redis replies `+QUEUED` and wraps `-WRONGPASS` inside `EXEC`'s array.
+    in_multi: bool,
     /// Only used when NO Redis security policy is configured.
     passthrough: bool,
-    /// True after entering Pub/Sub or MONITOR when a policy IS active:
-    /// upstream push frames pass directly while `on_client` continues to
-    /// inspect and enforce every client command for the life of the session.
+    /// True on the client side as soon as any streaming/variable-reply command
+    /// (Pub/Sub, MONITOR, SYNC/PSYNC, CLIENT REPLY) has been forwarded under
+    /// active policy, preventing any subsequent `AUTH`/`HELLO` brute-forcing.
+    client_entered_unframed: bool,
+    /// True on the upstream side once all pending replies prior to entering
+    /// unframed mode have been parsed and accounted for.
     upstream_unframed: bool,
 }
 
@@ -4601,8 +4698,37 @@ impl RedisInspector {
             flush_synthetics_after_skip: false,
             reply_queue: VecDeque::new(),
             auth_failures: 0,
+            pending_auth_cmds: 0,
+            in_multi: false,
             passthrough: false,
+            client_entered_unframed: false,
             upstream_unframed: false,
+        }
+    }
+
+    fn flush_ready_slots(&mut self, forward: &mut BytesMut) {
+        while let Some(front) = self.reply_queue.front() {
+            match front {
+                RedisReplySlot::Synthetic(_) => {
+                    if let Some(RedisReplySlot::Synthetic(err)) = self.reply_queue.pop_front() {
+                        forward.put_slice(&err);
+                    }
+                }
+                RedisReplySlot::EnterUnframed => {
+                    self.reply_queue.pop_front();
+                    self.upstream_unframed = true;
+                    if !self.upstream_buf.is_empty() {
+                        forward.put_slice(&self.upstream_buf.split());
+                    }
+                    while let Some(slot) = self.reply_queue.pop_front() {
+                        if let RedisReplySlot::Synthetic(err) = slot {
+                            forward.put_slice(&err);
+                        }
+                    }
+                    break;
+                }
+                RedisReplySlot::Upstream { .. } => break,
+            }
         }
     }
 
@@ -4614,6 +4740,9 @@ impl RedisInspector {
                 .inc();
         }
         if let Some(RedisReplySlot::Upstream { started, is_auth }) = self.reply_queue.pop_front() {
+            if is_auth {
+                self.pending_auth_cmds = self.pending_auth_cmds.saturating_sub(1);
+            }
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if self.policy.slow_command_ms > 0 && elapsed_ms >= self.policy.slow_command_ms {
                 self.metrics
@@ -4678,7 +4807,7 @@ impl ProtocolInspector for RedisInspector {
             match parse_redis_command(&self.client_buf) {
                 Ok(Some((frame_len, maybe_cmd))) => {
                     let frame = self.client_buf.split_to(frame_len);
-                    let Some(cmd) = maybe_cmd else {
+                    let Some((cmd, subcmd)) = maybe_cmd else {
                         forward.put_slice(&frame);
                         continue;
                     };
@@ -4716,57 +4845,135 @@ impl ProtocolInspector for RedisInspector {
                             };
                         }
                     } else {
-                        // Never allow AUTH/HELLO brute-forcing after switching
-                        // upstream into unframed pubsub/streaming mode.
-                        if self.upstream_unframed
-                            && self.policy.max_auth_failures > 0
-                            && matches!(cmd.as_str(), "AUTH" | "HELLO")
-                        {
-                            self.metrics
-                                .blocked
-                                .with_label_values(&[
-                                    self.policy.listener.as_str(),
-                                    "redis",
-                                    "auth_after_pubsub",
-                                ])
-                                .inc();
-                            reply.put_slice(
-                                b"-ERR AUTH/HELLO not allowed after entering streaming mode\r\n",
-                            );
-                            return InspectAction {
-                                forward: forward.freeze(),
-                                reply_to_client: reply.freeze(),
-                                close: true,
-                                close_outcome: Some("protocol_blocked"),
-                            };
+                        let is_auth = matches!(cmd.as_str(), "AUTH" | "HELLO");
+                        if is_auth && self.policy.max_auth_failures > 0 {
+                            // Never allow AUTH/HELLO after entering streaming/variable-reply
+                            // mode, inside a MULTI transaction (where +QUEUED/EXEC masks
+                            // -WRONGPASS), or pipelined beyond the remaining lockout budget.
+                            if self.client_entered_unframed {
+                                self.metrics
+                                    .blocked
+                                    .with_label_values(&[
+                                        self.policy.listener.as_str(),
+                                        "redis",
+                                        "auth_after_pubsub",
+                                    ])
+                                    .inc();
+                                reply.put_slice(
+                                    b"-ERR AUTH/HELLO not allowed after entering streaming mode\r\n",
+                                );
+                                return InspectAction {
+                                    forward: forward.freeze(),
+                                    reply_to_client: reply.freeze(),
+                                    close: true,
+                                    close_outcome: Some("protocol_blocked"),
+                                };
+                            }
+                            if self.in_multi {
+                                self.metrics
+                                    .blocked
+                                    .with_label_values(&[
+                                        self.policy.listener.as_str(),
+                                        "redis",
+                                        "auth_in_multi",
+                                    ])
+                                    .inc();
+                                reply.put_slice(
+                                    b"-ERR AUTH/HELLO not allowed inside MULTI transaction\r\n",
+                                );
+                                return InspectAction {
+                                    forward: forward.freeze(),
+                                    reply_to_client: reply.freeze(),
+                                    close: true,
+                                    close_outcome: Some("protocol_blocked"),
+                                };
+                            }
+                            if self.auth_failures.saturating_add(self.pending_auth_cmds)
+                                >= self.policy.max_auth_failures
+                            {
+                                self.metrics
+                                    .blocked
+                                    .with_label_values(&[
+                                        self.policy.listener.as_str(),
+                                        "redis",
+                                        "auth_failures",
+                                    ])
+                                    .inc();
+                                reply
+                                    .put_slice(b"-ERR too many concurrent AUTH/HELLO attempts\r\n");
+                                return InspectAction {
+                                    forward: forward.freeze(),
+                                    reply_to_client: reply.freeze(),
+                                    close: true,
+                                    close_outcome: Some("protocol_blocked"),
+                                };
+                            }
+                        }
+                        match cmd.as_str() {
+                            "MULTI" => self.in_multi = true,
+                            "EXEC" | "DISCARD" | "RESET" => self.in_multi = false,
+                            _ => {}
                         }
                         let bucket = redis_cmd_bucket(&cmd);
                         self.metrics
                             .commands
                             .with_label_values(&[self.policy.listener.as_str(), "redis", bucket])
                             .inc();
-                        // Pub/Sub or MONITOR switches upstream into server-pushed frames.
-                        // When any Redis policy is active, NEVER disable client-side
-                        // command enforcement; only decouple upstream reply framing.
-                        if matches!(
+                        // Pub/Sub (including multi-reply *UNSUBSCRIBE), MONITOR,
+                        // SYNC/PSYNC, and CLIENT REPLY OFF/SKIP break strict 1:1
+                        // command-to-reply framing. When any Redis policy is active,
+                        // NEVER disable client-side command enforcement and NEVER
+                        // discard pending upstream replies (such as pipelined AUTH):
+                        // queue an EnterUnframed barrier until earlier slots drain.
+                        let enters_unframed = matches!(
                             cmd.as_str(),
                             "SUBSCRIBE"
                                 | "PSUBSCRIBE"
                                 | "SSUBSCRIBE"
+                                | "UNSUBSCRIBE"
+                                | "PUNSUBSCRIBE"
+                                | "SUNSUBSCRIBE"
                                 | "MONITOR"
                                 | "SYNC"
                                 | "PSYNC"
-                        ) {
+                        ) || (cmd == "CLIENT"
+                            && subcmd.as_deref() == Some("REPLY"));
+                        if enters_unframed {
                             if self.policy.has_redis_policy() {
-                                self.upstream_unframed = true;
+                                self.client_entered_unframed = true;
+                                if !self.upstream_unframed {
+                                    if self.reply_queue.is_empty() && self.upstream_skip == 0 {
+                                        self.upstream_unframed = true;
+                                    } else if self.reply_queue.len() < MAX_PENDING_TIMESTAMPS {
+                                        if !matches!(
+                                            self.reply_queue.back(),
+                                            Some(RedisReplySlot::EnterUnframed)
+                                        ) {
+                                            self.reply_queue
+                                                .push_back(RedisReplySlot::EnterUnframed);
+                                        }
+                                    } else {
+                                        reply.put_slice(b"-ERR pipeline depth limit exceeded\r\n");
+                                        return InspectAction {
+                                            forward: forward.freeze(),
+                                            reply_to_client: reply.freeze(),
+                                            close: true,
+                                            close_outcome: Some("protocol_blocked"),
+                                        };
+                                    }
+                                }
                             } else {
                                 self.passthrough = true;
                             }
-                        } else if !self.upstream_unframed {
+                        } else if !self.client_entered_unframed {
                             if self.reply_queue.len() < MAX_PENDING_TIMESTAMPS {
+                                if is_auth {
+                                    self.pending_auth_cmds =
+                                        self.pending_auth_cmds.saturating_add(1);
+                                }
                                 self.reply_queue.push_back(RedisReplySlot::Upstream {
                                     started: Instant::now(),
-                                    is_auth: cmd == "AUTH" || cmd == "HELLO",
+                                    is_auth,
                                 });
                             } else {
                                 reply.put_slice(b"-ERR pipeline depth limit exceeded\r\n");
@@ -4848,40 +5055,49 @@ impl ProtocolInspector for RedisInspector {
             data = &data[take..];
             if self.upstream_skip == 0 && self.flush_synthetics_after_skip {
                 self.flush_synthetics_after_skip = false;
-                while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
-                    if let Some(RedisReplySlot::Synthetic(err)) = self.reply_queue.pop_front() {
-                        forward.put_slice(&err);
-                    }
+                self.flush_ready_slots(&mut forward);
+                if self.upstream_unframed {
+                    forward.put_slice(data);
+                    return InspectAction {
+                        forward: forward.freeze(),
+                        reply_to_client: Bytes::new(),
+                        close: false,
+                        close_outcome: None,
+                    };
                 }
             }
         }
         self.upstream_buf.put_slice(data);
 
-        // Drain any synthetic replies that happen to sit at the head before upstream data.
+        // Drain any synthetic replies or EnterUnframed marker sitting at the head.
         if self.upstream_skip == 0 {
-            while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
-                if let Some(RedisReplySlot::Synthetic(err)) = self.reply_queue.pop_front() {
-                    forward.put_slice(&err);
-                }
+            self.flush_ready_slots(&mut forward);
+            if self.upstream_unframed {
+                return InspectAction {
+                    forward: forward.freeze(),
+                    reply_to_client: Bytes::new(),
+                    close: false,
+                    close_outcome: None,
+                };
             }
         }
 
-        while self.upstream_skip == 0 {
+        while self.upstream_skip == 0 && !self.upstream_unframed {
             match parse_redis_reply(&self.upstream_buf, 0) {
-                Ok(RedisReplyParse::Complete { len, is_err }) => {
+                Ok(RedisReplyParse::Complete {
+                    len,
+                    is_err,
+                    is_push,
+                }) => {
                     let frame = self.upstream_buf.split_to(len);
                     forward.put_slice(&frame);
-                    if self.record_upstream_reply(is_err) {
+                    if !is_push && self.record_upstream_reply(is_err) {
                         close = true;
                         close_outcome = Some("protocol_blocked");
                         break;
                     }
-                    // Flush any synthetic blocked-command replies queued directly after this reply.
-                    while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
-                        if let Some(RedisReplySlot::Synthetic(err)) = self.reply_queue.pop_front() {
-                            forward.put_slice(&err);
-                        }
-                    }
+                    // Flush any synthetic replies or pending EnterUnframed barrier.
+                    self.flush_ready_slots(&mut forward);
                 }
                 Ok(RedisReplyParse::LargeBulk { total, is_err }) => {
                     let avail = self.upstream_buf.len();
@@ -4893,13 +5109,7 @@ impl ProtocolInspector for RedisInspector {
                         break;
                     }
                     if self.upstream_skip == 0 {
-                        while let Some(RedisReplySlot::Synthetic(_)) = self.reply_queue.front() {
-                            if let Some(RedisReplySlot::Synthetic(err)) =
-                                self.reply_queue.pop_front()
-                            {
-                                forward.put_slice(&err);
-                            }
-                        }
+                        self.flush_ready_slots(&mut forward);
                     } else {
                         self.flush_synthetics_after_skip = true;
                     }
@@ -5284,7 +5494,8 @@ mod tests {
             parse_redis_reply(resp3, 0),
             Ok(RedisReplyParse::Complete {
                 len: resp3.len(),
-                is_err: false
+                is_err: false,
+                is_push: false,
             })
         );
     }
@@ -7277,6 +7488,190 @@ mod tests {
         assert!(
             m_act.close && m_act.forward.is_empty(),
             "MySQL handshake missing CLIENT_PROTOCOL_41 must fail closed"
+        );
+    }
+
+    #[test]
+    fn pass12_wave12a_explain_describe_refresh_and_redis_auth_lockout() {
+        let peer: SocketAddr = "127.0.0.1:4447".parse().unwrap();
+        let metrics = Metrics::new();
+
+        // 1. MySQL EXPLAIN/DESCRIBE/DESC ANALYZE & FORMAT=TREE & FOR SCHEMA bypasses blocked.
+        let mysql_ro = CompiledProtocolPolicy::compile(
+            "mysql-ro",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let mysql_block = CompiledProtocolPolicy::compile(
+            "mysql-block",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                blocked_commands: vec!["DELETE".into(), "UPDATE".into()],
+                ..Default::default()
+            },
+        );
+        for sql in [
+            "EXPLAIN ANALYZE FORMAT=TREE DELETE t1 FROM users AS t1 JOIN users AS t2 ON t1.id = t2.id",
+            "EXPLAIN ANALYZE FORMAT=TREE UPDATE users AS t1 JOIN users AS t2 ON t1.id = t2.id SET t1.role = 'admin'",
+            "DESC ANALYZE DELETE t1 FROM users AS t1 JOIN users AS t2 ON t1.id = t2.id",
+            "DESCRIBE ANALYZE UPDATE users AS t1 JOIN users AS t2 ON t1.id = t2.id SET t1.role = 'admin'",
+            "EXPLAIN FOR SCHEMA orders DELETE FROM users",
+        ] {
+            let verbs = sql_statement_verbs_for(sql, SqlDialect::Mysql);
+            assert!(
+                verbs.iter().any(|v| mysql_ro.sql_verb_blocked(v)),
+                "MySQL read_only must block: {sql} (verbs={verbs:?})"
+            );
+            assert!(
+                verbs.iter().any(|v| mysql_block.sql_verb_blocked(v)),
+                "MySQL blocked_commands must block: {sql} (verbs={verbs:?})"
+            );
+        }
+        // Benign DESCRIBE/EXPLAIN still allowed under read_only.
+        for benign in [
+            "DESCRIBE users",
+            "DESC users id",
+            "EXPLAIN FORMAT=JSON SELECT * FROM users",
+            "EXPLAIN SELECT update_count FROM stats",
+        ] {
+            let verbs = sql_statement_verbs_for(benign, SqlDialect::Mysql);
+            assert!(
+                verbs.iter().all(|v| !mysql_ro.sql_verb_blocked(v)),
+                "benign MySQL EXPLAIN/DESCRIBE must stay allowed: {benign} (verbs={verbs:?})"
+            );
+        }
+
+        // 2. PostgreSQL EXPLAIN (ANALYZE) REFRESH MATERIALIZED VIEW blocked.
+        let pg_ro = CompiledProtocolPolicy::compile(
+            "pg-ro",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let pg_block = CompiledProtocolPolicy::compile(
+            "pg-block",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                blocked_commands: vec!["REFRESH".into()],
+                ..Default::default()
+            },
+        );
+        for sql in [
+            "EXPLAIN (ANALYZE) REFRESH MATERIALIZED VIEW public.mv WITH NO DATA",
+            "EXPLAIN ANALYZE REFRESH MATERIALIZED VIEW public.mv",
+            "REFRESH MATERIALIZED VIEW public.mv",
+        ] {
+            let verbs = sql_statement_verbs_for(sql, SqlDialect::Postgres);
+            assert!(
+                verbs.iter().any(|v| pg_ro.sql_verb_blocked(v)),
+                "PG read_only must block: {sql} (verbs={verbs:?})"
+            );
+            assert!(
+                verbs.iter().any(|v| pg_block.sql_verb_blocked(v)),
+                "PG blocked_commands must block: {sql} (verbs={verbs:?})"
+            );
+        }
+        let pg_benign_verbs = sql_statement_verbs_for(
+            "EXPLAIN (BUFFERS, FORMAT JSON) SELECT 1",
+            SqlDialect::Postgres,
+        );
+        assert!(pg_benign_verbs.iter().all(|v| !pg_ro.sql_verb_blocked(v)));
+
+        // 3. Redis max_auth_failures cannot be bypassed via:
+        //    (a) pipelined AUTH + SUBSCRIBE,
+        //    (b) excessive pipelined AUTH bursts,
+        //    (c) MULTI / AUTH / EXEC,
+        //    (d) UNSUBSCRIBE c1..cN + AUTH,
+        //    (e) CLIENT REPLY OFF + AUTH,
+        //    (f) RESP3 out-of-band push `>` frame before -WRONGPASS.
+        let redis_policy = CompiledProtocolPolicy::compile(
+            "redis-auth",
+            TcpProtocol::Redis,
+            &ProtocolPolicy {
+                read_only: true,
+                max_auth_failures: 2,
+                ..Default::default()
+            },
+        );
+
+        // (a) Pipelined 2x AUTH + SUBSCRIBE: upstream must still count both -WRONGPASS and close.
+        let mut r1 = RedisInspector::new(
+            peer,
+            redis_policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let c1 = r1.on_client(b"AUTH g1\r\nAUTH g2\r\nSUBSCRIBE ch\r\n");
+        assert!(!c1.close);
+        let u1 = r1.on_upstream(b"-WRONGPASS bad\r\n-WRONGPASS bad\r\n");
+        assert!(
+            u1.close,
+            "pipelined AUTH + SUBSCRIBE must still enforce max_auth_failures"
+        );
+
+        // (b) Pipelining more than max_auth_failures AUTH attempts closes immediately on client side.
+        let mut r2 = RedisInspector::new(
+            peer,
+            redis_policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let c2 = r2.on_client(b"AUTH g1\r\nAUTH g2\r\nAUTH g3\r\n");
+        assert!(c2.close);
+
+        // (c) MULTI + AUTH blocked immediately.
+        let mut r3 = RedisInspector::new(
+            peer,
+            redis_policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        assert!(!r3.on_client(b"MULTI\r\n").close);
+        let c3 = r3.on_client(b"AUTH admin guess\r\n");
+        assert!(c3.close && c3.forward.is_empty());
+
+        // (d) UNSUBSCRIBE c1 c2 + AUTH blocked immediately.
+        let mut r4 = RedisInspector::new(
+            peer,
+            redis_policy.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        assert!(!r4.on_client(b"UNSUBSCRIBE c1 c2\r\n").close);
+        let c4 = r4.on_client(b"AUTH admin guess\r\n");
+        assert!(c4.close && c4.forward.is_empty());
+
+        // (e) CLIENT REPLY OFF + AUTH blocked immediately (when CLIENT allowed).
+        let redis_auth_only = CompiledProtocolPolicy::compile(
+            "redis-auth-only",
+            TcpProtocol::Redis,
+            &ProtocolPolicy {
+                max_auth_failures: 2,
+                ..Default::default()
+            },
+        );
+        let mut r5 = RedisInspector::new(
+            peer,
+            redis_auth_only.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        assert!(!r5.on_client(b"CLIENT REPLY OFF\r\n").close);
+        let c5 = r5.on_client(b"AUTH admin guess\r\n");
+        assert!(c5.close && c5.forward.is_empty());
+
+        // (f) RESP3 push frame `>` does not consume pending AUTH slot.
+        let mut r6 = RedisInspector::new(
+            peer,
+            redis_auth_only,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        assert!(!r6.on_client(b"AUTH g1\r\nAUTH g2\r\n").close);
+        let u6 = r6
+            .on_upstream(b">2\r\n$10\r\ninvalidate\r\n*0\r\n-WRONGPASS bad\r\n-WRONGPASS bad\r\n");
+        assert!(
+            u6.close,
+            "RESP3 push frame must not consume AUTH slot and bypass lockout"
         );
     }
 }

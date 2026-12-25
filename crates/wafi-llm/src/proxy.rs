@@ -98,6 +98,8 @@ struct Finalizer {
     started: Instant,
     model_label: String,
     admission: Option<Admission>,
+    est_prompt_tokens: u64,
+    refund_precharge: bool,
     usage: Option<Usage>,
     ttfb: Option<std::time::Duration>,
     /// The request's trace, continued by upstream requests.
@@ -114,11 +116,42 @@ impl Finalizer {
             started,
             model_label: "unknown".into(),
             admission: None,
+            est_prompt_tokens: 0,
+            refund_precharge: false,
             usage: None,
             ttfb: None,
             trace: None,
         }
     }
+}
+
+fn sum_json_string_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(sum_json_string_bytes).sum(),
+        Value::Object(map) => map.values().map(sum_json_string_bytes).sum(),
+        _ => 0,
+    }
+}
+
+fn estimate_prompt_tokens(json: &Value) -> u64 {
+    let Some(map) = json.as_object() else {
+        return 1;
+    };
+    let mut bytes = 0usize;
+    for key in [
+        "messages",
+        "prompt",
+        "suffix",
+        "tools",
+        "functions",
+        "prediction",
+    ] {
+        if let Some(v) = map.get(key) {
+            bytes = bytes.saturating_add(sum_json_string_bytes(v));
+        }
+    }
+    (bytes as u64).div_ceil(4).max(1)
 }
 
 impl Drop for Finalizer {
@@ -159,6 +192,10 @@ impl Drop for Finalizer {
             }
             self.fields.prompt_tokens = Some(usage.prompt_tokens);
             self.fields.completion_tokens = Some(usage.completion_tokens);
+        } else if self.refund_precharge
+            && let Some(admission) = &self.admission
+        {
+            admission.charge_tokens(0);
         }
         self.record.duration_ms = elapsed.as_millis() as u64;
         self.fields.write(&mut self.record);
@@ -424,8 +461,10 @@ pub async fn completions(
     fin.fields.model = Some(model.clone());
     let stream = json.get("stream").and_then(Value::as_bool).unwrap_or(false);
     fin.fields.stream = stream;
+    let est_prompt_tokens = estimate_prompt_tokens(&json);
+    fin.est_prompt_tokens = est_prompt_tokens;
 
-    match llm.limiter.admit(&key) {
+    match llm.limiter.admit_with_estimate(&key, est_prompt_tokens) {
         Ok(admission) => fin.admission = Some(admission),
         Err(rejection) => {
             let (status, reason, message, retry) = match rejection {
@@ -478,6 +517,7 @@ pub async fn completions(
             }
             Ok(_) => {}
             Err(blocked) => {
+                fin.refund_precharge = true;
                 let detail = format!("{}; {}", blocked.reason, blocked.report.summary());
                 audit_llm(&app, &fin.record, "llm_input", "block", &detail);
                 note_security(
@@ -743,6 +783,7 @@ async fn forward(
         "upstream_error".into()
     };
     if attempts == 0 {
+        fin.refund_precharge = true;
         app.metrics
             .rejected
             .with_label_values(&["no_capacity"])
@@ -861,13 +902,20 @@ async fn attempt(
             .with_label_values(&[label.as_str(), "ok"])
             .inc();
         fin.ttfb = Some(fin.started.elapsed());
-        fin.usage = serde_json::from_slice::<Value>(&body)
-            .ok()
+        let parsed_body = serde_json::from_slice::<Value>(&body);
+        fin.usage = parsed_body
             .as_ref()
-            .and_then(Usage::from_value);
+            .ok()
+            .and_then(Usage::from_value)
+            .or_else(|| {
+                Some(Usage {
+                    prompt_tokens: fin.est_prompt_tokens,
+                    completion_tokens: (body.len() as u64).div_ceil(4).max(1),
+                })
+            });
         let body = match guard.filter(|g| g.inspects_output()) {
-            Some(guard) => match serde_json::from_slice::<Value>(&body) {
-                Ok(mut value) => {
+            Some(guard) => match parsed_body {
+                Ok(mut value @ Value::Object(_)) => {
                     let report = guard.inspect_completion(&mut value, &app.imds).await;
                     if !report.is_empty() {
                         let action = if report.findings.iter().any(|f| f.starts_with("block:")) {
@@ -880,7 +928,27 @@ async fn attempt(
                     }
                     Bytes::from(serde_json::to_vec(&value).unwrap_or_default())
                 }
-                Err(_) => body,
+                _ => {
+                    // Fail closed when output guardrails are active and the
+                    // backend returned non-JSON or a non-object JSON payload.
+                    audit_llm(
+                        app,
+                        &fin.record,
+                        "llm_output",
+                        "block",
+                        "block:unparseable_output",
+                    );
+                    note_security(&mut fin.record, "output:block:unparseable_output".into());
+                    fin.record.status = StatusCode::BAD_GATEWAY.as_u16();
+                    fin.record.outcome = "content_filter".into();
+                    drop(upstream);
+                    return Ok(openai_error(
+                        StatusCode::BAD_GATEWAY,
+                        "server_error",
+                        "uninspectable_output",
+                        "the model backend returned an uninspectable response",
+                    ));
+                }
             },
             None => body,
         };
@@ -993,7 +1061,12 @@ async fn attempt(
             );
             let _ = tx.send(Ok(Bytes::from(event))).await;
         }
-        fin.usage = sse.usage;
+        fin.usage = sse.usage.or_else(|| {
+            Some(Usage {
+                prompt_tokens: fin.est_prompt_tokens,
+                completion_tokens: sse.estimated_completion_tokens(),
+            })
+        });
         // Dropping `chunks` here closes the backend connection, which makes
         // vLLM abort the generation when the client disconnected.
     });

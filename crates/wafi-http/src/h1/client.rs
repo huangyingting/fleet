@@ -249,12 +249,21 @@ impl Origin {
             "http" => false,
             _ => return None,
         };
-        let authority = uri.authority()?.clone();
-        let host = authority.host().to_string();
+        let raw_authority = uri.authority()?;
+        let host = raw_authority.host().to_string();
         if host.is_empty() {
             return None;
         }
-        let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
+        // Strip any embedded `userinfo@` so credentials are never transmitted
+        // in the HTTP `Host` header or plain-HTTP proxy request-target.
+        let clean_authority = match raw_authority.port_u16() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.clone(),
+        };
+        let authority: http::uri::Authority = clean_authority.parse().ok()?;
+        let port = raw_authority
+            .port_u16()
+            .unwrap_or(if https { 443 } else { 80 });
         Some(Self {
             id: NEXT_ORIGIN_ID.fetch_add(1, Ordering::Relaxed),
             https,
@@ -496,13 +505,13 @@ async fn dial(client: &ClientConfig, host: &str, port: u16) -> io::Result<TcpStr
     {
         Some((_, ips)) => ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
         None => match &client.resolver {
-            Some(resolver) if host.parse::<IpAddr>().is_err() => resolver
+            Some(resolver) => resolver
                 .resolve(host)
                 .await?
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect(),
-            _ => tokio::net::lookup_host((host, port)).await?.collect(),
+            None => tokio::net::lookup_host((host, port)).await?.collect(),
         },
     };
     let mut last = None;

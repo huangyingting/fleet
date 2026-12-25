@@ -705,6 +705,7 @@ struct H2ClientInner {
     tls: TlsConnector,
     config: H2ClientConfig,
     pool: Mutex<HashMap<PoolKey, PoolEntry>>,
+    resolver: Option<Arc<dyn crate::h1::client::Resolve>>,
 }
 
 /// Pooled, multiplexed RFC 9113 HTTP/2 client supporting both `h2c` (`http://`)
@@ -729,6 +730,25 @@ impl H2Client {
                 tls: TlsConnector::from(Arc::new(tls)),
                 config,
                 pool: Mutex::new(HashMap::new()),
+                resolver: None,
+            }),
+        }
+    }
+
+    /// Creates a new [`H2Client`] whose dialer resolves and validates every
+    /// target host/IP through `resolver` before opening a TCP connection.
+    pub fn with_dns_resolver(
+        mut tls: rustls::ClientConfig,
+        config: H2ClientConfig,
+        resolver: Arc<dyn crate::h1::client::Resolve>,
+    ) -> Self {
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        Self {
+            inner: Arc::new(H2ClientInner {
+                tls: TlsConnector::from(Arc::new(tls)),
+                config,
+                pool: Mutex::new(HashMap::new()),
+                resolver: Some(resolver),
             }),
         }
     }
@@ -879,12 +899,39 @@ impl H2Client {
         let is_https = key.is_https;
         let port = key.port;
         let tls = self.inner.tls.clone();
+        let resolver = self.inner.resolver.clone();
         let host_owned = connect_host.to_string();
 
         let fut = async move {
-            let tcp = TcpStream::connect((host_owned.as_str(), port))
-                .await
-                .map_err(H2ClientError::Connect)?;
+            let tcp = if let Some(resolver) = resolver {
+                let ips = resolver
+                    .resolve(&host_owned)
+                    .await
+                    .map_err(H2ClientError::Connect)?;
+                let mut last_err = None;
+                let mut connected = None;
+                for ip in ips {
+                    match TcpStream::connect(std::net::SocketAddr::new(ip, port)).await {
+                        Ok(s) => {
+                            connected = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                match connected {
+                    Some(s) => s,
+                    None => {
+                        return Err(H2ClientError::Connect(last_err.unwrap_or_else(|| {
+                            io::Error::other("DNS resolver returned no addresses")
+                        })));
+                    }
+                }
+            } else {
+                TcpStream::connect((host_owned.as_str(), port))
+                    .await
+                    .map_err(H2ClientError::Connect)?
+            };
             let _ = tcp.set_nodelay(true);
 
             if is_https {

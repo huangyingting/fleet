@@ -123,11 +123,8 @@ impl PluginConfig {
             self.name
         );
         for (name, url) in &self.upstreams {
-            ensure!(
-                url.starts_with("http://") || url.starts_with("https://"),
-                "plugin {}: upstream {name} must be an http(s) URL",
-                self.name
-            );
+            validate_upstream_url(url)
+                .map_err(|e| anyhow!("plugin {}: upstream {name} invalid URL: {e}", self.name))?;
         }
         ensure!(
             (1..=4096).contains(&self.max_memory_mb),
@@ -483,6 +480,10 @@ impl Plugin {
             .instantiate_pre(&module)
             .map_err(|e| anyhow!("{e:#}"))
             .with_context(|| format!("plugin {}", config.name))?;
+        for (name, url) in &config.upstreams {
+            validate_upstream_url(url)
+                .map_err(|e| anyhow!("plugin {}: upstream {name} invalid URL: {e}", config.name))?;
+        }
         let shared = Shared::new(
             config.name.clone(),
             PluginConfig::bytes(&config.configuration),
@@ -495,6 +496,7 @@ impl Plugin {
         let client = wafi_http::client::Client::builder()
             .redirect(wafi_http::client::Redirect::none())
             .no_proxy()
+            .dns_resolver(Arc::new(wafi_core::SafeBackendDnsResolver))
             .build()?;
         let (root_tx, root_events) = mpsc::unbounded_channel();
         let mut slots = Vec::with_capacity(instances);
@@ -1415,6 +1417,88 @@ fn local_response(local: vm::Local) -> Response {
     response
 }
 
+/// Validate a configured plugin upstream base URL using WHATWG URL parsing,
+/// rejecting userinfo, port 0, query/fragment, cloud metadata hosts, and
+/// forbidden backend IP ranges.
+pub(crate) fn validate_upstream_url(raw: &str) -> anyhow::Result<wafi_http::url::Url> {
+    let parsed =
+        wafi_http::url::Url::parse(raw).map_err(|e| anyhow!("invalid http(s) URL: {e}"))?;
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "upstream URL must not contain userinfo"
+    );
+    ensure!(parsed.port() != Some(0), "upstream URL has invalid port 0");
+    ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "upstream URL must not contain query or fragment"
+    );
+    match parsed.host() {
+        wafi_http::url::Host::Domain(d) => ensure!(
+            !wafi_core::is_forbidden_metadata_host(d),
+            "upstream URL cannot target metadata host {d}"
+        ),
+        wafi_http::url::Host::Ipv4(v4) => ensure!(
+            !wafi_core::is_forbidden_backend_ip(std::net::IpAddr::V4(*v4)),
+            "upstream URL cannot target forbidden IP {v4}"
+        ),
+        wafi_http::url::Host::Ipv6(v6) => ensure!(
+            !wafi_core::is_forbidden_backend_ip(std::net::IpAddr::V6(*v6)),
+            "upstream URL cannot target forbidden IP {v6}"
+        ),
+    }
+    Ok(parsed)
+}
+
+fn percent_decode_segment(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_unsafe_path_segments(path: &str) -> bool {
+    let path_only = path.split('?').next().unwrap_or(path);
+    for seg in path_only.split('/') {
+        if seg == ".." || seg == "." {
+            return true;
+        }
+        let decoded = percent_decode_segment(seg);
+        if decoded == ".." || decoded == "." || decoded.contains('\\') || decoded.contains('/') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_forbidden_plugin_call_header(name: &HeaderName) -> bool {
+    *name == http::header::HOST
+        || *name == http::header::CONTENT_LENGTH
+        || *name == http::header::TRANSFER_ENCODING
+        || *name == http::header::CONNECTION
+        || *name == http::header::TE
+        || *name == http::header::TRAILER
+        || *name == http::header::UPGRADE
+        || *name == http::header::PROXY_AUTHENTICATE
+        || *name == http::header::PROXY_AUTHORIZATION
+        || name.as_str().eq_ignore_ascii_case("keep-alive")
+        || name.as_str().eq_ignore_ascii_case("proxy-connection")
+}
+
 /// Make a call a plugin dispatched. Its path must be a path: the plugin
 /// chooses the path, never the host.
 async fn execute(client: &wafi_http::client::Client, call: Call) -> CallResponse {
@@ -1423,23 +1507,52 @@ async fn execute(client: &wafi_http::client::Client, call: Call) -> CallResponse
     let Ok(path) = String::from_utf8(path) else {
         return CallResponse::default();
     };
-    if !path.starts_with('/') || path.starts_with("//") {
-        tracing::warn!(%path, "plugin call refused: not a path");
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.contains('#')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || has_unsafe_path_segments(&path)
+    {
+        tracing::warn!(%path, "plugin call refused: unsafe path");
         return CallResponse::default();
     }
     let Ok(method) = Method::from_bytes(&method) else {
         return CallResponse::default();
     };
-    let url = format!("{}{path}", call.base.trim_end_matches('/'));
+    let Ok(base_url) = validate_upstream_url(&call.base) else {
+        tracing::warn!("plugin call refused: invalid upstream base URL");
+        return CallResponse::default();
+    };
+    let joined = format!("{}{path}", base_url.to_string().trim_end_matches('/'));
+    let Ok(final_url) = wafi_http::url::Url::parse(&joined) else {
+        tracing::warn!(%path, "plugin call refused: malformed final URL");
+        return CallResponse::default();
+    };
+    let base_prefix = base_url.path().trim_end_matches('/');
+    let prefix_ok = base_prefix.is_empty()
+        || final_url.path() == base_prefix
+        || final_url.path().starts_with(&format!("{base_prefix}/"));
+    if final_url.scheme() != base_url.scheme()
+        || final_url.host() != base_url.host()
+        || final_url.port_or_known_default() != base_url.port_or_known_default()
+        || !final_url.username().is_empty()
+        || final_url.password().is_some()
+        || !prefix_ok
+    {
+        tracing::warn!(%path, "plugin call refused: escaped configured upstream scope");
+        return CallResponse::default();
+    }
     let mut request = client
-        .request(method, url)
+        .request(method, final_url.to_string())
         .timeout(call.timeout)
         .body(call.body);
     for (k, v) in call.headers.iter().filter(|(k, _)| !k.starts_with(':')) {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_bytes(v),
-        ) {
+        ) && !is_forbidden_plugin_call_header(&name)
+        {
             request = request.header(name, value);
         }
     }
@@ -1468,4 +1581,58 @@ async fn execute(client: &wafi_http::client::Client, call: Call) -> CallResponse
 pub fn load_for_check(config: &PluginConfig) -> anyhow::Result<()> {
     config.validate()?;
     Plugin::load(&engine()?, config, metrics_for_check(), 1).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_url_validation_rejects_ssrf_and_smuggling() {
+        assert!(validate_upstream_url("https://api.example.com/v1").is_ok());
+        assert!(validate_upstream_url("http://10.0.0.10:8080/auth").is_ok());
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com:0/v1",
+            "https://api.example.com/v1?x=1",
+            "https://api.example.com/v1#frag",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_upstream_url(bad).is_err(),
+                "expected upstream URL rejection: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_path_and_header_guards_block_escape_and_smuggling() {
+        assert!(!has_unsafe_path_segments("/v1/check?a=1"));
+        for bad in [
+            "/../admin",
+            "/v1/%2e%2e/admin",
+            "/v1/%2fadmin",
+            "/v1/%5cadmin",
+            "/v1/./admin",
+        ] {
+            assert!(
+                has_unsafe_path_segments(bad),
+                "expected unsafe path segment detection: {bad}"
+            );
+        }
+        assert!(is_forbidden_plugin_call_header(&HeaderName::from_static(
+            "host"
+        )));
+        assert!(is_forbidden_plugin_call_header(&HeaderName::from_static(
+            "transfer-encoding"
+        )));
+        assert!(is_forbidden_plugin_call_header(&HeaderName::from_static(
+            "content-length"
+        )));
+        assert!(!is_forbidden_plugin_call_header(&HeaderName::from_static(
+            "authorization"
+        )));
+    }
 }

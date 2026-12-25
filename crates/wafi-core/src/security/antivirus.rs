@@ -120,8 +120,45 @@ pub fn scannable(content_type: Option<&str>) -> bool {
         || media == "application/x-www-form-urlencoded")
 }
 
+/// Header-aware version of [`scannable`]: if a request carries multiple
+/// `Content-Type` headers or an invalid (non-UTF-8) `Content-Type`, always
+/// scan so an attacker cannot hide a multipart/binary upload behind a first
+/// `Content-Type: text/plain` header.
+pub fn scannable_headers(headers: &http::HeaderMap) -> bool {
+    let mut iter = headers.get_all(http::header::CONTENT_TYPE).iter();
+    let Some(first) = iter.next() else {
+        return true;
+    };
+    if iter.next().is_some() {
+        return true;
+    }
+    match first.to_str() {
+        Ok(ct) => scannable(Some(ct)),
+        Err(_) => true,
+    }
+}
+
+/// Detect repeated `boundary=` parameters in a `multipart/form-data`
+/// Content-Type header (parser differential: different backends pick the
+/// first vs last boundary).
+fn has_duplicate_boundary(content_type: &str) -> bool {
+    let mut count = 0usize;
+    for param in content_type.split(';').skip(1) {
+        if let Some((name, _)) = param.split_once('=')
+            && name.trim().eq_ignore_ascii_case("boundary")
+        {
+            count += 1;
+            if count > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Scan a request body: each part of a multipart upload (and the whole body
-/// when the parts are malformed), or the whole body otherwise.
+/// when the parts are malformed, ambiguous, or contain preamble/epilogue
+/// bytes), or the whole body otherwise.
 pub async fn scan_body(
     config: &AntivirusConfig,
     content_type: Option<&str>,
@@ -133,6 +170,7 @@ pub async fn scan_body(
     if let Some(content_type) = content_type
         && media.is_some_and(|m| m.eq_ignore_ascii_case("multipart/form-data"))
     {
+        let dup_boundary = has_duplicate_boundary(content_type);
         // The WAF's parser, so the parts scanned are the parts it inspected.
         let multipart = wafi_modsec::variables::parse_multipart(content_type, body, None);
         for (index, part) in multipart.parts.iter().enumerate() {
@@ -151,10 +189,17 @@ pub async fn scan_body(
                 });
             }
         }
-        // A body the parser found anything wrong with (a part without a
-        // name, a broken boundary) is also scanned whole: a backend may
-        // read it otherwise.
-        if multipart.error.is_none() {
+        // Only skip the whole-body fallback when the multipart stream was
+        // completely unambiguous, had at least one parsed part, and raised
+        // zero strict/boundary/preamble/epilogue anomalies.
+        if !dup_boundary
+            && multipart.error.is_none()
+            && !multipart.flags.strict_error()
+            && multipart.flags.unmatched_boundary == 0
+            && !multipart.flags.data_before
+            && !multipart.flags.data_after
+            && !multipart.parts.is_empty()
+        {
             return Ok(Scan::Clean);
         }
     }
@@ -276,5 +321,50 @@ mod tests {
         assert!(scannable(Some("application/octet-stream")));
         assert!(!scannable(Some("application/json; charset=utf-8")));
         assert!(!scannable(Some("text/plain")));
+
+        // Multiple Content-Type headers where one is scannable must trigger scanning.
+        let mut multi_ct = http::HeaderMap::new();
+        multi_ct.append(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain"),
+        );
+        multi_ct.append(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("multipart/form-data; boundary=XyZ"),
+        );
+        assert!(scannable_headers(&multi_ct));
+
+        // Preamble, epilogue, unmatched boundary, empty parts, and duplicate
+        // boundary parameters all fall back to whole-body scanning.
+        for (ct, body) in [
+            (
+                "multipart/form-data; boundary=XyZ",
+                format!(
+                    "{EICAR}\r\n--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--XyZ--\r\n"
+                ),
+            ),
+            (
+                "multipart/form-data; boundary=XyZ",
+                format!(
+                    "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--XyZ--\r\n{EICAR}"
+                ),
+            ),
+            (
+                "multipart/form-data; boundary=XyZ; boundary=Other",
+                format!(
+                    "--Other\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n{EICAR}\r\n--Other--\r\n"
+                ),
+            ),
+            (
+                "multipart/form-data; boundary=NoMatch",
+                format!("raw {EICAR} payload"),
+            ),
+        ] {
+            let found = scan_body(&config, Some(ct), &body.into()).await.unwrap();
+            assert!(
+                matches!(found, Scan::Infected { .. }),
+                "expected fallback whole-body infection for ct={ct}, got {found:?}"
+            );
+        }
     }
 }

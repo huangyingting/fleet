@@ -33,6 +33,10 @@ pub struct SseProcessor {
     buffer: BytesMut,
     forward_usage_chunk: bool,
     pub usage: Option<Usage>,
+    /// Conservative fallback completion-token estimate accumulated as chunks
+    /// arrive, used when a stream terminates without a final `usage` chunk
+    /// (client disconnect, guardrail halt, timeout, or upstream omitting usage).
+    estimated_completion_tokens: u64,
     /// Output protection (redaction, blocking) applied to each chunk.
     pub filter: Option<crate::guard::StreamFilter>,
 }
@@ -43,8 +47,13 @@ impl SseProcessor {
             buffer: BytesMut::new(),
             forward_usage_chunk,
             usage: None,
+            estimated_completion_tokens: 0,
             filter: None,
         }
+    }
+
+    pub fn estimated_completion_tokens(&self) -> u64 {
+        self.estimated_completion_tokens
     }
 
     /// Output protection ended the stream.
@@ -135,8 +144,20 @@ impl SseProcessor {
                     if no_choices && !self.forward_usage_chunk {
                         return false;
                     }
+                    if no_choices {
+                        return true;
+                    }
                 }
             }
+        }
+        // Account approximate output tokens for every non-[DONE] content chunk
+        // so streams aborted before the final usage chunk still charge TPM.
+        if memchr_contains(event, b"data:")
+            && !memchr_contains(event, b"[DONE]")
+            && (memchr_contains(event, b"\"delta\"") || memchr_contains(event, b"\"text\""))
+        {
+            let est = ((event.len().saturating_sub(180)) as u64 / 4).max(1);
+            self.estimated_completion_tokens = self.estimated_completion_tokens.saturating_add(est);
         }
         true
     }
@@ -379,6 +400,10 @@ mod tests {
         assert!(
             !text.contains("trailing leaked text"),
             "events buffered after stop must be dropped: {text}"
+        );
+        assert!(
+            p.estimated_completion_tokens() > 0,
+            "streamed bytes must produce non-zero fallback completion token estimate"
         );
     }
 }

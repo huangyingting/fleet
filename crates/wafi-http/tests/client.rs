@@ -429,12 +429,13 @@ async fn connect_tunnels_https_through_a_proxy() {
     );
 }
 
-/// A resolver that maps `ok.example` to loopback and refuses anything else.
+/// A resolver that maps `ok.example` and `127.0.0.1` to loopback and refuses
+/// anything else (including forbidden IP literals such as cloud IMDS).
 struct Pinned;
 
 impl wafi_http::client::Resolve for Pinned {
     fn resolve(&self, host: &str) -> wafi_http::client::Resolving {
-        let ok = host == "ok.example";
+        let ok = host == "ok.example" || host == "127.0.0.1";
         Box::pin(async move {
             if ok {
                 Ok(vec![std::net::IpAddr::from([127, 0, 0, 1])])
@@ -449,7 +450,7 @@ impl wafi_http::client::Resolve for Pinned {
 }
 
 #[tokio::test]
-async fn a_resolver_decides_on_names_not_literals() {
+async fn a_resolver_decides_on_names_and_literals() {
     let (addr, _) = server(Arc::new(|_: &Seen| ok("resolved"))).await;
     let client = Client::builder()
         .no_proxy()
@@ -469,7 +470,42 @@ async fn a_resolver_decides_on_names_not_literals() {
         .unwrap_err();
     assert!(e.is_connect(), "{e}");
     assert!(format!("{e}").contains("refused by the resolver"), "{e}");
-    // IP literals are not resolved.
+    // Allowed IP literals pass through the resolver.
     let r = client.get(format!("http://{addr}/")).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    // Forbidden IP literals are refused by the resolver instead of bypassing it.
+    let e = client
+        .get("http://169.254.169.254/latest/meta-data/")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(e.is_connect(), "{e}");
+    assert!(format!("{e}").contains("refused by the resolver"), "{e}");
+}
+
+#[tokio::test]
+async fn userinfo_is_stripped_from_host_header_and_error_display() {
+    let (addr, seen) = server(Arc::new(|_: &Seen| ok("ok"))).await;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let r = client
+        .get(format!("http://alice:s3cr3t@{addr}/check"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let head = seen.lock().unwrap().last().unwrap().head.clone();
+    assert!(
+        !head.contains("alice") && !head.contains("s3cr3t") && !head.contains('@'),
+        "request head must not leak userinfo: {head}"
+    );
+    let err = client
+        .get("http://alice:s3cr3t@127.0.0.1:1/fail?token=xyz")
+        .send()
+        .await
+        .unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        !msg.contains("alice") && !msg.contains("s3cr3t") && !msg.contains("xyz"),
+        "error display must not leak userinfo or query: {msg}"
+    );
 }

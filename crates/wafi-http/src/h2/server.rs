@@ -196,6 +196,10 @@ impl Drop for StreamRecvBody {
         if self.done {
             return;
         }
+        // Close the channel before draining so the connection task sees
+        // `send()` fail immediately and cannot enqueue another DATA chunk
+        // after we finish accounting for unread bytes/chunks.
+        self.rx.close();
         let mut unread: u32 = 0;
         let mut unread_chunks: usize = 0;
         while let Ok(item) = self.rx.try_recv() {

@@ -130,6 +130,7 @@ impl Acme {
         tls: &Tls,
         groups: Vec<Vec<String>>,
         http: wafi_http::client::Client,
+        imds: wafi_http::client::Client,
     ) -> anyhow::Result<Arc<Self>> {
         let Tls::Acme {
             contact,
@@ -162,7 +163,9 @@ impl Acme {
             contact: contact.clone(),
             cache_dir: cache_dir.clone(),
             challenge: *challenge,
-            dns: dns.as_deref().map(|d| Dns::new(d, http.clone())),
+            dns: dns
+                .as_deref()
+                .map(|d| Dns::new(d, http.clone(), imds.clone())),
             resolvers: dns_resolvers.clone(),
             propagation: Duration::from_secs(*dns_propagation_timeout_secs),
             on_demand: on_demand.as_ref().map(|config| OnDemand {
@@ -765,16 +768,22 @@ fn file_name(name: &str) -> String {
 pub struct Dns {
     config: DnsProvider,
     http: wafi_http::client::Client,
+    imds: wafi_http::client::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// Cloudflare record IDs, by (name, value).
     created: DashMap<(String, String), String>,
 }
 
 impl Dns {
-    fn new(config: &DnsProvider, http: wafi_http::client::Client) -> Self {
+    fn new(
+        config: &DnsProvider,
+        http: wafi_http::client::Client,
+        imds: wafi_http::client::Client,
+    ) -> Self {
         Self {
             config: config.clone(),
             http,
+            imds,
             token: tokio::sync::Mutex::new(None),
             created: DashMap::new(),
         }
@@ -869,7 +878,7 @@ impl Dns {
             Some(file) => wafi_common::util::read_secret(file)?,
             None => {
                 crate::azure::managed_identity_token(
-                    &self.http,
+                    &self.imds,
                     "https://management.azure.com/",
                     managed_identity_client_id.as_deref(),
                     &self.token,
@@ -1040,6 +1049,7 @@ mod handshake_tests {
             &tls,
             vec![vec!["a.example.com".into()]],
             wafi_http::client::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         let cert = acme.alpn_certificate("a.example.com", &[7u8; 32]).unwrap();
@@ -1194,6 +1204,7 @@ mod dns_tests {
                 management_url: Some(base),
             },
             wafi_http::client::Client::new(),
+            wafi_http::client::Client::new(),
         );
         let fqdn = "_acme-challenge.wild.example.com";
         dns.present(fqdn, "one").await.unwrap();
@@ -1258,6 +1269,7 @@ mod dns_tests {
                 api_token_file: token_file("cloudflare"),
                 api_url: Some(base),
             },
+            wafi_http::client::Client::new(),
             wafi_http::client::Client::new(),
         );
         let fqdn = "_acme-challenge.example.com";

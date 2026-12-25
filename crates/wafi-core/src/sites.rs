@@ -1030,6 +1030,16 @@ pub async fn dispatch(
     {
         return response;
     }
+    if site.rules.has_redirects() {
+        let ctx = req
+            .extensions()
+            .get::<crate::security::RequestContext>()
+            .cloned()
+            .unwrap_or_else(|| crate::guard::context(&app, peer, &req));
+        if let Some(response) = crate::rules::apply_redirect(&app, &site, &ctx, &req) {
+            return response;
+        }
+    }
     let handler = gw.handler(&site).cloned();
     let serve = {
         let (app, site) = (app.clone(), site.clone());
@@ -1048,14 +1058,21 @@ pub async fn dispatch(
                     let rule_ctx = site.has_response_rules().then(|| {
                         crate::rules::ResponseRuleContext::capture(&app, peer, &host, &req)
                     });
-                    Box::pin(cache.serve(req, authenticated, move |req| async move {
-                        let mut resp =
-                            crate::site_proxy::handle(app, site.clone(), peer, host, req).await;
-                        if let Some(rule_ctx) = rule_ctx {
-                            rule_ctx.apply(&site, &mut resp);
-                        }
-                        resp
-                    }))
+                    let vary_headers =
+                        crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
+                    Box::pin(cache.serve_with_vary_headers(
+                        req,
+                        Some(vary_headers),
+                        authenticated,
+                        move |req| async move {
+                            let mut resp =
+                                crate::site_proxy::handle(app, site.clone(), peer, host, req).await;
+                            if let Some(rule_ctx) = rule_ctx {
+                                rule_ctx.apply(&site, &mut resp);
+                            }
+                            resp
+                        },
+                    ))
                     .await
                 }
                 (None, None) => crate::site_proxy::handle(app, site, peer, host, req).await,
@@ -1154,6 +1171,11 @@ pub(crate) async fn dispatch_direct(
             return response;
         }
     }
+    if site.rules.has_redirects()
+        && let Some(response) = crate::rules::apply_redirect(app, &site, &ctx, &req)
+    {
+        return response;
+    }
     let handler = gw.handler(&site).cloned();
     let filters = gw.filters(&site);
     if handler.is_none() && site.cache.is_none() && filters.is_empty() {
@@ -1212,14 +1234,21 @@ async fn dispatch_cold(
                     let rule_ctx = site.has_response_rules().then(|| {
                         crate::rules::ResponseRuleContext::capture(&app, peer, &host, &req)
                     });
-                    Box::pin(cache.serve(req, authenticated, move |req| async move {
-                        let mut resp =
-                            crate::site_proxy::handle(app, site.clone(), peer, host, req).await;
-                        if let Some(rule_ctx) = rule_ctx {
-                            rule_ctx.apply(&site, &mut resp);
-                        }
-                        resp
-                    }))
+                    let vary_headers =
+                        crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
+                    Box::pin(cache.serve_with_vary_headers(
+                        req,
+                        Some(vary_headers),
+                        authenticated,
+                        move |req| async move {
+                            let mut resp =
+                                crate::site_proxy::handle(app, site.clone(), peer, host, req).await;
+                            if let Some(rule_ctx) = rule_ctx {
+                                rule_ctx.apply(&site, &mut resp);
+                            }
+                            resp
+                        },
+                    ))
                     .await
                 }
                 (None, None) => crate::site_proxy::handle(app, site, peer, host, req).await,

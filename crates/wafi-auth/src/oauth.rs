@@ -483,10 +483,12 @@ impl Validator {
             "{url} is for issuer {:?}, not {issuer}",
             doc.get("issuer")
         );
-        doc.get("jwks_uri")
+        let jwks_uri = doc
+            .get("jwks_uri")
             .and_then(Value::as_str)
-            .map(String::from)
-            .with_context(|| format!("{url} has no jwks_uri"))
+            .with_context(|| format!("{url} has no jwks_uri"))?;
+        crate::config::validate_auth_url(jwks_uri, "discovered jwks_uri")?;
+        Ok(jwks_uri.to_string())
     }
 
     async fn refresh(&self, provider: &Provider, set: &KeySet) -> anyhow::Result<usize> {

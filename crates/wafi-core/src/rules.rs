@@ -525,6 +525,10 @@ impl SiteRules {
             && self.headers.response.is_empty()
             && self.cors.is_none()
     }
+
+    pub(crate) fn has_redirects(&self) -> bool {
+        !self.redirects.is_empty()
+    }
 }
 
 /// A path built from user input never starts with `//` or `/\` (which
@@ -643,6 +647,77 @@ pub async fn site_rules(
     response
 }
 
+/// Canonical path used for rewrite/redirect rule matching: percent-decodes
+/// and resolves `.`/`..`/`//`, and strips RFC 3986 path-segment matrix
+/// parameters (`;...`) before re-normalizing so `/%61dmin`, `/./admin`,
+/// `/admin;v=1`, and `/foo/..;v=1/admin` cannot bypass rule prefixes.
+fn rule_match_path(raw_path: &str) -> String {
+    let normalized = crate::security::policy::normalize_path(raw_path);
+    if !normalized.contains(';') {
+        return normalized;
+    }
+    let stripped: String = normalized
+        .split('/')
+        .map(|seg| seg.split(';').next().unwrap_or(seg))
+        .collect::<Vec<_>>()
+        .join("/");
+    crate::security::policy::normalize_path(&stripped)
+}
+
+/// Evaluate a site's redirect rules AFTER `edge_guard` (bans, policy, rate
+/// limits, mTLS, duplicate-Host, auth, WAF) has already accepted the request.
+pub(crate) fn apply_redirect(
+    app: &crate::App,
+    site: &Site,
+    ctx: &crate::security::RequestContext,
+    req: &Request,
+) -> Option<Response> {
+    if site.rules.redirects.is_empty() {
+        return None;
+    }
+    let raw_path = req.uri().path();
+    let match_path = rule_match_path(raw_path);
+    let query = req.uri().query().unwrap_or("");
+    let trace_id = req
+        .extensions()
+        .get::<crate::trace::TraceContext>()
+        .map(|t| t.trace_id())
+        .unwrap_or_default();
+    let principal = req
+        .extensions()
+        .get::<crate::ext::Principal>()
+        .map_or("", |p| p.id.as_str());
+    let vars = Vars {
+        client_ip: ctx.ip.to_string(),
+        host: &ctx.host,
+        method: req.method().as_str(),
+        path: raw_path,
+        query,
+        scheme: if app.config.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        },
+        request_id: &ctx.request_id,
+        trace_id: &trace_id,
+        principal,
+    };
+    let (to, status) = site
+        .rules
+        .redirects
+        .iter()
+        .find_map(|(r, status)| r.apply(&match_path, query, &vars).map(|to| (to, *status)))?;
+    let to = if to.starts_with('/') {
+        safe_path(to)
+    } else {
+        to
+    };
+    Some(match HeaderValue::from_str(&to) {
+        Ok(location) => (status, [(header::LOCATION, location)]).into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "bad redirect").into_response(),
+    })
+}
+
 async fn apply_site_rules(
     gw: &Arc<Gateway>,
     peer: std::net::SocketAddr,
@@ -677,6 +752,7 @@ async fn apply_site_rules(
         req.uri().path().to_string(),
         req.uri().query().unwrap_or("").to_string(),
     );
+    let match_path = rule_match_path(&path);
     let vars = Vars {
         client_ip,
         host: &host,
@@ -688,12 +764,13 @@ async fn apply_site_rules(
         trace_id: &trace_id,
         principal: "",
     };
-    // The first rewrite that matches.
+    // The first rewrite that matches (evaluated on the normalized,
+    // matrix-parameter-stripped path so dot-segments or encoding cannot evade).
     if let Some(target) = site
         .rules
         .rewrites
         .iter()
-        .find_map(|r| r.apply(&path, &query, &vars))
+        .find_map(|r| r.apply(&match_path, &query, &vars))
     {
         let target = safe_path(target);
         match rewrite_uri(req.uri(), &target) {
@@ -715,25 +792,10 @@ async fn apply_site_rules(
         query: &query,
         ..vars
     };
-    let redirect = site
-        .rules
-        .redirects
-        .iter()
-        .find_map(|(r, status)| r.apply(&path, &query, &vars).map(|to| (to, *status)));
-    let mut response = match redirect {
-        Some((to, status)) => {
-            let to = if to.starts_with('/') {
-                safe_path(to)
-            } else {
-                to
-            };
-            match HeaderValue::from_str(&to) {
-                Ok(location) => (status, [(header::LOCATION, location)]).into_response(),
-                Err(_) => (StatusCode::BAD_REQUEST, "bad redirect").into_response(),
-            }
-        }
-        None => next.run(req).await,
-    };
+    // Redirects run AFTER edge_guard inside site dispatch so IP bans, policy
+    // blocks, rate limits, mTLS, duplicate-Host, auth, and WAF cannot be
+    // bypassed by a redirect rule.
+    let mut response = next.run(req).await;
     if response
         .extensions_mut()
         .remove::<ResponseRulesApplied>()
@@ -876,5 +938,12 @@ mod tests {
         assert_eq!(h["access-control-allow-origin"], "*");
         assert!(valid_origin_pattern("https://*.example.com"));
         assert!(!valid_origin_pattern("https://app.test/path"));
+    }
+
+    #[test]
+    fn rule_match_path_strips_matrix_params_and_normalizes() {
+        assert_eq!(rule_match_path("/admin;v=1/secret"), "/admin/secret");
+        assert_eq!(rule_match_path("/a/b;foo=bar/../admin"), "/a/admin");
+        assert_eq!(rule_match_path("/%61dmin;x=1/panel"), "/admin/panel");
     }
 }

@@ -648,6 +648,19 @@ impl wafi_http::client::Resolve for SafeBackendDnsResolver {
                     format!("outbound connection to metadata host {host:?} is forbidden"),
                 ));
             }
+            let bare = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&host);
+            if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+                if is_forbidden_backend_ip(ip) {
+                    return Err(refuse(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("outbound connection to forbidden IP {ip}"),
+                    ));
+                }
+                return Ok(vec![ip]);
+            }
             let addrs: Vec<std::net::IpAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
                 .map(|a| a.ip())

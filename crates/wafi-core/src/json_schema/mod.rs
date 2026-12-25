@@ -1032,9 +1032,10 @@ impl Validator {
     }
 
     /// The violations of a JSON document (its numbers read exactly), or
-    /// why it is not JSON.
+    /// why it is not JSON. Rejects duplicate object keys so schema checks
+    /// cannot be bypassed via first-key-wins vs last-key-wins differentials.
     pub fn errors_json(&self, json: &[u8], limit: usize) -> Result<Vec<Error>, ParseError> {
-        Ok(self.errors(&Value::parse_bytes(json)?, limit))
+        Ok(self.errors(&Value::parse_bytes_unique(json)?, limit))
     }
 
     /// The first `limit` violations of `instance` (none: valid).
@@ -5000,5 +5001,30 @@ mod tests {
         raw.push(']');
         let big_arr = Value::parse(&raw).unwrap();
         assert!(schema.is_valid(&big_arr));
+    }
+
+    #[test]
+    fn pass12_duplicate_json_object_keys_are_rejected() {
+        assert!(Value::parse_unique(r#"{"role":"user","role":"admin"}"#).is_err());
+        assert!(Value::parse_unique(r#"{"a":{"k":1,"k":2}}"#).is_err());
+        assert!(Value::parse_unique(r#"{"a":1,"b":2}"#).is_ok());
+
+        let schema = Validator::compile(
+            &Value::parse(r#"{"type":"object","properties":{"role":{"enum":["user"]}}}"#).unwrap(),
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(
+            schema
+                .errors_json(br#"{"role":"admin","role":"user"}"#, 5)
+                .is_err()
+        );
+        assert!(
+            schema
+                .errors_json(br#"{"role":"user"}"#, 5)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -91,23 +91,48 @@ fn default_security_admin() -> Vec<String> {
 }
 
 impl AdminAuthConfig {
+    fn cookie_secure(&self) -> &'static str {
+        let is_http_loopback = self
+            .redirect_url
+            .as_deref()
+            .and_then(|u| wafi_http::url::Url::parse(u).ok())
+            .is_some_and(|p| p.scheme() == "http");
+        if is_http_loopback { "" } else { "; Secure" }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.entra_tenant.is_some() != self.issuer.is_some(),
             "admin_auth: entra_tenant or issuer, one of them"
         );
+        if let Some(tenant) = &self.entra_tenant {
+            anyhow::ensure!(
+                !tenant.is_empty()
+                    && tenant
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
+                "admin_auth.entra_tenant has invalid characters"
+            );
+        }
         anyhow::ensure!(!self.client_id.is_empty(), "admin_auth.client_id is empty");
         anyhow::ensure!(
             (1..=24 * 7).contains(&self.session_hours),
             "admin_auth.session_hours must be 1-168"
         );
+        if let Some(url) = &self.issuer {
+            crate::config::validate_auth_url(url, "admin_auth.issuer")?;
+        }
+        if let Some(url) = &self.authorization_endpoint {
+            crate::config::validate_auth_url(url, "admin_auth.authorization_endpoint")?;
+        }
+        if let Some(url) = &self.token_endpoint {
+            crate::config::validate_auth_url(url, "admin_auth.token_endpoint")?;
+        }
+        if let Some(url) = &self.jwks_url {
+            crate::config::validate_auth_url(url, "admin_auth.jwks_url")?;
+        }
         if let Some(url) = &self.redirect_url {
-            anyhow::ensure!(
-                url.starts_with("https://")
-                    || url.starts_with("http://localhost")
-                    || url.starts_with("http://127.0.0.1"),
-                "admin_auth.redirect_url must be https (or http on localhost)"
-            );
+            crate::config::validate_auth_url(url, "admin_auth.redirect_url")?;
         }
         Ok(())
     }
@@ -254,11 +279,17 @@ impl AdminAuth {
             .error_for_status()?
             .json()
             .await?;
-        let field = |name: &str| {
-            doc[name]
+        anyhow::ensure!(
+            doc.get("issuer").and_then(serde_json::Value::as_str) == Some(issuer),
+            "{issuer}: discovery document issuer {:?} does not match configured issuer",
+            doc.get("issuer")
+        );
+        let field = |name: &str| -> anyhow::Result<String> {
+            let value = doc[name]
                 .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("{issuer}: no {name}"))
+                .ok_or_else(|| anyhow::anyhow!("{issuer}: no {name}"))?;
+            crate::config::validate_auth_url(value, &format!("discovered {name}"))?;
+            Ok(value.to_string())
         };
         Ok((
             self.config
@@ -273,16 +304,7 @@ impl AdminAuth {
     }
 
     fn secure(&self) -> &'static str {
-        if self
-            .config
-            .redirect_url
-            .as_deref()
-            .is_some_and(|u| u.starts_with("https://"))
-        {
-            "; Secure"
-        } else {
-            ""
-        }
+        self.config.cookie_secure()
     }
 }
 
@@ -549,6 +571,21 @@ mod tests {
                 .validate()
                 .is_err()
         );
+        assert!(
+            config("entra_tenant = \"t\"\nclient_id = \"c\"\nredirect_url = \"http://localhost.evil.com/cb\"")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            config("entra_tenant = \"bad/tenant\"\nclient_id = \"c\"")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            config("issuer = \"https://169.254.169.254\"\nclient_id = \"c\"")
+                .validate()
+                .is_err()
+        );
         let entra = config("entra_tenant = \"t1\"\nclient_id = \"c1\"").provider();
         assert_eq!(
             entra.issuers[0],
@@ -556,5 +593,16 @@ mod tests {
         );
         assert_eq!(entra.subject_claim, "oid");
         assert_eq!(entra.audiences, ["c1", "api://c1"]);
+
+        // Cookie defaults to `; Secure` when redirect_url is unset or https.
+        assert_eq!(
+            config("entra_tenant = \"t1\"\nclient_id = \"c1\"").cookie_secure(),
+            "; Secure"
+        );
+        assert_eq!(
+            config("entra_tenant = \"t1\"\nclient_id = \"c1\"\nredirect_url = \"http://127.0.0.1:8080/cb\"")
+                .cookie_secure(),
+            ""
+        );
     }
 }

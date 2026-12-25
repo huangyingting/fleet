@@ -64,72 +64,81 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || is_doc)
 }
 
-/// Parse an `https://` feed URL, reject userinfo/internal hostnames/private IPs,
-/// and resolve its host verifying every address is globally routable.
+/// Parse an `https://` feed URL using the WHATWG parser (handling IDNA/punycode
+/// and alternate IP encodings), reject userinfo/internal hostnames/private IPs,
+/// and resolve its canonical ASCII host verifying every address is globally routable.
 pub fn validate_public_feed_url(url: &str) -> anyhow::Result<(String, Vec<SocketAddr>)> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| anyhow::anyhow!("remote feed url must use https://"))?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    anyhow::ensure!(
-        !authority.is_empty() && !authority.contains('@'),
-        "remote feed url has invalid authority"
-    );
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let (h, after_close) = after_open
-            .split_once(']')
-            .ok_or_else(|| anyhow::anyhow!("remote feed url has malformed IPv6 host"))?;
-        let port = if after_close.is_empty() {
-            443
-        } else if let Some(p) = after_close.strip_prefix(':') {
-            p.parse::<u16>()
-                .map_err(|_| anyhow::anyhow!("remote feed url has invalid port"))?
-        } else {
-            anyhow::bail!("remote feed url has invalid authority");
-        };
-        (h.to_string(), port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let port = p
-            .parse::<u16>()
-            .map_err(|_| anyhow::anyhow!("remote feed url has invalid port"))?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), 443)
-    };
-    anyhow::ensure!(
-        !host.is_empty() && port != 0,
-        "remote feed url missing host"
-    );
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    anyhow::ensure!(
-        lower != "localhost"
-            && !lower.ends_with(".localhost")
-            && !lower.ends_with(".local")
-            && !lower.ends_with(".internal"),
-        "remote feed url cannot target local/internal hostnames"
-    );
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        anyhow::ensure!(
-            is_public_ip(ip),
-            "remote feed url cannot target private or non-public IP addresses"
-        );
-        return Ok((host, vec![SocketAddr::new(ip, port)]));
-    }
-    let addrs: Vec<SocketAddr> = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|_| anyhow::anyhow!("remote feed host could not be resolved"))?
-        .collect();
-    anyhow::ensure!(
-        !addrs.is_empty(),
-        "remote feed host resolved to no addresses"
-    );
-    for addr in &addrs {
-        anyhow::ensure!(
-            is_public_ip(addr.ip()),
-            "remote feed host resolves to private or non-public IP address"
-        );
-    }
+    let (canonical_url, host, addrs) = validate_public_feed_target(url)?;
+    let _ = canonical_url;
     Ok((host, addrs))
+}
+
+fn validate_public_feed_target(url: &str) -> anyhow::Result<(String, String, Vec<SocketAddr>)> {
+    let parsed = wafi_http::url::Url::parse(url)
+        .map_err(|e| anyhow::anyhow!("remote feed url is invalid: {e}"))?;
+    anyhow::ensure!(
+        parsed.scheme() == "https",
+        "remote feed url must use https://"
+    );
+    anyhow::ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "remote feed url must not include userinfo"
+    );
+    anyhow::ensure!(parsed.port() != Some(0), "remote feed url has invalid port");
+    let port = parsed.port_or_known_default();
+    let canonical_url = parsed.to_string();
+    match parsed.host() {
+        wafi_http::url::Host::Ipv4(v4) => {
+            let ip = IpAddr::V4(*v4);
+            anyhow::ensure!(
+                is_public_ip(ip),
+                "remote feed url cannot target private or non-public IP addresses"
+            );
+            Ok((
+                canonical_url,
+                v4.to_string(),
+                vec![SocketAddr::new(ip, port)],
+            ))
+        }
+        wafi_http::url::Host::Ipv6(v6) => {
+            let ip = IpAddr::V6(*v6);
+            anyhow::ensure!(
+                is_public_ip(ip),
+                "remote feed url cannot target private or non-public IP addresses"
+            );
+            Ok((
+                canonical_url,
+                v6.to_string(),
+                vec![SocketAddr::new(ip, port)],
+            ))
+        }
+        wafi_http::url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            anyhow::ensure!(
+                lower != "localhost"
+                    && !lower.ends_with(".localhost")
+                    && !lower.ends_with(".local")
+                    && !lower.ends_with(".internal")
+                    && !crate::is_forbidden_metadata_host(&lower),
+                "remote feed url cannot target local/internal hostnames"
+            );
+            let addrs: Vec<SocketAddr> = (domain.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|_| anyhow::anyhow!("remote feed host could not be resolved"))?
+                .collect();
+            anyhow::ensure!(
+                !addrs.is_empty(),
+                "remote feed host resolved to no addresses"
+            );
+            for addr in &addrs {
+                anyhow::ensure!(
+                    is_public_ip(addr.ip()),
+                    "remote feed host resolves to private or non-public IP address"
+                );
+            }
+            Ok((canonical_url, domain.clone(), addrs))
+        }
+    }
 }
 
 pub struct Feed {
@@ -284,22 +293,29 @@ async fn fetch(
     public_only: bool,
 ) -> anyhow::Result<(IpSet, String)> {
     let pinned_client;
+    let effective_url;
     let effective_client = if public_only {
         let url_owned = url.to_string();
-        let (host, addrs) =
-            tokio::task::spawn_blocking(move || validate_public_feed_url(&url_owned))
+        let (canonical_url, host, addrs) =
+            tokio::task::spawn_blocking(move || validate_public_feed_target(&url_owned))
                 .await
                 .map_err(|e| anyhow::anyhow!("feed DNS validation task failed: {e}"))??;
+        effective_url = canonical_url;
         pinned_client = wafi_http::client::Client::builder()
             .redirect(wafi_http::client::Redirect::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(crate::SafeBackendDnsResolver))
             .resolve_to_addrs(&host, &addrs)
             .timeout(Duration::from_secs(60))
             .build()?;
         &pinned_client
     } else {
+        effective_url = url.to_string();
         client
     };
-    let mut request = effective_client.get(url).timeout(Duration::from_secs(60));
+    let mut request = effective_client
+        .get(&effective_url)
+        .timeout(Duration::from_secs(60));
     for (name, value) in headers {
         request = request.header(name, value);
     }
@@ -372,5 +388,24 @@ mod tests {
                 .contains("192.0.2.9".parse().unwrap())
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn public_feed_url_rejects_ssrf_and_smuggling() {
+        assert!(validate_public_feed_url("https://www.spamhaus.org/drop/drop.txt").is_ok());
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/drop.txt",
+            "https://[::1]/drop.txt",
+            "https://user:pass@www.spamhaus.org/drop/drop.txt",
+            "https://www.spamhaus.org:0/drop/drop.txt",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_public_feed_url(bad).is_err(),
+                "expected rejection for feed URL: {bad}"
+            );
+        }
     }
 }

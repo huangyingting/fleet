@@ -328,7 +328,11 @@ impl Client {
         let Some(authority) = url.authority() else {
             return Err(Error::new(Kind::Builder, "URL without a host").with_url(url));
         };
-        let key = (https, authority.as_str().to_ascii_lowercase());
+        let clean_authority = match authority.port_u16() {
+            Some(p) => format!("{}:{p}", authority.host().to_ascii_lowercase()),
+            None => authority.host().to_ascii_lowercase(),
+        };
+        let key = (https, clean_authority);
         let mut origins = self.inner.origins.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(origin) = origins.get(&key) {
             return Ok(origin.clone());
@@ -1076,14 +1080,17 @@ impl fmt::Display for Error {
         };
         f.write_str(what)?;
         if let Some(url) = &self.url {
-            // Without the query, which may hold credentials.
+            // Without userinfo or query, which may hold credentials.
             write!(
                 f,
-                " for {}://{}{}",
+                " for {}://{}",
                 url.scheme_str().unwrap_or("?"),
-                url.authority().map_or("", |a| a.as_str()),
-                url.path()
+                url.host().unwrap_or(""),
             )?;
+            if let Some(port) = url.port_u16() {
+                write!(f, ":{port}")?;
+            }
+            f.write_str(url.path())?;
         }
         write!(f, ": {}", self.source)
     }

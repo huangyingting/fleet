@@ -539,6 +539,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         || site.api.is_some()
         || gw.handler(&site).is_some()
         || gw.authenticator().is_some_and(|auth| auth.covers(&site))
+        || site.rules.has_redirects()
         || (site.rules.cors.is_some() && crate::rules::is_preflight(&req))
     {
         return FastGuard::Slow(req);

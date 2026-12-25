@@ -224,25 +224,30 @@ impl Gen {
             let id = self.next();
             match hosts {
                 None => {
+                    // `REQUEST_FILENAME` is already single-decoded by
+                    // `wafi-modsec`'s `RequestData::set_uri`; do NOT run
+                    // `t:urlDecodeUni` a second time, which would turn double-
+                    // encoded `%252e%252e` or IIS `%u002e%u002e` into `..`
+                    // and match the exclusion while upstream routes elsewhere.
                     let _ = writeln!(
                         self.before,
-                        "SecRule REQUEST_FILENAME \"!@contains ;\" \"id:{id},phase:1,pass,nolog,t:none,t:urlDecodeUni,chain,{}\"",
+                        "SecRule REQUEST_FILENAME \"!@contains ;\" \"id:{id},phase:1,pass,nolog,t:none,chain,{}\"",
                         ctls.join(",")
                     );
                     let _ = writeln!(
                         self.before,
-                        "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:urlDecodeUni,t:normalizePathWin\""
+                        "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
                     );
                 }
                 Some(_) => {
                     let _ = writeln!(self.before, "{},chain,{}\"", scope(id, ""), ctls.join(","));
                     let _ = writeln!(
                         self.before,
-                        "  SecRule REQUEST_FILENAME \"!@contains ;\" \"t:none,t:urlDecodeUni,chain\""
+                        "  SecRule REQUEST_FILENAME \"!@contains ;\" \"t:none,chain\""
                     );
                     let _ = writeln!(
                         self.before,
-                        "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:urlDecodeUni,t:normalizePathWin\""
+                        "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
                     );
                 }
             }
@@ -509,6 +514,8 @@ mod tests {
             "/editor/..%5cadmin",
             "/editor;v=1/admin",
             "/editor%3bv=1/admin",
+            "/api/%252e%252e/editor",
+            "/api/%u002e%u002e/editor",
         ] {
             assert!(
                 check(&waf, "app.example.com", "POST", bypass_path, form, xss),

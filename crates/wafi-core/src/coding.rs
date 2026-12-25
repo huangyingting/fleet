@@ -23,6 +23,8 @@ pub enum CodingError {
     TooLarge,
     /// Not valid data for its coding.
     Corrupt,
+    /// Global gateway body memory budget was exhausted mid-decompression.
+    BudgetExceeded,
 }
 
 impl CodingError {
@@ -31,6 +33,7 @@ impl CodingError {
             Self::Unsupported(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Corrupt => StatusCode::BAD_REQUEST,
+            Self::BudgetExceeded => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -39,6 +42,7 @@ impl CodingError {
             Self::Unsupported(coding) => format!("request content coding {coding} is not accepted"),
             Self::TooLarge => "request body too large".into(),
             Self::Corrupt => "request body does not match its Content-Encoding".into(),
+            Self::BudgetExceeded => "gateway body buffer capacity reached".into(),
         }
     }
 }
@@ -66,50 +70,191 @@ pub fn decoded<'a>(
     body: &'a [u8],
     limit: usize,
 ) -> Result<Cow<'a, [u8]>, CodingError> {
+    decoded_with_budget(headers, body, limit, None).map(|(out, _)| out)
+}
+
+/// Like [`decoded`], reserving decoded bytes incrementally from `budget`
+/// during decompression so concurrent compressed bodies cannot bypass the
+/// global body memory budget before allocation finishes.
+pub fn decoded_with_budget<'a>(
+    headers: &HeaderMap,
+    body: &'a [u8],
+    limit: usize,
+    budget: Option<&std::sync::Arc<crate::bulkhead::MemoryBudget>>,
+) -> Result<(Cow<'a, [u8]>, Option<crate::bulkhead::MemoryPermit>), CodingError> {
     let codings = codings(headers);
     if codings.is_empty() {
-        return Ok(Cow::Borrowed(body));
+        return Ok((Cow::Borrowed(body), None));
     }
     if codings.len() > MAX_LAYERS {
         return Err(CodingError::Unsupported(codings.join(", ")));
     }
     let mut data = body.to_vec();
+    let mut permit: Option<crate::bulkhead::MemoryPermit> = None;
     // The last coding applied is the first to undo.
     for coding in codings.iter().rev() {
-        data = decode(coding, &data, limit)?;
+        let (next_data, next_permit) = decode(coding, &data, limit, budget)?;
+        data = next_data;
+        permit = next_permit;
     }
-    Ok(Cow::Owned(data))
+    Ok((Cow::Owned(data), permit))
 }
 
-fn decode(coding: &str, data: &[u8], limit: usize) -> Result<Vec<u8>, CodingError> {
+fn decode(
+    coding: &str,
+    data: &[u8],
+    limit: usize,
+    budget: Option<&std::sync::Arc<crate::bulkhead::MemoryBudget>>,
+) -> Result<(Vec<u8>, Option<crate::bulkhead::MemoryPermit>), CodingError> {
+    if data.is_empty() {
+        return Err(CodingError::Corrupt);
+    }
     match coding {
-        "gzip" | "x-gzip" => read_all(flate2::read::MultiGzDecoder::new(data), limit),
+        "gzip" | "x-gzip" => {
+            let mut dec = flate2::bufread::MultiGzDecoder::new(data);
+            let res = read_all(&mut dec, limit, budget)?;
+            if !dec.into_inner().is_empty() {
+                return Err(CodingError::Corrupt);
+            }
+            Ok(res)
+        }
         // HTTP's deflate is zlib (RFC 9110 §8.4.1.2); some clients send raw
-        // deflate, which decoders such as Node's also accept.
-        "deflate" => match read_all(flate2::read::ZlibDecoder::new(data), limit) {
-            Err(CodingError::Corrupt) => read_all(flate2::read::DeflateDecoder::new(data), limit),
-            other => other,
-        },
-        "br" => read_all(brotli_decompressor::Decompressor::new(data, 4096), limit),
+        // deflate, which decoders such as Node's also accept. Both paths
+        // require consuming every input byte so trailing payloads cannot
+        // smuggle past WAF inspection.
+        "deflate" => {
+            let zlib_res = (|| {
+                let mut dec = flate2::bufread::ZlibDecoder::new(data);
+                let res = read_all(&mut dec, limit, budget)?;
+                if dec.total_in() as usize != data.len() || !dec.into_inner().is_empty() {
+                    return Err(CodingError::Corrupt);
+                }
+                Ok(res)
+            })();
+            match zlib_res {
+                Err(CodingError::Corrupt) => {
+                    let mut dec = flate2::bufread::DeflateDecoder::new(data);
+                    let res = read_all(&mut dec, limit, budget)?;
+                    if dec.total_in() as usize != data.len() || !dec.into_inner().is_empty() {
+                        return Err(CodingError::Corrupt);
+                    }
+                    Ok(res)
+                }
+                other => other,
+            }
+        }
+        "br" => decode_brotli(data, limit, budget),
         "zstd" => {
-            let decoder =
-                zstd::stream::read::Decoder::new(data).map_err(|_| CodingError::Corrupt)?;
-            read_all(decoder, limit)
+            let mut decoder =
+                zstd::stream::read::Decoder::with_buffer(data).map_err(|_| CodingError::Corrupt)?;
+            // Cap the zstd decompression window relative to `limit` (1 KiB..=4 MiB)
+            // so a 20-byte frame cannot force libzstd's default 128 MiB window
+            // allocation per concurrent request.
+            let max_wlog = limit
+                .max(1024)
+                .next_power_of_two()
+                .trailing_zeros()
+                .clamp(10, 22);
+            decoder
+                .window_log_max(max_wlog)
+                .map_err(|_| CodingError::Corrupt)?;
+            let res = read_all(&mut decoder, limit, budget)?;
+            if !decoder.finish().is_empty() {
+                return Err(CodingError::Corrupt);
+            }
+            Ok(res)
         }
         other => Err(CodingError::Unsupported(other.to_string())),
     }
 }
 
-fn read_all(reader: impl Read, limit: usize) -> Result<Vec<u8>, CodingError> {
+fn decode_brotli(
+    data: &[u8],
+    limit: usize,
+    budget: Option<&std::sync::Arc<crate::bulkhead::MemoryBudget>>,
+) -> Result<(Vec<u8>, Option<crate::bulkhead::MemoryPermit>), CodingError> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+
+    let mut state = BrotliState::new(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let mut available_in = data.len();
+    let mut input_offset = 0usize;
+    let mut total_out = 0usize;
     let mut out = Vec::new();
-    reader
-        .take(limit as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|_| CodingError::Corrupt)?;
-    if out.len() > limit {
-        return Err(CodingError::TooLarge);
+    let mut permit = match budget {
+        Some(b) => Some(b.try_reserve(0).ok_or(CodingError::BudgetExceeded)?),
+        None => None,
+    };
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut available_out = buf.len();
+        let mut output_offset = 0usize;
+        let res = BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            data,
+            &mut available_out,
+            &mut output_offset,
+            &mut buf,
+            &mut total_out,
+            &mut state,
+        );
+        if output_offset > 0 {
+            if out.len().saturating_add(output_offset) > limit {
+                return Err(CodingError::TooLarge);
+            }
+            if let Some(p) = permit.as_mut()
+                && !p.try_grow(output_offset)
+            {
+                return Err(CodingError::BudgetExceeded);
+            }
+            out.extend_from_slice(&buf[..output_offset]);
+        }
+        match res {
+            BrotliResult::ResultSuccess => {
+                if available_in != 0 || input_offset != data.len() {
+                    return Err(CodingError::Corrupt);
+                }
+                return Ok((out, permit));
+            }
+            BrotliResult::NeedsMoreOutput => continue,
+            BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => {
+                return Err(CodingError::Corrupt);
+            }
+        }
     }
-    Ok(out)
+}
+
+fn read_all(
+    mut reader: impl Read,
+    limit: usize,
+    budget: Option<&std::sync::Arc<crate::bulkhead::MemoryBudget>>,
+) -> Result<(Vec<u8>, Option<crate::bulkhead::MemoryPermit>), CodingError> {
+    let mut out = Vec::new();
+    let mut permit = match budget {
+        Some(b) => Some(b.try_reserve(0).ok_or(CodingError::BudgetExceeded)?),
+        None => None,
+    };
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).map_err(|_| CodingError::Corrupt)?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > limit {
+            return Err(CodingError::TooLarge);
+        }
+        if let Some(p) = permit.as_mut()
+            && !p.try_grow(n)
+        {
+            return Err(CodingError::BudgetExceeded);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok((out, permit))
 }
 
 #[cfg(test)]
@@ -223,5 +368,50 @@ mod tests {
             CodingError::TooLarge.status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[test]
+    fn trailing_bytes_and_budget_exhaustion_are_rejected() {
+        let trailing = b"TRAILING";
+        let mut gz = gzip(TEXT);
+        gz.extend_from_slice(trailing);
+        assert_eq!(
+            decoded(&headers("gzip"), &gz, 1024),
+            Err(CodingError::Corrupt)
+        );
+
+        let mut zl = zlib(TEXT);
+        zl.extend_from_slice(trailing);
+        assert_eq!(
+            decoded(&headers("deflate"), &zl, 1024),
+            Err(CodingError::Corrupt)
+        );
+
+        let mut raw = raw_deflate(TEXT);
+        raw.extend_from_slice(trailing);
+        assert_eq!(
+            decoded(&headers("deflate"), &raw, 1024),
+            Err(CodingError::Corrupt)
+        );
+
+        let mut br = brotli(TEXT);
+        br.extend_from_slice(trailing);
+        assert_eq!(
+            decoded(&headers("br"), &br, 1024),
+            Err(CodingError::Corrupt)
+        );
+
+        let mut zs = zstd::encode_all(TEXT, 3).unwrap();
+        zs.extend_from_slice(trailing);
+        assert_eq!(
+            decoded(&headers("zstd"), &zs, 1024),
+            Err(CodingError::Corrupt)
+        );
+
+        let budget = crate::bulkhead::MemoryBudget::new(16, None);
+        assert!(matches!(
+            decoded_with_budget(&headers("gzip"), &gzip(TEXT), 1024, Some(&budget)),
+            Err(CodingError::BudgetExceeded)
+        ));
     }
 }

@@ -10,11 +10,7 @@ use arc_swap::ArcSwap;
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
 pub(crate) use wafi_core::{is_forbidden_backend_ip, is_forbidden_metadata_host};
 
-/// Validate a node backend `base_url` as a strict `http://` or `https://`
-/// origin-only URL (no userinfo, path, query, or fragment) and reject
-/// unspecified, multicast, broadcast, link-local, or cloud-metadata targets.
-/// Returns the canonical origin (`scheme://host[:port]`).
-pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
+fn validate_backend_url_common(raw: &str) -> Result<wafi_http::url::Url, String> {
     let url = wafi_http::url::Url::parse(raw).map_err(|e| {
         if e.starts_with("unsupported scheme") {
             "base_url scheme must be http or https".to_string()
@@ -25,11 +21,11 @@ pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("base_url must not contain userinfo".into());
     }
+    if url.port() == Some(0) {
+        return Err("base_url has invalid port 0".into());
+    }
     if url.query().is_some() || url.fragment().is_some() {
         return Err("base_url must not contain query or fragment".into());
-    }
-    if !matches!(url.path(), "" | "/") {
-        return Err("base_url must be origin-only with no path".into());
     }
     let host_str = url.host_str();
     let host_str = host_str.as_str();
@@ -44,7 +40,27 @@ pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
     } else if is_forbidden_metadata_host(unbracketed) {
         return Err("base_url targets a forbidden metadata host".into());
     }
+    Ok(url)
+}
+
+/// Validate a node backend `base_url` as a strict `http://` or `https://`
+/// origin-only URL (no userinfo, path, query, or fragment) and reject
+/// unspecified, multicast, broadcast, link-local, or cloud-metadata targets.
+/// Returns the canonical origin (`scheme://host[:port]`).
+pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
+    let url = validate_backend_url_common(raw)?;
+    if !matches!(url.path(), "" | "/") {
+        return Err("base_url must be origin-only with no path".into());
+    }
     Ok(url.origin())
+}
+
+/// Validate an external provider `base_url` (which may include a version or
+/// deployment path prefix such as `/v1` or `/openai/v1`) against SSRF,
+/// userinfo smuggling, query/fragment injection, and forbidden hosts/IPs.
+pub fn validate_provider_base_url(raw: &str) -> Result<String, String> {
+    let url = validate_backend_url_common(raw)?;
+    Ok(url.to_string().trim_end_matches('/').to_string())
 }
 
 pub struct NodeRuntime {
@@ -472,5 +488,31 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, UpdateError::InvalidNode { id, .. } if id == "bad"));
+
+        // Provider URLs allow version path prefixes while rejecting SSRF targets.
+        for ok in [
+            "https://api.openai.com/v1",
+            "https://my-res.openai.azure.com/openai/v1/",
+            "http://10.0.0.5:8000/v1",
+        ] {
+            assert!(
+                validate_provider_base_url(ok).is_ok(),
+                "expected valid provider URL: {ok}"
+            );
+        }
+        for bad in [
+            "http://169.254.169.254/v1",
+            "https://metadata.google.internal/v1",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com:0/v1",
+            "https://api.openai.com/v1?x=1",
+            "https://api.openai.com/v1#frag",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_provider_base_url(bad).is_err(),
+                "expected invalid provider URL: {bad}"
+            );
+        }
     }
 }

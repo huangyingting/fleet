@@ -255,7 +255,27 @@ impl Cache {
     /// storing what may be stored.
     pub async fn serve<F, Fut>(
         self: &Arc<Self>,
+        req: Request,
+        authenticated: bool,
+        inner: F,
+    ) -> Response
+    where
+        F: FnOnce(Request) -> Fut,
+        Fut: std::future::Future<Output = Response>,
+    {
+        self.serve_with_vary_headers(req, None, authenticated, inner)
+            .await
+    }
+
+    /// Like [`Self::serve`], evaluating `Vary` variant keys against
+    /// `vary_headers` (the canonical upstream-visible headers after
+    /// sanitization, `X-Forwarded-*` synthesis, and request header rules)
+    /// when supplied, preventing cache poisoning via spoofed headers that are
+    /// stripped or rewritten before reaching the origin.
+    pub async fn serve_with_vary_headers<F, Fut>(
+        self: &Arc<Self>,
         mut req: Request,
+        vary_headers: Option<HeaderMap>,
         authenticated: bool,
         inner: F,
     ) -> Response
@@ -278,12 +298,15 @@ impl Cache {
             d.no_cache || d.no_store || d.max_age == Some(0)
         };
         let mut stale = None;
-        if !client_no_cache && let Some(entry) = self.lookup(&key, req.headers(), authenticated) {
-            if entry.fresh() {
-                self.count("hit");
-                return self.answer(&entry, &req, "hit");
+        if !client_no_cache {
+            let vary_ref = vary_headers.as_ref().unwrap_or_else(|| req.headers());
+            if let Some(entry) = self.lookup(&key, vary_ref, authenticated) {
+                if entry.fresh() {
+                    self.count("hit");
+                    return self.answer(&entry, &req, "hit");
+                }
+                stale = Some(entry);
             }
-            stale = Some(entry);
         }
         // One miss at a time per entry; the others wait for its response.
         let mut fill = None;
@@ -296,7 +319,8 @@ impl Cache {
                     locks: self.locks.clone(),
                     guard: Some(guard),
                 });
-                if let Some(entry) = self.lookup(&key, req.headers(), authenticated)
+                let vary_ref = vary_headers.as_ref().unwrap_or_else(|| req.headers());
+                if let Some(entry) = self.lookup(&key, vary_ref, authenticated)
                     && entry.fresh()
                 {
                     self.count("hit");
@@ -304,9 +328,10 @@ impl Cache {
                 }
             }
         }
-        // The client's own headers (answers and variants go by them, not by
-        // the conditions added below).
-        let request_headers = req.headers().clone();
+        // The client's own headers (conditional validators go by them) and
+        // canonical upstream-visible headers (Vary variants go by them).
+        let client_headers = req.headers().clone();
+        let vary_snapshot = vary_headers.unwrap_or_else(|| client_headers.clone());
         // Revalidate a stale entry, unless the client brought its own
         // conditions.
         let client_conditional = req.headers().contains_key(header::IF_NONE_MATCH)
@@ -332,17 +357,17 @@ impl Cache {
 
         if let Some(entry) = &stale {
             if revalidating && status == StatusCode::NOT_MODIFIED {
-                match self.refresh(entry, response.headers(), authenticated, &request_headers) {
+                match self.refresh(entry, response.headers(), authenticated, &vary_snapshot) {
                     Ok(refreshed) => {
                         if refreshed.vary != entry.vary {
                             self.evict_variant(&key, &entry.vary);
                         }
-                        self.put(&key, refreshed.clone(), &request_headers);
+                        self.put(&key, refreshed.clone(), &vary_snapshot);
                         self.count("revalidated");
                         return self.respond(
                             &refreshed,
                             &method,
-                            &request_headers,
+                            &client_headers,
                             "hit; fwd=stale; fwd-status=304",
                         );
                     }
@@ -378,7 +403,7 @@ impl Cache {
                 return self.respond(
                     entry,
                     &method,
-                    &request_headers,
+                    &client_headers,
                     "hit; fwd=stale; fwd-status=error",
                 );
             }
@@ -407,7 +432,7 @@ impl Cache {
                         key,
                         status: parts.status,
                         headers: stored_headers(&parts.headers),
-                        request: request_headers,
+                        request: vary_snapshot,
                         policy,
                         _fill: fill,
                     }),

@@ -524,6 +524,73 @@ async fn add_credentials(
     }
 }
 
+/// Compute the canonical headers that the proxy would send upstream for
+/// `req` (sanitized hop-by-hop/forwarding headers, authoritative `Host`,
+/// `X-Forwarded-*`/`X-Real-IP`/`X-Forwarded-Prefix`, verified `Client-Cert*`,
+/// and site/route request header rules) without mutating `req`, so shared
+/// cache `Vary` lookups and variant storage key off the exact headers the
+/// origin observes.
+pub(crate) fn canonical_cache_headers(
+    app: &App,
+    site: &Site,
+    peer: SocketAddr,
+    host: &str,
+    req: &Request,
+) -> HeaderMap {
+    let ctx = req
+        .extensions()
+        .get::<RequestContext>()
+        .cloned()
+        .unwrap_or_else(|| crate::guard::context(app, peer, req));
+    let mut headers = upstream_headers(app, req.headers(), ctx.ip, host, false);
+    if site.forward_client_cert
+        && let Some(cert) = req
+            .extensions()
+            .get::<Arc<crate::edge::TlsInfo>>()
+            .and_then(|t| t.client_cert.as_ref())
+    {
+        let (leaf, chain) = cert.rfc9440();
+        headers.insert(HeaderName::from_static("client-cert"), leaf);
+        if let Some(chain) = chain {
+            headers.insert(HeaderName::from_static("client-cert-chain"), chain);
+        }
+    }
+    let trace_id = req
+        .extensions()
+        .get::<crate::trace::TraceContext>()
+        .map(|t| t.trace_id())
+        .unwrap_or_default();
+    let vars = crate::rules::Vars {
+        client_ip: ctx.ip.to_string(),
+        host,
+        method: req.method().as_str(),
+        path: req.uri().path(),
+        query: req.uri().query().unwrap_or(""),
+        scheme: if app.config.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        },
+        request_id: &ctx.request_id,
+        trace_id: &trace_id,
+        principal: req
+            .extensions()
+            .get::<crate::ext::Principal>()
+            .map_or("", |p| p.id.as_str()),
+    };
+    if let Some(route) = site.route(req.uri().path()) {
+        let path_and_query = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        let (_, stripped) = route.upstream_target(path_and_query);
+        forwarded_prefix(&mut headers, stripped);
+        if !site.rules.headers.request.is_empty() || !route.headers.request.is_empty() {
+            crate::rules::apply_request(site, route, &mut headers, &vars);
+        }
+    } else if !site.rules.headers.request.is_empty() {
+        site.rules.headers.request.apply(&mut headers, &vars);
+    }
+    headers
+}
+
 /// The rest of what a request to an upstream carries: the client
 /// certificate (RFC 9440, `forward_client_cert`), the trace context, and
 /// the site's and route's header rules.
@@ -1459,11 +1526,12 @@ async fn handle_inner(
     let schema = inspection
         .as_ref()
         .and_then(|i| i.schema_for(req.method().as_str(), path));
+    let multiple_content_types = req.headers().get_all(header::CONTENT_TYPE).iter().count() > 1;
     let antivirus = if has_body {
         inspection
             .as_ref()
             .filter(|i| {
-                i.scan_uploads && crate::security::antivirus::scannable(content_type.as_deref())
+                i.scan_uploads && crate::security::antivirus::scannable_headers(req.headers())
             })
             .and(policy.antivirus.as_ref())
     } else {
@@ -1562,20 +1630,28 @@ async fn handle_inner(
         mem_permit.shrink_to(bytes.len());
         _mem_permit = Some(mem_permit);
         // Everything below inspects the body as the upstream will read it.
+        // Decoded bytes are reserved incrementally from `app.body_budget`
+        // during decompression so compressed bodies cannot burst past the
+        // gateway memory cap before the permit check runs.
         let mut _decoded_permit: Option<crate::bulkhead::MemoryPermit> = None;
-        let inspected = match crate::coding::decoded(&parts.headers, &bytes, site.max_body_bytes) {
-            Ok(std::borrow::Cow::Borrowed(_)) => bytes.clone(),
-            Ok(std::borrow::Cow::Owned(decoded)) => {
-                let Some(dp) = app.body_budget.try_reserve(decoded.len()) else {
-                    app.metrics
-                        .bulkhead_rejected
-                        .with_label_values(&[site.name.as_str(), "memory"])
-                        .inc();
-                    log.finish(&app, &site, 503, None, "rejected:memory_budget");
-                    return shed_503(1, "gateway body buffer capacity reached");
-                };
-                _decoded_permit = Some(dp);
+        let inspected = match crate::coding::decoded_with_budget(
+            &parts.headers,
+            &bytes,
+            site.max_body_bytes,
+            Some(&app.body_budget),
+        ) {
+            Ok((std::borrow::Cow::Borrowed(_), _)) => bytes.clone(),
+            Ok((std::borrow::Cow::Owned(decoded), dp)) => {
+                _decoded_permit = dp;
                 Bytes::from(decoded)
+            }
+            Err(crate::coding::CodingError::BudgetExceeded) => {
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), "memory"])
+                    .inc();
+                log.finish(&app, &site, 503, None, "rejected:memory_budget");
+                return shed_503(1, "gateway body buffer capacity reached");
             }
             Err(e) => {
                 let event = SecurityEvent::new(
@@ -1641,13 +1717,13 @@ async fn handle_inner(
                 .into_response();
         }
         if let Some(av) = antivirus {
-            match Box::pin(crate::security::antivirus::scan_body(
-                av,
-                content_type.as_deref(),
-                &inspected,
-            ))
-            .await
-            {
+            // If multiple Content-Type headers were supplied, pass `None` so
+            // `scan_body` scans the full raw body instead of trusting only the
+            // first header's boundary parameter.
+            let av_ct = (!multiple_content_types)
+                .then_some(content_type.as_deref())
+                .flatten();
+            match Box::pin(crate::security::antivirus::scan_body(av, av_ct, &inspected)).await {
                 Ok(crate::security::antivirus::Scan::Clean) => {}
                 Ok(crate::security::antivirus::Scan::Infected { signature, part }) => {
                     tracing::warn!(%ip, site = %site.name, %signature, %part, "malware upload blocked");

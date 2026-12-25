@@ -62,9 +62,12 @@ impl Files {
         let found = match self.resolve(path).await {
             Some(Target::File(file)) => self.open(&file, headers).await,
             Some(Target::Directory) => {
+                // Collapse any leading `/` or `\` so `GET //<dir>` cannot emit a
+                // protocol-relative `Location: //<dir>/` open redirect.
+                let clean = path.trim_start_matches(['/', '\\']);
                 let location = match query {
-                    Some(q) => format!("{path}/?{q}"),
-                    None => format!("{path}/"),
+                    Some(q) => format!("/{clean}/?{q}"),
+                    None => format!("/{clean}/"),
                 };
                 return redirect(&location);
             }
@@ -555,6 +558,13 @@ mod tests {
             .await;
         assert_eq!(r.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(r.headers()[header::LOCATION], "/sub/?x=1");
+
+        // Protocol-relative leading slashes must never produce an open redirect.
+        let r = files
+            .serve(&Method::GET, "//sub", None, &HeaderMap::new())
+            .await;
+        assert_eq!(r.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(r.headers()[header::LOCATION], "/sub/");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

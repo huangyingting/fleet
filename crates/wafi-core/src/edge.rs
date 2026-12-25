@@ -1115,7 +1115,7 @@ pub fn tls_config(app: &App) -> anyhow::Result<Option<TlsSetup>> {
                 !groups.is_empty() || on_demand.is_some(),
                 "ACME needs [tls] domains, sites with hosts, or on_demand"
             );
-            let acme = crate::acme::Acme::new(tls, groups, app.client.clone())?;
+            let acme = crate::acme::Acme::new(tls, groups, app.client.clone(), app.imds.clone())?;
             acme.spawn();
             tracing::info!("TLS with automatic certificates");
             Some(TlsSetup {

@@ -71,6 +71,11 @@ impl LlmConfig {
             providers.len() == self.providers.len(),
             "duplicate provider names"
         );
+        for provider in &self.providers {
+            crate::nodes::validate_provider_base_url(&provider.base_url).map_err(|reason| {
+                anyhow::anyhow!("provider {} invalid base_url: {reason}", provider.name)
+            })?;
+        }
         let pools: HashSet<&str> = self.pools.iter().map(|p| p.name.as_str()).collect();
         ensure!(pools.len() == self.pools.len(), "duplicate pool names");
         for pool in &self.pools {

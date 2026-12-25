@@ -90,14 +90,33 @@ async fn run(
 ) -> Result<Status, Status> {
     let unavailable = |e: anyhow::Error| (code::UNAVAILABLE, format!("{e:#}"));
     let client = h2_client().map_err(unavailable)?;
+    let valid_service = !request.service.is_empty()
+        && !request.service.contains("..")
+        && request
+            .service
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let valid_method = !request.method.is_empty()
+        && request
+            .method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if !valid_service || !valid_method {
+        return Err((code::INTERNAL, "invalid gRPC service or method name".into()));
+    }
+    let base_url = crate::validate_upstream_url(&request.base)
+        .map_err(|e| (code::INTERNAL, format!("upstream URL: {e}")))?;
     let path = format!("/{}/{}", request.service, request.method);
-    let base: http::Uri = request
-        .base
+    let origin = base_url.origin();
+    let base: http::Uri = origin
         .parse()
         .map_err(|e| (code::INTERNAL, format!("upstream URL: {e}")))?;
+    let authority = base
+        .authority()
+        .ok_or_else(|| (code::INTERNAL, "upstream URL missing authority".into()))?;
     let uri = http::Uri::builder()
-        .scheme(base.scheme_str().unwrap_or("http"))
-        .authority(base.authority().map(|a| a.as_str()).unwrap_or("localhost"))
+        .scheme(base_url.scheme())
+        .authority(authority.as_str())
         .path_and_query(path.as_str())
         .build()
         .map_err(|e| (code::INTERNAL, format!("method path: {e}")))?;
@@ -111,7 +130,9 @@ async fn run(
         if let (Ok(name), Ok(value)) = (
             http::HeaderName::from_bytes(k.as_bytes()),
             http::HeaderValue::from_bytes(v),
-        ) {
+        ) && !crate::is_forbidden_plugin_call_header(&name)
+            && name != http::header::CONTENT_TYPE
+        {
             builder = builder.header(name, value);
         }
     }
@@ -345,7 +366,11 @@ fn h2_client() -> anyhow::Result<wafi_http::h2::client::H2Client> {
         connect_timeout: Duration::from_secs(5),
         ..Default::default()
     };
-    let client = wafi_http::h2::client::H2Client::new(tls, cfg);
+    let client = wafi_http::h2::client::H2Client::with_dns_resolver(
+        tls,
+        cfg,
+        std::sync::Arc::new(wafi_core::SafeBackendDnsResolver),
+    );
     Ok(CLIENT.get_or_init(|| client).clone())
 }
 

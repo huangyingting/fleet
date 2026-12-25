@@ -103,6 +103,20 @@ impl Map {
         Self(members)
     }
 
+    /// Members in any order; rejects any repeated key.
+    fn from_members_unique(mut members: Vec<(String, Value)>) -> Result<Self, ()> {
+        if !members
+            .windows(2)
+            .all(|w| cmp_keys(&w[0].0, &w[1].0).is_lt())
+        {
+            members.sort_by(|a, b| cmp_keys(&a.0, &b.0));
+            if members.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(());
+            }
+        }
+        Ok(Self(members))
+    }
+
     /// The place of `key`.
     pub fn index_of(&self, key: &str) -> Option<usize> {
         // Small objects, the usual: lengths rule most out.
@@ -887,6 +901,15 @@ impl Value {
 
     /// Strict JSON text.
     pub fn parse(text: &str) -> Result<Value, ParseError> {
+        Self::parse_with(text, false)
+    }
+
+    /// Strict JSON text rejecting duplicate object keys at any depth.
+    pub fn parse_unique(text: &str) -> Result<Value, ParseError> {
+        Self::parse_with(text, true)
+    }
+
+    fn parse_with(text: &str, reject_duplicates: bool) -> Result<Value, ParseError> {
         // The thread's scratch space, kept from one document to the next
         // (up to a size).
         let (items, members, unescaped) = SCRATCH.take();
@@ -895,6 +918,7 @@ impl Value {
             text,
             at: 0,
             scan: scan::Path::chosen(),
+            reject_duplicates,
             items,
             members,
             unescaped,
@@ -920,6 +944,17 @@ impl Value {
             message: "not UTF-8".into(),
         })?;
         Self::parse(text)
+    }
+
+    /// Strict JSON, as bytes (UTF-8), rejecting duplicate object keys so
+    /// schema validation cannot be bypassed via parser key-precedence
+    /// differentials (first-key-wins vs last-key-wins).
+    pub fn parse_bytes_unique(bytes: &[u8]) -> Result<Value, ParseError> {
+        let text = scan::Path::chosen().text(bytes).map_err(|e| ParseError {
+            at: e.valid_up_to(),
+            message: "not UTF-8".into(),
+        })?;
+        Self::parse_unique(text)
     }
 }
 
@@ -1052,6 +1087,7 @@ struct Reader<'a> {
     text: &'a str,
     at: usize,
     scan: scan::Path,
+    reject_duplicates: bool,
     /// The items and members of the arrays and objects being read, so
     /// each gets one allocation of its size (no growing).
     items: Vec<Value>,
@@ -1705,9 +1741,14 @@ impl Reader<'_> {
                         Some(b',') => self.at += 1,
                         Some(b'}') => {
                             self.at += 1;
+                            let members = self.members.split_off(start);
+                            if self.reject_duplicates {
+                                let map = Map::from_members_unique(members)
+                                    .map_err(|()| self.error("duplicate object key"))?;
+                                return Ok(Value::Object(map));
+                            }
                             // A repeated key: the last one counts (as with
                             // serde_json).
-                            let members = self.members.split_off(start);
                             return Ok(Value::Object(Map::from_members(members)));
                         }
                         _ => return Err(self.error("expected , or }")),

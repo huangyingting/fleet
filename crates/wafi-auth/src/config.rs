@@ -59,6 +59,48 @@ fn default_true() -> bool {
     true
 }
 
+/// Validate an OAuth/OIDC/admin URL: must parse via WHATWG `Url`, have no
+/// userinfo or port 0, never target forbidden cloud-metadata/internal hosts
+/// or forbidden backend IPs, and use `https://` (or `http://` strictly on
+/// exact loopback `localhost` / `127.0.0.0/8` / `::1`).
+pub(crate) fn validate_auth_url(raw: &str, label: &str) -> anyhow::Result<wafi_http::url::Url> {
+    let parsed =
+        wafi_http::url::Url::parse(raw).map_err(|e| anyhow::anyhow!("{label} is invalid: {e}"))?;
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "{label} must not contain userinfo"
+    );
+    ensure!(parsed.port() != Some(0), "{label} has invalid port 0");
+    let is_loopback = match parsed.host() {
+        wafi_http::url::Host::Domain(d) => {
+            ensure!(
+                !wafi_core::is_forbidden_metadata_host(d),
+                "{label} cannot target metadata host {d}"
+            );
+            d == "localhost"
+        }
+        wafi_http::url::Host::Ipv4(v4) => {
+            ensure!(
+                !wafi_core::is_forbidden_backend_ip(std::net::IpAddr::V4(*v4)),
+                "{label} cannot target forbidden IP {v4}"
+            );
+            v4.is_loopback()
+        }
+        wafi_http::url::Host::Ipv6(v6) => {
+            ensure!(
+                !wafi_core::is_forbidden_backend_ip(std::net::IpAddr::V6(*v6)),
+                "{label} cannot target forbidden IP {v6}"
+            );
+            v6.is_loopback()
+        }
+    };
+    ensure!(
+        parsed.scheme() == "https" || is_loopback,
+        "{label} must be https (or http on loopback)"
+    );
+    Ok(parsed)
+}
+
 impl AuthConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(entra) = &self.entra {
@@ -67,6 +109,7 @@ impl AuthConfig {
                 !entra.audiences.is_empty(),
                 "entra.audiences must not be empty"
             );
+            validate_auth_url(&entra.jwks_url, "entra.jwks_url")?;
         }
         let mut names: HashSet<&str> = HashSet::new();
         if self.entra.is_some() {
@@ -109,14 +152,11 @@ impl AuthConfig {
                 .chain(&o.jwks_url)
                 .chain(o.introspection.as_ref().map(|i| &i.url))
             {
-                ensure!(
-                    url.starts_with("https://")
-                        || url.starts_with("http://127.0.0.1")
-                        || url.starts_with("http://localhost"),
-                    "oauth {}: {url} must be https",
-                    o.name
-                );
+                validate_auth_url(url, &format!("oauth {} url", o.name))?;
             }
+        }
+        if let Some(admin) = &self.admin_auth {
+            admin.validate()?;
         }
         Ok(())
     }
@@ -371,5 +411,37 @@ mod tests {
                 .unwrap_err()
                 .contains("below /")
         );
+    }
+
+    #[test]
+    fn auth_urls_reject_ssrf_userinfo_and_localhost_prefix_confusion() {
+        assert!(validate_auth_url("https://idp.example.com/jwks", "jwks_url").is_ok());
+        assert!(validate_auth_url("http://127.0.0.1:8080/jwks", "jwks_url").is_ok());
+        assert!(validate_auth_url("http://localhost:8080/jwks", "jwks_url").is_ok());
+        for bad in [
+            "http://localhost.evil.com/jwks",
+            "http://127.0.0.1.evil.com/jwks",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://metadata.google.internal/jwks",
+            "https://user:pass@idp.example.com/jwks",
+            "https://idp.example.com:0/jwks",
+            "http://idp.example.com/jwks",
+        ] {
+            assert!(
+                validate_auth_url(bad, "jwks_url").is_err(),
+                "expected auth URL rejection: {bad}"
+            );
+        }
+
+        let bad_admin: AuthConfig =
+            toml::from_str("[admin_auth]\nentra_tenant = \"../evil\"\nclient_id = \"c\"\n")
+                .unwrap();
+        assert!(bad_admin.validate().is_err());
+
+        let bad_entra_jwks: AuthConfig = toml::from_str(
+            "[entra]\ntenants = [\"t\"]\naudiences = [\"a\"]\njwks_url = \"http://169.254.169.254/keys\"\n",
+        )
+        .unwrap();
+        assert!(bad_entra_jwks.validate().is_err());
     }
 }
