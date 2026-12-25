@@ -1,0 +1,10 @@
+# Known failures of tests/ext_modsec_unit.rs (a ratchet), from the run of
+# 2026-12-25 (see ~/wafi-work/reports/test-suites.md):
+#   file<TAB>type:name<TAB>count<TAB>severity<TAB>reason
+# severity: high, medium or low for a bug (reported, owner fixing), or
+# deviation (deliberate, not to be fixed). More failures than listed fail
+# the test; fewer are printed, so the count can come down.
+base64Decode.json	tfn:base64Decode	1	deviation	old strlen-truncating expectation; v3.0.19 (transformation-base64Decode.json, which passes) decodes past the NUL
+base64DecodeExt.json	tfn:base64DecodeExt	1	deviation	pre-3.0.17 rule (`=` after a group's first digit empties it); transformation-base64DecodeExt.json, which passes, is v3.0.19
+cssDecode.json	tfn:cssDecode	1	deviation	expects v2's one space; v3.0.19 css_decode_inplace keeps both, as we do
+escapeSeqDecode.json	tfn:escapeSeqDecode	1	deviation	expects an invalid \x (\xga) to keep its backslash; v3.0.19 escape_seq_decode.cc copies only the byte after it, as we do

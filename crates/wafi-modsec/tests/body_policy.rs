@@ -38,8 +38,37 @@ fn exact_limit_is_allowed_and_partial_overflow_is_visible() {
     assert!(!tx.has_intervention());
 }
 
+/// Without `SecRequestBodyLimitAction`, a body over the limit is rejected,
+/// as v3 rejects; in `DetectionOnly` the body up to the limit is inspected
+/// (ModSecurity's config-body_limits.json).
 #[test]
-fn rejection_discards_overflowing_chunk_and_detection_only_does_not_block() {
+fn an_unset_limit_action_rejects_and_the_body_up_to_the_limit_is_inspected() {
+    for mode in ["On", "DetectionOnly"] {
+        let waf = ModSecurity::from_string(&format!(
+            r#"
+            SecRuleEngine {mode}
+            SecRequestBodyLimit 10
+            SecRule REQUEST_BODY "@streq 12345678ab" "id:1,phase:2,pass"
+        "#
+        ))
+        .unwrap();
+        let mut tx = waf.new_transaction();
+        for chunk in [&b"12345678"[..], b"abcdef", b"XY"] {
+            tx.append_request_body(chunk).unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            if mode == "On" { Some(403) } else { None }
+        );
+        if mode == "DetectionOnly" {
+            tx.process_request_body().unwrap();
+            assert_eq!(tx.matched_rules(), &["1"]);
+        }
+    }
+}
+
+#[test]
+fn rejection_blocks_only_when_the_engine_is_on() {
     for mode in ["On", "DetectionOnly", "Off"] {
         let waf = policy("Reject", mode);
         let mut tx = waf.new_transaction();

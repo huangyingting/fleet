@@ -24,6 +24,7 @@ the rule that set them, as in ModSecurity v3.
 
 ### Fixed
 
+- Without `SecRequestBodyLimitAction` (or `SecResponseBodyLimitAction`), a body over its limit is rejected, as v3.0.19 rejects it, and the body up to the limit is inspected whatever the action. The chunk that crossed the limit was dropped instead: neither inspected nor rejected.
 - `phase:request`, `phase:response` and `phase:logging` (any case) name phases 2, 4 and 5, as v3 reads them; they failed the load.
 - A chain link's `status:` sets the status of the starter's `deny` unless the starter names one.
 - A `SecAction` takes its phase's `SecDefaultAction` `status`, and its `block` runs that default's disruptive action.

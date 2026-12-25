@@ -697,9 +697,10 @@ impl Transaction {
         };
         if data.len() > remaining {
             *flag = true;
-            if action == Some(BodyLimitAction::ProcessPartial) {
-                body.extend_from_slice(&data[..remaining]);
-            } else if action == Some(BodyLimitAction::Reject)
+            // The body up to the limit is inspected whatever the action;
+            // without one, v3 rejects (`RulesSetProperties`).
+            body.extend_from_slice(&data[..remaining]);
+            if action.unwrap_or(BodyLimitAction::Reject) == BodyLimitAction::Reject
                 && self.engine_mode() == RuleEngineMode::On
                 && self.intervention.is_none()
             {
