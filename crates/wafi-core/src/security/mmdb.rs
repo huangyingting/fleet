@@ -48,34 +48,92 @@ const UINT128: u8 = 10;
 const ARRAY: u8 = 11;
 const BOOLEAN: u8 = 14;
 
+/// What is wrong with a file, as decoding finds it: a message and nothing
+/// to allocate, so that the decoder's every step stays cheap (lookups make
+/// thousands); it becomes an `anyhow::Error` where the reader answers.
+#[derive(Debug)]
+pub(crate) struct Bad(&'static str);
+
+impl std::fmt::Display for Bad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Bad {}
+
+type Res<T> = Result<T, Bad>;
+
+/// `ensure!` for [`Bad`].
+macro_rules! check {
+    ($cond:expr, $msg:literal) => {
+        if !$cond {
+            return Err(Bad($msg));
+        }
+    };
+}
+
 impl<'a> Section<'a> {
-    fn byte(&self, at: usize) -> anyhow::Result<u8> {
+    #[inline]
+    fn byte(&self, at: usize) -> Res<u8> {
         self.bytes
             .get(at)
             .copied()
-            .context("MaxMind data ends early")
+            .ok_or(Bad("MaxMind data ends early"))
     }
 
-    fn slice(&self, at: usize, len: usize) -> anyhow::Result<&'a [u8]> {
+    #[inline]
+    fn slice(&self, at: usize, len: usize) -> Res<&'a [u8]> {
         at.checked_add(len)
             .and_then(|end| self.bytes.get(at..end))
-            .context("MaxMind data ends early")
+            .ok_or(Bad("MaxMind data ends early"))
     }
 
     /// The value at `at` (through a pointer, to what it points at) and the
     /// offset after it (after the pointer, for a pointer).
-    fn item(&self, at: usize) -> anyhow::Result<(Item, usize)> {
+    #[inline]
+    fn item(&self, at: usize) -> Res<(Item, usize)> {
         let (item, next) = self.header(at)?;
         if item.kind != POINTER {
             return Ok((item, next));
         }
         let (target, _) = self.header(item.size)?;
-        ensure!(target.kind != POINTER, "MaxMind pointer to a pointer");
+        check!(target.kind != POINTER, "MaxMind pointer to a pointer");
         Ok((target, next))
     }
 
     /// The value at `at` as written (a pointer's `size` is its target).
-    fn header(&self, at: usize) -> anyhow::Result<(Item, usize)> {
+    #[inline]
+    fn header(&self, at: usize) -> Res<(Item, usize)> {
+        // Most values are a control byte and a size under 29 (or a short
+        // pointer): read with one bounds check.
+        if let Some(&[control, next, ..]) = self.bytes.get(at..at + 2) {
+            let kind = control >> 5;
+            let size = usize::from(control & 0x1f);
+            if kind == POINTER && (control >> 3) & 3 == 0 {
+                let target = (usize::from(control & 7) << 8) | usize::from(next);
+                let item = Item {
+                    kind,
+                    size: target,
+                    start: at + 2,
+                };
+                return Ok((item, at + 2));
+            }
+            if kind > POINTER && size < 29 {
+                let start = at + 1;
+                let payload = if matches!(kind, MAP | BOOLEAN) {
+                    0
+                } else {
+                    size
+                };
+                check!(
+                    start + payload <= self.bytes.len(),
+                    "MaxMind data ends early"
+                );
+                let item = Item { kind, size, start };
+                return Ok((item, start + payload));
+            }
+        }
         let control = self.byte(at)?;
         let mut at = at + 1;
         let mut kind = control >> 5;
@@ -100,25 +158,19 @@ impl<'a> Section<'a> {
             kind = self
                 .byte(at)?
                 .checked_add(7)
-                .context("MaxMind type out of range")?;
+                .ok_or(Bad("MaxMind type out of range"))?;
             at += 1;
-            ensure!((8..=15).contains(&kind), "MaxMind type {kind} unknown");
+            check!((8..=15).contains(&kind), "MaxMind type unknown");
         }
         let mut size = usize::from(control & 0x1f);
-        match size {
-            29 => {
-                size = 29 + self.be(at, 1)?;
-                at += 1;
-            }
-            30 => {
-                size = 285 + self.be(at, 2)?;
-                at += 2;
-            }
-            31 => {
-                size = 65_821 + self.be(at, 3)?;
-                at += 3;
-            }
-            _ => {}
+        if size >= 29 {
+            let (base, len) = match size {
+                29 => (29, 1),
+                30 => (285, 2),
+                _ => (65_821, 3),
+            };
+            size = base + self.be(at, len)?;
+            at += len;
         }
         let payload = match kind {
             MAP | ARRAY | BOOLEAN => 0,
@@ -136,7 +188,8 @@ impl<'a> Section<'a> {
     }
 
     /// `len` bytes from `at`, big-endian.
-    fn be(&self, at: usize, len: usize) -> anyhow::Result<usize> {
+    #[inline]
+    fn be(&self, at: usize, len: usize) -> Res<usize> {
         Ok(self
             .slice(at, len)?
             .iter()
@@ -144,8 +197,8 @@ impl<'a> Section<'a> {
     }
 
     /// The offset after the value at `at`.
-    fn skip(&self, at: usize, depth: usize) -> anyhow::Result<usize> {
-        ensure!(depth <= MAX_DEPTH, "MaxMind data nested too deep");
+    fn skip(&self, at: usize, depth: usize) -> Res<usize> {
+        check!(depth <= MAX_DEPTH, "MaxMind data nested too deep");
         let (item, mut next) = self.header(at)?;
         match item.kind {
             MAP => {
@@ -164,41 +217,47 @@ impl<'a> Section<'a> {
         Ok(next)
     }
 
-    fn string(&self, item: Item) -> anyhow::Result<&'a str> {
-        ensure!(item.kind == STRING, "MaxMind value is not a string");
-        std::str::from_utf8(self.slice(item.start, item.size)?)
-            .context("MaxMind string is not UTF-8")
+    /// A string's bytes (map keys, compared as bytes, need no more).
+    #[inline]
+    fn string_bytes(&self, item: Item) -> Res<&'a [u8]> {
+        check!(item.kind == STRING, "MaxMind value is not a string");
+        self.slice(item.start, item.size)
     }
 
-    fn unsigned(&self, item: Item) -> anyhow::Result<u64> {
+    fn string(&self, item: Item) -> Res<&'a str> {
+        std::str::from_utf8(self.string_bytes(item)?)
+            .map_err(|_| Bad("MaxMind string is not UTF-8"))
+    }
+
+    fn unsigned(&self, item: Item) -> Res<u64> {
         let max = match item.kind {
             UINT16 => 2,
             UINT32 => 4,
             UINT64 => 8,
             UINT128 => 16,
-            _ => bail!("MaxMind value is not an unsigned integer"),
+            _ => return Err(Bad("MaxMind value is not an unsigned integer")),
         };
-        ensure!(item.size <= max, "MaxMind integer too long");
+        check!(item.size <= max, "MaxMind integer too long");
         let bytes = self.slice(item.start, item.size)?;
         let value = bytes.iter().fold(0u128, |n, b| (n << 8) | u128::from(*b));
-        u64::try_from(value).context("MaxMind integer out of range")
+        u64::try_from(value).map_err(|_| Bad("MaxMind integer out of range"))
     }
 
     /// The keys of the map at `at`, each a string and none twice (the
     /// specification refuses a map that breaks either); for each, where its
     /// value is.
-    fn keys(&self, at: usize) -> anyhow::Result<Vec<(&'a str, usize)>> {
+    fn keys(&self, at: usize) -> Res<Vec<(&'a str, usize)>> {
         let (map, _) = self.item(at)?;
-        ensure!(map.kind == MAP, "MaxMind metadata is not a map");
+        check!(map.kind == MAP, "MaxMind metadata is not a map");
         let mut keys: Vec<(&'a str, usize)> = Vec::new();
         let mut next = map.start;
         for _ in 0..map.size {
             let (name, after) = self.item(next)?;
-            ensure!(name.kind == STRING, "MaxMind map key is not a string");
+            check!(name.kind == STRING, "MaxMind map key is not a string");
             let name = self.string(name)?;
-            ensure!(
+            check!(
                 keys.iter().all(|(key, _)| *key != name),
-                "MaxMind map key {name:?} is repeated"
+                "MaxMind map key is repeated"
             );
             keys.push((name, after));
             next = self.skip(after, 1)?;
@@ -207,7 +266,7 @@ impl<'a> Section<'a> {
     }
 
     /// The value at `path` (map keys) from the value at `at`.
-    fn find(&self, at: usize, path: &[&str]) -> anyhow::Result<Option<Item>> {
+    fn find(&self, at: usize, path: &[&str]) -> Res<Option<Item>> {
         let (mut item, _) = self.item(at)?;
         for key in path {
             if item.kind != MAP {
@@ -217,8 +276,7 @@ impl<'a> Section<'a> {
             let mut found = None;
             for _ in 0..item.size {
                 let (name, after) = self.item(next)?;
-                let name = self.string(name)?;
-                if name == *key {
+                if self.string_bytes(name)? == key.as_bytes() {
                     found = Some(self.item(after)?.0);
                     break;
                 }
@@ -240,7 +298,7 @@ pub(crate) trait Field: Sized {
 
 impl Field for String {
     fn read(section: &Section<'_>, item: Item) -> anyhow::Result<Self> {
-        section.string(item).map(str::to_string)
+        Ok(section.string(item)?.to_string())
     }
 }
 
@@ -262,7 +320,17 @@ pub(crate) struct Reader {
     /// tree), and its depth.
     ipv4_start: usize,
     ipv4_depth: usize,
+    /// Where the tree walk is after the top [`V4_INDEX_BITS`] bits of an
+    /// IPv4 address (and [`V6_INDEX_BITS`] of an IPv6 one), and after how
+    /// many of them (fewer where a leaf comes first): a lookup starts there.
+    v4_index: Vec<(u32, u8)>,
+    v6_index: Vec<(u32, u8)>,
 }
+
+/// Bits of an address the lookup index takes the tree walk through: 2^16
+/// entries for IPv4 (512 KiB), which saves 16 of a walk's 20 to 32 steps.
+const V4_INDEX_BITS: usize = 16;
+const V6_INDEX_BITS: usize = 8;
 
 /// A network of the database and its record (an offset in the data).
 pub(crate) struct Network {
@@ -284,7 +352,10 @@ impl Reader {
         // and those of `description`, must be distinct strings.
         for (key, at) in metadata.keys(0)? {
             if key == "description" {
-                metadata.keys(at).context("MaxMind metadata description")?;
+                metadata
+                    .keys(at)
+                    .map_err(anyhow::Error::from)
+                    .context("MaxMind metadata description")?;
             }
         }
         let number = |key: &str| -> anyhow::Result<usize> {
@@ -326,6 +397,8 @@ impl Reader {
             data_end: window + marker,
             ipv4_start: 0,
             ipv4_depth: 0,
+            v4_index: Vec::new(),
+            v6_index: Vec::new(),
         };
         if ip_version == 6 {
             let mut node = 0;
@@ -336,10 +409,75 @@ impl Reader {
             }
             (reader.ipv4_start, reader.ipv4_depth) = (node, depth);
         }
+        reader.v4_index = reader.index(reader.ipv4_start, V4_INDEX_BITS)?;
+        if ip_version == 6 {
+            reader.v6_index = reader.index(0, V6_INDEX_BITS)?;
+        }
         Ok(reader)
     }
 
     /// Record `bit` (0: left, 1: right) of `node`.
+    /// The index of the tree walk through the top `bits` bits from `start`
+    /// (see [`Reader::v4_index`]).
+    fn index(&self, start: usize, bits: usize) -> anyhow::Result<Vec<(u32, u8)>> {
+        (0..1u128 << bits)
+            .map(|prefix| {
+                let mut node = start;
+                let mut depth = 0;
+                while depth < bits && node < self.node_count {
+                    let bit = (prefix >> (bits - 1 - depth)) & 1;
+                    node = self.record(node, bit as usize)?;
+                    depth += 1;
+                }
+                let node = u32::try_from(node).context("MaxMind tree too large")?;
+                Ok((node, depth as u8))
+            })
+            .collect()
+    }
+
+    /// From `node`, `depth` bits into the top `width` bits of `bits`, down
+    /// the rest of the way (the walk made for the record size, so a node is
+    /// one read).
+    #[inline]
+    fn walk_from(&self, bits: u128, width: usize, depth: usize, node: usize) -> Res<usize> {
+        match self.record_size {
+            24 => self.walk::<24>(bits, width, depth, node),
+            28 => self.walk::<28>(bits, width, depth, node),
+            _ => self.walk::<32>(bits, width, depth, node),
+        }
+    }
+
+    #[inline]
+    fn walk<const SIZE: usize>(
+        &self,
+        bits: u128,
+        width: usize,
+        depth: usize,
+        mut node: usize,
+    ) -> Res<usize> {
+        let be = |b: &[u8]| b.iter().fold(0usize, |n, x| (n << 8) | usize::from(*x));
+        for i in depth..width {
+            if node >= self.node_count {
+                break;
+            }
+            let at = node * SIZE / 4;
+            let b = self
+                .bytes
+                .get(at..at + SIZE / 4)
+                .ok_or(Bad("MaxMind node out of range"))?;
+            let right = (bits >> (width - 1 - i)) & 1 == 1;
+            node = match (SIZE, right) {
+                (24, false) => be(&b[0..3]),
+                (24, true) => be(&b[3..6]),
+                (28, false) => (usize::from(b[3] & 0xF0) << 20) | be(&b[0..3]),
+                (28, true) => (usize::from(b[3] & 0x0F) << 24) | be(&b[4..7]),
+                (_, false) => be(&b[0..4]),
+                (_, true) => be(&b[4..8]),
+            };
+        }
+        Ok(node)
+    }
+
     fn record(&self, node: usize, bit: usize) -> anyhow::Result<usize> {
         let at = node * self.record_size / 4;
         let b = self
@@ -375,17 +513,16 @@ impl Reader {
 
     /// The record of the network holding `ip`, if any.
     pub(crate) fn record_of(&self, ip: IpAddr) -> anyhow::Result<Option<usize>> {
-        let (bits, width, mut node): (u128, usize, usize) = match ip {
-            IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32, self.ipv4_start),
-            IpAddr::V6(v6) if self.ip_version == 6 => (u128::from(v6), 128, 0),
+        let (bits, width, index, index_bits): (u128, usize, &[(u32, u8)], usize) = match ip {
+            IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32, &self.v4_index, V4_INDEX_BITS),
+            IpAddr::V6(v6) if self.ip_version == 6 => {
+                (u128::from(v6), 128, &self.v6_index, V6_INDEX_BITS)
+            }
             IpAddr::V6(_) => return Ok(None),
         };
-        for i in 0..width {
-            if node >= self.node_count {
-                break;
-            }
-            node = self.record(node, ((bits >> (width - 1 - i)) & 1) as usize)?;
-        }
+        // Through the index, then the rest of the way.
+        let (node, depth) = index[(bits >> (width - index_bits)) as usize];
+        let node = self.walk_from(bits, width, usize::from(depth), node as usize)?;
         if node > self.node_count {
             return self.data_offset(node).map(Some);
         }

@@ -1,9 +1,15 @@
 //! Country and network (ASN) lookups from MaxMind-format databases:
 //! MaxMind GeoLite2/GeoIP2 Country and ASN, or the free DB-IP "lite"
 //! databases, which use the same layout.
+//!
+//! Every network of a country (or of an AS) points at one data record, so
+//! an answer is kept by record ([`Memo`]): a lookup walks the tree, and
+//! decodes the record only the first time (a country database has a few
+//! hundred records for millions of networks).
 
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use anyhow::Context;
 
@@ -20,6 +26,53 @@ pub struct GeoInfo {
 pub struct Geo {
     country: Option<Reader>,
     asn: Option<Reader>,
+    /// Country codes by record of the country database.
+    countries: Memo,
+    /// ASNs by record of the database they come from.
+    asns: Memo,
+}
+
+/// Answers by data record: a direct-mapped table of words, each the
+/// record's offset (plus one) and its answer, read and written without a
+/// lock. A record that lost its slot to another is decoded again.
+struct Memo(Box<[AtomicU64]>);
+
+const MEMO_SLOTS: usize = 4096;
+
+impl Default for Memo {
+    fn default() -> Self {
+        Self((0..MEMO_SLOTS).map(|_| AtomicU64::new(0)).collect())
+    }
+}
+
+impl Memo {
+    fn slot(&self, key: u32) -> &AtomicU64 {
+        &self.0[(key.wrapping_mul(0x9E37_79B1) >> 20) as usize % MEMO_SLOTS]
+    }
+
+    fn get(&self, record: usize) -> Option<u32> {
+        let key = u32::try_from(record + 1).ok()?;
+        let word = self.slot(key).load(Relaxed);
+        (word >> 32 == u64::from(key)).then_some(word as u32)
+    }
+
+    fn put(&self, record: usize, value: u32) {
+        if let Ok(key) = u32::try_from(record + 1) {
+            self.slot(key)
+                .store(u64::from(key) << 32 | u64::from(value), Relaxed);
+        }
+    }
+}
+
+/// A country code as a memo answer: two letters, and a bit set so that no
+/// code is 0 (which is no code).
+fn code_word(code: &str) -> Option<u32> {
+    match code.as_bytes() {
+        &[a, b] if a.is_ascii() && b.is_ascii() => Some(
+            1 << 16 | u32::from(a.to_ascii_uppercase()) << 8 | u32::from(b.to_ascii_uppercase()),
+        ),
+        _ => None,
+    }
 }
 
 fn open(path: &Path) -> anyhow::Result<Reader> {
@@ -33,6 +86,7 @@ impl Geo {
         Ok(Self {
             country: country.map(open).transpose()?,
             asn: asn.map(open).transpose()?,
+            ..Self::default()
         })
     }
 
@@ -40,6 +94,7 @@ impl Geo {
         Ok(Self {
             country: country.map(Reader::from_bytes).transpose()?,
             asn: asn.map(Reader::from_bytes).transpose()?,
+            ..Self::default()
         })
     }
 
@@ -90,13 +145,39 @@ impl Geo {
         let ip = ip.to_canonical();
         let country = self.country.as_ref().and_then(|db| {
             let record = db.record_of(ip).ok()??;
-            let code: String = db.get(record, &["country", "iso_code"]).ok()??;
-            Some(code.to_ascii_uppercase())
+            match self.countries.get(record) {
+                Some(0) => return None,
+                Some(word) => {
+                    return Some(
+                        String::from_utf8_lossy(&[(word >> 8) as u8, word as u8]).into_owned(),
+                    );
+                }
+                None => {}
+            }
+            match db.get::<String>(record, &["country", "iso_code"]) {
+                Ok(Some(mut code)) => {
+                    if let Some(word) = code_word(&code) {
+                        self.countries.put(record, word);
+                    }
+                    code.make_ascii_uppercase();
+                    Some(code)
+                }
+                Ok(None) => {
+                    self.countries.put(record, 0);
+                    None
+                }
+                Err(_) => None,
+            }
         });
         // The ASN database, or the country database if it also carries ASNs.
         let asn = self.asn.as_ref().or(self.country.as_ref()).and_then(|db| {
             let record = db.record_of(ip).ok()??;
-            db.get(record, &["autonomous_system_number"]).ok()?
+            if let Some(asn) = self.asns.get(record) {
+                return Some(asn);
+            }
+            let asn: u32 = db.get(record, &["autonomous_system_number"]).ok()??;
+            self.asns.put(record, asn);
+            Some(asn)
         });
         GeoInfo { country, asn }
     }
@@ -239,6 +320,35 @@ mod tests {
             GeoInfo::default()
         );
         assert!(Geo::from_bytes(Some(b"garbage".to_vec()), None).is_err());
+    }
+
+    /// Answers from the memo are the decoder's: every address twice, and
+    /// many networks sharing records, codes of other lengths included.
+    #[test]
+    fn memo_answers_as_the_decoder_does() {
+        let entries: Vec<(String, &str, u32)> = (0..64u32)
+            .map(|i| {
+                let code = ["jp", "US", "KP", "XYZ", "q"][i as usize % 5];
+                (format!("10.{i}.0.0/16"), code, 64_500 + i % 7)
+            })
+            .collect();
+        let refs: Vec<(&str, &str, u32)> = entries
+            .iter()
+            .map(|(n, c, a)| (n.as_str(), *c, *a))
+            .collect();
+        let geo = Geo::from_bytes(Some(testdb::build(&refs)), None).unwrap();
+        for round in 0..3 {
+            for i in 0..70u32 {
+                let ip: IpAddr = format!("10.{i}.1.{round}").parse().unwrap();
+                let want = entries
+                    .get(i as usize)
+                    .map_or(GeoInfo::default(), |(_, c, a)| GeoInfo {
+                        country: Some(c.to_ascii_uppercase()),
+                        asn: Some(*a),
+                    });
+                assert_eq!(geo.lookup(ip), want, "{ip} in round {round}");
+            }
+        }
     }
 
     #[test]
