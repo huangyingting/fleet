@@ -268,6 +268,23 @@ pub(crate) fn plain(c: char) -> bool {
     PLAIN_PAGES.get(c as usize >> 8) == Some(&true)
 }
 
+// UTS #46 maps ASCII to itself or, upper case, to lower case, where it
+// maps it simply (ASCII names rely on it).
+const _: () = {
+    let mut b = 0;
+    while b < 128 {
+        let mapped = ASCII_SIMPLE[b];
+        assert!(mapped == 0 || mapped == (b as u8).to_ascii_lowercase());
+        b += 1;
+    }
+    // Nor is any ASCII character a mark (V6).
+    let mut i = 0;
+    while i < data::MARK.len() {
+        assert!(data::MARK[i].0 >= 0x80);
+        i += 1;
+    }
+};
+
 /// [`ASCII_SIMPLE`]'s mapping of an ASCII byte (0 for none).
 pub(crate) fn ascii_simple(b: u8) -> u8 {
     ASCII_SIMPLE.get(b as usize).copied().unwrap_or(0)

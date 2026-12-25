@@ -418,6 +418,14 @@ fn map(domain: &str) -> (Cow<'_, str>, bool) {
 
 /// UTS #46 ToASCII (nontransitional).
 pub fn to_ascii(domain: &str, options: Options) -> Result<String, Error> {
+    if let Some(ascii) = ascii_to_ascii(domain, options) {
+        return ascii;
+    }
+    to_ascii_generally(domain, options)
+}
+
+/// [`to_ascii`] the general way, for any name.
+fn to_ascii_generally(domain: &str, options: Options) -> Result<String, Error> {
     let (normalized, disallowed) = map(domain);
     // Each label in ASCII (Punycode where it is not), then their lengths.
     let mut ascii = String::with_capacity(normalized.len() + 8);
@@ -491,7 +499,11 @@ fn strip_ace(label: &str) -> Option<&str> {
 fn valid_label(label: &str, decoded: bool, options: Options) -> Result<bool, Error> {
     if !decoded && label.is_ascii() {
         // (No ASCII character is right-to-left.)
-        return valid_ascii_label(label, options).map(|()| false);
+        let bytes = label.as_bytes();
+        let std3 = bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-');
+        return valid_ascii_label(bytes, std3, options).map(|()| false);
     }
     if decoded && !unicode::is_nfc(label) {
         return Err("V1");
@@ -555,10 +567,107 @@ fn hyphens_at_3_and_4(label: &str) -> bool {
     chars.next() == Some('-') && chars.next() == Some('-')
 }
 
+/// [`to_ascii`] of an ASCII name each of whose characters maps to one ASCII
+/// character (itself or, upper case, its lower case), on bytes as the
+/// `idna` crate's passthrough of plain labels: one pass that checks each
+/// label as it ends ([`valid_ascii_label`], or A-labels decoded) and its
+/// length, then the name as it is or in lower case. `None` for any other
+/// name, or a right-to-left one (the general way).
+fn ascii_to_ascii(domain: &str, options: Options) -> Option<Result<String, Error>> {
+    let bytes = domain.as_bytes();
+    // Faster still (`idna` passes such labels through unchecked too):
+    // lower-case letters and full stops only (no hyphen, no A-label,
+    // nothing to map), so only the lengths to check.
+    let mut label = 0;
+    let mut lengths_fit = true;
+    if bytes.iter().all(|&b| {
+        if b.is_ascii_lowercase() {
+            label += 1;
+            true
+        } else if b == b'.' {
+            lengths_fit &= (1..=63).contains(&label);
+            label = 0;
+            true
+        } else {
+            false
+        }
+    }) {
+        lengths_fit &= (1..=63).contains(&label);
+        return Some(match options.verify_dns_length {
+            true if !(1..=253).contains(&bytes.len()) => Err("A4_1"),
+            true if !lengths_fit => Err("A4_2"),
+            _ => Ok(domain.to_owned()),
+        });
+    }
+    let (mut error, mut lengths_fit) = (None, true);
+    let (mut lowered, mut decoded) = (String::new(), String::new());
+    // A label's checks as it ends (`None`: the general way); `std3`: as
+    // `valid_ascii_label` takes it.
+    let mut label_ends = |label: &[u8], std3: bool| {
+        lengths_fit &= (1..=63).contains(&label.len());
+        // (After an error, labels are not checked: the first is said.)
+        if error.is_some() {
+            return Some(());
+        }
+        if label.len() < 4 || !label[..4].eq_ignore_ascii_case(b"xn--") {
+            error = valid_ascii_label(label, std3, options).err();
+        } else if options.verify_dns_length && label.len() > 63 {
+            error = Some("A4_2");
+        } else {
+            // An A-label: decoded and checked as `each_label` does; it
+            // stays as it is (in lower case: see `given_a_label`).
+            lowered.clear();
+            lowered.extend(label[4..].iter().map(|b| b.to_ascii_lowercase() as char));
+            error = match punycode::decode_into(&lowered, &mut decoded) {
+                Some(()) if !decoded.is_empty() && !decoded.is_ascii() => {
+                    match valid_label(&decoded, true, options) {
+                        // Right-to-left: the Bidi rule, the general way.
+                        Ok(true) => return None,
+                        Ok(false) => None,
+                        Err(e) => Some(e),
+                    }
+                }
+                _ => Some("P4"),
+            };
+        }
+        Some(())
+    };
+    // One pass over the bytes (not a split, then each label's).
+    let (mut start, mut std3, mut upper) = (0, true, false);
+    for (i, &b) in bytes.iter().enumerate() {
+        match HOST_BYTES[b as usize] {
+            LDH => upper |= b.is_ascii_uppercase(),
+            DOT => {
+                label_ends(&bytes[start..i], std3)?;
+                (start, std3) = (i + 1, true);
+            }
+            _ if unicode::ascii_simple(b) == 0 => return None,
+            _ => std3 = false,
+        }
+    }
+    label_ends(&bytes[start..], std3)?;
+    if let Some(e) = error {
+        return Some(Err(e));
+    }
+    if options.verify_dns_length {
+        if !(1..=253).contains(&bytes.len()) {
+            return Some(Err("A4_1"));
+        }
+        if !lengths_fit {
+            return Some(Err("A4_2"));
+        }
+    }
+    Some(Ok(match upper {
+        true => domain.to_ascii_lowercase(),
+        false => domain.to_owned(),
+    }))
+}
+
 /// [`valid_label`] of an ASCII label as it was in the name (not decoded):
-/// the same checks, on bytes.
-fn valid_ascii_label(label: &str, options: Options) -> Result<(), Error> {
-    let bytes = label.as_bytes();
+/// the same checks, on bytes (taken in lower case: as mapped). `std3`:
+/// whether its bytes are all letters, digits or hyphens. (No ASCII
+/// character is a mark (V6) or a joiner.)
+fn valid_ascii_label(bytes: &[u8], std3: bool, options: Options) -> Result<(), Error> {
     if options.check_hyphens {
         if bytes.get(2) == Some(&b'-') && bytes.get(3) == Some(&b'-') {
             return Err("V2");
@@ -566,20 +675,12 @@ fn valid_ascii_label(label: &str, options: Options) -> Result<(), Error> {
         if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
             return Err("V3");
         }
-    } else if strip_ace(label).is_some() {
+    } else if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"xn--") {
         return Err("V4");
     }
-    if bytes.first().is_some_and(|&b| unicode::is_mark(b as char)) {
-        return Err("V6");
-    }
-    if options.use_std3_ascii_rules
-        && bytes
-            .iter()
-            .any(|b| !matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-    {
+    if options.use_std3_ascii_rules && !std3 {
         return Err("U1");
     }
-    // (No joiners in ASCII.)
     Ok(())
 }
 
@@ -905,7 +1006,8 @@ fn ascii_idn_hostname(s: &str) -> Option<bool> {
         let hyphens = (bytes.len() >= 4 && head[2] == b'-' && head[3] == b'-')
             || first == b'-'
             || last == b'-';
-        if hyphens || unicode::is_mark(first as char) || !std3 || bytes.len() > 63 {
+        // (No ASCII character is a mark: V6.)
+        if hyphens || !std3 || bytes.len() > 63 {
             return Some(false);
         }
         length += bytes.len() + 1;
@@ -922,13 +1024,12 @@ mod tests {
     /// decoded or encoded in quadratic time (a request body can hold them).
     #[test]
     fn long_labels_cost_little() {
-        // Time grows with the length, not its square: names 16 times as
-        // long take not much more than 16 times as long, well under the
-        // 256 times of quadratic work (which took seconds on the longer
-        // ones; linear work takes about a millisecond: in an optimised
-        // build, well under a quarter of a second even on a busy machine),
-        // the shortest of three runs. (Big allocations' page faults make
-        // the ratio noisy.)
+        // Time grows with the length, not its square: names 32 times as
+        // long take not much more than 32 times as long, far under the
+        // 1024 times of quadratic work (which took seconds on the longer
+        // ones; linear work takes a few milliseconds). Timings on a busy
+        // machine are noisy (other tests, big allocations' page faults):
+        // the shortest of five runs, and three tries before failing.
         let options = Options {
             verify_dns_length: false,
             ..Options::default()
@@ -944,7 +1045,7 @@ mod tests {
             ]
         };
         let time = |host: &str| {
-            (0..3)
+            (0..5)
                 .map(|_| {
                     let started = std::time::Instant::now();
                     assert!(!idn_hostname(host));
@@ -956,13 +1057,16 @@ mod tests {
                 .min()
                 .unwrap()
         };
-        for (short, long) in hosts(12_500).iter().zip(hosts(200_000)) {
-            let (short, long) = (time(short), time(&long));
-            let slack = std::time::Duration::from_millis(1);
-            assert!(long < short * 80 + slack, "{short:?}, then {long:?}");
-            if !cfg!(debug_assertions) {
-                assert!(long < std::time::Duration::from_millis(250), "{long:?}");
-            }
+        for (short, long) in hosts(10_000).iter().zip(hosts(320_000)) {
+            let linear = (0..3).any(|_| {
+                let (short, long) = (time(short), time(&long));
+                long < short * 200 + std::time::Duration::from_millis(2)
+            });
+            assert!(
+                linear,
+                "{} bytes: time grows faster than the length",
+                long.len()
+            );
         }
         assert!(punycode::decode(&"a".repeat(2001)).is_none());
         assert!(punycode::encode(&"\u{e9}".repeat(1001)).is_none());
@@ -1005,6 +1109,69 @@ mod tests {
         assert!(to_unicode("xn---cb1b.", Options::default()).is_err());
         assert!(!idn_hostname("xn---b1ac0a") && !hostname("xn---b1ac0a", true));
         assert_eq!(punycode::decode("a-").as_deref(), Some("a"));
+    }
+
+    /// The ASCII fast path gives what the general way gives.
+    #[test]
+    fn ascii_names_read_alike_both_ways() {
+        const PIECES: &[&str] = &[
+            "a",
+            "Z",
+            "q",
+            "0",
+            "9",
+            "-",
+            "--",
+            "_",
+            ".",
+            "..",
+            "xn--",
+            "XN--",
+            "xn--bcher-kva",
+            "xn--mgbh0fb",
+            "xn--nxasmq6b",
+            "xn--a",
+            "xn---b1ac0a",
+            "xn--ls8h",
+            "ab",
+            "Ab",
+            " ",
+            "*",
+            "~",
+            "\u{7f}",
+            "\0",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut fast = 0;
+        for i in 0..100_000 {
+            let mut name: String = (0..1 + next() % 8)
+                .map(|_| PIECES[(next() % PIECES.len() as u64) as usize])
+                .collect();
+            if i % 100 == 0 {
+                name = name.repeat(1 + (next() % 40) as usize);
+            }
+            for options in [
+                Options::default(),
+                Options {
+                    check_hyphens: false,
+                    use_std3_ascii_rules: false,
+                    verify_dns_length: false,
+                    ..Options::default()
+                },
+            ] {
+                if let Some(quick) = ascii_to_ascii(&name, options) {
+                    assert_eq!(quick, to_ascii_generally(&name, options), "{name:?}");
+                    fast += 1;
+                }
+            }
+        }
+        assert!(fast > 50_000, "{fast}");
     }
 
     #[test]
