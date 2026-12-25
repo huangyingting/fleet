@@ -62,6 +62,16 @@ pub fn uts46(name: &str) -> Result<(), String> {
         .ok()
         .map(|()| unicode.split('.').map(str::to_string).collect::<Vec<_>>());
     let ours = idna::to_unicode(name, idna::Options::default()).ok();
+    // `idna` refuses labels whose Unicode form passes 1,000 characters
+    // (whatwg/url#824, against quadratic Punycode); ours, which bounds
+    // Punycode itself (below), takes them: left out.
+    if theirs.is_none()
+        && ours
+            .as_ref()
+            .is_some_and(|labels| labels.iter().any(|l| l.chars().count() > 1000))
+    {
+        return Ok(());
+    }
     same("to_unicode", ours, theirs)
 }
 

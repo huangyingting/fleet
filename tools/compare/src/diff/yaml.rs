@@ -31,9 +31,12 @@
 //! scalar starting with an indicator; `?` before a non-space character
 //! in flow (`{?x}`) starts a plain scalar, not an explicit key; and flow
 //! mapping keys may run over lines (`{a\n b: c}`, yaml-test-suite NJ66),
-//! which libyaml refuses. Reported 2026-12-25 and left out until fixed:
-//! ours takes, without reading them, tags on flow keys that libyaml
-//! cannot scan (`{!d": 1}`).
+//! which libyaml refuses. A stream of only `...` is empty (null); a
+//! byte order mark inside a document is refused. libyaml refuses the
+//! first and takes the second. Ours refuses empty explicit keys
+//! (`{? , a: 1}`) and tags it does not read (`!!binary`, `!!!`) by design.
+//! Reported 2026-12-25 and left out until fixed: ours takes, without
+//! reading them, tags on flow keys that libyaml cannot scan (`{!d": 1}`).
 //!
 //! Fixed since (reported 2026-12-25; crates/wafi-common/tests/
 //! yaml_conformance.rs has a regression test for each): Unicode white
@@ -44,7 +47,8 @@
 //! escapes; tagged empty nodes in flow collections; plain scalars
 //! starting with an indicator taken; a line break added to a block scalar
 //! ending the document without one; a second property on a node read as
-//! text (`a: &x &y`).
+//! text (`a: &x &y`), also over a line break, where a tag and an anchor
+//! were refused.
 
 use serde_json::{Value, json};
 use wafi_common::yaml;
@@ -252,8 +256,23 @@ pub fn normal(v: &Value) -> Value {
 pub fn compare(doc: &str) -> Result<(), String> {
     match (ours(doc), theirs(doc)) {
         _ if yaml_1_1(doc) || flow_1_2(doc) => Ok(()),
-        // Tags on flow keys (above).
-        (Ok(_), Err(e)) if e.contains("while scanning a tag") => Ok(()),
+        // Tags on flow keys (above): reported.
+        (Ok(_), Err(e)) if e.contains("a tag at") => Ok(()),
+        // A stream of `...` (above).
+        (Ok(Value::Null), Err(e))
+            if e.contains("did not find expected node content")
+                && doc.trim_start().starts_with("...") =>
+        {
+            Ok(())
+        }
+        // By design, and a byte order mark inside a document (above).
+        (Err(e), Ok(_))
+            if e.contains("unsupported tag")
+                || e.contains("a mapping key that is empty")
+                || doc.chars().skip(1).any(|c| c == '\u{feff}') =>
+        {
+            Ok(())
+        }
         (Ok(a), Ok(b)) => same("value", normal(&a), normal(&b)),
         (Err(_), Err(_)) => Ok(()),
         (Err(_), Ok(_)) if refused_by_design(doc) => Ok(()),

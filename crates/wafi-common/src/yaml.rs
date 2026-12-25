@@ -585,7 +585,34 @@ impl<'a> Reader<'a> {
         min_indent: usize,
         seq_indent: Option<usize>,
     ) -> Result<Value> {
-        let (anchor, tag, rest) = self.properties(rest)?;
+        let (mut anchor, mut tag, mut rest) = self.properties(rest)?;
+        // Properties may go on after a line break (s-separate): the next
+        // line's are this node's too, and a scalar or flow collection there
+        // is the node, as if on this line. (A block collection is read
+        // below.)
+        while (anchor.is_some() || tag.is_some()) && only_comment(rest) {
+            self.skip_blank();
+            let Some(&Line { indent, text, .. }) = self.lines.get(self.pos) else {
+                break;
+            };
+            if indent < min_indent || self.at_marker() {
+                break;
+            }
+            if !text.starts_with(['&', '!']) {
+                if !is_seq_entry(text) && !is_explicit_key(text) && self.split_key(text)?.is_none()
+                {
+                    rest = text;
+                    self.pos += 1;
+                }
+                break;
+            }
+            let (more_anchor, more_tag, more) = self.properties(text)?;
+            if anchor.is_some() && more_anchor.is_some() || tag.is_some() && more_tag.is_some() {
+                return self.error("a node has at most one anchor and one tag");
+            }
+            (anchor, tag, rest) = (anchor.or(more_anchor), tag.or(more_tag), more);
+            self.pos += 1;
+        }
         if is_seq_entry(rest) || is_explicit_key(rest) {
             return self.error("a block collection cannot start on the line of its key");
         }

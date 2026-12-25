@@ -145,3 +145,19 @@ fn flow_nests_as_deep_as_block() {
     let value = to_json(&format!("{block}{}x\n", "  ".repeat(127))).unwrap();
     assert_eq!(to_json(&value.to_string()).unwrap(), value);
 }
+
+/// Properties may be separated by a line break (s-separate), from each
+/// other and from their node: a tag then an anchor so is one node's, two
+/// anchors so are refused, as on one line.
+#[test]
+fn properties_over_a_line_break() {
+    assert_eq!(read("a: !!str\n  &c x\n"), json!({"a": "x"}));
+    assert!(to_json("a: &b\n  &c x\n").is_err());
+    assert!(to_json("- &b\n  &c x\n").is_err());
+    assert_eq!(
+        read("a: &b\n  !!str x\nc: *b\n"),
+        json!({"a": "x", "c": "x"})
+    );
+    assert_eq!(read("- !!str\n  |\n   x\n"), json!(["x\n"]));
+    assert_eq!(read("a: !!str\n  123\n"), json!({"a": "123"}));
+}

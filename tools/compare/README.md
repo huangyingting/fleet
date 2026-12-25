@@ -135,6 +135,10 @@ describes its own. All of them:
 - Ours keeps integers past 64 bits and `.inf`/`.nan` as text.
 - Ours accepts control characters YAML does not allow in a stream (NUL among
   them).
+- A stream of only `...` is empty to ours (libyaml refuses it); a byte order
+  mark inside a document is refused by ours (libyaml takes it). Ours refuses
+  empty explicit keys (`{? , a: 1}`) and tags it does not read (`!!binary`,
+  `!!!`).
 - Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot
   scan on flow keys (`{!d": 1}`).
 - libyaml refuses some long multi-line scalars, tabs before comments, and
@@ -151,6 +155,8 @@ describes its own. All of them:
 - Ours refuses Punycode past 1,000 characters to encode or 2,000 bytes to
   decode (quadratic time; a DNS label is 63 bytes at most). idna takes any
   length, so longer strings are left out.
+- In ToUnicode, idna refuses labels whose Unicode form passes 1,000
+  characters; ours takes them (bounded by its Punycode limits): left out.
 
 **JSON reader.**
 - Numbers are kept exactly (compared as serde_json holds them).
