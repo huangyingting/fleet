@@ -90,22 +90,26 @@ fn parse_traceparent(value: &str) -> Option<([u8; 16], [u8; 8], bool)> {
     if version == "00" && parts.next().is_some() {
         return None;
     }
-    let mut t = [0u8; 16];
-    let mut p = [0u8; 8];
-    wafi_common::hex::decode_to_slice(trace, &mut t).ok()?;
-    wafi_common::hex::decode_to_slice(parent, &mut p).ok()?;
-    let flags = u8::from_str_radix(flags, 16).ok()?;
-    // Lower case only, and not all zeros.
-    if trace
+    // Lowercase hex only across all four fields (rejects uppercase and signs like "+f").
+    if version
         .bytes()
+        .chain(trace.bytes())
         .chain(parent.bytes())
-        .any(|b| b.is_ascii_uppercase())
-        || t == [0; 16]
-        || p == [0; 8]
+        .chain(flags.bytes())
+        .any(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
         return None;
     }
-    Some((t, p, flags & 1 == 1))
+    let mut t = [0u8; 16];
+    let mut p = [0u8; 8];
+    let mut f = [0u8; 1];
+    wafi_common::hex::decode_to_slice(trace, &mut t).ok()?;
+    wafi_common::hex::decode_to_slice(parent, &mut p).ok()?;
+    wafi_common::hex::decode_to_slice(flags, &mut f).ok()?;
+    if t == [0; 16] || p == [0; 8] {
+        return None;
+    }
+    Some((t, p, f[0] & 1 == 1))
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -514,6 +518,10 @@ mod tests {
             "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
             "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-+f",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F",
+            "zz-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
             "garbage",
         ] {
             assert!(parse_traceparent(bad).is_none(), "{bad}");
