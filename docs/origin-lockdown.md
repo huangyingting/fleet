@@ -61,6 +61,13 @@ sig = 73bff22c02a15c438c01cf75559fec1c71794c957ec8c238e45eb3f378a72d00
 `wafi-gateway origin sign` and `wafi-gateway origin verify` produce and check
 values, for scripts and to test an origin's implementation.
 
+**What the signature covers.** The method, host, path and query, and the
+time: not the body or other headers. Anyone who sees a signed request (on
+the wire, in a log, or reflected back by an endpoint that echoes request
+headers) can send the origin other requests to the same path, with any
+body, for up to `max_age` seconds. So keep the link to the origin on TLS,
+keep the header out of logs, and do not echo request headers back.
+
 **Python**
 
 ```python

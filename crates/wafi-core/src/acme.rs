@@ -291,7 +291,8 @@ impl Acme {
                     None => Account::builder()?,
                 };
                 use sha2::Digest;
-                let digest = hex::encode(&sha2::Sha256::digest(self.directory.as_bytes())[..8]);
+                let digest =
+                    wafi_common::hex::encode(&sha2::Sha256::digest(self.directory.as_bytes())[..8]);
                 let file = self.cache_dir.join(format!("account-{digest}.json"));
                 if let Ok(text) = std::fs::read_to_string(&file) {
                     let credentials: AccountCredentials =
@@ -445,24 +446,13 @@ impl Acme {
 
     /// Wait until the resolvers see the TXT value (DNS propagation).
     async fn wait_for_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
-        use hickory_resolver::proto::rr::{RData, RecordType};
         let resolver = self.resolver()?;
         let deadline = Instant::now() + self.propagation;
         loop {
-            if let Ok(lookup) = resolver.lookup(format!("{fqdn}."), RecordType::TXT).await {
-                let found = lookup.answers().iter().any(|record| match &record.data {
-                    RData::TXT(txt) => {
-                        txt.txt_data
-                            .iter()
-                            .map(|part| String::from_utf8_lossy(part).into_owned())
-                            .collect::<String>()
-                            == value
-                    }
-                    _ => false,
-                });
-                if found {
-                    return Ok(());
-                }
+            if let Ok(records) = resolver.txt(fqdn).await
+                && records.iter().any(|txt| txt == value.as_bytes())
+            {
+                return Ok(());
             }
             if Instant::now() > deadline {
                 bail!(
@@ -474,35 +464,25 @@ impl Acme {
         }
     }
 
-    fn resolver(&self) -> anyhow::Result<hickory_resolver::TokioResolver> {
-        use hickory_resolver::config::{NameServerConfig, ResolverConfig};
-        let mut builder = if self.resolvers.is_empty() {
-            hickory_resolver::TokioResolver::builder_tokio()?
+    /// The configured resolvers, else the system's (no cache: every check
+    /// asks again).
+    fn resolver(&self) -> anyhow::Result<crate::dns::Resolver> {
+        let resolver = if self.resolvers.is_empty() {
+            crate::dns::Resolver::system()?
         } else {
             let servers = self
                 .resolvers
                 .iter()
                 .map(|r| {
-                    let addr: std::net::SocketAddr = r
-                        .parse()
+                    r.parse::<std::net::SocketAddr>()
                         .or_else(|_| format!("{r}:53").parse())
-                        .with_context(|| format!("dns_resolvers: {r} is not an address"))?;
-                    let mut server = NameServerConfig::udp(addr.ip());
-                    for connection in &mut server.connections {
-                        connection.port = addr.port();
-                    }
-                    Ok(server)
+                        .or_else(|_| format!("[{r}]:53").parse())
+                        .with_context(|| format!("dns_resolvers: {r} is not an address"))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            hickory_resolver::TokioResolver::builder_with_config(
-                ResolverConfig::from_name_servers(servers),
-                hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
-            )
+            crate::dns::Resolver::new(servers)
         };
-        // Every check asks again (no cached negative answers).
-        builder.options_mut().cache_size = 0;
-        builder.options_mut().timeout = Duration::from_secs(3);
-        Ok(builder.build()?)
+        Ok(resolver.with_timeout(Duration::from_secs(3)))
     }
 
     /// Issue missing certificates and renew those due, then every hour.

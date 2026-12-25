@@ -74,7 +74,7 @@ impl Feeds {
             return feed.clone();
         }
         let cache_file = self.cache_dir.as_ref().map(|dir| {
-            let digest = hex::encode(&sha2::Sha256::digest(url.as_bytes())[..12]);
+            let digest = wafi_common::hex::encode(&sha2::Sha256::digest(url.as_bytes())[..12]);
             dir.join(format!("feed-{digest}.txt"))
         });
         let cached = cache_file
@@ -171,7 +171,7 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_caches_and_survives_failures() {
-        let dir = std::env::temp_dir().join(format!("wafi-feeds-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("wafi-feeds-{}", wafi_common::rand::u64(..)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));

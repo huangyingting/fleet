@@ -9,15 +9,16 @@
 //! | security_admin | also publish policies, virtual patches, JA4 bans, reset reputation |
 //!
 //! The console signs operators in once and keeps them in a signed session
-//! cookie; writes made with the cookie must carry `X-WaFi-CSRF`. Every
+//! cookie; writes made with the cookie must carry `X-WaFi-CSRF`. Signing
+//! out revokes the session (a copy of the cookie stops working too). Every
 //! write is audited with the operator's identity.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use aws_lc_rs::hmac;
 use axum::http::Method;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
@@ -104,12 +105,19 @@ pub const CSRF_HEADER: &str = "x-wafi-csrf";
 /// Signed values: console sessions, sign-in state.
 pub struct Sessions {
     key: hmac::Key,
+    /// Signed-out sessions until they would have expired (id -> expiry),
+    /// kept in `dir/admin-revoked.json` across restarts.
+    revoked: Mutex<HashMap<String, u64>>,
+    revoked_file: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Session {
     op: Operator,
     exp: u64,
+    /// Identifies the session for revocation.
+    #[serde(default)]
+    sid: String,
 }
 
 impl Sessions {
@@ -120,7 +128,7 @@ impl Sessions {
         match dir.map(|d| d.join("admin-session.key")) {
             Some(path) => match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    let bytes = hex::decode(text.trim())?;
+                    let bytes = wafi_common::hex::decode(text.trim())?;
                     anyhow::ensure!(
                         bytes.len() == 32,
                         "{} is not a 32-byte hex key",
@@ -133,38 +141,56 @@ impl Sessions {
                     if let Some(dir) = path.parent() {
                         std::fs::create_dir_all(dir)?;
                     }
-                    wafi_common::util::atomic_write(&path, hex::encode(secret).as_bytes(), 0o600)?;
+                    wafi_common::util::atomic_write(
+                        &path,
+                        wafi_common::hex::encode(secret).as_bytes(),
+                        0o600,
+                    )?;
                 }
                 Err(e) => return Err(e.into()),
             },
             None => getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?,
         }
+        let revoked_file = dir.map(|d| d.join("admin-revoked.json"));
+        let revoked = revoked_file
+            .as_ref()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Ok(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
+            revoked: Mutex::new(revoked),
+            revoked_file,
         })
     }
 
     /// `value`, signed (for a purpose: values signed for one are refused
     /// for another).
     pub fn sign(&self, purpose: &str, value: &str) -> String {
-        let payload = URL_SAFE_NO_PAD.encode(value.as_bytes());
+        let payload = wafi_common::base64::encode_url(value.as_bytes());
         let tag = hmac::sign(&self.key, format!("{purpose}|{payload}").as_bytes());
-        format!("{payload}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()))
+        format!(
+            "{payload}.{}",
+            wafi_common::base64::encode_url(tag.as_ref())
+        )
     }
 
     /// The value of something [`sign`](Self::sign) made for `purpose`.
     pub fn open_signed(&self, purpose: &str, signed: &str) -> Option<String> {
         let (payload, tag) = signed.split_once('.')?;
-        let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
+        let tag = wafi_common::base64::decode_url(tag).ok()?;
         hmac::verify(&self.key, format!("{purpose}|{payload}").as_bytes(), &tag).ok()?;
-        String::from_utf8(URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
+        String::from_utf8(wafi_common::base64::decode_url(payload).ok()?).ok()
     }
 
     /// A session cookie value for an operator.
     pub fn issue(&self, op: &Operator, ttl_secs: u64) -> String {
+        let mut sid = [0u8; 16];
+        getrandom::fill(&mut sid).expect("random bytes");
         let session = Session {
             op: op.clone(),
             exp: wafi_common::util::unix_now() as u64 + ttl_secs,
+            sid: wafi_common::hex::encode(sid),
         };
         self.sign(
             "session",
@@ -172,10 +198,43 @@ impl Sessions {
         )
     }
 
-    /// The operator of a valid, unexpired session cookie.
-    pub fn verify(&self, value: &str) -> Option<Operator> {
+    fn session(&self, value: &str) -> Option<Session> {
         let session: Session = serde_json::from_str(&self.open_signed("session", value)?).ok()?;
-        (session.exp > wafi_common::util::unix_now() as u64).then_some(session.op)
+        (session.exp > wafi_common::util::unix_now() as u64).then_some(session)
+    }
+
+    /// The operator of a valid, unexpired session cookie that was not
+    /// signed out.
+    pub fn verify(&self, value: &str) -> Option<Operator> {
+        let session = self.session(value)?;
+        // Sessions from before revocation existed have no id; they expire.
+        if !session.sid.is_empty()
+            && self
+                .revoked
+                .lock()
+                .expect("revoked sessions")
+                .contains_key(&session.sid)
+        {
+            return None;
+        }
+        Some(session.op)
+    }
+
+    /// Sign a session out: its cookie no longer works, wherever a copy is.
+    /// Returns the operator it was.
+    pub fn revoke(&self, value: &str) -> Option<Operator> {
+        let session = self.session(value)?;
+        let now = wafi_common::util::unix_now() as u64;
+        let mut revoked = self.revoked.lock().expect("revoked sessions");
+        revoked.retain(|_, exp| *exp > now);
+        revoked.insert(session.sid, session.exp);
+        if let Some(file) = &self.revoked_file
+            && let Ok(json) = serde_json::to_vec(&*revoked)
+            && let Err(e) = wafi_common::util::atomic_write(file, &json, 0o600)
+        {
+            tracing::warn!(error = %e, "could not keep the signed-out sessions");
+        }
+        Some(session.op)
     }
 }
 
@@ -231,7 +290,8 @@ mod tests {
 
     #[test]
     fn sessions_are_signed_and_expire() {
-        let dir = std::env::temp_dir().join(format!("wafi-sessions-{}", fastrand::u64(..)));
+        let dir =
+            std::env::temp_dir().join(format!("wafi-sessions-{}", wafi_common::rand::u64(..)));
         let sessions = Sessions::open(Some(&dir)).unwrap();
         let cookie = sessions.issue(&ann(Role::Operator), 60);
         assert_eq!(sessions.verify(&cookie), Some(ann(Role::Operator)));
@@ -243,8 +303,8 @@ mod tests {
         // Another key, a tampered value, an expired one, another purpose.
         assert_eq!(Sessions::open(None).unwrap().verify(&cookie), None);
         let (payload, tag) = cookie.split_once('.').unwrap();
-        let forged = URL_SAFE_NO_PAD.encode(
-            String::from_utf8(URL_SAFE_NO_PAD.decode(payload).unwrap())
+        let forged = wafi_common::base64::encode_url(
+            String::from_utf8(wafi_common::base64::decode_url(payload).unwrap())
                 .unwrap()
                 .replace("operator", "security_admin"),
         );
@@ -254,6 +314,15 @@ mod tests {
             None
         );
         assert_eq!(sessions.open_signed("login", &cookie), None);
+
+        // Signed out: the cookie stops working, after a restart too; other
+        // sessions go on.
+        let other = sessions.issue(&ann(Role::Reader), 60);
+        assert_eq!(sessions.revoke(&cookie), Some(ann(Role::Operator)));
+        assert_eq!(sessions.verify(&cookie), None);
+        assert_eq!(Sessions::open(Some(&dir)).unwrap().verify(&cookie), None);
+        assert_eq!(sessions.verify(&other), Some(ann(Role::Reader)));
+        assert_eq!(sessions.revoke("garbage"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

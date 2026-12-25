@@ -97,7 +97,8 @@ async fn get(gw: &Gw, host: &str, path: &str, headers: &[(&str, &str)]) -> (u16,
 }
 
 fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-upstream-auth-{}", fastrand::u64(..)));
+    let dir =
+        std::env::temp_dir().join(format!("wafi-upstream-auth-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -178,9 +179,7 @@ async fn token_endpoint(seen: Arc<Mutex<Vec<TokenRequest>>>) -> SocketAddr {
                 });
                 let client = match header("authorization") {
                     Some(basic) => {
-                        use base64::Engine;
-                        let raw = base64::engine::general_purpose::STANDARD
-                            .decode(basic.trim_start_matches("Basic "))
+                        let raw = wafi_common::base64::decode(basic.trim_start_matches("Basic "))
                             .unwrap();
                                                 let raw = String::from_utf8(raw).unwrap();
                         // Form-encoded inside (RFC 6749 §2.3.1).
@@ -272,8 +271,7 @@ async fn fetches_caches_and_renews_oauth_tokens() {
         assert_eq!(seen.len(), 1, "cached");
         let request = &seen[0];
         // RFC 6749 §2.3.1: id and secret form-encoded inside HTTP Basic.
-        use base64::Engine;
-        let basic = base64::engine::general_purpose::STANDARD.encode("gw+client:s%3Ae%26cret");
+        let basic = wafi_common::base64::encode("gw+client:s%3Ae%26cret");
         assert_eq!(
             request.authorization.as_deref(),
             Some(format!("Basic {basic}").as_str())
@@ -563,18 +561,14 @@ async fn keeps_the_gateways_own_credentials_from_upstreams() {
 }
 
 fn b64(bytes: impl AsRef<[u8]>) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    wafi_common::base64::encode_url(bytes)
 }
 
 /// A JWT's header and claims.
 fn jwt(token: &str) -> (Value, Value) {
-    use base64::Engine;
     let mut parts = token.split('.');
     let mut part = || -> Value {
-        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(parts.next().unwrap())
-            .unwrap();
+        let raw = wafi_common::base64::decode_url(parts.next().unwrap()).unwrap();
         serde_json::from_slice(&raw).unwrap()
     };
     (part(), part())
@@ -583,11 +577,8 @@ fn jwt(token: &str) -> (Value, Value) {
 /// Whether an ES256 JWT is signed by the key at `point` (uncompressed).
 fn signed_by(token: &str, point: &[u8]) -> bool {
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-    use base64::Engine;
     let (input, sig) = token.rsplit_once('.').unwrap();
-    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(sig)
-        .unwrap();
+    let sig = wafi_common::base64::decode_url(sig).unwrap();
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
         .verify(input.as_bytes(), &sig)
         .is_ok()
@@ -595,12 +586,7 @@ fn signed_by(token: &str, point: &[u8]) -> bool {
 
 /// The point of an EC JWK.
 fn jwk_point(jwk: &Value) -> Vec<u8> {
-    use base64::Engine;
-    let coordinate = |k: &str| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(jwk[k].as_str().unwrap())
-            .unwrap()
-    };
+    let coordinate = |k: &str| wafi_common::base64::decode_url(jwk[k].as_str().unwrap()).unwrap();
     [vec![4u8], coordinate("x"), coordinate("y")].concat()
 }
 

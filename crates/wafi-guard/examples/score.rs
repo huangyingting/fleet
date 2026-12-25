@@ -1,4 +1,4 @@
-//! Score texts: `score <model dir> [threads] [windows] [f32|f16|int8]` reads one JSON string
+//! Score texts: `score <model dir> [threads] [windows] [f32|f16|bf16|int8]` reads one JSON string
 //! per stdin line and prints probability, tokens and milliseconds.
 //! `windows` = 1 scores the first 510 tokens, as `transformers` truncates.
 use std::time::Instant;
@@ -19,7 +19,15 @@ fn main() -> anyhow::Result<()> {
     };
     let t = Instant::now();
     let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
-    eprintln!("loaded in {:?}", t.elapsed());
+    let precision = wafi_guard::cpu::precision(precision);
+    let dots = wafi_guard::cpu::dot_choice(precision)
+        .map(|d| format!("; {} products: {d}", precision.name()))
+        .unwrap_or_default();
+    eprintln!(
+        "loaded in {:?}; kernels: {}{dots}",
+        t.elapsed(),
+        wafi_guard::cpu::choice()
+    );
     for line in std::io::stdin().lines() {
         let text: String = serde_json::from_str(&line?)?;
         let t = Instant::now();

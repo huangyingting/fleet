@@ -125,7 +125,7 @@ impl Balancer {
 
     fn random(&self, candidates: &[usize]) -> usize {
         let total: u64 = candidates.iter().map(|&i| u64::from(self.weights[i])).sum();
-        let mut point = fastrand::u64(0..total.max(1));
+        let mut point = wafi_common::rand::u64(0..total.max(1));
         for &i in candidates {
             let w = u64::from(self.weights[i]);
             if point < w {

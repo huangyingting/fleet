@@ -81,7 +81,7 @@ impl Edge2 {
     }
 
     async fn start_with(policy: &str, customize: impl FnOnce(&mut Config)) -> Self {
-        let dir = std::env::temp_dir().join(format!("wafi-enforce-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("wafi-enforce-{}", wafi_common::rand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("policy.toml"), policy).unwrap();
         let up = upstream().await;
@@ -320,7 +320,7 @@ async fn the_reputation_ladder_escalates_step_by_step() {
 
 #[tokio::test]
 async fn bans_spread_to_networks_and_autonomous_systems() {
-    let dir = std::env::temp_dir().join(format!("wafi-esc-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-esc-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("geo.mmdb");
     std::fs::write(
@@ -707,7 +707,7 @@ async fn our_ja4(edge: &Edge2, client: &reqwest::Client, url: &str) -> String {
 /// connecting directly (no trusted proxy).
 async fn start_tls(policy: &str) -> (Edge2, String, SocketAddr) {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let dir = std::env::temp_dir().join(format!("wafi-tls-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-tls-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
     std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
@@ -1166,6 +1166,18 @@ async fn deployments_share_threat_intelligence() {
     let intel = format!("{}/.wafi/intel", a.url);
     let denied = a.http.get(&intel).send().await.unwrap();
     assert_eq!(denied.status(), 401);
+    // Guessing is audited, and counts toward a ban.
+    let (_, events) = a
+        .admin(reqwest::Method::GET, "/admin/v1/security/events", None)
+        .await;
+    assert!(
+        events["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["source"] == "intel"),
+        "{events}"
+    );
     let listed = a
         .http
         .get(&intel)
@@ -1190,7 +1202,7 @@ async fn deployments_share_threat_intelligence() {
 
     // B subscribes to A's list: blocks those clients and seeds their
     // reputation.
-    let dir = std::env::temp_dir().join(format!("wafi-intel-b-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-intel-b-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("partner.token"), "intel-token-0123456789").unwrap();
     let b = Edge2::start(&format!(
@@ -1220,7 +1232,15 @@ async fn deployments_share_threat_intelligence() {
     assert_eq!(b.get("198.51.100.99", "/admin", false).await.status(), 200);
     // Seeded: 30 points from the start, past the rate-limit step.
     assert_eq!(b.get("203.0.113.20", "/", false).await.status(), 200);
-    assert_eq!(b.get("203.0.113.20", "/", false).await.status(), 429);
+    // One a minute (windows turn on the minute, so a second request may
+    // land in the next one; a third cannot).
+    let mut limited = 0;
+    for _ in 0..2 {
+        if b.get("203.0.113.20", "/", false).await.status() == 429 {
+            limited += 1;
+        }
+    }
+    assert!(limited >= 1);
     let (_, s) = b
         .admin(
             reqwest::Method::GET,
@@ -1258,7 +1278,7 @@ components:
 "##;
 
 async fn start_api(enforce: &str) -> Edge2 {
-    let dir = std::env::temp_dir().join(format!("wafi-api-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-api-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
     let enforce = match enforce {
@@ -1712,7 +1732,7 @@ async fn virtual_patches_detect_then_block() {
 
 #[tokio::test]
 async fn upstreams_can_tell_requests_came_through_wafi() {
-    let dir = std::env::temp_dir().join(format!("wafi-origin-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-origin-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let secret = "0123456789abcdef0123456789abcdef-site";
     std::fs::write(dir.join("origin.secret"), secret).unwrap();
@@ -1775,7 +1795,7 @@ async fn upstreams_can_tell_requests_came_through_wafi() {
 
 #[tokio::test]
 async fn a_full_link_is_reported_and_turns_the_mode_on() {
-    let dir = std::env::temp_dir().join(format!("wafi-link-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-link-{}", wafi_common::rand::u64(..)));
     let stats = dir.join("eth9/statistics");
     std::fs::create_dir_all(&stats).unwrap();
     let write = |bytes: u64, packets: u64| {

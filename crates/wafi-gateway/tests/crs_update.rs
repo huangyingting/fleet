@@ -35,7 +35,7 @@ fn copy_dir(from: &Path, to: &Path) {
 /// A release tarball of the vendored CRS relabelled as `version`;
 /// `break_rules` adds a rule file the engine cannot parse.
 fn release(version: &str, break_rules: bool) -> Vec<u8> {
-    let staging = std::env::temp_dir().join(format!("wafi-crs-src-{}", fastrand::u64(..)));
+    let staging = std::env::temp_dir().join(format!("wafi-crs-src-{}", wafi_common::rand::u64(..)));
     let root = staging.join(format!("coreruleset-{version}"));
     copy_dir(&repo("third_party/coreruleset"), &root);
     let init = root.join("rules/REQUEST-901-INITIALIZATION.conf");
@@ -100,7 +100,7 @@ async fn releases(assets: Vec<(String, Vec<u8>)>) -> String {
                 "assets": [{
                     "name": name,
                     "browser_download_url": format!("{base}/download/{name}"),
-                    "digest": format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes))),
+                    "digest": format!("sha256:{}", wafi_common::hex::encode(sha2::Sha256::digest(bytes))),
                 }],
             }))
             .into_response()
@@ -119,7 +119,7 @@ struct Install {
 
 /// An installation like install.sh makes, with a running gateway.
 async fn install() -> Install {
-    let root = std::env::temp_dir().join(format!("wafi-crs-{}", fastrand::u64(..)));
+    let root = std::env::temp_dir().join(format!("wafi-crs-{}", wafi_common::rand::u64(..)));
     let dir = root.join("share/coreruleset");
     copy_dir(&repo("third_party/coreruleset"), &dir);
     std::fs::create_dir_all(root.join("waf")).unwrap();

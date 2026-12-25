@@ -97,7 +97,7 @@ async fn instances_share_rate_limits_and_bans() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("wafi-shared-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-shared-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();
@@ -113,7 +113,7 @@ async fn instances_share_rate_limits_and_bans() {
         password_file,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
-        key_prefix: format!("wafi-test-{}:", fastrand::u64(..)),
+        key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
     };
     let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
@@ -226,7 +226,7 @@ async fn instances_share_reputation_and_enforcement() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("wafi-shared-rep-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-shared-rep-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();
@@ -259,7 +259,7 @@ connections_per_second = 5
         password_file,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
-        key_prefix: format!("wafi-test-{}:", fastrand::u64(..)),
+        key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
     };
     let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
@@ -434,7 +434,7 @@ connections_per_second = 5
 
 #[tokio::test]
 async fn redis_outage_falls_back_to_local_state() {
-    let dir = std::env::temp_dir().join(format!("wafi-shared-down-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-shared-down-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
@@ -486,7 +486,8 @@ async fn policies_reach_canaries_first_then_everyone() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("wafi-shared-policy-{}", fastrand::u64(..)));
+    let dir =
+        std::env::temp_dir().join(format!("wafi-shared-policy-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();
@@ -497,7 +498,7 @@ async fn policies_reach_canaries_first_then_everyone() {
         password_file,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
-        key_prefix: format!("wafi-test-{}:", fastrand::u64(..)),
+        key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
     };
     // Each instance has its own policy file (as on separate machines).

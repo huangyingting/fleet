@@ -646,7 +646,7 @@ fn form_decode(component: &str) -> String {
     // Decoded on the request's bytes, and bytes that are not UTF-8 kept as
     // themselves (crate::bytes)
     let raw = crate::bytes::request_bytes(&plus_decoded);
-    crate::bytes::text_from_vec(percent_encoding::percent_decode(&raw).collect())
+    crate::bytes::text_from_vec(wafi_common::percent::decode(&raw).into_owned())
 }
 
 /// Record one extracted XML value. Returns `true` once the cap is hit.

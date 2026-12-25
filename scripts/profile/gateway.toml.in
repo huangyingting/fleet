@@ -1,0 +1,51 @@
+# Profiling setup: TLS, full OWASP CRS in blocking mode, a reverse proxy
+# to caddy, an LLM site to the mock LLM.
+listen = "127.0.0.1:@PORT@"
+admin_listen = "127.0.0.1:@ADMIN_PORT@"
+admin_token_file = "@WORK@/admin.token"
+keys_file = "@WORK@/keys.json"
+request_log = "@WORK@/logs/requests.jsonl"
+max_body_bytes = 1048576
+
+[tls]
+mode = "files"
+cert_file = "@WORK@/cert.pem"
+key_file = "@WORK@/key.pem"
+
+# The load comes from one address; the edge limits must not cut it off.
+[edge]
+requests_per_minute_per_ip = 1000000000
+max_connections = 1000000
+max_connections_per_ip = 1000000
+
+[waf]
+mode = "@WAF@"
+rules = [
+  "@REPO@/deploy/gateway/waf/wafi-engine.conf",
+  "@REPO@/third_party/coreruleset/crs-setup.conf.example",
+  "@REPO@/deploy/gateway/waf/wafi-before-crs.conf",
+  "@REPO@/third_party/coreruleset/rules/*.conf",
+]
+
+[security]
+policy_file = "@DIR@/security.toml"
+audit_log = "@WORK@/logs/security.jsonl"
+state_dir = "@WORK@/state"
+
+[[sites]]
+hosts = ["app.test", "localhost"]
+kind = "proxy"
+upstreams = ["http://127.0.0.1:3900"]
+
+[[sites]]
+hosts = ["llm.test"]
+kind = "llm"
+
+[[pools]]
+name = "mock"
+backends = ["http://127.0.0.1:8000"]
+
+[[models]]
+name = "mock-small"
+strategy = "priority"
+targets = [{ pool = "mock", model = "mock-small" }]

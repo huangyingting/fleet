@@ -222,6 +222,21 @@ without `hosts` is the catch-all). Proxy behaviour:
 * The original `Host` is kept; `X-Forwarded-For`, `X-Real-IP`,
   `X-Forwarded-Proto` and `X-Forwarded-Host` are set by the gateway (client
   values are discarded); hop-by-hop headers are removed.
+* Headers frameworks trust from a proxy are never taken from clients:
+  `Forwarded`, `X-Forwarded-Port`, `-Scheme`, `-Ssl`, `-Server`,
+  `-Prefix`, `X-Url-Scheme`, `Front-End-Https` (they would poison cached
+  pages and redirects), `X-Original-URL` and `X-Rewrite-URL` (IIS and
+  Symfony route on them, past the path the rules saw), and client
+  certificate headers (`X-Forwarded-Client-Cert`, `X-SSL-Client-Cert`,
+  ...).
+* Request bodies sent compressed (`Content-Encoding: gzip`, `deflate`, `br`,
+  `zstd`, or several) are inspected decoded wherever a body is inspected
+  (WAF, schema, OpenAPI checks, antivirus), so compression does not hide
+  an attack from them; the upstream gets the bytes as sent. A body that
+  decodes past `max_body_bytes` gets 413, one in a coding the gateway cannot
+  decode 415, a corrupt one 400. (CRS itself refuses `Content-Encoding` on
+  requests, rule 920450; sites that accept compressed uploads remove that
+  rule.)
 * Upstream redirects are returned to the client, never followed.
 * Upstreams are used round-robin unless `lb` says otherwise (below). An
   upstream that refuses connections or answers 502–504 is avoided for
@@ -238,7 +253,9 @@ without `hosts` is the catch-all). Proxy behaviour:
 * A route's path is kept unless the route sets `strip_prefix`. An upstream
   URL with a path puts that path in front of the request path. Together they
   rewrite prefixes, WebSocket upgrades included.
-* WebSocket upgrades are forwarded to `http://` upstreams.
+* WebSocket upgrades are forwarded to `http://` upstreams. Where messages
+  are inspected (`websocket` in the site's policy), compression
+  (`permessage-deflate`) is not negotiated, so they cross readable.
 * Responses stream; nothing is buffered or time-limited after the first byte.
 * `compress` compresses what the upstream sent uncompressed, for clients
   that accept it. Event streams, images and tiny bodies are left as they
@@ -772,12 +789,21 @@ listen = "0.0.0.0:53"
 upstreams = ["10.0.0.5:53", "10.0.0.6:53"]   # in turn, per new session
 idle_timeout_secs = 60       # a session ends after this long without traffic
 max_sessions = 100000
+max_sessions_per_source = 64 # per client address (IPv6 per /64)
 packets_per_second_per_source = 200   # 0: no limit (IPv6 per /64)
 # allow = ["10.0.0.0/8"]     # sources allowed; everyone when empty
 ```
 
 One session per client address, with its own upstream socket so replies
-find their way back. Bans and network bans apply (and throttles, their
+find their way back. Idle sessions hold no buffer, and one source holds at
+most `max_sessions_per_source`, so a flood from forged sources cannot use
+up memory or every session.
+
+UDP sources are easily forged: a reply goes to whatever address a datagram
+claims, so a UDP service open to everyone can be used to reflect (and,
+where replies are larger than requests, such as DNS, amplify) traffic at
+someone else. Limit `allow` to the clients that need the service, or set
+`packets_per_second_per_source`. Bans and network bans apply (and throttles, their
 requests per second as packets per second). In the driver, `[xdp]
 udp_per_second` and `udp_burst` cap each source's datagrams to these ports
 (counter `udp_limited`). Metrics: `wafi_gateway_udp_packets_total`
@@ -1046,7 +1072,9 @@ ban_secs = 3600
 ```
 
 Conditions: `ip`, `ip_set`, `country`, `asn`, `host` (`*.example.com`),
-`path` (prefixes, matched after percent-decoding and `..` removal),
+`path` (prefixes, matched after percent-decoding, `..` removal and
+dropping `;` path parameters, so `/public/..;/admin` and `/admin;x` match a
+rule for `/admin`, as Tomcat, Jetty and Spring route them),
 `path_regex`, `method`, `user_agent`, `headers = { name = "regex" }`,
 `query`, `ja4`, `verified_bot`, `claimed_bot`, `bot`, `dnsbl`. All given
 conditions must hold; lists match any entry; `unless` excludes. Paths and
@@ -1145,6 +1173,8 @@ auth = { kind = "managed_identity" }    # Cognitive Services User on the resourc
 prompt_shields = "block"
 harm = "block"
 harm_threshold = 4
+check_output = true                     # completions too, streamed or not
+output_window_chars = 500               # streamed text analyzed at once
 ```
 
 Personal data detectors: email, phone, payment card (Luhn), IBAN and
@@ -1156,6 +1186,25 @@ passwords; plus your own `[[llm.patterns]]`. Blocked prompts get
 `400 content_filter` and never reach the model; blocked completions are
 withheld with `finish_reason: "content_filter"`, as Azure OpenAI does.
 Streams are filtered in flight.
+
+What is inspected:
+
+* **Input:** every message's text (strings and text parts), the
+  arguments of tool calls the assistant made earlier in the conversation,
+  and legacy `prompt`s.
+* **Output:** the message text, `reasoning_content` / `reasoning`,
+  `refusal`, and the arguments of tool calls (`tool_calls`,
+  `function_call`), streamed or not. A blocked tool call is removed, so a
+  client never acts on half of one.
+* **Log probabilities** repeat the generated tokens and their likeliest
+  alternatives, so they would carry what the filters take out. With output
+  protection on, `logprobs` and `top_logprobs` are removed from requests,
+  and any a model sends anyway are returned as `null`.
+* **Content Safety on output** (`check_output`): non-streamed completions
+  are analyzed whole. Streams are held back and analyzed
+  `output_window_chars` at a time (and whatever remains at the end), so no
+  harmful text reaches the client; a harmful window ends the stream with
+  `finish_reason: "content_filter"`. Each window adds one call's latency.
 
 **Prompt-injection classifier.** `[llm.injection_model]` scores user
 messages and tool results with
@@ -1193,6 +1242,8 @@ same CPU takes 62 ms at 15 tokens, about 115 ms at 135 tokens and 580 ms at
   verdicts.
 * **AVX2 with 2 threads**, as on the default gateway VM, takes 24 ms (f16)
   or 33 ms (f32) at 12 tokens, and about 170 ms at 135 tokens.
+* **VM sizes.** Which Azure sizes have which of these instructions is
+  covered in [choosing Azure VM sizes](azure-vm-sizes.md).
 
 **Batching.** Texts waiting for the model are scored together, up to
 `max_batch` (default 8). A lone request is scored at once. Under load, the
@@ -1567,7 +1618,9 @@ signal = true
 
 **Threat intelligence.** A deployment lists its banned networks and its
 clients from a score up, one CIDR a line, at `/.wafi/intel` (on the public
-listener, with a bearer token) and `GET /admin/v1/security/intel`
+listener, with a bearer token; banned clients are refused, and a wrong
+token counts toward a ban like a blocked request) and
+`GET /admin/v1/security/intel`
 (`?min_score=20&bans=true&format=json`). Another deployment subscribes like
 to any list, and can give the clients in it an initial score:
 
@@ -1590,7 +1643,10 @@ seed_ip_sets = { partner = 30 }                # clients in it start at 30
 **APIs** (`[sites.api]`, per site): discovery records the endpoints
 clients call, as method and path template (numbers, UUIDs, long hex and
 token segments become `{id}`, `{uuid}`, `{hex}`, `{token}`), with calls,
-status classes, query parameters and content types; validation holds
+status classes, query parameters and content types. Calls answered 404,
+405 or 501 are not recorded (scanners would fill the inventory), and a
+full inventory (`max_endpoints`) forgets an endpoint seen only once to make
+room; validation holds
 requests to an OpenAPI 3 description (YAML or JSON): unknown paths (404),
 methods (405), undeclared or missing query parameters (400), JSON bodies
 against their schema (400, 415). Violations are audited (`source = "api"`)
@@ -1642,7 +1698,10 @@ API calls carry an access token for the application
 (`az account get-access-token --resource api://<client id>`). The console
 signs operators in at `/admin/ui/login` (authorization code with PKCE) and
 keeps them in a signed session cookie; writes made with it must carry
-`X-WaFi-CSRF`. `GET /admin/v1/whoami` says who the caller is. The admin
+`X-WaFi-CSRF`. Signing out (`POST /admin/ui/logout`) revokes the session,
+so a copied cookie stops working too; a role taken away in the identity
+provider applies at the next sign-in, at most `session_hours` later.
+`GET /admin/v1/whoami` says who the caller is. The admin
 listener may then listen on a private address (`admin_listen`).
 
 **Policy versions.** A security admin publishes a policy; it is validated

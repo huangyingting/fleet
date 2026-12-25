@@ -6,7 +6,8 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::Context;
-use maxminddb::{Reader, path};
+
+use super::mmdb::Reader;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GeoInfo {
@@ -17,13 +18,13 @@ pub struct GeoInfo {
 
 #[derive(Default)]
 pub struct Geo {
-    country: Option<Reader<Vec<u8>>>,
-    asn: Option<Reader<Vec<u8>>>,
+    country: Option<Reader>,
+    asn: Option<Reader>,
 }
 
-fn open(path: &Path) -> anyhow::Result<Reader<Vec<u8>>> {
+fn open(path: &Path) -> anyhow::Result<Reader> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    Reader::from_source(bytes)
+    Reader::from_bytes(bytes)
         .with_context(|| format!("{} is not a MaxMind database", path.display()))
 }
 
@@ -37,8 +38,8 @@ impl Geo {
 
     pub fn from_bytes(country: Option<Vec<u8>>, asn: Option<Vec<u8>>) -> anyhow::Result<Self> {
         Ok(Self {
-            country: country.map(Reader::from_source).transpose()?,
-            asn: asn.map(Reader::from_source).transpose()?,
+            country: country.map(Reader::from_bytes).transpose()?,
+            asn: asn.map(Reader::from_bytes).transpose()?,
         })
     }
 
@@ -54,21 +55,18 @@ impl Geo {
         asns: &[u32],
     ) -> anyhow::Result<Vec<ipnet::IpNet>> {
         let mut out = Vec::new();
-        let convert = |n: maxminddb::LookupResult<'_, Vec<u8>>| -> anyhow::Result<ipnet::IpNet> {
-            let network = n.network()?;
-            Ok(ipnet::IpNet::new(network.ip(), network.prefix())?)
-        };
         if !countries.is_empty() {
             let db = self
                 .country
                 .as_ref()
                 .context("no country database ([geo] country_database)")?;
             let wanted: Vec<String> = countries.iter().map(|c| c.to_ascii_uppercase()).collect();
-            for item in db.networks(Default::default())? {
-                let item = item?;
-                let code: Option<&str> = item.decode_path(&path!["country", "iso_code"])?;
-                if code.is_some_and(|c| wanted.iter().any(|w| w.eq_ignore_ascii_case(c))) {
-                    out.push(convert(item)?);
+            for item in db.networks()? {
+                let code: Option<String> = db.network_get(&item, &["country", "iso_code"])?;
+                if code.is_some_and(|c: String| {
+                    wanted.iter().any(|w| w.eq_ignore_ascii_case(c.as_str()))
+                }) {
+                    out.push(item.network);
                 }
             }
         }
@@ -78,11 +76,10 @@ impl Geo {
                 .as_ref()
                 .or(self.country.as_ref())
                 .context("no ASN database ([geo] asn_database)")?;
-            for item in db.networks(Default::default())? {
-                let item = item?;
-                let asn: Option<u32> = item.decode_path(&path!["autonomous_system_number"])?;
+            for item in db.networks()? {
+                let asn: Option<u32> = db.network_get(&item, &["autonomous_system_number"])?;
                 if asn.is_some_and(|a| asns.contains(&a)) {
-                    out.push(convert(item)?);
+                    out.push(item.network);
                 }
             }
         }
@@ -92,16 +89,14 @@ impl Geo {
     pub fn lookup(&self, ip: IpAddr) -> GeoInfo {
         let ip = ip.to_canonical();
         let country = self.country.as_ref().and_then(|db| {
-            let found = db.lookup(ip).ok()?;
-            let code: Option<&str> = found.decode_path(&path!["country", "iso_code"]).ok()?;
-            code.map(|c| c.to_ascii_uppercase())
+            let record = db.record_of(ip).ok()??;
+            let code: String = db.get(record, &["country", "iso_code"]).ok()??;
+            Some(code.to_ascii_uppercase())
         });
         // The ASN database, or the country database if it also carries ASNs.
         let asn = self.asn.as_ref().or(self.country.as_ref()).and_then(|db| {
-            db.lookup(ip)
-                .ok()?
-                .decode_path::<u32>(&path!["autonomous_system_number"])
-                .ok()?
+            let record = db.record_of(ip).ok()??;
+            db.get(record, &["autonomous_system_number"]).ok()?
         });
         GeoInfo { country, asn }
     }

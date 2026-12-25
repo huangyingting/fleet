@@ -118,10 +118,30 @@ impl Inventory {
         content_type: Option<&str>,
         status: u16,
     ) {
+        // What the site does not have is not part of its API (scanners
+        // would fill the inventory with it).
+        if matches!(status, 404 | 405 | 501) {
+            return;
+        }
         let key = (method.to_string(), template(path));
         if !self.endpoints.contains_key(&key) && self.endpoints.len() >= max {
-            self.overflow.fetch_add(1, Ordering::Relaxed);
-            return;
+            // Full: make room by forgetting an endpoint called only once
+            // (random paths a catch-all route answers), or count the call
+            // as not recorded.
+            let once = self
+                .endpoints
+                .iter()
+                .find(|e| e.calls <= 1)
+                .map(|e| e.key().clone());
+            match once {
+                Some(old) => {
+                    self.endpoints.remove(&old);
+                }
+                None => {
+                    self.overflow.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
         }
         let now = wafi_common::util::unix_now() as u64;
         let mut entry = self.endpoints.entry(key).or_default();
@@ -262,7 +282,7 @@ pub struct Operation {
     regex: Regex,
     /// Query parameters: name, required.
     query: Vec<(String, bool)>,
-    pub body: Option<jsonschema::Validator>,
+    pub body: Option<crate::json_schema::Validator>,
     pub body_required: bool,
 }
 
@@ -290,20 +310,28 @@ const METHODS: [&str; 8] = [
 
 /// A local `$ref` (`#/components/...`) resolved.
 fn resolve<'a>(doc: &'a Value, value: &'a Value) -> &'a Value {
-    let mut value = value;
+    resolve_at(doc, value, String::new()).0
+}
+
+/// As [`resolve`], with where the value is in `doc` (a JSON pointer;
+/// `pointer` is where `value` is).
+fn resolve_at<'a>(doc: &'a Value, value: &'a Value, pointer: String) -> (&'a Value, String) {
+    let (mut value, mut pointer) = (value, pointer);
     for _ in 0..8 {
         match value.get("$ref").and_then(Value::as_str) {
-            Some(r) if r.starts_with("#/") => {
-                let pointer = &r[1..];
-                match doc.pointer(pointer) {
-                    Some(target) => value = target,
-                    None => return value,
-                }
-            }
-            _ => return value,
+            Some(r) if r.starts_with("#/") => match doc.pointer(&r[1..]) {
+                Some(target) => (value, pointer) = (target, r[1..].to_string()),
+                None => break,
+            },
+            _ => break,
         }
     }
-    value
+    (value, pointer)
+}
+
+/// A JSON pointer token, escaped.
+fn token(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
 }
 
 impl Spec {
@@ -313,7 +341,7 @@ impl Spec {
         let doc: Value = if text.trim_start().starts_with('{') {
             serde_json::from_str(&text)?
         } else {
-            serde_yaml::from_str(&text)?
+            wafi_common::yaml::to_json(&text)?
         };
         Self::compile(&doc).with_context(|| format!("OpenAPI description {}", path.display()))
     }
@@ -338,12 +366,14 @@ impl Spec {
         let Some(paths) = doc["paths"].as_object() else {
             bail!("no paths");
         };
+        // The body schemas, compiled together: they share the components.
+        let mut schemas = crate::json_schema::Document::new(doc)?;
         let mut operations = Vec::new();
         for (template, item) in paths {
             if !template.starts_with('/') {
                 bail!("path {template:?} must start with /");
             }
-            let item = resolve(doc, item);
+            let (item, item_at) = resolve_at(doc, item, format!("/paths/{}", token(template)));
             let full = format!("{base}{template}");
             let mut pattern = String::from("^");
             for segment in full.split('/').skip(1) {
@@ -379,34 +409,42 @@ impl Spec {
                         query.push((name.to_string(), p["required"].as_bool().unwrap_or(false)));
                     }
                 }
-                let body = resolve(doc, &op["requestBody"]);
-                let schema = body["content"]["application/json"]["schema"].clone();
-                let validator = if schema.is_null() {
+                let (body, body_at) = resolve_at(
+                    doc,
+                    &op["requestBody"],
+                    format!("{item_at}/{method}/requestBody"),
+                );
+                let schema = if body["content"]["application/json"]["schema"].is_null() {
                     None
                 } else {
-                    // The schema with the description's components beside
-                    // it, so its local references resolve.
-                    let mut root = schema;
-                    if let (Some(obj), Some(components)) =
-                        (root.as_object_mut(), doc.get("components"))
-                    {
-                        obj.insert("components".into(), components.clone());
-                    }
+                    let at = format!("{body_at}/content/application~1json/schema");
                     Some(
-                        jsonschema::validator_for(&root)
-                            .map_err(|e| anyhow::anyhow!("{method} {template}: {e}"))?,
+                        schemas
+                            .add(&at)
+                            .map_err(|e| anyhow::anyhow!("{method} {template}: {e:#}"))?,
                     )
                 };
-                operations.push(Arc::new(Operation {
-                    method: method.to_ascii_uppercase(),
-                    template: full.clone(),
-                    regex: regex.clone(),
-                    query,
-                    body: validator,
-                    body_required: body["required"].as_bool().unwrap_or(false),
-                }));
+                operations.push((
+                    Operation {
+                        method: method.to_ascii_uppercase(),
+                        template: full.clone(),
+                        regex: regex.clone(),
+                        query,
+                        body: None,
+                        body_required: body["required"].as_bool().unwrap_or(false),
+                    },
+                    schema,
+                ));
             }
         }
+        let validator = schemas.finish();
+        let mut operations: Vec<Arc<Operation>> = operations
+            .into_iter()
+            .map(|(mut operation, schema)| {
+                operation.body = schema.map(&validator);
+                Arc::new(operation)
+            })
+            .collect();
         // Literal segments before parameters (/users/me before /users/{id}).
         operations.sort_by_key(|o| o.template.matches('{').count());
         Ok(Self { operations })
@@ -446,9 +484,10 @@ impl Spec {
             .filter(|p| !p.is_empty())
             .map(|p| {
                 let name = p.split('=').next().unwrap_or(p);
-                form_urlencoded::parse(format!("{name}=").as_bytes())
+                wafi_common::percent::parse_form(format!("{name}=").as_bytes())
+                    .into_iter()
                     .next()
-                    .map_or_else(|| name.to_string(), |(k, _)| k.into_owned())
+                    .map_or_else(|| name.to_string(), |(k, _)| k)
             })
             .collect();
         if let Some(unknown) = names
@@ -500,14 +539,15 @@ impl Operation {
                 reason: "the API takes application/json".into(),
             });
         }
-        let value: Value = serde_json::from_slice(body).map_err(|e| Violation {
-            status: 400,
-            reason: format!("invalid JSON: {e}"),
-        })?;
+        // Numbers read exactly (the validator's own JSON reader).
         let errors: Vec<String> = validator
-            .iter_errors(&value)
-            .take(5)
-            .map(|e| format!("{}: {e}", e.instance_path()))
+            .errors_json(body, 5)
+            .map_err(|e| Violation {
+                status: 400,
+                reason: format!("invalid JSON: {e}"),
+            })?
+            .iter()
+            .map(|e| format!("{}: {e}", e.path))
             .collect();
         if errors.is_empty() {
             Ok(())
@@ -583,7 +623,7 @@ components:
 "##;
 
     fn spec() -> Spec {
-        Spec::compile(&serde_yaml::from_str(SPEC).unwrap()).unwrap()
+        Spec::compile(&wafi_common::yaml::to_json(SPEC).unwrap()).unwrap()
     }
 
     #[test]
@@ -682,7 +722,10 @@ components:
     fn discovery_records_and_exports() {
         let inv = Inventory::default();
         inv.record(10, "GET", "/users/1", "page=2&sort=asc", None, 200);
-        inv.record(10, "GET", "/users/2", "page=3", None, 404);
+        inv.record(10, "GET", "/users/2", "page=3", None, 403);
+        // Paths the site does not have are not its API.
+        inv.record(10, "GET", "/wp-login.php", "", None, 404);
+        inv.record(10, "DELETE", "/users", "", None, 405);
         inv.record(
             10,
             "POST",
@@ -707,10 +750,28 @@ components:
         // The draft is itself a valid description.
         let spec = Spec::compile(&doc).unwrap();
         assert!(spec.check("GET", "/users/7", "page=1").is_ok());
-        // Full: further endpoints are counted, not kept.
+        assert_eq!(list["endpoints"].as_array().unwrap().len(), 2);
+        // Full: an endpoint seen once makes room; established ones stay,
+        // and what does not fit is counted.
         let small = Inventory::default();
-        small.record(1, "GET", "/a", "", None, 200);
-        small.record(1, "GET", "/b", "", None, 200);
+        small.record(2, "GET", "/a", "", None, 200);
+        small.record(2, "GET", "/a", "", None, 200);
+        small.record(2, "GET", "/junk-1", "", None, 200);
+        small.record(2, "GET", "/junk-2", "", None, 200);
+        let paths = |inv: &Inventory| -> Vec<String> {
+            let mut p: Vec<String> = inv.list()["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["path"].as_str().unwrap().to_string())
+                .collect();
+            p.sort();
+            p
+        };
+        assert_eq!(paths(&small), ["/a", "/junk-2"]);
+        small.record(2, "GET", "/junk-2", "", None, 200);
+        small.record(2, "GET", "/c", "", None, 200);
+        assert_eq!(paths(&small), ["/a", "/junk-2"]);
         assert_eq!(small.list()["not_recorded"], 1);
     }
 }

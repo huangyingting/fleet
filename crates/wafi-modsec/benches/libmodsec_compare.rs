@@ -9,7 +9,10 @@
 
 #![cfg(feature = "libmodsec-compare")]
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+#[macro_use]
+mod harness;
+
+use harness::{BenchmarkId, Criterion};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::time::Duration;
@@ -629,7 +632,7 @@ fn bench_throughput_comparison(c: &mut Criterion) {
 // Criterion Configuration
 // ============================================================================
 
-criterion_group!(
+bench_group!(
     comparison_benches,
     bench_full_crs_comparison,
     bench_parsing_comparison,
@@ -638,7 +641,7 @@ criterion_group!(
     bench_throughput_comparison,
 );
 
-criterion_main!(comparison_benches);
+bench_main!(comparison_benches);
 
 // ============================================================================
 // Full OWASP CRS 4.25.0 on both engines

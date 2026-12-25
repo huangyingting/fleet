@@ -200,6 +200,9 @@ async fn proxies_requests_faithfully() {
         .header("x-custom", "kept")
         .header("connection", "x-drop-me")
         .header("x-drop-me", "secret")
+        .header("x-forwarded-port", "6666")
+        .header("x-original-url", "/admin")
+        .header("x-forwarded-client-cert", "Hash=forged")
         .body("payload")
         .send()
         .await
@@ -227,6 +230,16 @@ async fn proxies_requests_faithfully() {
         h.get("x-drop-me").is_none(),
         "headers listed in Connection are hop-by-hop"
     );
+    for forged in [
+        "x-forwarded-port",
+        "x-original-url",
+        "x-forwarded-client-cert",
+    ] {
+        assert!(
+            h.get(forged).is_none(),
+            "{forged} from the client reached the upstream"
+        );
+    }
 
     let redirect = client()
         .get(format!("http://{gw}/redirect"))
@@ -427,6 +440,82 @@ async fn enforces_body_limit_and_site_waf() {
         .await
         .unwrap();
     assert_eq!(big.status(), 413);
+}
+
+#[tokio::test]
+async fn compressed_bodies_are_inspected_decoded() {
+    use std::io::Write;
+    let up = upstream("app").await;
+    // CRS refuses Content-Encoding on requests (920450); sites that accept
+    // compressed uploads lift that, and then the body must still be read.
+    let dir = std::env::temp_dir().join(format!("wafi-coding-{}", wafi_common::rand::u64(..)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lift = dir.join("allow-compressed.conf");
+    std::fs::write(&lift, "SecRuleRemoveById 920450\n").unwrap();
+    let mut waf = waf();
+    waf.rules.push(lift);
+    let gw = gateway(Config {
+        waf: Some(waf),
+        sites: vec![
+            proxy_site(
+                "block.test",
+                vec![format!("http://{up}")],
+                vec![],
+                Some(WafMode::Block),
+            ),
+            proxy_site(
+                "off.test",
+                vec![format!("http://{up}")],
+                vec![],
+                Some(WafMode::Off),
+            ),
+        ],
+        ..Config::default()
+    })
+    .await;
+    let gzip = |data: &[u8]| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    };
+    let c = client();
+    let post = |host: &'static str, coding: &'static str, body: Vec<u8>| {
+        c.post(format!("http://{gw}/search"))
+            .header("host", host)
+            .header("content-type", "application/json")
+            .header("content-encoding", coding)
+            .body(body)
+            .send()
+    };
+    let attack = br#"{"q": "1' UNION SELECT password FROM users--"}"#;
+    // Compressing an attack does not hide it from the WAF.
+    let r = post("block.test", "gzip", gzip(attack)).await.unwrap();
+    assert_eq!(r.status(), 403);
+    // Harmless compressed bodies reach the upstream as they were sent.
+    let harmless = gzip(br#"{"q": "shoes"}"#);
+    let r = post("block.test", "gzip", harmless.clone()).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let seen: Value = r.json().await.unwrap();
+    assert_eq!(seen["headers"]["content-encoding"], "gzip");
+    assert_eq!(
+        seen["headers"]["content-length"],
+        harmless.len().to_string()
+    );
+    // What cannot be decoded cannot be inspected: refused where the WAF is on.
+    let r = post("block.test", "compress", attack.to_vec())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 415);
+    let r = post("block.test", "gzip", attack.to_vec()).await.unwrap();
+    assert_eq!(r.status(), 400);
+    // A body that expands past the site's limit (4 KiB) is too large.
+    let r = post("block.test", "gzip", gzip(&[b'a'; 100_000]))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    // Sites without inspection pass bodies through untouched.
+    let r = post("off.test", "compress", attack.to_vec()).await.unwrap();
+    assert_eq!(r.status(), 200);
 }
 
 #[tokio::test]

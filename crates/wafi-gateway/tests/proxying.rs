@@ -818,7 +818,7 @@ fn pki() -> Pki {
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };
-    let dir = std::env::temp_dir().join(format!("wafi-mtls-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-mtls-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let write = |name: &str, content: &str| {
         let path = dir.join(name);
@@ -1019,14 +1019,10 @@ upstreams = ["http://{up}"]
     assert_eq!(status, 200);
     assert!(!alt_svc, "no HTTP/3 for sites with client certificates");
     let leaf = {
-        use base64::Engine;
         use rustls::pki_types::CertificateDer;
         use rustls::pki_types::pem::PemObject;
         let der = CertificateDer::from_pem_slice(pki.client.0.as_bytes()).unwrap();
-        format!(
-            ":{}:",
-            base64::engine::general_purpose::STANDARD.encode(&der)
-        )
+        format!(":{}:", wafi_common::base64::encode(&der))
     };
     assert_eq!(body["headers"]["client-cert"], json!([leaf]));
     // Without one: refused; with one from no known CA: no handshake.

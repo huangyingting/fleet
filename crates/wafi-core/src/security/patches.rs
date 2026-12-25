@@ -206,10 +206,8 @@ impl PatchStore {
                 .and_then(|raw| serde_json::from_slice(&raw).ok())
                 .unwrap_or_default()),
             PatchStore::Redis(shared) => {
-                use redis::AsyncCommands;
-                let mut conn = shared.conn().await?;
-                let all: std::collections::HashMap<String, String> =
-                    conn.hgetall(shared.key_for("patches")).await?;
+                let conn = shared.conn().await?;
+                let all = conn.hgetall(&shared.key_for("patches")).await?;
                 let mut patches: Vec<Patch> = all
                     .values()
                     .filter_map(|v| serde_json::from_str(v).ok())
@@ -230,15 +228,13 @@ impl PatchStore {
                 self.save(path.as_deref(), &all)
             }
             PatchStore::Redis(shared) => {
-                use redis::AsyncCommands;
-                let mut conn = shared.conn().await?;
-                let _: () = conn
-                    .hset(
-                        shared.key_for("patches"),
-                        &patch.id,
-                        serde_json::to_string(patch)?,
-                    )
-                    .await?;
+                let conn = shared.conn().await?;
+                conn.hset(
+                    &shared.key_for("patches"),
+                    &patch.id,
+                    &serde_json::to_string(patch)?,
+                )
+                .await?;
                 shared.announce(&super::shared::Message::Patches).await
             }
         }
@@ -255,9 +251,8 @@ impl PatchStore {
                 Ok(all.len() != before)
             }
             PatchStore::Redis(shared) => {
-                use redis::AsyncCommands;
-                let mut conn = shared.conn().await?;
-                let removed: u64 = conn.hdel(shared.key_for("patches"), id).await?;
+                let conn = shared.conn().await?;
+                let removed = conn.hdel(&shared.key_for("patches"), &[id]).await?;
                 shared.announce(&super::shared::Message::Patches).await?;
                 Ok(removed > 0)
             }

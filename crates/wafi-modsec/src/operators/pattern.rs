@@ -7,8 +7,8 @@ use super::traits::{Operator, OperatorResult};
 use crate::error::{Error, Result};
 use crate::line_regex::{LineAnchors, LineRegex, Syntax};
 use aho_corasick::AhoCorasick;
-use once_cell::sync::OnceCell;
 use regex_syntax::hir::{Hir, Look, LookSet};
+use std::sync::OnceLock;
 
 /// Regex operator (@rx) with lazy compilation.
 ///
@@ -39,7 +39,7 @@ pub struct RxOperator {
     /// `None` once compilation has been attempted and failed, so a pattern
     /// that passes syntax validation but cannot be built (an oversized
     /// program, say) is reported once rather than retried per request.
-    compiled: OnceCell<Option<LineRegex>>,
+    compiled: OnceLock<Option<LineRegex>>,
     /// The mode [`parse`] chose for the pattern.
     syntax: Syntax,
     /// What the pattern's `^` and `$` need, from the same parse.
@@ -73,7 +73,7 @@ impl RxOperator {
 
         Ok(Self {
             pattern_str: pattern.to_string(),
-            compiled: OnceCell::new(),
+            compiled: OnceLock::new(),
             syntax,
             anchors: LineAnchors::of(&hir),
             requirements: MatchRequirements::of(&hir),

@@ -1,13 +1,15 @@
-//! Numeric kernels: attention's matrix products (the pure-Rust `gemm`
-//! crate), layer norm, GELU and softmax, on row-major `f32` buffers.
+//! Numeric kernels: attention's matrix products (their tiles are in
+//! `attention`), layer norm, GELU and softmax, on row-major `f32` buffers.
 
-use gemm::Parallelism;
+use rayon::prelude::*;
+
+pub use crate::cpu::{Isa, isa};
 
 /// `dst (m×n) = lhs (m×k) · rhsᵀ`, where `rhs` is `n×k` row-major with row
-/// stride `rhs_rs` (a weight matrix `W` in `x·Wᵀ`, or keys in `q·kᵀ`).
-/// `lhs` has row stride `lhs_rs`; `dst` is dense with row stride `n`.
-/// With `accumulate`, `dst = dst + scale · lhs · rhsᵀ`; otherwise
-/// `dst = scale · lhs · rhsᵀ`.
+/// stride `rhs_rs` (keys in `q·kᵀ`). `lhs` has row stride `lhs_rs`; `dst`
+/// is dense with row stride `n`. With `accumulate`,
+/// `dst = dst + scale · lhs · rhsᵀ`; otherwise `dst = scale · lhs · rhsᵀ`.
+/// With `threads` > 1, large products are split by rows.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_t(
     dst: &mut [f32],
@@ -25,35 +27,34 @@ pub fn matmul_t(
     assert!(dst.len() >= m * n);
     assert!(m == 0 || lhs.len() >= (m - 1) * lhs_rs + k);
     assert!(n == 0 || rhs.len() >= (n - 1) * rhs_rs + k);
-    let parallelism = if threads > 1 && m * n * k >= 1 << 18 {
-        Parallelism::Rayon(threads)
+    if m == 0 || n == 0 {
+        return;
+    }
+    let isa = isa();
+    let rows_per_task = if threads > 1 && m * n * k >= 1 << 18 {
+        m.div_ceil(threads)
     } else {
-        Parallelism::None
+        m
     };
-    // SAFETY: the asserts above keep every access inside the slices; the
-    // element (r, c) of lhs is lhs[r*lhs_rs + c], of rhsᵀ is rhs[c*rhs_rs + r].
-    unsafe {
-        gemm::gemm(
-            m,
-            n,
-            k,
-            dst.as_mut_ptr(),
-            1,
-            n as isize,
-            accumulate,
-            lhs.as_ptr(),
-            1,
-            lhs_rs as isize,
-            rhs.as_ptr(),
-            rhs_rs as isize,
-            1,
-            1.0,
-            scale,
-            false,
-            false,
-            false,
-            parallelism,
+    let part = |(task, dst): (usize, &mut [f32])| {
+        let first = task * rows_per_task;
+        let rows = dst.len() / n;
+        let lhs = &lhs[first * lhs_rs..];
+        crate::attention::product_t(
+            isa, dst, lhs, lhs_rs, rhs, rhs_rs, rows, n, k, scale, accumulate,
         );
+    };
+    let dst = &mut dst[..m * n];
+    if rows_per_task < m
+        && let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build()
+    {
+        pool.install(|| {
+            dst.par_chunks_mut(rows_per_task * n)
+                .enumerate()
+                .for_each(part)
+        });
+    } else {
+        part((0, dst));
     }
 }
 
@@ -74,80 +75,55 @@ pub fn matmul(
     assert!(m == 0 || dst.len() >= (m - 1) * dst_rs + n);
     assert!(m == 0 || lhs.len() >= (m - 1) * lhs_rs + k);
     assert!(k == 0 || rhs.len() >= (k - 1) * rhs_rs + n);
-    // SAFETY: bounds asserted above; element (r, c) of rhs is rhs[r*rhs_rs + c].
-    unsafe {
-        gemm::gemm(
-            m,
-            n,
-            k,
-            dst.as_mut_ptr(),
-            1,
-            dst_rs as isize,
-            false,
-            lhs.as_ptr(),
-            1,
-            lhs_rs as isize,
-            rhs.as_ptr(),
-            1,
-            rhs_rs as isize,
-            1.0,
-            1.0,
-            false,
-            false,
-            false,
-            Parallelism::None,
-        );
-    }
+    crate::attention::product(
+        isa(),
+        dst,
+        dst_rs,
+        lhs,
+        lhs_rs,
+        rhs,
+        rhs_rs,
+        m,
+        n,
+        k,
+        1.0,
+        false,
+    );
 }
 
-/// Instruction sets the kernels are compiled for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Isa {
-    Avx512,
-    Avx2,
-    Portable,
-}
-
-/// The instruction set the kernels use: the best this CPU has (AVX-512,
-/// AVX2 with FMA and F16C, or baseline), or a lesser one named by `WAFI_GUARD_ISA`
-/// (`avx512`, `avx2`, `portable`) to compare kernels.
-pub fn isa() -> Isa {
-    static ISA: std::sync::OnceLock<Isa> = std::sync::OnceLock::new();
-    *ISA.get_or_init(|| {
-        let mut best = Isa::Portable;
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx512f") {
-                best = Isa::Avx512;
-            } else if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-                && std::arch::is_x86_feature_detected!("f16c")
-            {
-                best = Isa::Avx2;
-            }
-        }
-        let rank = |isa| {
-            [Isa::Portable, Isa::Avx2, Isa::Avx512]
-                .iter()
-                .position(|i| *i == isa)
-        };
-        let wanted = match std::env::var("WAFI_GUARD_ISA").as_deref() {
-            Ok("avx512") => Isa::Avx512,
-            Ok("avx2") => Isa::Avx2,
-            Ok("portable") => Isa::Portable,
-            _ => best,
-        };
-        if rank(wanted) <= rank(best) {
-            wanted
-        } else {
-            best
-        }
-    })
-}
-
-/// Define `pub fn $name` running `$body` compiled for the instruction set
-/// from [`isa`], so one portable binary still gets vector code.
+/// Define `pub fn $name` running `$body` compiled for the level from
+/// [`isa`], so one portable binary still gets vector code (NEON is every
+/// AArch64 target's baseline, so plain code is vector code there).
 macro_rules! dispatch {
+    // With `[F]`: the body is generic over `const F: bool`, true where the
+    // level has fused multiply-add (x86-64-v3 and v4; AArch64, whose
+    // baseline has it), for [`madd`].
+    ($(#[$doc:meta])* $name:ident [$fma:ident] ($($arg:ident: $ty:ty),*) $body:block) => {
+        $(#[$doc])*
+        pub fn $name($($arg: $ty),*) {
+            #[inline(always)]
+            fn generic<const $fma: bool>($($arg: $ty),*) $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma")]
+                unsafe fn v4($($arg: $ty),*) {
+                    generic::<true>($($arg),*)
+                }
+                #[target_feature(enable = "avx,avx2,fma,f16c,sse4.1")]
+                unsafe fn v3($($arg: $ty),*) {
+                    generic::<true>($($arg),*)
+                }
+                match isa() {
+                    // SAFETY: isa() only reports levels the CPU has.
+                    Isa::X86V4 => return unsafe { v4($($arg),*) },
+                    // SAFETY: as above.
+                    Isa::X86V3 => return unsafe { v3($($arg),*) },
+                    _ => {}
+                }
+            }
+            generic::<{ cfg!(target_arch = "aarch64") }>($($arg),*)
+        }
+    };
     ($(#[$doc:meta])* $name:ident($($arg:ident: $ty:ty),*) $body:block) => {
         $(#[$doc])*
         pub fn $name($($arg: $ty),*) {
@@ -155,20 +131,20 @@ macro_rules! dispatch {
             fn generic($($arg: $ty),*) $body
             #[cfg(target_arch = "x86_64")]
             {
-                #[target_feature(enable = "avx512f")]
-                unsafe fn avx512($($arg: $ty),*) {
+                #[target_feature(enable = "avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma")]
+                unsafe fn v4($($arg: $ty),*) {
                     generic($($arg),*)
                 }
-                #[target_feature(enable = "avx2,fma")]
-                unsafe fn avx2($($arg: $ty),*) {
+                #[target_feature(enable = "avx,avx2,fma,f16c")]
+                unsafe fn v3($($arg: $ty),*) {
                     generic($($arg),*)
                 }
                 match isa() {
-                    // SAFETY: isa() only reports features the CPU has.
-                    Isa::Avx512 => return unsafe { avx512($($arg),*) },
+                    // SAFETY: isa() only reports levels the CPU has.
+                    Isa::X86V4 => return unsafe { v4($($arg),*) },
                     // SAFETY: as above.
-                    Isa::Avx2 => return unsafe { avx2($($arg),*) },
-                    Isa::Portable => {}
+                    Isa::X86V3 => return unsafe { v3($($arg),*) },
+                    _ => {}
                 }
             }
             generic($($arg),*)
@@ -233,62 +209,92 @@ dispatch! {
 /// inlined so loops over it vectorise.
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
+    exp_with::<false>(x)
+}
+
+/// `a·x + acc`: one fused instruction where the level has FMA (`F`), else
+/// a multiply and an add (a fused one would be a slow library call).
+#[inline(always)]
+pub fn madd<const F: bool>(a: f32, x: f32, acc: f32) -> f32 {
+    if F { a.mul_add(x, acc) } else { a * x + acc }
+}
+
+/// [`exp`] with fused multiply-adds (`F`). n = round(x·log2 e) comes from
+/// adding 1.5·2²³ (the sum's low mantissa bits are then n), and 2ⁿ from
+/// those bits with integer operations: no float-to-integer conversion,
+/// whose saturating form does not vectorise.
+#[inline(always)]
+pub fn exp_with<const F: bool>(x: f32) -> f32 {
     const LOG2E: f32 = std::f32::consts::LOG2_E;
     const C1: f32 = 0.693_359_4;
     const C2: f32 = -2.121_944_4e-4;
+    const SHIFTER: f32 = 12_582_912.0;
     let x = x.clamp(-87.336_55, 88.722_83);
-    // floor(x·log2e + 0.5) without a libm call.
-    let t = x * LOG2E + 0.5;
-    let mut n = t as i32;
-    if (n as f32) > t {
-        n -= 1;
-    }
-    let nf = n as f32;
-    let r = x - nf * C1 - nf * C2;
+    let k = madd::<F>(x, LOG2E, SHIFTER);
+    let nf = k - SHIFTER;
+    let r = madd::<F>(nf, -C2, madd::<F>(nf, -C1, x));
     let z = r * r;
-    let y = (((((1.987_569_1e-4 * r + 1.398_199_9e-3) * r + 8.333_452e-3) * r + 4.166_579_6e-2)
-        * r
-        + 1.666_666_5e-1)
-        * r
-        + 0.5)
-        * z
-        + r
-        + 1.0;
-    y * f32::from_bits(((n + 127) as u32) << 23)
+    let mut p = madd::<F>(1.987_569_1e-4, r, 1.398_199_9e-3);
+    p = madd::<F>(p, r, 8.333_452e-3);
+    p = madd::<F>(p, r, 4.166_579_6e-2);
+    p = madd::<F>(p, r, 1.666_666_5e-1);
+    p = madd::<F>(p, r, 0.5);
+    let y = madd::<F>(p, z, r) + 1.0;
+    let n = k.to_bits().wrapping_sub(SHIFTER.to_bits());
+    y * f32::from_bits(n.wrapping_add(127) << 23)
 }
 
 /// erf by Abramowitz–Stegun 7.1.26 (1.5e-7 in exact arithmetic, below 5e-7
 /// in f32), the approximation PyTorch's vectorised CPU kernels use.
 #[inline(always)]
 pub fn erf(x: f32) -> f32 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    erf_with::<false>(x)
+}
+
+/// [`erf`] with fused multiply-adds (`F`).
+#[inline(always)]
+pub fn erf_with<const F: bool>(x: f32) -> f32 {
     let a = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * a);
-    let poly = ((((1.061_405_4 * t - 1.453_152) * t + 1.421_413_8) * t - 0.284_496_74) * t
-        + 0.254_829_6)
-        * t;
-    sign * (1.0 - poly * exp(-a * a))
+    let t = 1.0 / madd::<F>(0.327_591_1, a, 1.0);
+    let mut p = madd::<F>(1.061_405_4, t, -1.453_152);
+    p = madd::<F>(p, t, 1.421_413_8);
+    p = madd::<F>(p, t, -0.284_496_74);
+    p = madd::<F>(p, t, 0.254_829_6);
+    let value = madd::<F>(-p * t, exp_with::<F>(-a * a), 1.0);
+    value.copysign(x)
 }
 
 dispatch! {
     /// GELU with erf, as `torch.nn.functional.gelu`.
-    gelu(x: &mut [f32]) {
+    gelu[F](x: &mut [f32]) {
         const FRAC_1_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
         for v in x {
-            *v = 0.5 * *v * (1.0 + erf(*v * FRAC_1_SQRT_2));
+            *v = 0.5 * *v * (1.0 + erf_with::<F>(*v * FRAC_1_SQRT_2));
         }
     }
 }
 
 dispatch! {
     /// In-place softmax over each row of width `width`.
-    softmax_rows(x: &mut [f32], width: usize) {
+    softmax_rows[F](x: &mut [f32], width: usize) {
         for row in x.chunks_exact_mut(width) {
             let max = max(row);
-            for v in row.iter_mut() {
-                *v = exp(*v - max);
+            // The exponentials and their sum in one pass (per-lane partial
+            // sums, so it vectorises).
+            let mut lanes = [0.0f32; LANES];
+            let (chunks, rest) = row.as_chunks_mut::<LANES>();
+            for chunk in chunks {
+                for (l, v) in lanes.iter_mut().zip(chunk.iter_mut()) {
+                    *v = exp_with::<F>(*v - max);
+                    *l += *v;
+                }
             }
-            let inv = 1.0 / sum(row);
+            let mut total = lanes.iter().sum::<f32>();
+            for v in rest {
+                *v = exp_with::<F>(*v - max);
+                total += *v;
+            }
+            let inv = 1.0 / total;
             for v in row.iter_mut() {
                 *v *= inv;
             }
@@ -326,15 +332,55 @@ mod tests {
         }
     }
 
+    /// erf in f64, as a reference: its Maclaurin series near 0 (terms
+    /// alternate but stay small there), the continued fraction for erfc
+    /// further out.
+    fn erf_reference(x: f64) -> f64 {
+        let a = x.abs();
+        let value = if a < 2.5 {
+            let (mut term, mut sum) = (a, a);
+            for n in 1..200 {
+                term *= -a * a / n as f64;
+                let next = term / (2 * n + 1) as f64;
+                sum += next;
+                if next.abs() < 1e-18 {
+                    break;
+                }
+            }
+            sum * 2.0 / std::f64::consts::PI.sqrt()
+        } else {
+            // erfc(a) = e^{-a²}/√π · 1/(a + (1/2)/(a + 1/(a + (3/2)/(a + ...))))
+            let mut f = a;
+            for n in (1..200).rev() {
+                f = a + (n as f64 / 2.0) / f;
+            }
+            1.0 - (-a * a).exp() / std::f64::consts::PI.sqrt() / f
+        };
+        value.copysign(x)
+    }
+
     #[test]
     fn exp_and_erf_are_accurate() {
+        // The reference itself, at known values.
+        for (x, want) in [
+            (0.5, 0.520_499_877_813_046_5),
+            (1.0, 0.842_700_792_949_714_9),
+            (2.0, 0.995_322_265_018_952_7),
+            (3.0, 0.999_977_909_503_001_4),
+        ] {
+            assert!((erf_reference(x) - want).abs() < 1e-15, "{x}");
+        }
         let mut worst_exp = 0.0f32;
         let mut worst_erf = 0.0f32;
         for i in -80_000..80_000 {
             let x = i as f32 * 1e-3;
             let want = x.exp();
             worst_exp = worst_exp.max(((exp(x) - want) / want).abs());
-            worst_erf = worst_erf.max((erf(x) - libm::erff(x)).abs());
+            worst_erf = worst_erf.max((erf(x) as f64 - erf_reference(x as f64)).abs() as f32);
+            // The fused forms: the same accuracy.
+            worst_exp = worst_exp.max(((exp_with::<true>(x) - want) / want).abs());
+            worst_erf =
+                worst_erf.max((erf_with::<true>(x) as f64 - erf_reference(x as f64)).abs() as f32);
         }
         assert!(worst_exp < 3e-7, "exp relative error {worst_exp}");
         assert!(worst_erf < 5e-7, "erf absolute error {worst_erf}");

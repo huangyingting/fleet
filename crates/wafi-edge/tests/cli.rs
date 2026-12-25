@@ -9,7 +9,7 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_wafi-edge");
 
 fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-edge-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-edge-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("admin.token"), "admin-token").unwrap();
     std::fs::write(dir.join("keys.json"), "{\"keys\":[]}").unwrap();

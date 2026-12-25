@@ -61,7 +61,7 @@ impl Gw {
     /// authentications that lock it out.
     async fn with(sites: &str, ban_after: u32, lockout_after: u32) -> Self {
         wafi_gateway::install();
-        let dir = std::env::temp_dir().join(format!("wafi-modules-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("wafi-modules-{}", wafi_common::rand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("policy.toml"),

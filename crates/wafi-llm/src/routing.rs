@@ -227,7 +227,7 @@ impl Router {
         if route.strategy == Strategy::Weighted && targets.len() > 1 {
             let total: u32 = targets.iter().map(|(_, w)| *w).sum();
             if total > 0 {
-                let mut pick = fastrand::u32(..total);
+                let mut pick = wafi_common::rand::u32(..total);
                 let first = targets
                     .iter()
                     .position(|(_, w)| {

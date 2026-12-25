@@ -10,12 +10,11 @@ publish.workspace = true
 # and time limits), as request and response filters.
 [dependencies]
 wafi-core = { path = "../wafi-core" }
+wafi-common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
-hex.workspace = true
-prometheus.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,6 +32,4 @@ rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
 bytes.workspace = true
-wafi-common.workspace = true
-fastrand = "2"
 wat = "1"

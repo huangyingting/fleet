@@ -395,3 +395,8 @@ connections and 3–5× ahead of Caddy.
 12. Change one thing, measure it on the same binary both ways, keep the
     number. On shared (Spot) machines, repeat in alternating order and
     report the median and range.
+13. Algorithm and data layout first, CPU instructions second. Every SIMD
+    path keeps a portable path that is fast on its own, and is compared
+    portable against portable and best against best. When a reference
+    beats yours without special instructions, find out why before
+    changing anything.

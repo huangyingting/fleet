@@ -882,7 +882,7 @@ impl Parser {
                         self.location.to_string(),
                     )
                 })?;
-                let pattern = Path::new(&glob::Pattern::escape(literal_parent)).join(given);
+                let pattern = Path::new(&wafi_common::glob::escape(literal_parent)).join(given);
                 Ok((parent.join(given), glob_files(&pattern.to_string_lossy())?))
             }
             _ => Ok((given.to_path_buf(), files)),
@@ -1045,21 +1045,16 @@ fn resolve_data_file(declaring_file: Option<&Path>, operand: &Path) -> PathBuf {
 /// A match that cannot be inspected, such as a dangling symlink, is skipped
 /// with a warning so that it does not fail the whole load.
 fn glob_files(pattern: &str) -> Result<Vec<PathBuf>> {
-    let entries = glob::glob(pattern)
+    let entries = wafi_common::glob::glob(pattern)
         .map_err(|e| Error::parse(format!("invalid glob pattern: {}", e), pattern))?;
 
     let mut files = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(path) => match path.metadata() {
-                Ok(metadata) if metadata.is_file() => files.push(path),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "skipping unreadable glob match");
-                }
-            },
+    for path in entries {
+        match path.metadata() {
+            Ok(metadata) if metadata.is_file() => files.push(path),
+            Ok(_) => {}
             Err(error) => {
-                tracing::warn!(path = %error.path().display(), error = %error.error(), "skipping unreadable glob match");
+                tracing::warn!(path = %path.display(), %error, "skipping unreadable glob match");
             }
         }
     }

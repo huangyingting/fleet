@@ -12,17 +12,10 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use clap::Parser;
 use serde::Deserialize;
 use tokio::sync::Notify;
 use wafi_common::agent::{EvictionNotice, Heartbeat, HeartbeatAck};
-
-#[derive(Parser)]
-#[command(about = "WaFi node agent")]
-struct Cli {
-    #[arg(long, default_value = "/etc/wafi/node-agent.toml")]
-    config: PathBuf,
-}
+use wafi_common::cli::{Arg, Command};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,9 +109,13 @@ impl Agent {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     wafi_common::util::init_logging();
-    let cli = Cli::parse();
-    let raw = std::fs::read_to_string(&cli.config)
-        .with_context(|| format!("reading {}", cli.config.display()))?;
+    let path: PathBuf = Command::new("wafi-node-agent")
+        .about("WaFi node agent")
+        .arg(Arg::option("config").default("/etc/wafi/node-agent.toml"))
+        .parse()
+        .required("config");
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let config: Config = toml::from_str(&raw)?;
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|s| s.trim().to_string())

@@ -8,7 +8,7 @@ pub mod detectors;
 pub mod injection;
 pub mod injection_model;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -205,7 +205,8 @@ pub struct LlmGuard {
     injection_model: Option<InjectionModel>,
 }
 
-/// Mutable views of the texts in a request: (role, text).
+/// Mutable views of the texts in a request: (role, text). Tool-call
+/// arguments the assistant produced earlier count as its texts.
 fn request_texts(json: &mut Value) -> Vec<(String, &mut String)> {
     let mut out = Vec::new();
     let Value::Object(fields) = json else {
@@ -215,21 +216,41 @@ fn request_texts(json: &mut Value) -> Vec<(String, &mut String)> {
         match (key.as_str(), value) {
             ("messages", Value::Array(messages)) => {
                 for message in messages {
+                    let Value::Object(message) = message else {
+                        continue;
+                    };
                     let role = message
                         .get("role")
                         .and_then(Value::as_str)
                         .unwrap_or("user")
                         .to_string();
-                    match message.get_mut("content") {
-                        Some(Value::String(text)) => out.push((role, text)),
-                        Some(Value::Array(parts)) => {
-                            for part in parts {
-                                if let Some(Value::String(text)) = part.get_mut("text") {
-                                    out.push((role.clone(), text));
+                    for (field, value) in message.iter_mut() {
+                        match (field.as_str(), value) {
+                            ("content", Value::String(text)) => out.push((role.clone(), text)),
+                            ("content", Value::Array(parts)) => {
+                                for part in parts {
+                                    if let Some(Value::String(text)) = part.get_mut("text") {
+                                        out.push((role.clone(), text));
+                                    }
                                 }
                             }
+                            ("tool_calls", Value::Array(calls)) => {
+                                for call in calls {
+                                    if let Some(Value::String(arguments)) = call
+                                        .get_mut("function")
+                                        .and_then(|f| f.get_mut("arguments"))
+                                    {
+                                        out.push((role.clone(), arguments));
+                                    }
+                                }
+                            }
+                            ("function_call", Value::Object(call)) => {
+                                if let Some(Value::String(arguments)) = call.get_mut("arguments") {
+                                    out.push((role.clone(), arguments));
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -247,7 +268,94 @@ fn request_texts(json: &mut Value) -> Vec<(String, &mut String)> {
     out
 }
 
-/// Mutable views of completion texts: (choice, text).
+/// Fields of a chat message (or a streamed delta) that carry generated
+/// text besides tool calls.
+const MESSAGE_TEXTS: &[&str] = &["content", "reasoning_content", "reasoning", "refusal"];
+
+/// Mutable views of the generated texts in a chat message or delta, each
+/// under a name that stays the same across a stream's chunks: the text
+/// fields, the arguments of each tool call (`tool:<index>`) and those of a
+/// legacy function call.
+fn message_texts(message: &mut Value) -> Vec<(String, &mut String)> {
+    let mut out = Vec::new();
+    let Value::Object(fields) = message else {
+        return out;
+    };
+    for (field, value) in fields.iter_mut() {
+        match (field.as_str(), value) {
+            (name, Value::String(text)) if MESSAGE_TEXTS.contains(&name) => {
+                out.push((name.to_string(), text));
+            }
+            ("tool_calls", Value::Array(calls)) => {
+                for (position, call) in calls.iter_mut().enumerate() {
+                    let index = call
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(position as u64);
+                    if let Some(Value::String(arguments)) = call
+                        .get_mut("function")
+                        .and_then(|f| f.get_mut("arguments"))
+                    {
+                        out.push((format!("tool:{index}"), arguments));
+                    }
+                }
+            }
+            ("function_call", Value::Object(call)) => {
+                if let Some(Value::String(arguments)) = call.get_mut("arguments") {
+                    out.push(("function_call".into(), arguments));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Put `text` in a message or delta under its name (see
+/// [`message_texts`]), creating the field when it is not there.
+fn set_message_text(message: &mut Value, name: &str, text: String) {
+    if !message.is_object() {
+        *message = Value::Object(Default::default());
+    }
+    if let Some(index) = name.strip_prefix("tool:") {
+        let index: u64 = index.parse().unwrap_or(0);
+        if !message["tool_calls"].is_array() {
+            message["tool_calls"] = Value::Array(Vec::new());
+        }
+        let calls = message["tool_calls"].as_array_mut().expect("an array");
+        let position = calls
+            .iter()
+            .position(|c| c.get("index").and_then(Value::as_u64) == Some(index));
+        let call = match position {
+            Some(p) => &mut calls[p],
+            None => {
+                calls.push(serde_json::json!({"index": index, "function": {}}));
+                calls.last_mut().expect("just pushed")
+            }
+        };
+        call["function"]["arguments"] = Value::String(text);
+    } else if name == "function_call" {
+        message["function_call"]["arguments"] = Value::String(text);
+    } else {
+        message[name] = Value::String(text);
+    }
+}
+
+/// Log probabilities repeat the generated tokens and their likeliest
+/// alternatives, so they would carry whatever the filters take out of the
+/// text: with output protection on they are not passed on.
+fn drop_logprobs(choice: &mut Value) {
+    if let Some(choice) = choice.as_object_mut()
+        && choice.get("logprobs").is_some_and(|l| !l.is_null())
+    {
+        choice.insert("logprobs".into(), Value::Null);
+    }
+}
+
+/// Request parameters asking for log probabilities (see [`drop_logprobs`]).
+const LOGPROB_PARAMS: &[&str] = &["logprobs", "top_logprobs"];
+
+/// Mutable views of completion choices: (choice, chat).
 fn completion_texts(json: &mut Value) -> Vec<(&mut Value, bool)> {
     let mut out = Vec::new();
     if let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) {
@@ -259,21 +367,28 @@ fn completion_texts(json: &mut Value) -> Vec<(&mut Value, bool)> {
     out
 }
 
-fn choice_text(choice: &mut Value, chat: bool) -> Option<&mut String> {
-    let slot = if chat {
-        choice.get_mut("message")?.get_mut("content")?
-    } else {
-        choice.get_mut("text")?
-    };
-    match slot {
-        Value::String(text) => Some(text),
-        _ => None,
+/// The generated texts of a choice (see [`message_texts`]).
+fn choice_texts(choice: &mut Value, chat: bool) -> Vec<(String, &mut String)> {
+    if chat {
+        return choice
+            .get_mut("message")
+            .map(message_texts)
+            .unwrap_or_default();
+    }
+    match choice.get_mut("text") {
+        Some(Value::String(text)) => vec![("text".into(), text)],
+        _ => Vec::new(),
     }
 }
 
+/// Empty a blocked choice: no text, and no tool call to act on.
 fn withhold(choice: &mut Value, chat: bool) {
-    if let Some(text) = choice_text(choice, chat) {
+    for (_, text) in choice_texts(choice, chat) {
         text.clear();
+    }
+    if let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) {
+        message.remove("tool_calls");
+        message.remove("function_call");
     }
     choice["finish_reason"] = Value::String("content_filter".into());
 }
@@ -475,25 +590,33 @@ impl LlmGuard {
             .as_ref()
             .filter(|c| c.config.check_output);
         for (choice, chat) in completion_texts(json) {
-            let Some(text) = choice_text(choice, chat) else {
-                continue;
-            };
-            let findings = self.output.scan(text);
+            drop_logprobs(choice);
             let mut block = false;
-            for (f, mode) in &findings {
-                report.add(*mode, &f.kind);
-                block |= *mode == Mode::Block;
+            let mut all = String::new();
+            for (_, text) in choice_texts(choice, chat) {
+                let findings = self.output.scan(text);
+                for (f, mode) in &findings {
+                    report.add(*mode, &f.kind);
+                    block |= *mode == Mode::Block;
+                }
+                let redactions: Vec<Finding> = findings
+                    .into_iter()
+                    .filter(|(_, m)| *m == Mode::Redact)
+                    .map(|(f, _)| f)
+                    .collect();
+                if !redactions.is_empty() {
+                    *text = detectors::redact(text, &redactions);
+                }
+                if !all.is_empty() {
+                    all.push('\n');
+                }
+                all.push_str(text);
             }
-            let redactions: Vec<Finding> = findings
-                .into_iter()
-                .filter(|(_, m)| *m == Mode::Redact)
-                .map(|(f, _)| f)
-                .collect();
-            if !redactions.is_empty() {
-                *text = detectors::redact(text, &redactions);
-            }
-            if !block && let Some(cs) = check_harm {
-                match cs.harm(imds, text).await {
+            if !block
+                && !all.is_empty()
+                && let Some(cs) = check_harm
+            {
+                match cs.harm(imds, &all).await {
                     Ok(Some(category)) => {
                         report.add(Mode::Block, &format!("harm:{category}"));
                         block = true;
@@ -515,14 +638,35 @@ impl LlmGuard {
         report
     }
 
+    /// With output protection on, a request may not ask for log
+    /// probabilities (see [`drop_logprobs`]): the parameters are removed.
+    /// True when it had asked.
+    pub fn strip_logprob_params(&self, json: &mut Value) -> bool {
+        if !self.inspects_output() {
+            return false;
+        }
+        let Some(fields) = json.as_object_mut() else {
+            return false;
+        };
+        let mut asked = false;
+        for name in LOGPROB_PARAMS {
+            if let Some(value) = fields.remove(*name) {
+                asked |= !matches!(value, Value::Null | Value::Bool(false));
+            }
+        }
+        asked
+    }
+
+    /// The filter for a streamed completion, when output is protected.
     pub fn stream_filter(self: &std::sync::Arc<Self>, chat: bool) -> Option<StreamFilter> {
-        (!self.output.is_empty()).then(|| StreamFilter {
+        self.inspects_output().then(|| StreamFilter {
             guard: self.clone(),
             chat,
-            pending: HashMap::new(),
+            pending: BTreeMap::new(),
             template: None,
             stopped: false,
             report: Report::default(),
+            released: String::new(),
         })
     }
 }
@@ -563,26 +707,23 @@ fn release_point(pending: &str, findings: &[(Finding, Mode)]) -> usize {
 pub struct StreamFilter {
     guard: std::sync::Arc<LlmGuard>,
     chat: bool,
-    pending: HashMap<u64, String>,
+    /// Text not yet released, per choice and text (see [`message_texts`]).
+    pending: BTreeMap<(u64, String), String>,
     /// The last chunk, for building a flush chunk.
     template: Option<Value>,
     /// A block-level finding ended the stream.
     pub stopped: bool,
     pub report: Report,
+    /// Text released since Content Safety last saw the stream.
+    released: String,
 }
 
 impl StreamFilter {
-    fn text_slot<'a>(&self, choice: &'a mut Value) -> Option<&'a mut Value> {
-        if self.chat {
-            choice.get_mut("delta")?.get_mut("content")
-        } else {
-            choice.get_mut("text")
-        }
-    }
-
-    /// Release what is safe of `pending` (all of it when `last`), redacted.
-    fn release(&mut self, index: u64, last: bool) -> String {
-        let pending = self.pending.remove(&index).unwrap_or_default();
+    /// Release what is safe of a pending text (all of it when `last`),
+    /// redacted.
+    fn release(&mut self, index: u64, name: &str, last: bool) -> String {
+        let key = (index, name.to_string());
+        let pending = self.pending.remove(&key).unwrap_or_default();
         let findings = self.guard.output.scan(&pending);
         let mut cut = if last {
             pending.len()
@@ -606,10 +747,25 @@ impl StreamFilter {
             }
         }
         let text = detectors::redact(out, &redactions);
-        if !rest.is_empty() {
-            self.pending.insert(index, rest.to_string());
+        if !rest.is_empty() && !self.stopped {
+            self.pending.insert(key, rest.to_string());
+        }
+        if !text.is_empty() {
+            if !self.released.is_empty() {
+                self.released.push('\n');
+            }
+            self.released.push_str(&text);
         }
         text
+    }
+
+    /// The names of the texts pending for a choice.
+    fn pending_names(&self, index: u64) -> Vec<String> {
+        self.pending
+            .keys()
+            .filter(|(i, _)| *i == index)
+            .map(|(_, name)| name.clone())
+            .collect()
     }
 
     /// Rewrite one chunk; false to drop it.
@@ -623,45 +779,51 @@ impl StreamFilter {
         if choices.is_empty() {
             return true; // usage chunk
         }
-        let mut updates: Vec<(usize, u64, String, bool)> = Vec::new();
-        for (i, choice) in choices.iter_mut().enumerate() {
+        let chat = self.chat;
+        for choice in choices.iter_mut() {
+            drop_logprobs(choice);
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
             let finished = choice.get("finish_reason").is_some_and(|f| !f.is_null());
-            let delta = self
-                .text_slot(choice)
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default();
-            updates.push((i, index, delta, finished));
-        }
-        let mut outputs = Vec::new();
-        for (i, index, delta, finished) in updates {
-            self.pending.entry(index).or_default().push_str(&delta);
-            let text = self.release(index, finished);
-            outputs.push((i, text));
-        }
-        let stopped = self.stopped;
-        let chat = self.chat;
-        let choices = json["choices"].as_array_mut().unwrap();
-        for (i, text) in outputs {
-            let choice = &mut choices[i];
-            if stopped {
-                choice["finish_reason"] = Value::String("content_filter".into());
-            }
-            let slot = if chat {
-                choice.get_mut("delta").and_then(|d| d.get_mut("content"))
+            // This chunk's texts join what is pending.
+            let mut present = Vec::new();
+            let texts = if chat {
+                choice
+                    .get_mut("delta")
+                    .map(message_texts)
+                    .unwrap_or_default()
             } else {
-                choice.get_mut("text")
-            };
-            match slot {
-                Some(v) if v.is_string() => *v = Value::String(text),
-                _ if !text.is_empty() => {
-                    if chat {
-                        choice["delta"]["content"] = Value::String(text);
-                    } else {
-                        choice["text"] = Value::String(text);
-                    }
+                match choice.get_mut("text") {
+                    Some(Value::String(text)) => vec![("text".to_string(), text)],
+                    _ => Vec::new(),
                 }
-                _ => {}
+            };
+            for (name, text) in texts {
+                self.pending
+                    .entry((index, name.clone()))
+                    .or_default()
+                    .push_str(&std::mem::take(text));
+                present.push(name);
+            }
+            for name in self.pending_names(index) {
+                if self.stopped {
+                    // Nothing more is released after a block.
+                    self.pending.remove(&(index, name));
+                    continue;
+                }
+                let text = self.release(index, &name, finished);
+                if !present.contains(&name) && text.is_empty() {
+                    continue;
+                }
+                if chat {
+                    set_message_text(&mut choice["delta"], &name, text);
+                } else {
+                    choice["text"] = Value::String(text);
+                }
+            }
+        }
+        if self.stopped {
+            for choice in choices.iter_mut() {
+                choice["finish_reason"] = Value::String("content_filter".into());
             }
         }
         let mut template = json.clone();
@@ -675,16 +837,32 @@ impl StreamFilter {
         if self.stopped || self.pending.is_empty() {
             return None;
         }
-        let mut indexes: Vec<u64> = self.pending.keys().copied().collect();
-        indexes.sort_unstable();
-        let mut choices = Vec::new();
-        for index in indexes {
-            let text = self.release(index, true);
-            choices.push(if self.chat {
-                serde_json::json!({"index": index, "delta": {"content": text}, "finish_reason": null})
-            } else {
-                serde_json::json!({"index": index, "text": text, "finish_reason": null})
+        let chat = self.chat;
+        let keys: Vec<(u64, String)> = self.pending.keys().cloned().collect();
+        let mut choices: BTreeMap<u64, Value> = BTreeMap::new();
+        for (index, name) in keys {
+            if self.stopped {
+                break;
+            }
+            let text = self.release(index, &name, true);
+            let choice = choices.entry(index).or_insert_with(|| {
+                if chat {
+                    serde_json::json!({"index": index, "delta": {}, "finish_reason": null})
+                } else {
+                    serde_json::json!({"index": index, "text": "", "finish_reason": null})
+                }
             });
+            if chat {
+                set_message_text(&mut choice["delta"], &name, text);
+            } else {
+                choice["text"] = Value::String(text);
+            }
+        }
+        let mut choices: Vec<Value> = choices.into_values().collect();
+        if self.stopped {
+            for choice in &mut choices {
+                choice["finish_reason"] = Value::String("content_filter".into());
+            }
         }
         let mut chunk = self
             .template
@@ -692,6 +870,74 @@ impl StreamFilter {
             .unwrap_or_else(|| serde_json::json!({}));
         chunk["choices"] = Value::Array(choices);
         Some(chunk)
+    }
+
+    /// Whether Content Safety checks this stream, and the text released
+    /// since it last did once there is at least a window of it (or any at
+    /// all when `last`).
+    pub fn harm_window(&mut self, last: bool) -> Option<String> {
+        let cs = self
+            .guard
+            .content_safety
+            .as_ref()
+            .filter(|c| c.config.check_output)?;
+        let enough = self.released.len() >= cs.config.output_window_chars;
+        ((enough || last) && !self.released.is_empty()).then(|| std::mem::take(&mut self.released))
+    }
+
+    /// Whether streamed output is held for Content Safety.
+    pub fn checks_harm(&self) -> bool {
+        self.guard
+            .content_safety
+            .as_ref()
+            .is_some_and(|c| c.config.check_output)
+    }
+
+    /// Analyze a window of released text; `Err` with the chunk that ends
+    /// the stream when it is harmful (or cannot be checked and must be).
+    pub async fn check_harm(&mut self, imds: &reqwest::Client, text: &str) -> Result<(), Value> {
+        let Some(cs) = self.guard.content_safety.as_ref() else {
+            return Ok(());
+        };
+        let kind = match cs.harm(imds, text).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(category)) => format!("harm:{category}"),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable for a streamed completion");
+                if cs.config.fail_open {
+                    self.report.add(Mode::Log, "content_safety_unavailable");
+                    return Ok(());
+                }
+                "content_safety_unavailable".into()
+            }
+        };
+        self.report.add(Mode::Block, &kind);
+        self.stopped = true;
+        let indexes: std::collections::BTreeSet<u64> =
+            self.pending.keys().map(|(i, _)| *i).collect();
+        self.pending.clear();
+        let indexes = if indexes.is_empty() {
+            vec![0]
+        } else {
+            indexes.into_iter().collect()
+        };
+        let mut chunk = self
+            .template
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
+        chunk["choices"] = Value::Array(
+            indexes
+                .into_iter()
+                .map(|index| {
+                    if self.chat {
+                        serde_json::json!({"index": index, "delta": {}, "finish_reason": "content_filter"})
+                    } else {
+                        serde_json::json!({"index": index, "text": "", "finish_reason": "content_filter"})
+                    }
+                })
+                .collect(),
+        );
+        Err(chunk)
     }
 }
 
@@ -757,6 +1003,19 @@ mod tests {
         assert_eq!(body["choices"][1]["message"]["content"], "");
         assert_eq!(body["choices"][1]["finish_reason"], "content_filter");
         assert_eq!(report.findings, ["redact:phone", "block:github_token"]);
+
+        // A tool call carrying a blocked secret is not passed on at all.
+        let mut body = json!({"choices": [{"index": 0, "logprobs": {"content": []}, "message": {"role": "assistant",
+            "content": null, "reasoning_content": "use ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
+            "tool_calls": [{"id": "c", "type": "function", "function": {"name": "push",
+                "arguments": "{\"token\": \"ghp_0123456789abcdefghijklmnopqrstuvwxyzAB\"}"}}]},
+            "finish_reason": "tool_calls"}]});
+        g.inspect_completion(&mut body, &imds).await;
+        let choice = &body["choices"][0];
+        assert_eq!(choice["finish_reason"], "content_filter");
+        assert!(choice["message"].get("tool_calls").is_none());
+        assert_eq!(choice["message"]["reasoning_content"], "");
+        assert!(choice["logprobs"].is_null());
     }
 
     fn chunk(text: &str, finish: Option<&str>) -> Value {

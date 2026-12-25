@@ -48,9 +48,9 @@ struct Queues {
 /// Metrics plugins define, as `wafi_gateway_plugin_*{plugin, name}`.
 #[derive(Clone)]
 pub struct PluginMetrics {
-    pub counters: prometheus::IntCounterVec,
-    pub gauges: prometheus::IntGaugeVec,
-    pub histograms: prometheus::HistogramVec,
+    pub counters: wafi_common::metrics::IntCounterVec,
+    pub gauges: wafi_common::metrics::IntGaugeVec,
+    pub histograms: wafi_common::metrics::HistogramVec,
 }
 
 impl Shared {

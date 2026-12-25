@@ -411,7 +411,7 @@ pub async fn fetch_model(dir: &Path, base: Option<&str>) -> anyhow::Result<()> {
     for (name, want) in DEFAULT_FILES {
         let path = dir.join(name);
         if let Ok(bytes) = std::fs::read(&path)
-            && hex::encode(Sha256::digest(&bytes)) == *want
+            && wafi_common::hex::encode(Sha256::digest(&bytes)) == *want
         {
             println!("{name}: present");
             continue;
@@ -435,7 +435,7 @@ pub async fn fetch_model(dir: &Path, base: Option<&str>) -> anyhow::Result<()> {
         }
         file.flush().await?;
         drop(file);
-        let got = hex::encode(hasher.finalize());
+        let got = wafi_common::hex::encode(hasher.finalize());
         if got != *want {
             let _ = std::fs::remove_file(&temp);
             anyhow::bail!("{name}: SHA-256 {got}, expected {want}");

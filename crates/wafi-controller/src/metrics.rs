@@ -1,8 +1,7 @@
 //! Controller metrics.
 
-use prometheus::{
-    Encoder, Histogram, HistogramOpts, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
-    TextEncoder,
+use wafi_common::metrics::{
+    Collector, Histogram, HistogramOpts, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
 };
 
 pub struct Metrics {
@@ -22,7 +21,7 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn new() -> Self {
-        let registry = Registry::new_custom(Some("wafi_controller".into()), None).unwrap();
+        let registry = Registry::with_prefix("wafi_controller");
         let node_status = IntGaugeVec::new(
             Opts::new("node_status", "1 for the node's current status"),
             &["node", "region", "status"],
@@ -81,7 +80,7 @@ impl Metrics {
         .unwrap();
         let epoch = IntGauge::new("epoch", "Controller epoch").unwrap();
         for c in [
-            Box::new(node_status.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(node_status.clone()) as Box<dyn Collector>,
             Box::new(model_target.clone()),
             Box::new(model_ready.clone()),
             Box::new(model_selected.clone()),
@@ -112,11 +111,7 @@ impl Metrics {
     }
 
     pub fn render(&self) -> String {
-        let mut out = Vec::new();
-        TextEncoder::new()
-            .encode(&self.registry.gather(), &mut out)
-            .unwrap();
-        String::from_utf8(out).unwrap_or_default()
+        self.registry.render()
     }
 }
 

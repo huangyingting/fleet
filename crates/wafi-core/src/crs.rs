@@ -129,7 +129,7 @@ async fn download(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> 
 /// Unpack a release tarball into `<dir>-<version>`; returns that directory.
 fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
     let parent = dir.parent().context("CRS directory has no parent")?;
-    let staging = parent.join(format!(".crs-staging-{:016x}", fastrand::u64(..)));
+    let staging = parent.join(format!(".crs-staging-{:016x}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&staging)?;
     let result = (|| {
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tarball));
@@ -263,7 +263,7 @@ fn switch(dir: &Path, target: &Path) -> anyhow::Result<Option<PathBuf>> {
         .file_name()
         .map(PathBuf::from)
         .context("bad target")?;
-    let temp = dir.with_file_name(format!(".crs-link-{:016x}", fastrand::u64(..)));
+    let temp = dir.with_file_name(format!(".crs-link-{:016x}", wafi_common::rand::u64(..)));
     std::os::unix::fs::symlink(&relative, &temp)?;
     std::fs::rename(&temp, dir).context("switching the CRS symlink")?;
     Ok(previous)
@@ -335,7 +335,7 @@ pub async fn update(opts: &UpdateOptions) -> anyhow::Result<String> {
         }
     };
     if let Some(expected) = expected {
-        let actual = hex::encode(Sha256::digest(&tarball));
+        let actual = wafi_common::hex::encode(Sha256::digest(&tarball));
         ensure!(
             actual.eq_ignore_ascii_case(expected.trim()),
             "SHA-256 mismatch: expected {expected}, got {actual}"

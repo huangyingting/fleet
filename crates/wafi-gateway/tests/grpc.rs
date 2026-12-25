@@ -231,7 +231,7 @@ impl Drop for Gw {
 /// and the given sites (`{up}`: the gRPC server).
 async fn gateway(sites: &str, up: SocketAddr) -> Gw {
     wafi_gateway::install();
-    let dir = std::env::temp_dir().join(format!("wafi-grpc-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-grpc-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
@@ -536,7 +536,7 @@ async fn grpc_tls_server(
 
 #[tokio::test]
 async fn calls_upstreams_with_client_certificates_and_credentials() {
-    let dir = std::env::temp_dir().join(format!("wafi-grpc-tls-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-grpc-tls-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let (ca, server, (cert, key)) = pki(&dir);
     let seen = Arc::new(Mutex::new(Vec::new()));

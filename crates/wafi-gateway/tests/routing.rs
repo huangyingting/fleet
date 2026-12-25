@@ -9,8 +9,6 @@ use aws_lc_rs::signature::{KeyPair, RsaKeyPair};
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use wafi_auth::config::{AuthConfig, Entra, OAuth};
 use wafi_auth::keys::{KeyStore, new_key};
@@ -125,14 +123,16 @@ impl Issuer {
     fn jwks(&self) -> Value {
         let public = aws_lc_rs::rsa::PublicKeyComponents::<Vec<u8>>::from(self.key.public_key());
         json!({"keys": [{"kty": "RSA", "kid": "k1",
-            "n": URL_SAFE_NO_PAD.encode(&public.n), "e": URL_SAFE_NO_PAD.encode(&public.e)}]})
+            "n": wafi_common::base64::encode_url(&public.n), "e": wafi_common::base64::encode_url(&public.e)}]})
     }
 
     fn sign(&self, claims: &Value) -> String {
         let input = format!(
             "{}.{}",
-            URL_SAFE_NO_PAD.encode(json!({"alg": "RS256", "kid": "k1", "typ": "JWT"}).to_string()),
-            URL_SAFE_NO_PAD.encode(claims.to_string())
+            wafi_common::base64::encode_url(
+                json!({"alg": "RS256", "kid": "k1", "typ": "JWT"}).to_string()
+            ),
+            wafi_common::base64::encode_url(claims.to_string())
         );
         let mut sig = vec![0; self.key.public_modulus_len()];
         self.key
@@ -143,7 +143,7 @@ impl Issuer {
                 &mut sig,
             )
             .unwrap();
-        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
+        format!("{input}.{}", wafi_common::base64::encode_url(sig))
     }
 }
 

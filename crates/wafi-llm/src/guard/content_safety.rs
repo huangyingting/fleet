@@ -35,10 +35,15 @@ pub struct ContentSafetyConfig {
     pub harm_threshold: u8,
     #[serde(default = "default_categories")]
     pub categories: Vec<String>,
-    /// Also analyze non-streamed completions; harmful ones are withheld
-    /// (finish_reason "content_filter").
+    /// Also analyze completions; harmful ones are withheld (finish_reason
+    /// "content_filter"). Streams are held back and analyzed a window at
+    /// a time, so nothing reaches the client unchecked.
     #[serde(default)]
     pub check_output: bool,
+    /// Streamed text analyzed at once (characters): larger windows mean
+    /// fewer calls, smaller ones text that arrives sooner.
+    #[serde(default = "default_window")]
+    pub output_window_chars: usize,
     /// Allow requests when the service cannot be reached.
     #[serde(default = "yes")]
     pub fail_open: bool,
@@ -82,6 +87,10 @@ fn default_categories() -> Vec<String> {
         .map(String::from)
         .to_vec()
 }
+fn default_window() -> usize {
+    500
+}
+
 fn default_timeout() -> u64 {
     3_000
 }
@@ -305,7 +314,7 @@ mod tests {
     #[tokio::test]
     async fn calls_the_service() {
         let addr = fake_service().await;
-        let dir = std::env::temp_dir().join(format!("wafi-cs-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("wafi-cs-{}", wafi_common::rand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("key"), "k").unwrap();
         let cs = ContentSafety::new(ContentSafetyConfig {
@@ -318,6 +327,7 @@ mod tests {
             harm_threshold: 4,
             categories: default_categories(),
             check_output: true,
+            output_window_chars: default_window(),
             fail_open: false,
             timeout_ms: 2000,
             api_version: default_api_version(),

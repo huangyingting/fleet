@@ -185,7 +185,7 @@ struct Exporter {
     imds: reqwest::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     bearer: Option<String>,
-    sent: prometheus::IntCounterVec,
+    sent: wafi_common::metrics::IntCounterVec,
 }
 
 impl Exporter {
@@ -375,7 +375,7 @@ type Queue = (Option<Vec<String>>, mpsc::Sender<Arc<SecurityEvent>>);
 /// Senders feeding each exporter's task.
 pub struct Exporters {
     queues: Vec<Queue>,
-    dropped: prometheus::IntCounter,
+    dropped: wafi_common::metrics::IntCounter,
 }
 
 impl Exporters {

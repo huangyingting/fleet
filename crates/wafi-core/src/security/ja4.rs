@@ -60,7 +60,7 @@ fn hash12(text: &str) -> String {
     if text.is_empty() {
         return "000000000000".into();
     }
-    hex::encode(Sha256::digest(text.as_bytes()))[..12].to_string()
+    wafi_common::hex::encode(Sha256::digest(text.as_bytes()))[..12].to_string()
 }
 
 fn join(values: &[u16]) -> String {
@@ -196,7 +196,7 @@ pub fn fingerprint(record: &[u8]) -> Option<String> {
             if first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric() {
                 format!("{}{}", first as char, last as char)
             } else {
-                let h = hex::encode(&a);
+                let h = wafi_common::hex::encode(&a);
                 format!("{}{}", &h[..1], &h[h.len() - 1..])
             }
         }

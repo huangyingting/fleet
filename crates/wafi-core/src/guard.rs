@@ -47,7 +47,7 @@ fn trace_id(req: &Request) -> Option<String> {
 pub fn request_id() -> String {
     use std::fmt::Write;
     let mut id = String::with_capacity(20);
-    let _ = write!(id, "req_{:016x}", fastrand::u64(..));
+    let _ = write!(id, "req_{:016x}", wafi_common::rand::u64(..));
     id
 }
 
@@ -222,7 +222,7 @@ fn challenge_response(
         difficulty,
         crate::security::state::now(),
     );
-    let script_nonce = format!("{:016x}", fastrand::u64(..));
+    let script_nonce = format!("{:016x}", wafi_common::rand::u64(..));
     let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
     let html = challenge::page(
         &token,
@@ -479,15 +479,34 @@ where
         tokio::spawn(async move { security.signal(ip, "client_mismatch").await });
     }
 
-    // Threat intelligence for other deployments (`[intel]`).
+    // Threat intelligence for other deployments (`[intel]`); banned clients
+    // go on to be refused like any request.
     if req.uri().path() == crate::security::INTEL_PATH
         && let Some(intel) = &policy.intel
+        && app.security.state.banned(ip).is_none()
     {
         let presented = req
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
         if !wafi_common::util::bearer_matches(presented, &intel.token) {
+            // Guessing the token counts toward a ban.
+            let event = SecurityEvent::new(
+                &ctx,
+                req.method().as_str(),
+                req.uri(),
+                req.headers(),
+                "block",
+                "intel",
+                401,
+            );
+            app.security
+                .refused(
+                    event.detail("wrong or missing intelligence token"),
+                    ip,
+                    true,
+                )
+                .await;
             return (StatusCode::UNAUTHORIZED, "a bearer token is required").into_response();
         }
         let list = app.security.intel(intel.min_score, intel.include_bans);

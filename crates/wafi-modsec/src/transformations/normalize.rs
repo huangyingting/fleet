@@ -781,7 +781,7 @@ impl Transformation for Sha256 {
         let mut hasher = Sha256Hasher::new();
         hasher.update(crate::bytes::request_bytes(input));
         let result = hasher.finalize();
-        Cow::Owned(hex::encode(result))
+        Cow::Owned(wafi_common::hex::encode(result))
     }
 
     fn name(&self) -> &'static str {

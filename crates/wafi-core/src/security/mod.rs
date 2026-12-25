@@ -16,6 +16,7 @@ pub mod feeds;
 pub mod geo;
 pub mod ipset;
 pub mod ja4;
+mod mmdb;
 pub mod patches;
 pub mod policy;
 pub mod reputation;
@@ -279,18 +280,18 @@ pub fn is_browser_navigation(headers: &HeaderMap) -> bool {
 
 #[derive(Clone)]
 struct SecurityMetrics {
-    decisions: prometheus::IntCounterVec,
-    rule_matches: prometheus::IntCounterVec,
-    reloads: prometheus::IntCounterVec,
-    signals: prometheus::IntCounterVec,
-    clients: prometheus::IntGauge,
-    enforcement: prometheus::IntCounterVec,
-    entries: prometheus::IntGaugeVec,
-    under_attack: prometheus::IntGauge,
-    nic_rx_bits: prometheus::IntGauge,
-    nic_rx_packets: prometheus::IntGauge,
-    nic_rx_dropped: prometheus::IntGauge,
-    nic_utilization: prometheus::IntGauge,
+    decisions: wafi_common::metrics::IntCounterVec,
+    rule_matches: wafi_common::metrics::IntCounterVec,
+    reloads: wafi_common::metrics::IntCounterVec,
+    signals: wafi_common::metrics::IntCounterVec,
+    clients: wafi_common::metrics::IntGauge,
+    enforcement: wafi_common::metrics::IntCounterVec,
+    entries: wafi_common::metrics::IntGaugeVec,
+    under_attack: wafi_common::metrics::IntGauge,
+    nic_rx_bits: wafi_common::metrics::IntGauge,
+    nic_rx_packets: wafi_common::metrics::IntGauge,
+    nic_rx_dropped: wafi_common::metrics::IntGauge,
+    nic_utilization: wafi_common::metrics::IntGauge,
 }
 
 impl Security {
@@ -839,7 +840,6 @@ impl Security {
         });
         let this = self.clone();
         tokio::spawn(async move {
-            use futures_util::StreamExt;
             let shared = this.state.shared.clone().expect("checked");
             loop {
                 match shared.subscribe().await {
@@ -851,20 +851,17 @@ impl Security {
                             this.state.replace(snapshot);
                         }
                         let renew = tokio::time::Instant::now() + Duration::from_secs(45 * 60);
-                        let mut messages = pubsub.on_message();
                         loop {
                             let next = if shared.renews() {
-                                match tokio::time::timeout_at(renew, messages.next()).await {
+                                match tokio::time::timeout_at(renew, pubsub.next()).await {
                                     Ok(next) => next,
                                     Err(_) => break, // renew credentials
                                 }
                             } else {
-                                messages.next().await
+                                pubsub.next().await
                             };
                             let Some(message) = next else { break };
-                            match serde_json::from_slice::<shared::Message>(
-                                message.get_payload_bytes(),
-                            ) {
+                            match serde_json::from_slice::<shared::Message>(&message) {
                                 Ok(shared::Message::Score { ip, value, at }) => {
                                     this.reputation.set(ip, value, at)
                                 }

@@ -499,6 +499,13 @@ pub async fn completions(
         }
     }
 
+    // Log probabilities would repeat what output protection takes out.
+    if let Some(guard) = &guard
+        && guard.strip_logprob_params(&mut json)
+    {
+        note_security(&mut fin.record, "output:logprobs_removed".into());
+    }
+
     // Always ask streams for usage so tokens are accounted; remember whether
     // the client wanted to see that chunk.
     let mut client_wants_usage = true;
@@ -917,10 +924,11 @@ async fn attempt(
         let mut fin = fin;
         let mut sse = SseProcessor::new(client_wants_usage);
         sse.filter = filter;
-        let mut client_gone = false;
-        if let Some(out) = sse.push(&first) {
-            client_gone = tx.send(Ok(out)).await.is_err();
-        }
+        let imds = &task_llm.app.imds;
+        // Output waiting for Content Safety (when it checks streams).
+        let mut held = bytes::BytesMut::new();
+        let out = sse.push(&first);
+        let mut client_gone = !deliver(&mut sse, &mut held, out, false, &tx, imds).await;
         let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         while !client_gone {
@@ -937,17 +945,21 @@ async fn attempt(
                 next = timeout(idle, chunks.next()) => match next {
                     Err(_) => { fin.record.outcome = "timeout".into(); break; }
                     Ok(None) => {
-                        if let Some(rest) = sse.finish() {
-                            let _ = tx.send(Ok(rest)).await;
+                        let rest = sse.finish();
+                        deliver(&mut sse, &mut held, rest, true, &tx, imds).await;
+                        fin.record.outcome = if sse.stopped() {
+                            let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                            "content_filter"
+                        } else {
+                            "completed"
                         }
-                        fin.record.outcome = "completed".into();
+                        .into();
                         break;
                     }
                     Ok(Some(Err(_))) => { fin.record.outcome = "upstream_error".into(); break; }
                     Ok(Some(Ok(bytes))) => {
-                        if let Some(out) = sse.push(&bytes) {
-                            client_gone = tx.send(Ok(out)).await.is_err();
-                        }
+                        let out = sse.push(&bytes);
+                        client_gone = !deliver(&mut sse, &mut held, out, false, &tx, imds).await;
                     }
                 },
             }
@@ -995,6 +1007,43 @@ async fn attempt(
     }
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     Ok(out.body(body).unwrap())
+}
+
+/// Pass filtered stream output to the client: at once, or, when Content
+/// Safety checks the stream, once the text in it has been analyzed (a
+/// window at a time, and whatever is left at the end). Output that fails
+/// the check is never sent: the client gets a `content_filter` chunk
+/// instead. False when the client is gone.
+async fn deliver(
+    sse: &mut SseProcessor,
+    held: &mut bytes::BytesMut,
+    out: Option<Bytes>,
+    last: bool,
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    imds: &reqwest::Client,
+) -> bool {
+    if let Some(out) = out {
+        held.extend_from_slice(&out);
+    }
+    if let Some(filter) = sse.filter.as_mut().filter(|f| f.checks_harm()) {
+        let last = last || filter.stopped || held.windows(12).any(|w| w == b"data: [DONE]");
+        match filter.harm_window(last) {
+            Some(text) => {
+                if let Err(stop) = filter.check_harm(imds, &text).await {
+                    held.clear();
+                    let end = format!("data: {stop}\n\n");
+                    return tx.send(Ok(Bytes::from(end))).await.is_ok();
+                }
+            }
+            // Not a window's worth yet: hold on.
+            None if !last => return true,
+            None => {}
+        }
+    }
+    if held.is_empty() {
+        return true;
+    }
+    tx.send(Ok(held.split().freeze())).await.is_ok()
 }
 
 async fn read_limited(response: reqwest::Response, limit: usize) -> anyhow::Result<Bytes> {

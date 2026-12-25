@@ -236,8 +236,8 @@ impl NodeRegistry {
             0 => None,
             1 => Some(pool[0].clone()),
             len => {
-                let a = fastrand::usize(..len);
-                let mut b = fastrand::usize(..len - 1);
+                let a = wafi_common::rand::usize(..len);
+                let mut b = wafi_common::rand::usize(..len - 1);
                 if b >= a {
                     b += 1;
                 }

@@ -35,7 +35,7 @@ impl Upstream {
     pub(crate) fn new(base: &str) -> Arc<Self> {
         use sha2::Digest;
         let base = base.trim_end_matches('/').to_string();
-        let id = hex::encode(&sha2::Sha256::digest(base.as_bytes())[..8]);
+        let id = wafi_common::hex::encode(&sha2::Sha256::digest(base.as_bytes())[..8]);
         Arc::new(Self {
             origin: crate::upstream_pool::Origin::parse(&base).map(Arc::new),
             base,
@@ -318,12 +318,12 @@ impl Sites {
                         m.cache_bytes.with_label_values(&[name.as_str()]),
                     ),
                     None => (
-                        prometheus::IntCounterVec::new(
-                            prometheus::Opts::new("cache_lookups_total", "-"),
+                        wafi_common::metrics::IntCounterVec::new(
+                            wafi_common::metrics::Opts::new("cache_lookups_total", "-"),
                             &["site", "result"],
                         )
                         .expect("metric"),
-                        prometheus::IntGauge::new("cache_bytes", "-").expect("metric"),
+                        wafi_common::metrics::IntGauge::new("cache_bytes", "-").expect("metric"),
                     ),
                 };
                 Arc::new(crate::cache::Cache::new(c, &name, lookups, bytes))
@@ -402,7 +402,7 @@ impl Sites {
 pub async fn health_checks(
     client: reqwest::Client,
     site: Arc<Site>,
-    gauge: prometheus::IntGaugeVec,
+    gauge: wafi_common::metrics::IntGaugeVec,
 ) {
     let Some(check) = site.health_check.clone() else {
         return;

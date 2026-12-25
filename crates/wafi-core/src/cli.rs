@@ -4,162 +4,174 @@
 
 use std::path::PathBuf;
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use wafi_common::cli::{Arg, Command, Matches};
 
 use crate::config::{Config, Tls};
 use crate::ext::{self, Gateway, Product};
 use crate::{App, admin_router, public_router};
 
-#[derive(Parser)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
+const CONFIG: &str = "/etc/wafi/gateway.toml";
+const CRS_DIR: &str = "/usr/share/wafi/coreruleset";
+
+fn config_arg() -> Arg {
+    Arg::option("config").default(CONFIG)
 }
 
-#[derive(Subcommand)]
-enum Command {
-    /// Run the gateway.
-    Serve {
-        #[arg(long, default_value = "/etc/wafi/gateway.toml")]
-        config: PathBuf,
-    },
-    /// Validate a configuration (files, secrets, WAF rules) without serving.
-    Check {
-        #[arg(long, default_value = "/etc/wafi/gateway.toml")]
-        config: PathBuf,
-    },
-    /// Check the configuration, then have the running gateway (`--pid`)
-    /// hand over to a new process with it, without dropping connections.
-    Reload {
-        #[arg(long, default_value = "/etc/wafi/gateway.toml")]
-        config: PathBuf,
-        #[arg(long)]
-        pid: i32,
-    },
-    /// Print the version and the modules included.
-    Version,
-    /// Manage the OWASP Core Rule Set.
-    Waf {
-        #[command(subcommand)]
-        action: WafAction,
-    },
-    /// The XDP packet filter (a separate, privileged process).
-    Xdp {
-        #[command(subcommand)]
-        action: XdpAction,
-    },
-    /// Proof of origin (`origin_auth`): check a header value as an origin
-    /// would, or make one.
-    Origin {
-        #[command(subcommand)]
-        action: OriginAction,
-    },
+fn crs_dir_arg() -> Arg {
+    Arg::option("dir").default(CRS_DIR)
 }
 
-#[derive(Subcommand)]
-enum OriginAction {
-    /// Check an `X-WaFi-Origin` value; exit status 1 when it does not
-    /// prove the request came through WaFi.
-    Verify {
-        #[arg(long)]
-        secret_file: PathBuf,
-        /// The secret before a rotation (accepted too).
-        #[arg(long)]
-        previous_secret_file: Option<PathBuf>,
-        /// The header's value (`t=...,sig=...`).
-        #[arg(long)]
-        value: String,
-        #[arg(long, default_value = "GET")]
-        method: String,
-        /// The Host the origin received.
-        #[arg(long)]
-        host: String,
-        /// The path and query the origin received.
-        #[arg(long)]
-        path: String,
-        #[arg(long, default_value_t = 300)]
-        max_age: u64,
-    },
-    /// Make a value (to test an origin's check).
-    Sign {
-        #[arg(long)]
-        secret_file: PathBuf,
-        #[arg(long, default_value = "GET")]
-        method: String,
-        #[arg(long)]
-        host: String,
-        #[arg(long)]
-        path: String,
-        /// Unix seconds (default: now).
-        #[arg(long)]
-        time: Option<u64>,
-    },
+/// The core's commands and the modules'.
+fn command(product: &Product) -> Command {
+    let mut command = Command::new(product.name)
+        .about(product.about)
+        .subcommand(
+            Command::new("serve")
+                .about("Run the gateway")
+                .arg(config_arg()),
+        )
+        .subcommand(
+            Command::new("check")
+                .about("Validate a configuration (files, secrets, WAF rules) without serving")
+                .arg(config_arg()),
+        )
+        .subcommand(
+            Command::new("reload")
+                .about(
+                    "Check the configuration, then have the running gateway (`--pid`) \
+                     hand over to a new process with it, without dropping connections",
+                )
+                .arg(config_arg())
+                .arg(Arg::option("pid").required()),
+        )
+        .subcommand(Command::new("version").about("Print the version and the modules included"))
+        .subcommand(
+            Command::new("waf")
+                .about("Manage the OWASP Core Rule Set")
+                .subcommand(
+                    Command::new("update-crs")
+                        .about(
+                            "Download a CRS release, verify and test it, switch to it and \
+                             reload the running gateway (rolled back if the reload fails)",
+                        )
+                        .arg(
+                            Arg::option("version")
+                                .default("latest")
+                                .help("\"latest\" or a version such as 4.32.0"),
+                        )
+                        .arg(crs_dir_arg())
+                        .arg(config_arg())
+                        .arg(Arg::option("sha256").help(
+                            "Expected SHA-256 of the release tarball (default: GitHub's digest)",
+                        ))
+                        .arg(
+                            Arg::option("file")
+                                .help("Install from a downloaded coreruleset-<v>-minimal.tar.gz"),
+                        )
+                        .arg(
+                            Arg::flag("no-reload")
+                                .help("Install without reloading the running gateway"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("rollback")
+                        .about("Switch back to the CRS version used before the last update")
+                        .arg(crs_dir_arg())
+                        .arg(config_arg())
+                        .arg(Arg::flag("no-reload")),
+                )
+                .subcommand(
+                    Command::new("version")
+                        .about("Print the installed CRS version")
+                        .arg(crs_dir_arg()),
+                ),
+        )
+        .subcommand(
+            Command::new("xdp")
+                .about("The XDP packet filter (a separate, privileged process)")
+                .subcommand(
+                    Command::new("run")
+                        .about(
+                            "Attach the filter to `[xdp] interface` and keep it in step with \
+                             the gateway's bans until stopped (needs CAP_BPF and CAP_NET_ADMIN)",
+                        )
+                        .arg(config_arg()),
+                )
+                .subcommand(Command::new("status").about("Counters of the running filter")),
+        )
+        .subcommand(
+            Command::new("origin")
+                .about(
+                    "Proof of origin (`origin_auth`): check a header value as an origin \
+                     would, or make one",
+                )
+                .subcommand(
+                    Command::new("verify")
+                        .about(
+                            "Check an `X-WaFi-Origin` value; exit status 1 when it does not \
+                             prove the request came through WaFi",
+                        )
+                        .arg(Arg::option("secret-file").required())
+                        .arg(
+                            Arg::option("previous-secret-file")
+                                .help("The secret before a rotation (accepted too)"),
+                        )
+                        .arg(
+                            Arg::option("value")
+                                .required()
+                                .help("The header's value (`t=...,sig=...`)"),
+                        )
+                        .arg(Arg::option("method").default("GET"))
+                        .arg(
+                            Arg::option("host")
+                                .required()
+                                .help("The Host the origin received"),
+                        )
+                        .arg(
+                            Arg::option("path")
+                                .required()
+                                .help("The path and query the origin received"),
+                        )
+                        .arg(Arg::option("max-age").default("300")),
+                )
+                .subcommand(
+                    Command::new("sign")
+                        .about("Make a value (to test an origin's check)")
+                        .arg(Arg::option("secret-file").required())
+                        .arg(Arg::option("method").default("GET"))
+                        .arg(Arg::option("host").required())
+                        .arg(Arg::option("path").required())
+                        .arg(Arg::option("time").help("Unix seconds (default: now)")),
+                ),
+        );
+    for module in &product.modules {
+        if let Some(sub) = module.command() {
+            command = command.subcommand(sub);
+        }
+    }
+    command
 }
 
-#[derive(Subcommand)]
-enum XdpAction {
-    /// Attach the filter to `[xdp] interface` and keep it in step with the
-    /// gateway's bans until stopped (needs CAP_BPF and CAP_NET_ADMIN).
-    Run {
-        #[arg(long, default_value = "/etc/wafi/gateway.toml")]
-        config: PathBuf,
-    },
-    /// Counters of the running filter.
-    Status,
+/// The subcommand a command requires.
+fn action(matches: &Matches) -> (&str, &Matches) {
+    matches.subcommand().expect("a subcommand is required")
 }
 
-#[derive(Subcommand)]
-enum WafAction {
-    /// Download a CRS release, verify and test it, switch to it and reload
-    /// the running gateway (rolled back if the reload fails).
-    UpdateCrs {
-        /// "latest" or a version such as 4.32.0.
-        #[arg(long, default_value = "latest")]
-        version: String,
-        #[arg(long, default_value = "/usr/share/wafi/coreruleset")]
-        dir: PathBuf,
-        #[arg(long, default_value = "/etc/wafi/gateway.toml")]
-        config: PathBuf,
-        /// Expected SHA-256 of the release tarball (default: GitHub's digest).
-        #[arg(long)]
-        sha256: Option<String>,
-        /// Install from a downloaded coreruleset-<v>-minimal.tar.gz.
-        #[arg(long)]
-        file: Option<PathBuf>,
-        /// Install without reloading the running gateway.
-        #[arg(long)]
-        no_reload: bool,
-    },
-    /// Switch back to the CRS version used before the last update.
-    Rollback {
-        #[arg(long, default_value = "/usr/share/wafi/coreruleset")]
-        dir: PathBuf,
-        #[arg(long, default_value = "/etc/wafi/gateway.toml")]
-        config: PathBuf,
-        #[arg(long)]
-        no_reload: bool,
-    },
-    /// Print the installed CRS version.
-    Version {
-        #[arg(long, default_value = "/usr/share/wafi/coreruleset")]
-        dir: PathBuf,
-    },
-}
-
-fn origin(action: OriginAction) -> anyhow::Result<()> {
+fn origin(matches: &Matches) -> anyhow::Result<()> {
     let now = wafi_common::util::unix_now() as u64;
+    let (action, m) = action(matches);
+    let secret_file: PathBuf = m.required("secret-file");
+    let (method, host, path): (String, String, String) =
+        (m.required("method"), m.required("host"), m.required("path"));
     match action {
-        OriginAction::Verify {
-            secret_file,
-            previous_secret_file,
-            value,
-            method,
-            host,
-            path,
-            max_age,
-        } => {
+        "verify" => {
+            let (previous, value, max_age): (Option<PathBuf>, String, u64) = (
+                m.get("previous-secret-file"),
+                m.required("value"),
+                m.required("max-age"),
+            );
             let mut secrets = vec![wafi_common::util::read_secret(&secret_file)?];
-            if let Some(file) = previous_secret_file {
+            if let Some(file) = previous {
                 secrets.push(wafi_common::util::read_secret(&file)?);
             }
             let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -171,13 +183,8 @@ fn origin(action: OriginAction) -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        OriginAction::Sign {
-            secret_file,
-            method,
-            host,
-            path,
-            time,
-        } => {
+        _ => {
+            let time: Option<u64> = m.get("time");
             let secret = wafi_common::util::read_secret(&secret_file)?;
             let t = time.unwrap_or(now);
             println!(
@@ -193,35 +200,29 @@ fn origin(action: OriginAction) -> anyhow::Result<()> {
 pub fn main(product: Product) -> anyhow::Result<()> {
     ext::install(product);
     let product = ext::product();
-    let mut command = Cli::command().name(product.name).about(product.about);
-    for module in ext::modules() {
-        if let Some(sub) = module.command() {
-            command = command.subcommand(sub);
-        }
-    }
-    let matches = command.get_matches();
+    let matches = command(product).parse();
+    let (name, m) = action(&matches);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    if let Some((name, sub)) = matches.subcommand()
-        && let Some(module) = ext::modules()
-            .iter()
-            .find(|m| m.command().is_some_and(|c| c.get_name() == name))
+    if let Some(module) = ext::modules()
+        .iter()
+        .find(|module| module.command().is_some_and(|c| c.name() == name))
     {
-        return runtime.block_on(module.run_command(sub));
+        return runtime.block_on(module.run_command(m));
     }
-    let cli = Cli::from_arg_matches(&matches)?;
     runtime.block_on(async move {
-        match cli.command {
-            Command::Serve { config } => serve(config).await,
-            Command::Check { config } => check(config),
-            Command::Reload { config, pid } => {
-                check(config)?;
+        match name {
+            "serve" => serve(m.required("config")).await,
+            "check" => check(m.required("config")),
+            "reload" => {
+                let pid: i32 = m.required("pid");
+                check(m.required("config"))?;
                 let outcome = crate::handoff::request_reload(pid)?;
                 println!("{outcome}");
                 Ok(())
             }
-            Command::Version => {
+            "version" => {
                 let modules: Vec<&str> = ext::modules().iter().map(|m| m.name()).collect();
                 println!(
                     "{} {} (core{})",
@@ -231,21 +232,22 @@ pub fn main(product: Product) -> anyhow::Result<()> {
                 );
                 Ok(())
             }
-            Command::Waf { action } => waf(action).await,
-            Command::Xdp { action } => xdp(action).await,
-            Command::Origin { action } => origin(action),
+            "waf" => waf(m).await,
+            "xdp" => xdp(m).await,
+            _ => origin(m),
         }
     })
 }
 
 #[cfg(target_os = "linux")]
-async fn xdp(action: XdpAction) -> anyhow::Result<()> {
-    match action {
-        XdpAction::Run { config } => {
+async fn xdp(matches: &Matches) -> anyhow::Result<()> {
+    match action(matches) {
+        ("run", m) => {
+            let config: PathBuf = m.required("config");
             wafi_common::util::init_logging();
             crate::xdp::run(&config).await
         }
-        XdpAction::Status => {
+        _ => {
             for (name, value) in crate::xdp::status()? {
                 println!("{name:12} {value}");
             }
@@ -255,38 +257,31 @@ async fn xdp(action: XdpAction) -> anyhow::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn xdp(_action: XdpAction) -> anyhow::Result<()> {
+async fn xdp(_matches: &Matches) -> anyhow::Result<()> {
     anyhow::bail!("XDP needs Linux")
 }
 
-async fn waf(action: WafAction) -> anyhow::Result<()> {
+async fn waf(matches: &Matches) -> anyhow::Result<()> {
     use crate::crs;
+    let (action, m) = action(matches);
+    let dir: PathBuf = m.required("dir");
     let message = match action {
-        WafAction::UpdateCrs {
-            version,
-            dir,
-            config,
-            sha256,
-            file,
-            no_reload,
-        } => {
+        "update-crs" => {
             crs::update(&crs::UpdateOptions {
-                version,
+                version: m.required("version"),
                 dir,
-                config,
-                sha256,
-                file,
+                config: m.required("config"),
+                sha256: m.get("sha256"),
+                file: m.get("file"),
                 api: std::env::var("WAFI_CRS_RELEASES_API").ok(),
-                reload: !no_reload,
+                reload: !m.flag("no-reload"),
             })
             .await?
         }
-        WafAction::Rollback {
-            dir,
-            config,
-            no_reload,
-        } => crs::rollback(&dir, &config, !no_reload).await?,
-        WafAction::Version { dir } => crs::installed_version(&dir)
+        "rollback" => {
+            crs::rollback(&dir, &m.required::<PathBuf>("config"), !m.flag("no-reload")).await?
+        }
+        _ => crs::installed_version(&dir)
             .ok_or_else(|| anyhow::anyhow!("no CRS in {}", dir.display()))?,
     };
     println!("{message}");

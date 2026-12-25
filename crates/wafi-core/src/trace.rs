@@ -43,15 +43,15 @@ pub struct TraceContext {
 
 impl TraceContext {
     pub fn trace_id(&self) -> String {
-        hex::encode(self.trace)
+        wafi_common::hex::encode(self.trace)
     }
 
     /// `traceparent` for a request the gateway makes under span `span`.
     pub fn traceparent(&self, span: [u8; 8]) -> HeaderValue {
         let value = format!(
             "00-{}-{}-{:02x}",
-            hex::encode(self.trace),
-            hex::encode(span),
+            wafi_common::hex::encode(self.trace),
+            wafi_common::hex::encode(span),
             u8::from(self.sampled)
         );
         HeaderValue::from_str(&value).expect("hex")
@@ -92,8 +92,8 @@ fn parse_traceparent(value: &str) -> Option<([u8; 16], [u8; 8], bool)> {
     }
     let mut t = [0u8; 16];
     let mut p = [0u8; 8];
-    hex::decode_to_slice(trace, &mut t).ok()?;
-    hex::decode_to_slice(parent, &mut p).ok()?;
+    wafi_common::hex::decode_to_slice(trace, &mut t).ok()?;
+    wafi_common::hex::decode_to_slice(parent, &mut p).ok()?;
     let flags = u8::from_str_radix(flags, 16).ok()?;
     // Lower case only, and not all zeros.
     if trace
@@ -112,7 +112,7 @@ fn random<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     while out == [0u8; N] {
         for b in &mut out {
-            *b = fastrand::u8(..);
+            *b = wafi_common::rand::u8(..);
         }
     }
     out
@@ -153,8 +153,8 @@ impl Span {
             })
             .collect();
         let mut span = json!({
-            "traceId": hex::encode(self.trace),
-            "spanId": hex::encode(self.span),
+            "traceId": wafi_common::hex::encode(self.trace),
+            "spanId": wafi_common::hex::encode(self.span),
             "name": self.name,
             "kind": self.kind,
             "startTimeUnixNano": self.start.to_string(),
@@ -163,7 +163,7 @@ impl Span {
             "status": {"code": if self.error { 2 } else { 0 }},
         });
         if let Some(parent) = self.parent {
-            span["parentSpanId"] = Value::from(hex::encode(parent));
+            span["parentSpanId"] = Value::from(wafi_common::hex::encode(parent));
         }
         span
     }
@@ -173,11 +173,11 @@ pub struct Tracer {
     config: Tracing,
     queue: tokio::sync::mpsc::Sender<Span>,
     receiver: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Span>>>,
-    dropped: prometheus::IntCounterVec,
+    dropped: wafi_common::metrics::IntCounterVec,
 }
 
 impl Tracer {
-    pub fn new(config: &Tracing, dropped: prometheus::IntCounterVec) -> Self {
+    pub fn new(config: &Tracing, dropped: wafi_common::metrics::IntCounterVec) -> Self {
         let (queue, receiver) = tokio::sync::mpsc::channel(QUEUE);
         Self {
             config: config.clone(),
@@ -221,7 +221,7 @@ impl Tracer {
                 TraceContext {
                     trace: random(),
                     span: random(),
-                    sampled: fastrand::f64() < self.config.sample_ratio,
+                    sampled: wafi_common::rand::f64() < self.config.sample_ratio,
                     tracestate: None,
                 },
                 None,
@@ -502,8 +502,11 @@ mod tests {
     fn parses_traceparent() {
         let (t, p, sampled) =
             parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
-        assert_eq!(hex::encode(t), "4bf92f3577b34da6a3ce929d0e0e4736");
-        assert_eq!(hex::encode(p), "00f067aa0ba902b7");
+        assert_eq!(
+            wafi_common::hex::encode(t),
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(wafi_common::hex::encode(p), "00f067aa0ba902b7");
         assert!(sampled);
         for bad in [
             "00-00000000000000000000000000000000-00f067aa0ba902b7-01",

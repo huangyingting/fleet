@@ -1,36 +1,35 @@
 //! Prometheus metrics of the LLM API, registered in the core's registry
 //! (`wafi_gateway_*`).
 
-use prometheus::{
-    HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+use wafi_common::metrics::{
+    Collector, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry,
 };
 
 /// Prompt-injection model latency (process-wide: models are shared across
 /// policy reloads).
-pub static GUARD_SECONDS: std::sync::LazyLock<prometheus::Histogram> =
-    std::sync::LazyLock::new(|| {
-        prometheus::Histogram::with_opts(
-            HistogramOpts::new(
-                "wafi_gateway_injection_model_seconds",
-                "Prompt-injection model time to a verdict, queueing included",
-            )
-            .buckets(vec![0.01, 0.025, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2]),
+pub static GUARD_SECONDS: std::sync::LazyLock<Histogram> = std::sync::LazyLock::new(|| {
+    Histogram::with_opts(
+        HistogramOpts::new(
+            "wafi_gateway_injection_model_seconds",
+            "Prompt-injection model time to a verdict, queueing included",
         )
-        .unwrap()
-    });
+        .buckets(vec![0.01, 0.025, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2]),
+    )
+    .unwrap()
+});
 
 /// Texts per prompt-injection model batch.
-pub static GUARD_BATCH: std::sync::LazyLock<prometheus::Histogram> =
-    std::sync::LazyLock::new(|| {
-        prometheus::Histogram::with_opts(
-            HistogramOpts::new(
-                "wafi_gateway_injection_model_batch_size",
-                "Texts scored together by the prompt-injection model",
-            )
-            .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0]),
+pub static GUARD_BATCH: std::sync::LazyLock<Histogram> = std::sync::LazyLock::new(|| {
+    Histogram::with_opts(
+        HistogramOpts::new(
+            "wafi_gateway_injection_model_batch_size",
+            "Texts scored together by the prompt-injection model",
         )
-        .unwrap()
-    });
+        .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0]),
+    )
+    .unwrap()
+});
 
 /// Prompt-injection model outcomes: injection, safe, cached, skipped,
 /// timeout, error.
@@ -115,7 +114,7 @@ impl LlmMetrics {
         let table_version =
             IntGauge::new("node_table_version", "Version of the node table in use").unwrap();
         for collector in [
-            Box::new(requests.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(requests.clone()) as Box<dyn Collector>,
             Box::new(duration.clone()),
             Box::new(ttft.clone()),
             Box::new(tokens.clone()),

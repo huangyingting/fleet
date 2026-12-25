@@ -23,9 +23,9 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use clap::{Args, FromArgMatches, Subcommand};
 use futures_util::future::BoxFuture;
 use serde_json::json;
+use wafi_common::cli::{Arg, Command, Matches};
 use wafi_common::gateway::NodeTable;
 use wafi_core::App;
 use wafi_core::config::Config;
@@ -124,17 +124,39 @@ impl Module for LlmModule {
         Ok(Llm::new(app.clone(), config, backend_key)?)
     }
 
-    fn command(&self) -> Option<clap::Command> {
-        Some(GuardArgs::augment_args(
-            clap::Command::new("guard").about("The prompt-injection model"),
-        ))
+    fn command(&self) -> Option<Command> {
+        let dir = || Arg::option("dir").default("/var/lib/wafi/models/prompt-injection");
+        Some(
+            Command::new("guard")
+                .about("The prompt-injection model")
+                .subcommand(
+                    Command::new("fetch-model")
+                        .about(
+                            "Download protectai/deberta-v3-base-prompt-injection-v2 (pinned \
+                             revision, every file verified by SHA-256)",
+                        )
+                        .arg(dir()),
+                )
+                .subcommand(
+                    Command::new("score")
+                        .about(
+                            "Score text read from stdin (one text per line, or the whole input \
+                             with --whole): injection probability, tokens and time",
+                        )
+                        .arg(dir())
+                        .arg(Arg::option("threads").default("2"))
+                        .arg(
+                            Arg::option("precision")
+                                .default("f16")
+                                .help("f16, f32 or int8"),
+                        )
+                        .arg(Arg::flag("whole")),
+                ),
+        )
     }
 
-    fn run_command<'a>(
-        &'a self,
-        matches: &'a clap::ArgMatches,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move { guard_command(GuardArgs::from_arg_matches(matches)?.action).await })
+    fn run_command<'a>(&'a self, matches: &'a Matches) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(guard_command(matches))
     }
 }
 
@@ -300,7 +322,7 @@ impl Extension for Llm {
 /// Serves `kind = "llm"` sites.
 struct LlmSite {
     api: axum::Router,
-    requests: prometheus::IntCounterVec,
+    requests: wafi_common::metrics::IntCounterVec,
 }
 
 impl SiteHandler for LlmSite {
@@ -386,48 +408,21 @@ async fn get_nodes(State(llm): State<Arc<Llm>>) -> Response {
     Json(json!({"version": llm.nodes.version(), "nodes": nodes})).into_response()
 }
 
-#[derive(Args)]
-struct GuardArgs {
-    #[command(subcommand)]
-    action: GuardAction,
-}
-
-#[derive(Subcommand)]
-enum GuardAction {
-    /// Download protectai/deberta-v3-base-prompt-injection-v2 (pinned
-    /// revision, every file verified by SHA-256).
-    FetchModel {
-        #[arg(long, default_value = "/var/lib/wafi/models/prompt-injection")]
-        dir: PathBuf,
-    },
-    /// Score text read from stdin (one text per line, or the whole input
-    /// with --whole): injection probability, tokens and time.
-    Score {
-        #[arg(long, default_value = "/var/lib/wafi/models/prompt-injection")]
-        dir: PathBuf,
-        #[arg(long, default_value_t = 2)]
-        threads: usize,
-        /// f16, f32 or int8.
-        #[arg(long, default_value = "f16")]
-        precision: String,
-        #[arg(long)]
-        whole: bool,
-    },
-}
-
-async fn guard_command(action: GuardAction) -> anyhow::Result<()> {
+async fn guard_command(matches: &Matches) -> anyhow::Result<()> {
     use crate::guard::injection_model::fetch_model;
+    let (action, m) = matches.subcommand().expect("a subcommand is required");
+    let dir: PathBuf = m.required("dir");
     match action {
-        GuardAction::FetchModel { dir } => {
+        "fetch-model" => {
             fetch_model(&dir, std::env::var("WAFI_MODEL_MIRROR").ok().as_deref()).await?;
             println!("model ready in {}", dir.display());
         }
-        GuardAction::Score {
-            dir,
-            threads,
-            precision,
-            whole,
-        } => {
+        _ => {
+            let (threads, precision, whole): (usize, String, bool) = (
+                m.required("threads"),
+                m.required("precision"),
+                m.flag("whole"),
+            );
             let options = wafi_guard::Options {
                 threads,
                 precision: precision.parse()?,

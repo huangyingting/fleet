@@ -78,12 +78,12 @@ pub trait Module: Sync + Send + 'static {
     /// Start it for a running gateway.
     fn start(&self, app: &Arc<App>) -> anyhow::Result<Arc<dyn Extension>>;
     /// A command of its own (`keys`, `guard`, ...).
-    fn command(&self) -> Option<clap::Command> {
+    fn command(&self) -> Option<wafi_common::cli::Command> {
         None
     }
     fn run_command<'a>(
         &'a self,
-        _matches: &'a clap::ArgMatches,
+        _matches: &'a wafi_common::cli::Matches,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async { anyhow::bail!("no such command") })
     }

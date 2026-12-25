@@ -69,10 +69,75 @@ fn scalar<'s>(
     visit(ResolvedName::scalar(name), value.into());
 }
 
-/// The local time in a `strftime` format, as ModSecurity's `TIME` variables
-/// give it: each reads the clock when a rule asks for it.
-fn clock(format: &str) -> String {
-    chrono::Local::now().format(format).to_string()
+/// The local time's fields, as ModSecurity's `TIME` variables give them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Clock {
+    year: i64,
+    /// 1 to 12.
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    /// 1 (Monday) to 7 (Sunday), as `strftime`'s `%u`.
+    weekday: i64,
+}
+
+/// The clock now, in the local time zone (`TZ`, else /etc/localtime), read
+/// with `localtime_r` as libmodsecurity reads it; in UTC where there is no
+/// such call. Each `TIME` variable reads it when a rule asks for it.
+///
+/// The crate's one `unsafe` call: it touches no request data, only the
+/// time, and spares the crate a time-zone database reader.
+#[allow(unsafe_code)]
+fn clock() -> Clock {
+    let secs = since_epoch().as_secs() as i64;
+    #[cfg(unix)]
+    {
+        let t = secs as libc::time_t;
+        // SAFETY: `tm` is plain data that localtime_r fills in; both
+        // pointers are valid for the duration of the call.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return Clock {
+                year: i64::from(tm.tm_year) + 1900,
+                month: i64::from(tm.tm_mon) + 1,
+                day: i64::from(tm.tm_mday),
+                hour: i64::from(tm.tm_hour),
+                minute: i64::from(tm.tm_min),
+                second: i64::from(tm.tm_sec),
+                weekday: if tm.tm_wday == 0 {
+                    7
+                } else {
+                    i64::from(tm.tm_wday)
+                },
+            };
+        }
+    }
+    utc(secs)
+}
+
+/// The UTC fields of a Unix time (days to dates: Howard Hinnant's
+/// `civil_from_days`).
+fn utc(secs: i64) -> Clock {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    Clock {
+        year: yoe + era * 400 + i64::from(month <= 2),
+        month,
+        day: doy - (153 * mp + 2) / 5 + 1,
+        hour: rest / 3600,
+        minute: rest % 3600 / 60,
+        second: rest % 60,
+        // 1970-01-01 was a Thursday.
+        weekday: (days.rem_euclid(7) + 3) % 7 + 1,
+    }
 }
 
 /// The time since the Unix epoch.
@@ -484,14 +549,20 @@ impl<'a> VariableResolver<'a> {
                 })
             }
             // The clock, read when a rule asks for it, as ModSecurity does.
-            VariableName::Time => scalar(visit, "TIME", clock("%H:%M:%S")),
-            VariableName::TimeDay => scalar(visit, "TIME_DAY", clock("%d")),
-            VariableName::TimeHour => scalar(visit, "TIME_HOUR", clock("%H")),
-            VariableName::TimeMin => scalar(visit, "TIME_MIN", clock("%M")),
-            VariableName::TimeSec => scalar(visit, "TIME_SEC", clock("%S")),
-            VariableName::TimeWday => scalar(visit, "TIME_WDAY", clock("%u")),
-            VariableName::TimeMon => scalar(visit, "TIME_MON", clock("%-m")),
-            VariableName::TimeYear => scalar(visit, "TIME_YEAR", clock("%Y")),
+            // In the `strftime` formats libmodsecurity uses: `%H:%M:%S`, `%d`,
+            // `%H`, `%M`, `%S`, `%u`, `%-m` and `%Y`.
+            VariableName::Time => {
+                let c = clock();
+                let text = format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second);
+                scalar(visit, "TIME", text)
+            }
+            VariableName::TimeDay => scalar(visit, "TIME_DAY", format!("{:02}", clock().day)),
+            VariableName::TimeHour => scalar(visit, "TIME_HOUR", format!("{:02}", clock().hour)),
+            VariableName::TimeMin => scalar(visit, "TIME_MIN", format!("{:02}", clock().minute)),
+            VariableName::TimeSec => scalar(visit, "TIME_SEC", format!("{:02}", clock().second)),
+            VariableName::TimeWday => scalar(visit, "TIME_WDAY", clock().weekday.to_string()),
+            VariableName::TimeMon => scalar(visit, "TIME_MON", clock().month.to_string()),
+            VariableName::TimeYear => scalar(visit, "TIME_YEAR", format!("{:04}", clock().year)),
             VariableName::TimeEpoch => {
                 scalar(visit, "TIME_EPOCH", since_epoch().as_secs().to_string())
             }
@@ -729,6 +800,36 @@ fn keyed<'s>(
 #[cfg(test)]
 mod tests {
     use crate::parser::TargetExclusion;
+
+    #[test]
+    fn unix_times_become_utc_dates() {
+        let at = |secs| super::utc(secs);
+        let date = |c: super::Clock| {
+            (
+                c.year, c.month, c.day, c.hour, c.minute, c.second, c.weekday,
+            )
+        };
+        assert_eq!(date(at(0)), (1970, 1, 1, 0, 0, 0, 4));
+        // A leap day, a Tuesday.
+        assert_eq!(date(at(951_782_400)), (2000, 2, 29, 0, 0, 0, 2));
+        assert_eq!(date(at(1_700_000_000)), (2023, 11, 14, 22, 13, 20, 2));
+        // The last second of a year, a Sunday.
+        assert_eq!(date(at(1_704_067_199)), (2023, 12, 31, 23, 59, 59, 7));
+        // Before 1970.
+        assert_eq!(date(at(-1)), (1969, 12, 31, 23, 59, 59, 3));
+        // Every day from 1900 to 2100 follows the one before.
+        let mut previous = at(-2_208_988_800);
+        assert_eq!(date(previous), (1900, 1, 1, 0, 0, 0, 1));
+        for day in 1..73_049 {
+            let c = at(-2_208_988_800 + day * 86_400);
+            let next_day = previous.day + 1 == c.day && previous.month == c.month;
+            let next_month = c.day == 1 && (previous.month % 12 + 1 == c.month);
+            assert!(next_day || next_month, "{previous:?} then {c:?}");
+            assert_eq!(c.weekday, previous.weekday % 7 + 1);
+            previous = c;
+        }
+        assert_eq!(date(previous), (2099, 12, 31, 0, 0, 0, 4));
+    }
 
     /// Whether `exclusion` leaves out a value named `key` in its rendered form.
     fn exclusion_matches(key: &str, exclusion: &str) -> bool {

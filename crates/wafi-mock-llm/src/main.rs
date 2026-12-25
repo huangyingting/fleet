@@ -1,4 +1,3 @@
-use clap::Parser;
 use wafi_mock_llm::{AppState, Args, router};
 
 #[tokio::main]

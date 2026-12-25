@@ -5,6 +5,27 @@ use super::Transformation;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+/// Whether `bytes` has no `byte`: std's word-at-a-time look through a
+/// short value (as fast there), a vector search (memchr's, for the CPU it
+/// runs on) through a longer one.
+fn lacks(bytes: &[u8], byte: u8) -> bool {
+    if bytes.len() < 64 {
+        !bytes.contains(&byte)
+    } else {
+        memchr::memchr(byte, bytes).is_none()
+    }
+}
+
+/// Whether `bytes` has neither `one` nor `other`: one pass, a vector
+/// search but through the shortest values.
+fn lacks2(bytes: &[u8], one: u8, other: u8) -> bool {
+    if bytes.len() < 16 {
+        !bytes.iter().any(|&b| b == one || b == other)
+    } else {
+        memchr::memchr2(one, other, bytes).is_none()
+    }
+}
+
 /// The value of an ASCII hex digit.
 pub(super) fn hex_value(c: u8) -> Option<u8> {
     (c as char).to_digit(16).map(|d| d as u8)
@@ -88,7 +109,7 @@ impl Transformation for UrlDecode {
 
     // Only `%` and `+` are changed.
     fn leaves_unchanged(&self, input: &str) -> bool {
-        !input.as_bytes().contains(&b'%') && !input.as_bytes().contains(&b'+')
+        lacks2(input.as_bytes(), b'%', b'+')
     }
 
     fn name(&self) -> &'static str {
@@ -108,7 +129,7 @@ impl Transformation for UrlDecodeUni {
 
     // Every character but `%` and `+` is copied.
     fn leaves_unchanged(&self, input: &str) -> bool {
-        !input.as_bytes().contains(&b'%') && !input.as_bytes().contains(&b'+')
+        lacks2(input.as_bytes(), b'%', b'+')
     }
 
     fn name(&self) -> &'static str {
@@ -140,8 +161,7 @@ pub struct Base64Decode;
 
 impl Transformation for Base64Decode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        use base64::Engine;
-        match base64::engine::general_purpose::STANDARD.decode(input) {
+        match wafi_common::base64::decode(input) {
             Ok(bytes) => Cow::Owned(crate::bytes::text_from_vec(bytes)),
             Err(_) => Cow::Borrowed(input),
         }
@@ -251,22 +271,178 @@ pub struct HtmlEntityDecode;
 
 impl Transformation for HtmlEntityDecode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let decoded = html_escape::decode_html_entities(input);
-        if decoded == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(decoded.into_owned())
+        match decode_entities(input) {
+            Cow::Owned(decoded) if decoded != input => Cow::Owned(decoded),
+            _ => Cow::Borrowed(input),
         }
     }
 
     // An entity starts with `&`.
     fn leaves_unchanged(&self, input: &str) -> bool {
-        !input.as_bytes().contains(&b'&')
+        lacks(input.as_bytes(), b'&')
     }
 
     fn name(&self) -> &'static str {
         "htmlEntityDecode"
     }
+}
+
+/// What a character reference stands for.
+enum Entity {
+    Named(&'static str),
+    Character(char),
+}
+
+/// A numeric reference's character: not one that cannot appear in HTML
+/// (an invalid code point, NUL or another C0 control but whitespace).
+fn entity_character(number: u32) -> Option<char> {
+    let c = char::from_u32(number)?;
+    match c {
+        '\t' | '\n' | '\u{000C}' | '\r' => Some(c),
+        '\0'..='\u{001F}' => None,
+        _ => Some(c),
+    }
+}
+
+/// What the reference between an `&` and the `;` after it (`body`, the
+/// bytes between) stands for, if anything.
+fn reference(body: &str) -> Option<Entity> {
+    let (radix, digits) = match body.as_bytes() {
+        [] | [b'#'] | [b'#', b'x' | b'X'] => return None,
+        [b'#', b'x' | b'X', ..] => (16, &body[2..]),
+        [b'#', ..] => (10, &body[1..]),
+        _ => return named(body.as_bytes()).map(Entity::Named),
+    };
+    let first = digits.as_bytes()[0];
+    let valid = if radix == 10 {
+        first.is_ascii_digit()
+    } else {
+        first.is_ascii_hexdigit()
+    };
+    if !valid {
+        return None;
+    }
+    u32::from_str_radix(digits, radix)
+        .ok()
+        .and_then(entity_character)
+        .map(Entity::Character)
+}
+
+/// The `&` and `;` among the eight bytes at `at` (zeros past the end): a
+/// byte's top bit in each mask, found with integer arithmetic.
+fn marks_at(bytes: &[u8], at: usize) -> (u64, u64) {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    const LOW7: u64 = ONES * 0x7f;
+    let rest = &bytes[at..];
+    let word = match rest.first_chunk::<8>() {
+        Some(word) => u64::from_le_bytes(*word),
+        None => {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            u64::from_le_bytes(word)
+        }
+    };
+    // A byte's top bit where it is zero: exactly, no carries between bytes.
+    let zero = |v: u64| !(((v & LOW7) + LOW7) | v | LOW7);
+    (
+        zero(word ^ (ONES * u64::from(b'&'))),
+        zero(word ^ (ONES * u64::from(b';'))),
+    )
+}
+
+/// What a named reference (`name` without `&` and `;`) stands for: a
+/// binary search among the names with its first byte.
+fn named(name: &[u8]) -> Option<&'static str> {
+    use super::html_entities::NAMED;
+    /// Where the names starting with each byte begin in `NAMED` (sorted),
+    /// and at 256 its end.
+    static BY_FIRST: [u16; 257] = {
+        let mut starts = [0u16; 257];
+        let (mut byte, mut i) = (0, 0);
+        while byte < 256 {
+            while i < NAMED.len() && (NAMED[i].0[0] as usize) < byte {
+                i += 1;
+            }
+            starts[byte] = i as u16;
+            byte += 1;
+        }
+        starts[256] = NAMED.len() as u16;
+        starts
+    };
+    let first = usize::from(*name.first()?);
+    let names = &NAMED[usize::from(BY_FIRST[first])..usize::from(BY_FIRST[first + 1])];
+    names
+        .binary_search_by(|(n, _)| (*n).cmp(name))
+        .ok()
+        .map(|i| names[i].1)
+}
+
+/// Character references decoded: the named ones HTML defines, and numeric
+/// ones, each ending with `;`. A reference is what lies between an `&` and
+/// the next `&` or `;` when that is a `;` (an `&` starts over); the text
+/// after an `&` with neither is left as it is.
+///
+/// The text is read eight bytes at a time. Of a word without a `;` only
+/// its last `&` matters; a word with one is gone through mark by mark.
+/// Past stretches without either, a vector search.
+fn decode_entities(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut amp = None;
+    let mut at = 0;
+    let mut empty = 0;
+    while at < bytes.len() {
+        let (amps, semis) = marks_at(bytes, at);
+        if semis == 0 {
+            if amps == 0 {
+                empty += 1;
+                at += 8;
+                if empty > 4 && at < bytes.len() {
+                    match memchr::memchr2(b'&', b';', &bytes[at..]) {
+                        Some(i) => at += i,
+                        None => break,
+                    }
+                    empty = 0;
+                }
+                continue;
+            }
+            amp = Some(at + (63 - amps.leading_zeros() as usize) / 8);
+        } else {
+            let mut marks = amps | semis;
+            while marks != 0 {
+                let bit = marks & marks.wrapping_neg();
+                let mark = at + (bit.trailing_zeros() / 8) as usize;
+                marks &= marks - 1;
+                if amps & bit != 0 {
+                    amp = Some(mark);
+                    continue;
+                }
+                let Some(begin) = amp.take() else {
+                    continue;
+                };
+                let Some(entity) = reference(&text[begin + 1..mark]) else {
+                    continue;
+                };
+                if out.capacity() == 0 {
+                    out.reserve(text.len());
+                }
+                out.push_str(&text[copied..begin]);
+                match entity {
+                    Entity::Named(value) => out.push_str(value),
+                    Entity::Character(c) => out.push(c),
+                }
+                copied = mark + 1;
+            }
+        }
+        empty = 0;
+        at += 8;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
 }
 
 /// The digits of an escape, if every one of them is a hexadecimal digit.
@@ -375,7 +551,7 @@ fn js_decode(input: &[u8], out: &mut Vec<u8>) {
 
 impl Transformation for JsDecode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        if !input.as_bytes().contains(&b'\\') {
+        if lacks(input.as_bytes(), b'\\') {
             return Cow::Borrowed(input);
         }
         Cow::Owned(decode_escapes(input, js_decode))
@@ -383,7 +559,7 @@ impl Transformation for JsDecode {
 
     // Every character but `\` is copied.
     fn leaves_unchanged(&self, input: &str) -> bool {
-        !input.as_bytes().contains(&b'\\')
+        lacks(input.as_bytes(), b'\\')
     }
 
     fn name(&self) -> &'static str {
@@ -432,7 +608,7 @@ fn css_decode(input: &[u8], out: &mut Vec<u8>) {
 
 impl Transformation for CssDecode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        if !input.as_bytes().contains(&b'\\') {
+        if lacks(input.as_bytes(), b'\\') {
             return Cow::Borrowed(input);
         }
         Cow::Owned(decode_escapes(input, css_decode))
@@ -440,7 +616,7 @@ impl Transformation for CssDecode {
 
     // Every character but `\` is copied.
     fn leaves_unchanged(&self, input: &str) -> bool {
-        !input.as_bytes().contains(&b'\\')
+        lacks(input.as_bytes(), b'\\')
     }
 
     fn name(&self) -> &'static str {
@@ -511,6 +687,45 @@ mod tests {
             decoded_bytes(&UrlDecodeUni, "%u4f60%ud800%uFF00%uff5f%u00e9%u0041"),
             b"`\0\0_\xe9A"
         );
+    }
+
+    #[test]
+    fn html_entities_follow_the_html_standard() {
+        let t = |s| HtmlEntityDecode.transform(s).into_owned();
+        assert_eq!(
+            t("&lt;script&gt; &amp;&#x3C;&#60; &colon;&lpar;"),
+            "<script> &<< :("
+        );
+        // Two code points (WHATWG's list), not just the first.
+        assert_eq!(t("&NotEqualTilde;&fjlig;"), "\u{2242}\u{338}fj");
+        // Only with `;`; `&` inside starts over; invalid numbers stay.
+        assert_eq!(
+            t("&lt &amp&lt; &#0; &#xD800; &#x110000; &#; &x;"),
+            "&lt &amp< &#0; &#xD800; &#x110000; &#; &x;"
+        );
+        assert_eq!(t("&#9;&#X41;&unknown;"), "\tA&unknown;");
+        // Unterminated at the end: the rest is left as it is.
+        assert_eq!(t("&amp;&#x4"), "&&#x4");
+        assert!(matches!(
+            HtmlEntityDecode.transform("no entity"),
+            Cow::Borrowed(_)
+        ));
+        // Long texts: references across eight-byte words, after long
+        // stretches without `&` or `;`, an `&` that a later one replaces.
+        let filler = "lorem ipsum dolor sit amet ".repeat(5);
+        for gap in 0..17 {
+            let pad = &filler[..gap];
+            let text = format!("{filler}&lt;{pad}&amp&gt;{filler};&#x41;{pad}&{filler}");
+            let want = format!("{filler}<{pad}&amp>{filler};A{pad}&{filler}");
+            assert_eq!(HtmlEntityDecode.transform(&text), want, "{gap}");
+        }
+        // Every name is found (the search starts at its first byte's names).
+        for (name, value) in super::super::html_entities::NAMED.iter() {
+            let name = std::str::from_utf8(name).unwrap();
+            let (known, unknown) = (format!("<&{name};>"), format!("&{name}x;"));
+            assert_eq!(HtmlEntityDecode.transform(&known), format!("<{value}>"));
+            assert_eq!(HtmlEntityDecode.transform(&unknown), unknown);
+        }
     }
 
     #[test]

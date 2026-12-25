@@ -4,7 +4,6 @@
 
 use crate::error::{Error, Result};
 use crate::variables::KeyRegex;
-use phf::phf_map;
 
 /// A variable specification in a SecRule.
 #[derive(Debug, Clone)]
@@ -495,15 +494,17 @@ impl VariableName {
     }
 }
 
-/// The variable names of the rule language, each with its variant: the
-/// perfect hash map the parser reads a name with, and the name a variant
-/// is reported under.
+/// The variable names of the rule language, each with its variant: what the
+/// parser reads a name with, and the name a variant is reported under.
 macro_rules! variable_names {
     ($($label:literal => VariableName::$variant:ident),* $(,)?) => {
-        /// Perfect hash map for O(1) variable name lookup.
-        static VARIABLE_MAP: phf::Map<&'static str, VariableName> = phf_map! {
-            $($label => VariableName::$variant),*
-        };
+        /// The variable an (upper-case) name stands for.
+        fn variable_named(name: &str) -> Option<VariableName> {
+            match name {
+                $($label => Some(VariableName::$variant),)*
+                _ => None,
+            }
+        }
 
         impl VariableName {
             /// The name a rule writes this variable with.
@@ -621,7 +622,7 @@ variable_names! {
 }
 
 impl VariableName {
-    /// Parse a variable name from a string (O(1) lookup).
+    /// Parse a variable name from a string.
     // Not `std::str::FromStr`: an unrecognised SecLang token is a plain
     // `None` here, not a parse error with a payload, and callers branch on
     // that. Implementing the trait would force an error type nobody uses.
@@ -630,7 +631,7 @@ impl VariableName {
     pub fn from_str(s: &str) -> Option<Self> {
         // Fast path: check if already uppercase ASCII
         if s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
-            return VARIABLE_MAP.get(s).copied();
+            return variable_named(s);
         }
         // Slow path: need to uppercase
         let mut buf = [0u8; 64];
@@ -639,7 +640,7 @@ impl VariableName {
             buf[i] = b.to_ascii_uppercase();
         }
         let upper = std::str::from_utf8(&buf[..len]).ok()?;
-        VARIABLE_MAP.get(upper).copied()
+        variable_named(upper)
     }
 
     /// Check if this variable is a collection.

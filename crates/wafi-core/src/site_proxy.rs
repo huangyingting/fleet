@@ -40,9 +40,27 @@ const FORWARDING: &[&str] = &[
     "x-forwarded-host",
     "x-forwarded-prefix",
     "x-real-ip",
-    // The client certificate comes from the gateway (RFC 9440), if at all.
+    // Frameworks that trust the gateway as a proxy build URLs from these
+    // (Symfony, Laravel, Spring, ASP.NET): from a client, they would poison
+    // cached pages and redirects.
+    "x-forwarded-port",
+    "x-forwarded-scheme",
+    "x-forwarded-ssl",
+    "x-forwarded-server",
+    "x-url-scheme",
+    "front-end-https",
+    // Rewrite the path the application routes on (IIS, Symfony, Zend), past
+    // the path the gateway's rules saw.
+    "x-original-url",
+    "x-rewrite-url",
+    // The client certificate comes from the gateway (RFC 9440), if at all,
+    // never from the client, under any of the names servers read it from.
     "client-cert",
     "client-cert-chain",
+    "x-forwarded-client-cert",
+    "x-ssl-client-cert",
+    "x-client-cert",
+    "ssl-client-cert",
 ];
 
 /// Tell the upstream which prefix a route took off the path.
@@ -651,6 +669,7 @@ pub async fn handle(
     // Bodies are buffered when something must inspect them (and so can be
     // retried); otherwise they stream straight through, size-limited.
     let mut buffered: Option<Bytes> = (!has_body).then(Bytes::new);
+    let mut api_violation = None;
     if has_body
         && (mode != WafMode::Off
             || schema.is_some()
@@ -678,9 +697,35 @@ pub async fn handle(
                 );
             }
         };
+        // Everything below inspects the body as the upstream will read it.
+        let inspected = match crate::coding::decoded(&parts.headers, &bytes, site.max_body_bytes) {
+            Ok(std::borrow::Cow::Borrowed(_)) => bytes.clone(),
+            Ok(std::borrow::Cow::Owned(decoded)) => Bytes::from(decoded),
+            Err(e) => {
+                let event = SecurityEvent::new(
+                    &ctx,
+                    parts.method.as_str(),
+                    &parts.uri,
+                    &parts.headers,
+                    "block",
+                    "content_coding",
+                    e.status().as_u16(),
+                );
+                app.security
+                    .refused(event.detail(e.message()), ip, false)
+                    .await;
+                log.finish(e.status().as_u16(), None, "rejected:content_coding");
+                return (
+                    e.status(),
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    e.message(),
+                )
+                    .into_response();
+            }
+        };
         if let (Some(waf), true) = (&waf, mode != WafMode::Off)
             && let Some((tag, denial)) =
-                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, &bytes)).await
+                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, &inspected)).await
         {
             let mut log = log;
             log.record.waf = Some(tag);
@@ -688,7 +733,7 @@ pub async fn handle(
             return crate::guard::denial_response(&denial, None);
         }
         if let Some(schema) = schema
-            && let Err(errors) = check_schema(schema, content_type.as_deref(), &bytes)
+            && let Err(errors) = check_schema(schema, content_type.as_deref(), &inspected)
         {
             let event = SecurityEvent::new(
                 &ctx,
@@ -718,7 +763,7 @@ pub async fn handle(
             match Box::pin(crate::security::antivirus::scan_body(
                 av,
                 content_type.as_deref(),
-                &bytes,
+                &inspected,
             ))
             .await
             {
@@ -753,6 +798,12 @@ pub async fn handle(
                 }
             }
         }
+        if let Some(operation) = &api_operation
+            && let Err(violation) = operation.0.check_body(content_type.as_deref(), &inspected)
+        {
+            api_violation = Some(violation);
+        }
+        drop(inspected);
         buffered = Some(bytes);
     } else if let (Some(waf), true) = (&waf, mode != WafMode::Off)
         && parts
@@ -769,9 +820,7 @@ pub async fn handle(
         log.finish(denial.status, None, "rejected:waf");
         return crate::guard::denial_response(&denial, None);
     }
-    if let (Some(operation), Some(bytes)) = (&api_operation, &buffered)
-        && let Err(violation) = operation.0.check_body(content_type.as_deref(), bytes)
-    {
+    if let Some(violation) = api_violation {
         let block = site
             .api
             .as_ref()
@@ -1189,18 +1238,17 @@ fn check_schema(
     if !json {
         return Err(vec!["Content-Type must be application/json".into()]);
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| vec![format!("body is not valid JSON: {e}")])?;
+    // Numbers read exactly (the validator's own JSON reader).
     let errors: Vec<String> = schema
         .validator
-        .iter_errors(&value)
-        .take(5)
+        .errors_json(body, 5)
+        .map_err(|e| vec![format!("body is not valid JSON: {e}")])?
+        .iter()
         .map(|e| {
-            let at = e.instance_path().to_string();
-            if at.is_empty() {
+            if e.path.is_empty() {
                 e.to_string()
             } else {
-                format!("{at}: {e}")
+                format!("{}: {e}", e.path)
             }
         })
         .collect();
@@ -1320,6 +1368,11 @@ async fn websocket(
         .method(axum::http::Method::GET)
         .uri(target.as_ref());
     let mut headers = upstream_headers(&app, req.headers(), ip, &host, true);
+    if inspect.is_some() {
+        // Messages are read as they cross: no compression (permessage-
+        // deflate) may be negotiated, or they would cross unreadable.
+        headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
+    }
     forwarded_prefix(&mut headers, stripped);
     let (parts, body) = req.into_parts();
     prepare(&app, site, route, ctx, &host, &parts, &mut headers);

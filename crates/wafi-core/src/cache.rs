@@ -73,13 +73,13 @@ impl Entry {
         (self.fresh_for + keep).saturating_sub(self.initial_age)
     }
 
-    fn weight(&self) -> u32 {
+    fn weight(&self) -> u64 {
         let headers: usize = self
             .headers
             .iter()
             .map(|(k, v)| k.as_str().len() + v.len())
             .sum();
-        (self.body.len() + headers + 256).min(u32::MAX as usize) as u32
+        (self.body.len() + headers + 256) as u64
     }
 
     fn matches(&self, request: &HeaderMap) -> bool {
@@ -102,30 +102,12 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
 #[derive(Clone)]
 struct Variants(Arc<Vec<Arc<Entry>>>);
 
-struct Expiry;
-
-impl moka::Expiry<String, Variants> for Expiry {
-    fn expire_after_create(&self, _: &String, value: &Variants, _: Instant) -> Option<Duration> {
-        value.0.iter().map(|e| e.retention()).max()
-    }
-
-    fn expire_after_update(
-        &self,
-        key: &String,
-        value: &Variants,
-        now: Instant,
-        _: Option<Duration>,
-    ) -> Option<Duration> {
-        self.expire_after_create(key, value, now)
-    }
-}
-
 pub struct Cache {
     config: crate::config::Cache,
-    entries: moka::sync::Cache<String, Variants>,
+    entries: wafi_common::lru::Lru<String, Variants>,
     locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    lookups: prometheus::IntCounterVec,
-    bytes: prometheus::IntGauge,
+    lookups: wafi_common::metrics::IntCounterVec,
+    bytes: wafi_common::metrics::IntGauge,
     site: String,
 }
 
@@ -170,7 +152,7 @@ fn directives(headers: &HeaderMap) -> Directives {
 }
 
 fn date(headers: &HeaderMap, name: header::HeaderName) -> Option<SystemTime> {
-    httpdate::parse_http_date(headers.get(name)?.to_str().ok()?).ok()
+    wafi_common::httpdate::parse(headers.get(name)?.to_str().ok()?)
 }
 
 /// Lock for one entry's miss; the lock's slot goes when nobody waits.
@@ -192,20 +174,11 @@ impl Cache {
     pub fn new(
         config: &crate::config::Cache,
         site: &str,
-        lookups: prometheus::IntCounterVec,
-        bytes: prometheus::IntGauge,
+        lookups: wafi_common::metrics::IntCounterVec,
+        bytes: wafi_common::metrics::IntGauge,
     ) -> Self {
         Self {
-            entries: moka::sync::Cache::builder()
-                .max_capacity(config.max_bytes)
-                .weigher(|_: &String, v: &Variants| {
-                    v.0.iter()
-                        .map(|e| e.weight())
-                        .fold(0u32, u32::saturating_add)
-                })
-                .expire_after(Expiry)
-                .support_invalidation_closures()
-                .build(),
+            entries: wafi_common::lru::Lru::new(config.max_bytes),
             config: config.clone(),
             locks: Arc::default(),
             lookups,
@@ -223,15 +196,12 @@ impl Cache {
     /// Drop entries (whose path starts with `prefix`).
     pub fn purge(&self, prefix: Option<&str>) {
         match prefix {
-            None => self.entries.invalidate_all(),
-            Some(prefix) => {
-                let prefix = prefix.to_string();
-                let _ = self.entries.invalidate_entries_if(move |key, _| {
-                    key.find('/')
-                        .is_some_and(|i| key[i..].starts_with(prefix.as_str()))
-                });
-            }
+            None => self.entries.clear(),
+            Some(prefix) => self
+                .entries
+                .retain(|key, _| !key.find('/').is_some_and(|i| key[i..].starts_with(prefix))),
         }
+        self.bytes.set(self.entries.weight() as i64);
     }
 
     fn lookup(&self, key: &str, request: &HeaderMap, authenticated: bool) -> Option<Arc<Entry>> {
@@ -461,9 +431,12 @@ impl Cache {
         variants.retain(|e| e.vary != entry.vary);
         variants.insert(0, entry);
         variants.truncate(MAX_VARIANTS);
+        // Kept as long as its longest-kept variant, weighed as all of them.
+        let ttl = variants.iter().map(|e| e.retention()).max();
+        let weight = variants.iter().map(|e| e.weight()).sum();
         self.entries
-            .insert(key.to_string(), Variants(Arc::new(variants)));
-        self.bytes.set(self.entries.weighted_size() as i64);
+            .insert(key.to_string(), Variants(Arc::new(variants)), weight, ttl);
+        self.bytes.set(self.entries.weight() as i64);
     }
 
     /// A stale entry renewed by a 304 (its headers updated).

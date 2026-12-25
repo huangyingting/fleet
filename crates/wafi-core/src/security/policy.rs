@@ -403,9 +403,11 @@ impl Facts<'_> {
     }
 }
 
-/// Percent-decode, use `/` for `\`, collapse repeated slashes and resolve
-/// `.`/`..` segments, so `/%61dmin`, `//admin` and `/x/../admin` all match
-/// a rule for `/admin`.
+/// Percent-decode, use `/` for `\`, drop path parameters (`;...` in a
+/// segment), collapse repeated slashes and resolve `.`/`..` segments, so
+/// `/%61dmin`, `//admin`, `/x/../admin`, `/admin;x` and `/x/..;/admin` all
+/// match a rule for `/admin`: Java servers (Tomcat, Jetty, Spring) route
+/// `/public/..;/admin` to `/admin`, and a rule must see what they see.
 pub fn normalize_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -426,6 +428,7 @@ pub fn normalize_path(raw: &str) -> String {
     let text = String::from_utf8_lossy(&decoded).replace('\\', "/");
     let mut segments: Vec<&str> = Vec::new();
     for segment in text.split('/') {
+        let segment = segment.split(';').next().unwrap_or_default();
         match segment {
             "" | "." => {}
             ".." => {
@@ -704,7 +707,7 @@ pub struct SchemaCheck {
     prefix: bool,
     methods: Vec<String>,
     pub file: PathBuf,
-    pub validator: jsonschema::Validator,
+    pub validator: crate::json_schema::Validator,
 }
 
 pub struct SitePolicy {
@@ -1098,15 +1101,17 @@ impl Policy {
                 );
                 let text = std::fs::read_to_string(&route.schema_file)
                     .with_context(|| format!("reading {}", route.schema_file.display()))?;
-                let schema: serde_json::Value = serde_json::from_str(&text)
-                    .with_context(|| format!("{} is not JSON", route.schema_file.display()))?;
                 let base = std::fs::canonicalize(&route.schema_file)?;
-                let validator = jsonschema::options()
-                    .with_base_uri(format!("file://{}", base.display()))
-                    .build(&schema)
-                    .map_err(|e| {
-                        anyhow::anyhow!("{}: invalid schema: {e}", route.schema_file.display())
-                    })?;
+                // Relative references are files beside it; numbers are
+                // read exactly.
+                let validator = crate::json_schema::Validator::from_text(
+                    &text,
+                    &format!("file://{}", base.display()),
+                    &crate::json_schema::file_loader,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!("{}: invalid schema: {e:#}", route.schema_file.display())
+                })?;
                 watched.push(route.schema_file.clone());
                 let (path, prefix) = match route.path.strip_suffix('*') {
                     Some(p) => (p.to_string(), true),
@@ -1287,6 +1292,12 @@ mod tests {
         assert_eq!(normalize_path("/"), "/");
         assert_eq!(normalize_path(""), "/");
         assert_eq!(normalize_path("/a%2"), "/a%2");
+        // Path parameters, as Java servers read them.
+        assert_eq!(normalize_path("/admin;jsessionid=1"), "/admin");
+        assert_eq!(normalize_path("/admin;x/panel"), "/admin/panel");
+        assert_eq!(normalize_path("/public/..;/admin"), "/admin");
+        assert_eq!(normalize_path("/public/%2e%2e%3b/admin"), "/admin");
+        assert_eq!(normalize_path("/;x/admin"), "/admin");
     }
 
     #[tokio::test]
@@ -1362,7 +1373,7 @@ mod tests {
 
     #[tokio::test]
     async fn geo_conditions_and_rate_limit_keys() {
-        let dir = std::env::temp_dir().join(format!("wafi-policy-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("wafi-policy-{}", wafi_common::rand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("geo.mmdb");
         std::fs::write(

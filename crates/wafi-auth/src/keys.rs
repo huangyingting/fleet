@@ -63,13 +63,13 @@ impl KeyFile {
 }
 
 pub fn hash_secret(secret: &str) -> String {
-    hex::encode(Sha256::digest(secret.as_bytes()))
+    wafi_common::hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
 fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("OS randomness unavailable");
-    hex::encode(buf)
+    wafi_common::hex::encode(buf)
 }
 
 /// Create a key entry and return it with its plaintext secret.

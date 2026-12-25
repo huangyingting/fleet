@@ -31,6 +31,9 @@ use axum::response::Response;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use wafi_common::metrics::{
+    HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
+};
 use wafi_core::App;
 use wafi_core::config::Config;
 use wafi_core::ext::{
@@ -148,7 +151,7 @@ impl PluginConfig {
         let bytes = std::fs::read(&self.file)
             .with_context(|| format!("plugin {}: reading {}", self.name, self.file.display()))?;
         if let Some(expected) = &self.sha256 {
-            let actual = hex::encode(Sha256::digest(&bytes));
+            let actual = wafi_common::hex::encode(Sha256::digest(&bytes));
             ensure!(
                 actual.eq_ignore_ascii_case(expected.trim()),
                 "plugin {}: {} has SHA-256 {actual}, not {expected}",
@@ -278,24 +281,24 @@ fn engine() -> anyhow::Result<Engine> {
 }
 
 fn metrics_for_check() -> vm::PluginMetrics {
-    plugin_metrics(&prometheus::Registry::new())
+    plugin_metrics(&Registry::new())
 }
 
-fn plugin_metrics(registry: &prometheus::Registry) -> vm::PluginMetrics {
+fn plugin_metrics(registry: &Registry) -> vm::PluginMetrics {
     let labels = &["plugin", "name"];
     let metrics = vm::PluginMetrics {
-        counters: prometheus::IntCounterVec::new(
-            prometheus::Opts::new("plugin_counter_total", "Counters defined by plugins"),
+        counters: IntCounterVec::new(
+            Opts::new("plugin_counter_total", "Counters defined by plugins"),
             labels,
         )
         .unwrap(),
-        gauges: prometheus::IntGaugeVec::new(
-            prometheus::Opts::new("plugin_gauge", "Gauges defined by plugins"),
+        gauges: IntGaugeVec::new(
+            Opts::new("plugin_gauge", "Gauges defined by plugins"),
             labels,
         )
         .unwrap(),
-        histograms: prometheus::HistogramVec::new(
-            prometheus::HistogramOpts::new("plugin_histogram", "Histograms defined by plugins"),
+        histograms: HistogramVec::new(
+            HistogramOpts::new("plugin_histogram", "Histograms defined by plugins"),
             labels,
         )
         .unwrap(),

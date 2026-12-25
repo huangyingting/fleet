@@ -4,12 +4,12 @@
 //! expands with [`expand`], and the ruleset asks [`unresolvable`] at load time
 //! which macros that expansion cannot give the value libmodsecurity would.
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
-static PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"%\{([^}]+)\}").expect("static macro regex is valid"));
+static PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"%\{([^}]+)\}").expect("static macro regex is valid"));
 
 /// A macro the engine can resolve against a transaction.
 pub(super) enum OperandMacro<'a> {

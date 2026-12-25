@@ -13,8 +13,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
+
+use crate::redis::{Client, Subscription, Target};
 
 use super::state::{AsnFlag, Ban, Expiring, Ja4Ban, Throttle, UnderAttack};
 
@@ -59,6 +60,22 @@ impl RedisConfig {
         Ok(())
     }
 }
+
+/// Count one hit in a window, setting its expiry on the first.
+const COUNTER: &str = "local c = redis.call('INCR', KEYS[1]) \
+     if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end \
+     return c";
+
+/// Decay, add and return a score atomically; a string, as Redis truncates
+/// Lua numbers to integers.
+const SCORE: &str = "local v = tonumber(redis.call('HGET', KEYS[1], 'v') or '0') \
+     local now = tonumber(ARGV[1]) \
+     local t = tonumber(redis.call('HGET', KEYS[1], 't') or ARGV[1]) \
+     if now > t then v = v * math.pow(0.5, (now - t) / tonumber(ARGV[2])) end \
+     v = v + tonumber(ARGV[3]) \
+     redis.call('HSET', KEYS[1], 'v', tostring(v), 't', tostring(now)) \
+     redis.call('EXPIRE', KEYS[1], ARGV[4]) \
+     return tostring(v)";
 
 /// Entra tokens last at least an hour; reconnect well before.
 const TOKEN_CONNECTION_TTL: Duration = Duration::from_secs(45 * 60);
@@ -137,16 +154,20 @@ pub struct Shared {
     password: Option<String>,
     imds: reqwest::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
-    conn: tokio::sync::Mutex<Option<(redis::aio::ConnectionManager, Instant)>>,
-    counter: redis::Script,
-    score: redis::Script,
-    pub errors: prometheus::IntCounter,
+    /// The shared connection and when it was made (read without waiting);
+    /// `connecting` lets one task at a time replace it.
+    conn: arc_swap::ArcSwapOption<(Client, Instant)>,
+    connecting: tokio::sync::Mutex<()>,
+    pub errors: wafi_common::metrics::IntCounter,
     /// Unix time of the last warning, so an outage does not flood the log.
     last_warning: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
-    pub fn new(config: RedisConfig, errors: prometheus::IntCounter) -> anyhow::Result<Self> {
+    pub fn new(
+        config: RedisConfig,
+        errors: wafi_common::metrics::IntCounter,
+    ) -> anyhow::Result<Self> {
         config.validate()?;
         let password = config
             .password_file
@@ -158,24 +179,8 @@ impl Shared {
             password,
             imds: reqwest::Client::builder().no_proxy().build()?,
             token: tokio::sync::Mutex::new(None),
-            conn: tokio::sync::Mutex::new(None),
-            counter: redis::Script::new(
-                "local c = redis.call('INCR', KEYS[1]) \
-                 if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end \
-                 return c",
-            ),
-            // Decay, add and return the score atomically; a string, as
-            // Redis truncates Lua numbers to integers.
-            score: redis::Script::new(
-                "local v = tonumber(redis.call('HGET', KEYS[1], 'v') or '0') \
-                 local now = tonumber(ARGV[1]) \
-                 local t = tonumber(redis.call('HGET', KEYS[1], 't') or ARGV[1]) \
-                 if now > t then v = v * math.pow(0.5, (now - t) / tonumber(ARGV[2])) end \
-                 v = v + tonumber(ARGV[3]) \
-                 redis.call('HSET', KEYS[1], 'v', tostring(v), 't', tostring(now)) \
-                 redis.call('EXPIRE', KEYS[1], ARGV[4]) \
-                 return tostring(v)",
-            ),
+            conn: arc_swap::ArcSwapOption::empty(),
+            connecting: tokio::sync::Mutex::new(()),
             errors,
             last_warning: std::sync::atomic::AtomicU64::new(0),
         })
@@ -214,27 +219,25 @@ impl Shared {
     }
 
     /// A connection (for modules that keep their own keys).
-    pub async fn conn(&self) -> anyhow::Result<redis::aio::ConnectionManager> {
+    pub async fn conn(&self) -> anyhow::Result<Client> {
         self.connection().await
     }
 
     /// Announce a change to the other instances.
     pub async fn announce(&self, message: &Message) -> anyhow::Result<()> {
-        let mut conn = self.connection().await?;
-        self.publish(&mut conn, message).await
+        let conn = self.connection().await?;
+        self.publish(&conn, message).await
     }
 
     pub fn channel(&self) -> String {
         self.key("bans:events")
     }
 
-    /// A client with current credentials.
-    async fn client(&self) -> anyhow::Result<redis::Client> {
-        use redis::IntoConnectionInfo;
-        let mut info = self.config.url.as_str().into_connection_info()?;
-        let mut settings = info.redis_settings().clone();
+    /// Where to connect, with current credentials.
+    async fn target(&self) -> anyhow::Result<Target> {
+        let mut target = Target::parse(&self.config.url)?;
         if let Some(password) = &self.password {
-            settings = settings.set_password(password);
+            target.password = Some(password.clone());
         }
         if let Some(object_id) = &self.config.managed_identity_object_id {
             let token = crate::azure::managed_identity_token(
@@ -245,10 +248,10 @@ impl Shared {
             )
             .await
             .context("managed identity token for Redis")?;
-            settings = settings.set_username(object_id).set_password(token);
+            target.username = Some(object_id.clone());
+            target.password = Some(token);
         }
-        info = info.set_redis_settings(settings);
-        Ok(redis::Client::open(info)?)
+        Ok(target)
     }
 
     /// Whether connections must be renewed (token-based authentication).
@@ -256,48 +259,50 @@ impl Shared {
         self.config.managed_identity_object_id.is_some()
     }
 
-    async fn connection(&self) -> anyhow::Result<redis::aio::ConnectionManager> {
-        let mut guard = self.conn.lock().await;
-        if let Some((conn, created)) = guard.as_ref()
-            && (!self.renews() || created.elapsed() < TOKEN_CONNECTION_TTL)
-        {
-            return Ok(conn.clone());
+    /// The shared connection: a new one if it failed (or, with tokens,
+    /// before they expire).
+    async fn connection(&self) -> anyhow::Result<Client> {
+        if let Some(conn) = self.usable_connection() {
+            return Ok(conn);
         }
-        let config = redis::aio::ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(Duration::from_secs(5)))
-            .set_response_timeout(Some(self.timeout()))
-            .set_number_of_retries(1);
-        let conn = self
-            .client()
-            .await?
-            .get_connection_manager_with_config(config)
-            .await
-            .context("connecting to Redis")?;
-        *guard = Some((conn.clone(), Instant::now()));
+        let _connecting = self.connecting.lock().await;
+        if let Some(conn) = self.usable_connection() {
+            return Ok(conn);
+        }
+        let conn = Client::connect(
+            &self.target().await?,
+            None,
+            Duration::from_secs(5),
+            self.timeout(),
+        )
+        .await
+        .context("connecting to Redis")?;
+        self.conn
+            .store(Some(std::sync::Arc::new((conn.clone(), Instant::now()))));
         Ok(conn)
+    }
+
+    fn usable_connection(&self) -> Option<Client> {
+        let current = self.conn.load();
+        let (conn, created) = current.as_deref()?;
+        (!conn.is_closed() && (!self.renews() || created.elapsed() < TOKEN_CONNECTION_TTL))
+            .then(|| conn.clone())
     }
 
     /// Count one event in the window; the window index is part of the key.
     pub async fn hit(&self, key: &str, window: u64, window_secs: u64) -> anyhow::Result<u64> {
-        let mut conn = self.connection().await?;
-        let count: u64 = self
-            .counter
-            .key(self.key(&format!("rl:{key}:{window}")))
-            .arg(window_secs * 2)
-            .invoke_async(&mut conn)
-            .await?;
-        Ok(count)
+        let conn = self.connection().await?;
+        let key = format!("{}rl:{key}:{window}", self.config.key_prefix);
+        let count = conn
+            .eval(COUNTER, &[&key], &[&(window_secs * 2).to_string()])
+            .await?
+            .int()?;
+        Ok(count.max(0) as u64)
     }
 
-    async fn publish(
-        &self,
-        conn: &mut redis::aio::ConnectionManager,
-        message: &Message,
-    ) -> anyhow::Result<()> {
-        let _: () = conn
-            .publish(self.channel(), serde_json::to_string(message)?)
-            .await?;
-        Ok(())
+    async fn publish(&self, conn: &Client, message: &Message) -> anyhow::Result<()> {
+        conn.publish(&self.channel(), &serde_json::to_string(message)?)
+            .await
     }
 
     /// Store an entry in a shared table and announce it.
@@ -308,28 +313,27 @@ impl Shared {
         value: &T,
         message: &Message,
     ) -> anyhow::Result<()> {
-        let mut conn = self.connection().await?;
-        let _: () = conn
-            .hset(self.key(table), field, serde_json::to_string(value)?)
+        let conn = self.connection().await?;
+        conn.hset(&self.key(table), field, &serde_json::to_string(value)?)
             .await?;
-        self.publish(&mut conn, message).await
+        self.publish(&conn, message).await
     }
 
     /// Remove an entry from a shared table and announce it.
     async fn remove(&self, table: &str, field: &str, message: &Message) -> anyhow::Result<()> {
-        let mut conn = self.connection().await?;
-        let _: () = conn.hdel(self.key(table), field).await?;
-        self.publish(&mut conn, message).await
+        let conn = self.connection().await?;
+        conn.hdel(&self.key(table), &[field]).await?;
+        self.publish(&conn, message).await
     }
 
     /// A shared table's live entries; expired ones are removed from Redis.
     async fn live<T: serde::de::DeserializeOwned + Expiring>(
         &self,
-        conn: &mut redis::aio::ConnectionManager,
+        conn: &Client,
         table: &str,
         now: u64,
     ) -> anyhow::Result<Vec<T>> {
-        let all: std::collections::HashMap<String, String> = conn.hgetall(self.key(table)).await?;
+        let all = conn.hgetall(&self.key(table)).await?;
         let mut live = Vec::new();
         let mut expired = Vec::new();
         for (field, value) in all {
@@ -338,9 +342,7 @@ impl Shared {
                 _ => expired.push(field),
             }
         }
-        if !expired.is_empty() {
-            let _: () = conn.hdel(self.key(table), expired).await?;
-        }
+        conn.hdel(&self.key(table), &expired).await?;
         Ok(live)
     }
 
@@ -429,20 +431,21 @@ impl Shared {
     }
 
     pub async fn set_under_attack(&self, mode: Option<&UnderAttack>) -> anyhow::Result<()> {
-        let mut conn = self.connection().await?;
+        let conn = self.connection().await?;
         match mode {
             Some(mode) => {
                 let ttl = mode.until.saturating_sub(super::state::now()).max(1);
-                let _: () = conn
-                    .set_ex(self.key("under_attack"), serde_json::to_string(mode)?, ttl)
-                    .await?;
+                conn.set_ex(
+                    &self.key("under_attack"),
+                    &serde_json::to_string(mode)?,
+                    ttl,
+                )
+                .await?;
             }
-            None => {
-                let _: () = conn.del(self.key("under_attack")).await?;
-            }
+            None => conn.del(&self.key("under_attack")).await?,
         }
         self.publish(
-            &mut conn,
+            &conn,
             &Message::UnderAttack {
                 mode: mode.cloned(),
             },
@@ -452,19 +455,19 @@ impl Shared {
 
     /// The shared ban list; expired entries are removed from Redis.
     pub async fn bans(&self, now: u64) -> anyhow::Result<Vec<Ban>> {
-        let mut conn = self.connection().await?;
-        self.live(&mut conn, "bans", now).await
+        let conn = self.connection().await?;
+        self.live(&conn, "bans", now).await
     }
 
     /// Everything shared; expired entries are removed from Redis.
     pub async fn snapshot(&self, now: u64) -> anyhow::Result<Snapshot> {
-        let mut conn = self.connection().await?;
-        let under_attack: Option<String> = conn.get(self.key("under_attack")).await?;
+        let conn = self.connection().await?;
+        let under_attack = conn.get(&self.key("under_attack")).await?;
         Ok(Snapshot {
-            bans: self.live(&mut conn, "bans", now).await?,
-            throttles: self.live(&mut conn, "throttles", now).await?,
-            ja4_bans: self.live(&mut conn, "ja4_bans", now).await?,
-            asn_flags: self.live(&mut conn, "asn_flags", now).await?,
+            bans: self.live(&conn, "bans", now).await?,
+            throttles: self.live(&conn, "throttles", now).await?,
+            ja4_bans: self.live(&conn, "ja4_bans", now).await?,
+            asn_flags: self.live(&conn, "asn_flags", now).await?,
             under_attack: under_attack
                 .and_then(|m| serde_json::from_str::<UnderAttack>(&m).ok())
                 .filter(|m| m.until > now),
@@ -473,38 +476,38 @@ impl Shared {
 
     /// Upload what only this instance knows (e.g. from its state files).
     pub async fn seed(&self, local: &Snapshot) -> anyhow::Result<()> {
-        let mut conn = self.connection().await?;
+        let conn = self.connection().await?;
         for ban in &local.bans {
-            let _: bool = conn
-                .hset_nx(
-                    self.key("bans"),
-                    ban_field(ban),
-                    serde_json::to_string(ban)?,
-                )
-                .await?;
+            conn.hset_nx(
+                &self.key("bans"),
+                &ban_field(ban),
+                &serde_json::to_string(ban)?,
+            )
+            .await?;
         }
         for throttle in &local.throttles {
-            let _: bool = conn
-                .hset_nx(
-                    self.key("throttles"),
-                    super::ipset::client_key(throttle.ip).to_string(),
-                    serde_json::to_string(throttle)?,
-                )
-                .await?;
+            conn.hset_nx(
+                &self.key("throttles"),
+                &super::ipset::client_key(throttle.ip).to_string(),
+                &serde_json::to_string(throttle)?,
+            )
+            .await?;
         }
         for ban in &local.ja4_bans {
-            let _: bool = conn
-                .hset_nx(self.key("ja4_bans"), &ban.ja4, serde_json::to_string(ban)?)
-                .await?;
+            conn.hset_nx(
+                &self.key("ja4_bans"),
+                &ban.ja4,
+                &serde_json::to_string(ban)?,
+            )
+            .await?;
         }
         for flag in &local.asn_flags {
-            let _: bool = conn
-                .hset_nx(
-                    self.key("asn_flags"),
-                    flag.asn.to_string(),
-                    serde_json::to_string(flag)?,
-                )
-                .await?;
+            conn.hset_nx(
+                &self.key("asn_flags"),
+                &flag.asn.to_string(),
+                &serde_json::to_string(flag)?,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -518,31 +521,38 @@ impl Shared {
         now_ms: u64,
         half_life_ms: u64,
     ) -> anyhow::Result<f64> {
-        let mut conn = self.connection().await?;
-        let value: String = self
-            .score
-            .key(self.key(&format!("rep:{client}")))
-            .arg(now_ms)
-            .arg(half_life_ms.max(1))
-            .arg(points)
+        let conn = self.connection().await?;
+        let key = self.key(&format!("rep:{client}"));
+        let args = [
+            now_ms.to_string(),
+            half_life_ms.max(1).to_string(),
+            points.to_string(),
             // Kept for ten half-lives (a thousandth of what it was).
-            .arg((half_life_ms / 1000 * 10).max(60))
-            .invoke_async(&mut conn)
-            .await?;
+            (half_life_ms / 1000 * 10).max(60).to_string(),
+        ];
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let value = conn
+            .eval(SCORE, &[&key], &args)
+            .await?
+            .text()?
+            .unwrap_or_default();
         Ok(value.parse()?)
     }
 
     pub async fn announce_score(&self, ip: IpAddr, value: f64, at: u64) -> anyhow::Result<()> {
-        let mut conn = self.connection().await?;
-        self.publish(&mut conn, &Message::Score { ip, value, at })
-            .await
+        let conn = self.connection().await?;
+        self.publish(&conn, &Message::Score { ip, value, at }).await
     }
 
     /// A pub/sub subscription to changes.
-    pub async fn subscribe(&self) -> anyhow::Result<redis::aio::PubSub> {
-        let mut pubsub = self.client().await?.get_async_pubsub().await?;
-        pubsub.subscribe(self.channel()).await?;
-        Ok(pubsub)
+    pub async fn subscribe(&self) -> anyhow::Result<Subscription> {
+        Subscription::connect(
+            &self.target().await?,
+            None,
+            Duration::from_secs(5),
+            &[&self.channel()],
+        )
+        .await
     }
 }
 

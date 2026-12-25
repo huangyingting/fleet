@@ -172,7 +172,7 @@ impl ControlLoop {
                 &obs,
                 &mut self.persisted.planner,
                 now,
-                &mut || fastrand::f64(),
+                &mut || wafi_common::rand::f64(),
             );
             self.record_events(&plan);
 

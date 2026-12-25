@@ -10,7 +10,9 @@ WireGuard tools (`wg`), OpenSSH, Python 3.12.
 1. Copy `deploy/environments/example.json` to
    `deploy/environments/<env>.local.json` (git-ignored) and fill in
    subscriptions, regions and node groups. `deployer_cidrs` must contain the
-   operator's public IP.
+   operator's public IP. For `vm_size`, see
+   [choosing Azure VM sizes](azure-vm-sizes.md). The example's burstable
+   size is meant for tests.
 2. Run:
 
    ```bash

@@ -15,8 +15,6 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -325,7 +323,7 @@ const LOGIN_COOKIE: &str = "wafi_login";
 fn random(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("random bytes");
-    URL_SAFE_NO_PAD.encode(buf)
+    wafi_common::base64::encode_url(buf)
 }
 
 fn redirect(to: &str) -> Response {
@@ -351,7 +349,7 @@ async fn login(State(auth): State<Arc<AdminAuth>>) -> Response {
         verifier: random(32),
         exp: wafi_common::util::unix_now() as u64 + 600,
     };
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(pending.verifier.as_bytes()));
+    let challenge = wafi_common::base64::encode_url(Sha256::digest(pending.verifier.as_bytes()));
     let query = serde_urlencoded::to_string([
         ("client_id", auth.config.client_id.as_str()),
         ("response_type", "code"),
@@ -493,8 +491,24 @@ async fn callback(
     response
 }
 
-/// `POST /admin/ui/logout`.
-async fn logout(State(auth): State<Arc<AdminAuth>>) -> Response {
+/// `POST /admin/ui/logout`: the session is revoked, not just forgotten by
+/// this browser.
+async fn logout(State(auth): State<Arc<AdminAuth>>, headers: axum::http::HeaderMap) -> Response {
+    if let Some(operator) = wafi_core::admin_auth::cookie(&headers, COOKIE)
+        .and_then(|c| auth.app.admin_sessions.revoke(c))
+    {
+        auth.app
+            .security
+            .audit
+            .record(wafi_core::security::audit::SecurityEvent {
+                ts: wafi_common::util::unix_now(),
+                action: "sign_out".into(),
+                source: "admin".into(),
+                operator: Some(format!("{} ({})", operator.name, operator.id)),
+                detail: Some(operator.role.as_str().into()),
+                ..Default::default()
+            });
+    }
     let mut response = StatusCode::NO_CONTENT.into_response();
     if let Ok(v) = HeaderValue::from_str(&format!(
         "{COOKIE}=; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=0{}",

@@ -4,7 +4,6 @@
 //! when the rule runs, in the `strftime` format of each, and the seconds the
 //! transaction has taken so far.
 
-use chrono::{Datelike, Local};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wafi_modsec::parser::VariableName;
 use wafi_modsec::{ModSecurity, Transaction};
@@ -85,22 +84,38 @@ fn each_time_variable_has_the_format_of_modsecurity() {
     assert!(digits(&value("TIME_YEAR"), 4));
 }
 
+/// The local date from the system's `date` (year, month, day, weekday from
+/// Monday as 1).
+fn system_date() -> Option<String> {
+    let out = std::process::Command::new("date")
+        .arg("+%Y %m %d %u")
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut parts = text.split_whitespace();
+    let (year, month, day, weekday) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    Some(format!(
+        "{year} {} {day} {weekday}",
+        month.trim_start_matches('0')
+    ))
+}
+
 #[test]
 fn the_date_is_that_of_the_local_time_zone() {
-    let before = Local::now();
-    let (year, month, day, weekday) = (
+    let Some(before) = system_date() else {
+        eprintln!("no date command; skipping");
+        return;
+    };
+    let ours = format!(
+        "{} {} {} {}",
         value("TIME_YEAR"),
         value("TIME_MON"),
         value("TIME_DAY"),
-        value("TIME_WDAY"),
+        value("TIME_WDAY")
     );
-    let after = Local::now();
     // Unless the day changed while the rules ran.
-    if before.date_naive() == after.date_naive() {
-        assert_eq!(year, before.year().to_string());
-        assert_eq!(month, before.month().to_string());
-        assert_eq!(day, format!("{:02}", before.day()));
-        assert_eq!(weekday, before.weekday().number_from_monday().to_string());
+    if system_date().as_ref() == Some(&before) {
+        assert_eq!(ours, before);
     }
 }
 

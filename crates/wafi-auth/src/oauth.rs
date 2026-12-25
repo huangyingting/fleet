@@ -13,8 +13,6 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use aws_lc_rs::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -257,9 +255,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 }
 
 fn b64(part: &str) -> Result<Vec<u8>, TokenError> {
-    URL_SAFE_NO_PAD
-        .decode(part.trim_end_matches('='))
-        .map_err(|_| TokenError::Malformed)
+    wafi_common::base64::decode_url(part.trim_end_matches('=')).map_err(|_| TokenError::Malformed)
 }
 
 /// Quick shape test used to tell JWTs from API keys and opaque tokens.
@@ -766,7 +762,7 @@ mod tests {
         }
 
         fn jwk(&self) -> Value {
-            let e = |b: &[u8]| URL_SAFE_NO_PAD.encode(b);
+            let e = |b: &[u8]| wafi_common::base64::encode_url(b);
             match &self.signer {
                 Signer::Rsa(key) => {
                     let public =
@@ -790,8 +786,8 @@ mod tests {
             }
             let input = format!(
                 "{}.{}",
-                URL_SAFE_NO_PAD.encode(header.to_string()),
-                URL_SAFE_NO_PAD.encode(claims.to_string())
+                wafi_common::base64::encode_url(header.to_string()),
+                wafi_common::base64::encode_url(claims.to_string())
             );
             let rng = SystemRandom::new();
             let sig = match &self.signer {
@@ -808,7 +804,7 @@ mod tests {
                 Signer::P256(key) => key.sign(&rng, input.as_bytes()).unwrap().as_ref().to_vec(),
                 Signer::Ed25519(key) => key.sign(input.as_bytes()).as_ref().to_vec(),
             };
-            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
+            format!("{input}.{}", wafi_common::base64::encode_url(sig))
         }
 
         fn sign(&self, claims: &Value) -> String {
@@ -971,7 +967,7 @@ mod tests {
         );
         let token = key.sign(&c);
         let mut parts: Vec<&str> = token.split('.').collect();
-        let tampered = URL_SAFE_NO_PAD.encode(claims(&server.base, "admin").to_string());
+        let tampered = wafi_common::base64::encode_url(claims(&server.base, "admin").to_string());
         parts[1] = &tampered;
         assert_eq!(
             v.validate(&parts.join(".")).await,
@@ -981,8 +977,8 @@ mod tests {
         // the key is not for.
         let none = format!(
             "{}.{}.",
-            URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#),
-            URL_SAFE_NO_PAD.encode(c.to_string())
+            wafi_common::base64::encode_url(r#"{"alg":"none"}"#),
+            wafi_common::base64::encode_url(c.to_string())
         );
         assert_eq!(
             v.validate(&none).await,
@@ -990,8 +986,8 @@ mod tests {
         );
         let hs = format!(
             "{}.{}.c2ln",
-            URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#),
-            URL_SAFE_NO_PAD.encode(c.to_string())
+            wafi_common::base64::encode_url(r#"{"alg":"HS256","kid":"k1"}"#),
+            wafi_common::base64::encode_url(c.to_string())
         );
         assert_eq!(v.validate(&hs).await, Err(TokenError::UnsupportedAlgorithm));
         let ec = TestKey::p256("k1");

@@ -63,10 +63,7 @@ impl ClientCert {
     /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440): DER as byte
     /// sequences (`:base64:`).
     pub fn rfc9440(&self) -> (axum::http::HeaderValue, Option<axum::http::HeaderValue>) {
-        use base64::Engine;
-        let item = |c: &CertificateDer| {
-            format!(":{}:", base64::engine::general_purpose::STANDARD.encode(c))
-        };
+        let item = |c: &CertificateDer| format!(":{}:", wafi_common::base64::encode(c));
         let leaf = axum::http::HeaderValue::from_str(&item(&self.chain[0])).expect("base64");
         let chain = (self.chain.len() > 1).then(|| {
             let list: Vec<String> = self.chain[1..].iter().map(item).collect();
@@ -140,7 +137,7 @@ pub struct ConnectionLimiter {
     per_ip: DashMap<IpAddr, usize>,
     /// Trusted proxies carry many clients' connections: no per-IP cap.
     exempt: crate::security::ipset::IpSet,
-    rejected: prometheus::IntCounter,
+    rejected: wafi_common::metrics::IntCounter,
 }
 
 impl ConnectionLimiter {
@@ -148,7 +145,7 @@ impl ConnectionLimiter {
         max_total: usize,
         max_per_ip: usize,
         exempt: crate::security::ipset::IpSet,
-        rejected: prometheus::IntCounter,
+        rejected: wafi_common::metrics::IntCounter,
     ) -> Arc<Self> {
         Arc::new(Self {
             max_total,
@@ -219,7 +216,7 @@ pub struct GuardedStream<S> {
     _ja4: Option<crate::security::ja4::Ja4Guard>,
     activity: Registration,
     h2: H2Meter,
-    flooded: prometheus::IntCounter,
+    flooded: wafi_common::metrics::IntCounter,
 }
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -756,7 +753,7 @@ pub struct EdgeAcceptor<A> {
     /// JA4 bans).
     refuse_ja4: RefuseJa4,
     /// Connections closed for HTTP/2 control-frame floods.
-    flooded: prometheus::IntCounter,
+    flooded: wafi_common::metrics::IntCounter,
 }
 
 impl<A, S> Accept<TcpStream, S> for EdgeAcceptor<A>

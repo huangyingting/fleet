@@ -140,7 +140,7 @@ impl SecurityEvent {
 #[derive(Clone)]
 pub struct AuditLog {
     tx: Option<mpsc::Sender<SecurityEvent>>,
-    dropped: prometheus::IntCounter,
+    dropped: wafi_common::metrics::IntCounter,
     /// The latest events, for the console (with or without a log file).
     recent: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<SecurityEvent>>>,
 }
@@ -149,7 +149,7 @@ pub struct AuditLog {
 const RECENT: usize = 1000;
 
 impl AuditLog {
-    pub fn disabled(dropped: prometheus::IntCounter) -> Self {
+    pub fn disabled(dropped: wafi_common::metrics::IntCounter) -> Self {
         Self {
             tx: None,
             dropped,
@@ -178,7 +178,7 @@ impl AuditLog {
     pub fn spawn(
         path: Option<PathBuf>,
         exporters: super::export::Exporters,
-        dropped: prometheus::IntCounter,
+        dropped: wafi_common::metrics::IntCounter,
     ) -> anyhow::Result<Self> {
         if path.is_none() && exporters.is_empty() {
             return Ok(Self::disabled(dropped));

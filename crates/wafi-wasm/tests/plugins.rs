@@ -326,7 +326,7 @@ fn wat_plugin(on_request_headers: &str) -> String {
 async fn runaway_plugins_are_stopped_and_replaced() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let up = upstream(seen.clone()).await;
-    let dir = std::env::temp_dir().join(format!("wafi-wasm-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-wasm-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let spin = write_wat(&dir, "spin", &wat_plugin("(loop (br 0)) (i32.const 0)"));
     let grow = write_wat(
@@ -365,7 +365,7 @@ async fn runaway_plugins_are_stopped_and_replaced() {
 #[test]
 fn plugins_are_checked_before_serving() {
     install();
-    let dir = std::env::temp_dir().join(format!("wafi-wasm-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-wasm-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let ok = write_wat(&dir, "ok", &wat_plugin("(i32.const 0)"));
     let plugin = |extra: &str| -> wafi_wasm::PluginConfig {

@@ -710,6 +710,10 @@ pub struct UdpProxy {
     pub idle_timeout_secs: u64,
     #[serde(default = "default_udp_sessions")]
     pub max_sessions: usize,
+    /// Sessions one source may hold (IPv6: per /64): forged sources cannot
+    /// take every session, nor one client all of them.
+    #[serde(default = "default_udp_sessions_per_source")]
+    pub max_sessions_per_source: usize,
     /// Datagrams per second from one source (IPv6: per /64); 0: no limit.
     #[serde(default)]
     pub packets_per_second_per_source: u32,
@@ -723,6 +727,9 @@ fn default_udp_idle() -> u64 {
 }
 fn default_udp_sessions() -> usize {
     100_000
+}
+fn default_udp_sessions_per_source() -> usize {
+    64
 }
 
 /// A TCP listener forwarding connections to upstreams (layer 4).
@@ -1560,8 +1567,8 @@ impl Config {
                 );
             }
             ensure!(
-                udp.max_sessions >= 1,
-                "udp {name}: max_sessions must be at least 1"
+                udp.max_sessions >= 1 && udp.max_sessions_per_source >= 1,
+                "udp {name}: max_sessions and max_sessions_per_source must be at least 1"
             );
             crate::security::ipset::IpSet::parse(udp.allow.iter().map(String::as_str))
                 .with_context(|| format!("udp {name}: allow"))?;

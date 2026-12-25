@@ -1,67 +1,56 @@
 //! zentinel-modsec CLI tool.
 
-use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing::info;
+use wafi_common::cli::{Arg, Command};
 use wafi_modsec::{Intervention, ModSecurity, Result};
 
-#[derive(Parser)]
-#[command(name = "wafi-modsec")]
-#[command(author, version, about, long_about = None)]
-struct Cli {
-    /// Increase logging verbosity
-    #[arg(short, long, action = clap::ArgAction::Count)]
-    verbose: u8,
-
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Check if rules parse correctly
-    Check {
-        /// Path to rules file or directory
-        #[arg(short, long)]
-        rules: PathBuf,
-    },
-
-    /// Test a request against rules
-    Test {
-        /// Path to rules file
-        #[arg(short, long)]
-        rules: PathBuf,
-
-        /// Request URI
-        #[arg(short, long)]
-        uri: String,
-
-        /// Request method
-        #[arg(short, long, default_value = "GET")]
-        method: String,
-
-        /// Request headers (format: "Name: Value")
-        #[arg(short = 'H', long)]
-        header: Vec<String>,
-
-        /// Request body
-        #[arg(short, long)]
-        body: Option<String>,
-    },
-
-    /// Print parsed rules
-    Dump {
-        /// Path to rules file
-        #[arg(short, long)]
-        rules: PathBuf,
-    },
+fn command() -> Command {
+    let rules = |help| Arg::option("rules").short('r').required().help(help);
+    Command::new("wafi-modsec")
+        .about(env!("CARGO_PKG_DESCRIPTION"))
+        .version(env!("CARGO_PKG_VERSION"))
+        .arg(
+            Arg::count("verbose")
+                .short('v')
+                .help("Increase logging verbosity"),
+        )
+        .subcommand(
+            Command::new("check")
+                .about("Check if rules parse correctly")
+                .arg(rules("Path to rules file or directory")),
+        )
+        .subcommand(
+            Command::new("test")
+                .about("Test a request against rules")
+                .arg(rules("Path to rules file"))
+                .arg(Arg::option("uri").short('u').required().help("Request URI"))
+                .arg(
+                    Arg::option("method")
+                        .short('m')
+                        .default("GET")
+                        .help("Request method"),
+                )
+                .arg(
+                    Arg::option("header")
+                        .short('H')
+                        .multiple()
+                        .help("Request headers (format: \"Name: Value\")"),
+                )
+                .arg(Arg::option("body").short('b').help("Request body")),
+        )
+        .subcommand(
+            Command::new("dump")
+                .about("Print parsed rules")
+                .arg(rules("Path to rules file")),
+        )
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let matches = command().parse();
 
     // Setup logging
-    let filter = match cli.verbose {
+    let filter = match matches.count("verbose") {
         0 => "warn",
         1 => "info",
         2 => "debug",
@@ -69,16 +58,17 @@ fn main() -> Result<()> {
     };
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    match cli.command {
-        Commands::Check { rules } => check_rules(&rules),
-        Commands::Test {
-            rules,
-            uri,
-            method,
-            header,
-            body,
-        } => test_request(&rules, &uri, &method, &header, body.as_deref()),
-        Commands::Dump { rules } => dump_rules(&rules),
+    let (name, m) = matches.subcommand().expect("a subcommand is required");
+    let rules: PathBuf = m.required("rules");
+    match name {
+        "check" => check_rules(&rules),
+        "test" => {
+            let (uri, method): (String, String) = (m.required("uri"), m.required("method"));
+            let headers: Vec<String> = m.values("header").unwrap_or_default();
+            let body: Option<String> = m.get("body");
+            test_request(&rules, &uri, &method, &headers, body.as_deref())
+        }
+        _ => dump_rules(&rules),
     }
 }
 

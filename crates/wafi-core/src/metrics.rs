@@ -3,7 +3,9 @@
 //! Labels are restricted to bounded sets (sites, rules, status codes);
 //! per-caller analytics belong in the request log.
 
-use prometheus::{Encoder, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
+use wafi_common::metrics::{
+    Collector, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+};
 
 pub struct Metrics {
     /// Metrics named `wafi_gateway_*`; extensions register theirs here.
@@ -11,13 +13,13 @@ pub struct Metrics {
     /// Process-wide collectors that carry their full names.
     pub shared: Registry,
     pub rejected: IntCounterVec,
-    pub log_dropped: prometheus::IntCounter,
+    pub log_dropped: IntCounter,
     pub upstream_healthy: IntGaugeVec,
     pub cache_lookups: IntCounterVec,
     pub cache_bytes: IntGaugeVec,
     pub trace_dropped: IntCounterVec,
     pub upstream_retries: IntCounterVec,
-    pub connections_rejected: prometheus::IntCounter,
+    pub connections_rejected: IntCounter,
     pub connections_closed: IntCounterVec,
     pub waf: IntCounterVec,
     pub waf_rules: IntCounterVec,
@@ -25,34 +27,34 @@ pub struct Metrics {
     pub security_decisions: IntCounterVec,
     pub security_rule_matches: IntCounterVec,
     pub security_reloads: IntCounterVec,
-    pub audit_dropped: prometheus::IntCounter,
-    pub redis_errors: prometheus::IntCounter,
+    pub audit_dropped: IntCounter,
+    pub redis_errors: IntCounter,
     pub security_exported: IntCounterVec,
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
     pub reputation_signals: IntCounterVec,
-    pub reputation_clients: prometheus::IntGauge,
+    pub reputation_clients: IntGauge,
     pub enforcement: IntCounterVec,
     pub enforcement_entries: IntGaugeVec,
-    pub under_attack: prometheus::IntGauge,
+    pub under_attack: IntGauge,
     pub udp_packets: IntCounterVec,
     pub udp_sessions: IntGaugeVec,
-    pub nic_rx_bits: prometheus::IntGauge,
-    pub nic_rx_packets: prometheus::IntGauge,
-    pub nic_rx_dropped: prometheus::IntGauge,
-    pub nic_utilization: prometheus::IntGauge,
+    pub nic_rx_bits: IntGauge,
+    pub nic_rx_packets: IntGauge,
+    pub nic_rx_dropped: IntGauge,
+    pub nic_utilization: IntGauge,
 }
 
 impl Metrics {
     pub fn new() -> Self {
-        let registry = Registry::new_custom(Some("wafi_gateway".into()), None).unwrap();
+        let registry = Registry::with_prefix("wafi_gateway");
         let rejected = IntCounterVec::new(
             Opts::new("rejected_total", "Requests rejected before proxying"),
             &["reason"],
         )
         .unwrap();
-        let log_dropped = prometheus::IntCounter::new(
+        let log_dropped = IntCounter::new(
             "request_log_dropped_total",
             "Request log records dropped under pressure",
         )
@@ -91,7 +93,7 @@ impl Metrics {
             &["site", "reason"],
         )
         .unwrap();
-        let connections_rejected = prometheus::IntCounter::new(
+        let connections_rejected = IntCounter::new(
             "connections_rejected_total",
             "Connections refused by global or per-IP connection limits",
         )
@@ -146,12 +148,12 @@ impl Metrics {
             &["result"],
         )
         .unwrap();
-        let audit_dropped = prometheus::IntCounter::new(
+        let audit_dropped = IntCounter::new(
             "security_audit_dropped_total",
             "Security audit records dropped under pressure",
         )
         .unwrap();
-        let redis_errors = prometheus::IntCounter::new(
+        let redis_errors = IntCounter::new(
             "security_redis_errors_total",
             "Redis operations that failed or timed out (local state used instead)",
         )
@@ -193,7 +195,7 @@ impl Metrics {
             &["signal"],
         )
         .unwrap();
-        let reputation_clients = prometheus::IntGauge::new(
+        let reputation_clients = IntGauge::new(
             "reputation_clients",
             "Clients with a reputation score on this instance",
         )
@@ -208,37 +210,36 @@ impl Metrics {
         )
         .unwrap();
         let under_attack =
-            prometheus::IntGauge::new("under_attack", "1 while the under-attack mode is on")
-                .unwrap();
+            IntGauge::new("under_attack", "1 while the under-attack mode is on").unwrap();
         let udp_packets = IntCounterVec::new(Opts::new("udp_packets_total", "UDP proxy datagrams by result (forwarded, returned, banned, rate_limited, full, not_allowed, error)"), &["listener", "result"]).unwrap();
         let udp_sessions = IntGaugeVec::new(
             Opts::new("udp_sessions", "Open UDP proxy sessions"),
             &["listener"],
         )
         .unwrap();
-        let nic_rx_bits = prometheus::IntGauge::new(
+        let nic_rx_bits = IntGauge::new(
             "nic_rx_bits_per_second",
             "Incoming bandwidth on the public interface",
         )
         .unwrap();
-        let nic_rx_packets = prometheus::IntGauge::new(
+        let nic_rx_packets = IntGauge::new(
             "nic_rx_packets_per_second",
             "Incoming packets per second on the public interface",
         )
         .unwrap();
-        let nic_rx_dropped = prometheus::IntGauge::new(
+        let nic_rx_dropped = IntGauge::new(
             "nic_rx_dropped_per_second",
             "Incoming packets the interface dropped per second",
         )
         .unwrap();
-        let nic_utilization = prometheus::IntGauge::new(
+        let nic_utilization = IntGauge::new(
             "nic_utilization_percent",
             "Share of the link capacity in use, incoming",
         )
         .unwrap();
         let shared = Registry::new();
         for collector in [
-            Box::new(rejected.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(rejected.clone()) as Box<dyn Collector>,
             Box::new(log_dropped.clone()),
             Box::new(upstream_healthy.clone()),
             Box::new(cache_lookups.clone()),
@@ -312,11 +313,9 @@ impl Metrics {
     }
 
     pub fn render(&self) -> String {
-        let mut out = Vec::new();
-        let mut families = self.registry.gather();
-        families.extend(self.shared.gather());
-        TextEncoder::new().encode(&families, &mut out).unwrap();
-        String::from_utf8(out).unwrap_or_default()
+        let mut out = self.registry.render();
+        out.push_str(&self.shared.render());
+        out
     }
 }
 

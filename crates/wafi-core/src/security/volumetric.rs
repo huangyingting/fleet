@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn rates_from_interface_counters() {
-        let dir = std::env::temp_dir().join(format!("wafi-nic-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("wafi-nic-{}", wafi_common::rand::u64(..)));
         write(&dir, 1_000, 10, 0);
         let a = read(&dir, "eth9", 0.0).unwrap();
         // 125 MB and 100,000 packets in a second: 1 Gbit/s.

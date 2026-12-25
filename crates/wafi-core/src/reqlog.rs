@@ -45,14 +45,14 @@ pub struct RequestRecord {
 #[derive(Clone)]
 pub struct RequestLog {
     tx: Option<mpsc::Sender<RequestRecord>>,
-    dropped: prometheus::IntCounter,
+    dropped: wafi_common::metrics::IntCounter,
     /// Extension fields every record carries (null when not set), so the
     /// log has one shape.
     defaults: Arc<std::sync::RwLock<serde_json::Map<String, serde_json::Value>>>,
 }
 
 impl RequestLog {
-    pub fn disabled(dropped: prometheus::IntCounter) -> Self {
+    pub fn disabled(dropped: wafi_common::metrics::IntCounter) -> Self {
         Self {
             tx: None,
             dropped,
@@ -60,7 +60,7 @@ impl RequestLog {
         }
     }
 
-    pub fn spawn(path: PathBuf, dropped: prometheus::IntCounter) -> anyhow::Result<Self> {
+    pub fn spawn(path: PathBuf, dropped: wafi_common::metrics::IntCounter) -> anyhow::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }

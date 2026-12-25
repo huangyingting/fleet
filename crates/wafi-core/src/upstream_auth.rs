@@ -655,8 +655,7 @@ impl OAuth {
         match &self.credential {
             // RFC 6749 §2.3.1: both form-encoded, then HTTP Basic.
             ClientCredential::Basic(secret) => {
-                let encode =
-                    |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+                let encode = |s: &str| wafi_common::percent::form_value(s.as_bytes());
                 request = request.basic_auth(encode(&self.client_id), Some(encode(&secret.get())));
             }
             ClientCredential::Post(secret) => {

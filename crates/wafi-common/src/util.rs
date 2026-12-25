@@ -24,11 +24,37 @@ pub fn read_secret(path: &Path) -> anyhow::Result<String> {
 
 /// Constant-time check of an `Authorization: Bearer <token>` header value.
 pub fn bearer_matches(header: Option<&str>, expected: &str) -> bool {
-    use subtle::ConstantTimeEq;
     let Some(token) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
         return false;
     };
-    token.as_bytes().ct_eq(expected.as_bytes()).into()
+    ct_eq(token.as_bytes(), expected.as_bytes())
+}
+
+/// Whether two secrets are equal, in a time that depends only on their
+/// lengths (not on where they differ). They are compared 32 bytes at a
+/// time (which the compiler turns into vector instructions), then eight,
+/// then one; the accumulated difference passes through `black_box` after
+/// each step, so the compiler cannot stop at the first one.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let word = |x: &[u8; 8], y: &[u8; 8]| u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y);
+    let ((a_blocks, a), (b_blocks, b)) = (a.as_chunks::<32>(), b.as_chunks::<32>());
+    let mut difference = 0u64;
+    for (x, y) in a_blocks.iter().zip(b_blocks) {
+        let (x, y) = (x.as_chunks::<8>().0, y.as_chunks::<8>().0);
+        let block = x.iter().zip(y).fold(0, |d, (x, y)| d | word(x, y));
+        difference = std::hint::black_box(difference | block);
+    }
+    let ((a_words, a_rest), (b_words, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    for (x, y) in a_words.iter().zip(b_words) {
+        difference = std::hint::black_box(difference | word(x, y));
+    }
+    for (x, y) in a_rest.iter().zip(b_rest) {
+        difference = std::hint::black_box(difference | u64::from(x ^ y));
+    }
+    std::hint::black_box(difference) == 0
 }
 
 /// Durably replace `path` with `contents` (write temp, fsync, rename).
@@ -80,6 +106,20 @@ mod tests {
         assert!(!bearer_matches(Some("Bearer abcd"), "abc"));
         assert!(!bearer_matches(Some("abc"), "abc"));
         assert!(!bearer_matches(None, "abc"));
+    }
+
+    #[test]
+    fn ct_eq_compares_every_byte() {
+        let a: Vec<u8> = (0..=100).collect();
+        for len in 0..=a.len() {
+            assert!(ct_eq(&a[..len], &a[..len]));
+            for i in 0..len {
+                let mut b = a[..len].to_vec();
+                b[i] ^= 0x80;
+                assert!(!ct_eq(&a[..len], &b), "{len} {i}");
+            }
+        }
+        assert!(!ct_eq(b"abc", b"abcd"));
     }
 
     #[test]

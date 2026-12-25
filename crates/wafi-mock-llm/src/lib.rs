@@ -15,36 +15,99 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use clap::Parser;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
+use wafi_common::cli::{Arg, Command, Matches};
 
-#[derive(Parser, Debug, Clone)]
-#[command(about = "OpenAI-compatible LLM simulator")]
+#[derive(Debug, Clone)]
 pub struct Args {
-    #[arg(long, env = "MOCK_LISTEN", default_value = "127.0.0.1:8000")]
     pub listen: SocketAddr,
     /// Served model name (vLLM `--served-model-name`).
-    #[arg(long, env = "MOCK_MODEL", default_value = "mock-small")]
     pub model: String,
     /// File containing the API key callers must present (vLLM `--api-key`).
-    #[arg(long, env = "MOCK_API_KEY_FILE")]
     pub api_key_file: Option<std::path::PathBuf>,
     /// Delay before the first token.
-    #[arg(long, env = "MOCK_TTFT_MS", default_value_t = 150)]
     pub ttft_ms: u64,
     /// Generation speed.
-    #[arg(long, env = "MOCK_TOKENS_PER_SECOND", default_value_t = 50)]
     pub tokens_per_second: u64,
     /// Output length when the request sets no `max_tokens`.
-    #[arg(long, env = "MOCK_DEFAULT_MAX_TOKENS", default_value_t = 32)]
     pub default_max_tokens: u64,
     /// Requests generated concurrently; the rest wait (vLLM's waiting queue).
-    #[arg(long, env = "MOCK_MAX_RUNNING", default_value_t = 32)]
     pub max_running: usize,
     /// Identifier included in responses so tests can see which node answered.
-    #[arg(long, env = "MOCK_NODE_ID", default_value = "local")]
     pub node_id: String,
+}
+
+impl Args {
+    /// The command line; every option can be set by a `MOCK_*` variable.
+    pub fn command() -> Command {
+        Command::new("wafi-mock-llm")
+            .about("OpenAI-compatible LLM simulator")
+            .arg(
+                Arg::option("listen")
+                    .env("MOCK_LISTEN")
+                    .default("127.0.0.1:8000"),
+            )
+            .arg(
+                Arg::option("model")
+                    .env("MOCK_MODEL")
+                    .default("mock-small")
+                    .help("Served model name (vLLM `--served-model-name`)"),
+            )
+            .arg(
+                Arg::option("api-key-file")
+                    .env("MOCK_API_KEY_FILE")
+                    .help("File containing the API key callers must present (vLLM `--api-key`)"),
+            )
+            .arg(
+                Arg::option("ttft-ms")
+                    .env("MOCK_TTFT_MS")
+                    .default("150")
+                    .help("Delay before the first token"),
+            )
+            .arg(
+                Arg::option("tokens-per-second")
+                    .env("MOCK_TOKENS_PER_SECOND")
+                    .default("50")
+                    .help("Generation speed"),
+            )
+            .arg(
+                Arg::option("default-max-tokens")
+                    .env("MOCK_DEFAULT_MAX_TOKENS")
+                    .default("32")
+                    .help("Output length when the request sets no `max_tokens`"),
+            )
+            .arg(
+                Arg::option("max-running")
+                    .env("MOCK_MAX_RUNNING")
+                    .default("32")
+                    .help("Requests generated concurrently; the rest wait (vLLM's waiting queue)"),
+            )
+            .arg(
+                Arg::option("node-id")
+                    .env("MOCK_NODE_ID")
+                    .default("local")
+                    .help("Identifier included in responses so tests can see which node answered"),
+            )
+    }
+
+    pub fn from_matches(m: &Matches) -> Self {
+        Self {
+            listen: m.required("listen"),
+            model: m.required("model"),
+            api_key_file: m.get("api-key-file"),
+            ttft_ms: m.required("ttft-ms"),
+            tokens_per_second: m.required("tokens-per-second"),
+            default_max_tokens: m.required("default-max-tokens"),
+            max_running: m.required("max-running"),
+            node_id: m.required("node-id"),
+        }
+    }
+
+    /// The process's command line (exits on a usage error or help).
+    pub fn parse() -> Self {
+        Self::from_matches(&Self::command().parse())
+    }
 }
 
 #[derive(Default)]
