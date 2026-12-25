@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use http::{Request, StatusCode, header};
@@ -16,7 +16,8 @@ use crate::ext::Gateway;
 use crate::waf::WafMode;
 
 /// One upstream server of a proxy route, with passive health (failed
-/// requests) and active health (probes).
+/// requests), active health (probes), optional per-upstream concurrency
+/// bulkhead, EWMA latency, and slow-start recovery ramp.
 pub struct Upstream {
     pub base: String,
     /// `base` parsed (None: not an http(s) URL).
@@ -24,15 +25,32 @@ pub struct Upstream {
     /// Names it in sticky-session cookies without revealing its address.
     pub id: String,
     circuit_open_until: AtomicU64,
+    /// Timestamp (ms since `epoch`) at which the circuit exited open state for
+    /// slow-start weight ramping (`0` = not in slow start).
+    recovered_at_ms: AtomicU64,
+    consecutive_failures: AtomicU32,
+    consecutive_5xx: AtomicU32,
+    /// Exponentially weighted moving average upstream latency in microseconds.
+    ewma_latency_us: AtomicU64,
     epoch: Instant,
     /// Failed its health checks.
     down: std::sync::atomic::AtomicBool,
     /// Requests in flight (`least_conn`).
     pub(crate) active: AtomicUsize,
+    /// Optional per-upstream concurrency bulkhead (`max_upstream_in_flight`).
+    pub bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
 }
 
 impl Upstream {
+    #[cfg(test)]
     pub(crate) fn new(base: &str) -> Arc<Self> {
+        Self::with_bulkhead(base, None)
+    }
+
+    pub(crate) fn with_bulkhead(
+        base: &str,
+        bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
+    ) -> Arc<Self> {
         use sha2::Digest;
         let base = base.trim_end_matches('/').to_string();
         let id = wafi_common::hex::encode(&sha2::Sha256::digest(base.as_bytes())[..8]);
@@ -41,14 +59,23 @@ impl Upstream {
             base,
             id,
             circuit_open_until: AtomicU64::new(0),
+            recovered_at_ms: AtomicU64::new(0),
+            consecutive_failures: AtomicU32::new(0),
+            consecutive_5xx: AtomicU32::new(0),
+            ewma_latency_us: AtomicU64::new(0),
             epoch: Instant::now(),
             down: std::sync::atomic::AtomicBool::new(false),
             active: AtomicUsize::new(0),
+            bulkhead,
         })
     }
 
     pub fn in_flight(&self) -> usize {
         self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn ewma_latency_us(&self) -> u64 {
+        self.ewma_latency_us.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -58,6 +85,13 @@ impl Upstream {
         }
         let until = self.circuit_open_until.load(Ordering::Relaxed);
         until == 0 || (self.epoch.elapsed().as_millis() as u64) >= until
+    }
+
+    /// True when the upstream is healthy AND its per-upstream bulkhead (if
+    /// configured) currently has spare capacity.
+    #[inline]
+    pub fn has_bulkhead_capacity(&self) -> bool {
+        self.bulkhead.as_ref().is_none_or(|b| b.has_capacity())
     }
 
     /// Set by health checks.
@@ -70,8 +104,12 @@ impl Upstream {
     }
 
     pub fn trip(&self, duration: Duration) {
-        let until = self.epoch.elapsed().as_millis() as u64 + duration.as_millis() as u64;
+        let now = self.epoch.elapsed().as_millis() as u64;
+        let until = now.saturating_add(duration.as_millis() as u64).max(1);
         self.circuit_open_until.store(until, Ordering::Relaxed);
+        if self.recovered_at_ms.load(Ordering::Relaxed) != 0 {
+            self.recovered_at_ms.store(0, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -79,6 +117,120 @@ impl Upstream {
         if self.circuit_open_until.load(Ordering::Relaxed) != 0 {
             self.circuit_open_until.store(0, Ordering::Relaxed);
         }
+        if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
+            self.consecutive_failures.store(0, Ordering::Relaxed);
+        }
+        if self.consecutive_5xx.load(Ordering::Relaxed) != 0 {
+            self.consecutive_5xx.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Record a successful upstream response, updating EWMA latency and
+    /// preserving any active slow-start recovery window.
+    #[inline]
+    pub fn record_success(&self, latency_us: Option<u64>, slow_start_ms: u64) {
+        if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
+            self.consecutive_failures.store(0, Ordering::Relaxed);
+        }
+        if self.consecutive_5xx.load(Ordering::Relaxed) != 0 {
+            self.consecutive_5xx.store(0, Ordering::Relaxed);
+        }
+        let prev_until = self.circuit_open_until.load(Ordering::Relaxed);
+        if prev_until != 0 {
+            let swapped = self.circuit_open_until.swap(0, Ordering::Relaxed);
+            if swapped != 0 && slow_start_ms > 0 {
+                let now = self.epoch.elapsed().as_millis() as u64;
+                if now.saturating_sub(swapped) < slow_start_ms {
+                    self.recovered_at_ms.store(swapped.max(1), Ordering::Relaxed);
+                }
+            }
+        }
+        if let Some(us) = latency_us {
+            let sample = us.max(1);
+            let prev = self.ewma_latency_us.load(Ordering::Relaxed);
+            let next = if prev == 0 {
+                sample
+            } else {
+                (prev * 3 + sample) / 4
+            };
+            self.ewma_latency_us.store(next, Ordering::Relaxed);
+        }
+    }
+
+    /// Record a transport/timeout failure (`is_5xx = false`) or 502/503/504
+    /// response (`is_5xx = true`), tripping the passive circuit breaker when
+    /// the consecutive threshold is reached and `max_ejection_percent` permits.
+    /// Returns `true` if this call ejected the upstream.
+    pub fn record_failure(
+        &self,
+        cfg: &crate::config::Circuit,
+        siblings: &[Arc<Upstream>],
+        is_5xx: bool,
+    ) -> bool {
+        if is_5xx {
+            if cfg.consecutive_5xx == 0 {
+                return false;
+            }
+            let count = self.consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
+            if count < cfg.consecutive_5xx {
+                return false;
+            }
+            self.consecutive_5xx.store(0, Ordering::Relaxed);
+        } else {
+            let threshold = cfg.consecutive_failures.max(1);
+            let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if count < threshold {
+                return false;
+            }
+            self.consecutive_failures.store(0, Ordering::Relaxed);
+        }
+
+        if cfg.max_ejection_percent < 100 && !siblings.is_empty() {
+            let max_ejected = (siblings.len() * usize::from(cfg.max_ejection_percent)) / 100;
+            let already_ejected = siblings
+                .iter()
+                .filter(|u| !std::ptr::eq(u.as_ref(), self) && !u.healthy())
+                .count();
+            if already_ejected >= max_ejected {
+                return false;
+            }
+        }
+
+        self.trip(Duration::from_millis(cfg.open_ms));
+        true
+    }
+
+    /// Slow-start traffic weight multiplier in `10..=100` percent. Returns
+    /// `100` immediately when `slow_start_ms == 0` or the upstream is in steady
+    /// state.
+    #[inline]
+    pub fn slow_start_factor(&self, slow_start_ms: u64) -> u32 {
+        if slow_start_ms == 0 {
+            return 100;
+        }
+        let until = self.circuit_open_until.load(Ordering::Relaxed);
+        let start = if until != 0 {
+            let now = self.epoch.elapsed().as_millis() as u64;
+            if now < until {
+                return 10;
+            }
+            let elapsed = now.saturating_sub(until);
+            if elapsed >= slow_start_ms {
+                return 100;
+            }
+            return 10 + ((elapsed * 90) / slow_start_ms) as u32;
+        } else {
+            self.recovered_at_ms.load(Ordering::Relaxed)
+        };
+        if start == 0 {
+            return 100;
+        }
+        let elapsed = (self.epoch.elapsed().as_millis() as u64).saturating_sub(start);
+        if elapsed >= slow_start_ms {
+            self.recovered_at_ms.store(0, Ordering::Relaxed);
+            return 100;
+        }
+        10 + ((elapsed * 90) / slow_start_ms) as u32
     }
 }
 
@@ -125,6 +277,14 @@ pub struct ProxyRoute {
     pub retries: crate::config::Retries,
     /// Instead of the global first-byte timeout.
     pub first_byte: Option<Duration>,
+    /// Effective idle read timeout for streaming upstream responses.
+    pub idle_timeout: Option<Duration>,
+    /// Effective total request/response deadline.
+    pub total_timeout: Option<Duration>,
+    /// Optional route/site concurrency bulkhead.
+    pub bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
+    /// True when any upstream on this route has its own concurrency bulkhead.
+    pub has_upstream_bulkhead: bool,
     /// The route's header changes (after the site's).
     pub headers: crate::rules::Headers,
 }
@@ -311,7 +471,16 @@ impl Sites {
                 .as_ref()
                 .map(|a| crate::upstream_auth::Credentials::new(a).map(Arc::new))
                 .transpose()?;
-            // Clients for `upstream_tls`, or for a connect timeout of the
+            let pool_policy = config.upstream_pool.policy();
+            let global_write = config.timeouts.write_opt();
+            let resolve_opt_ms = |route_v: Option<u64>, site_v: Option<u64>, global: Option<Duration>| {
+                match route_v.or(site_v) {
+                    Some(0) => None,
+                    Some(ms) => Some(Duration::from_millis(ms)),
+                    None => global,
+                }
+            };
+            // Clients for `upstream_tls`, or for a connect/write timeout of the
             // site's or route's own.
             let clients =
                 |tls: Option<&crate::config::UpstreamTls>,
@@ -320,16 +489,35 @@ impl Sites {
                     let connect = timeouts
                         .and_then(|t| t.connect_ms)
                         .map(Duration::from_millis);
-                    if tls.is_none() && connect.is_none() {
+                    let write = timeouts.and_then(|t| t.write_ms).map(|ms| {
+                        (ms > 0).then(|| Duration::from_millis(ms))
+                    });
+                    if tls.is_none() && connect.is_none() && write.is_none() {
                         return Ok(None);
                     }
                     let tls = tls.cloned().unwrap_or_default();
-                    Ok(Some(Arc::new(crate::upstream_tls::TlsClients::new(
-                        &tls,
-                        connect.unwrap_or(config.timeouts.connect()),
-                    )?)))
+                    Ok(Some(Arc::new(
+                        crate::upstream_tls::TlsClients::new_with_policy(
+                            &tls,
+                            connect.unwrap_or(config.timeouts.connect()),
+                            pool_policy,
+                            write.unwrap_or(global_write),
+                        )?,
+                    )))
                 };
             let site_tls = clients(site.upstream_tls.as_ref(), site.timeouts.as_ref())?;
+            let build_route_bulkhead = |cfg: Option<&crate::config::BulkheadConfig>| {
+                cfg.filter(|b| b.max_in_flight > 0).map(|b| {
+                    crate::bulkhead::Bulkhead::new(
+                        b.max_in_flight,
+                        Duration::from_millis(b.queue_timeout_ms),
+                        b.retry_after_secs,
+                        b.adaptive,
+                        b.adaptive_min_limit,
+                    )
+                })
+            };
+            let site_bulkhead = build_route_bulkhead(site.bulkhead.as_ref());
             let route = |prefix: &str,
                          strip: bool,
                          upstreams: &[String],
@@ -343,34 +531,77 @@ impl Sites {
                 };
                 let own_tls = route.and_then(|r| r.upstream_tls.as_ref());
                 let own_timeouts = route.and_then(|r| r.timeouts.as_ref());
-                let tls =
-                    if own_tls.is_some() || own_timeouts.is_some_and(|t| t.connect_ms.is_some()) {
-                        clients(
-                            own_tls.or(site.upstream_tls.as_ref()),
-                            own_timeouts.or(site.timeouts.as_ref()),
-                        )?
-                    } else {
-                        site_tls.clone().filter(|_| has_upstreams)
-                    };
-                let timeouts = own_timeouts.or(site.timeouts.as_ref());
+                let tls = if own_tls.is_some()
+                    || own_timeouts
+                        .is_some_and(|t| t.connect_ms.is_some() || t.write_ms.is_some())
+                {
+                    clients(
+                        own_tls.or(site.upstream_tls.as_ref()),
+                        own_timeouts.or(site.timeouts.as_ref()),
+                    )?
+                } else {
+                    site_tls.clone().filter(|_| has_upstreams)
+                };
+                let first_byte = own_timeouts
+                    .and_then(|t| t.first_byte_ms)
+                    .or_else(|| site.timeouts.as_ref().and_then(|t| t.first_byte_ms))
+                    .map(Duration::from_millis);
+                let idle_timeout = resolve_opt_ms(
+                    own_timeouts.and_then(|t| t.idle_ms),
+                    site.timeouts.as_ref().and_then(|t| t.idle_ms),
+                    config.timeouts.idle_opt(),
+                );
+                let total_timeout = resolve_opt_ms(
+                    own_timeouts.and_then(|t| t.total_ms),
+                    site.timeouts.as_ref().and_then(|t| t.total_ms),
+                    config.timeouts.total_opt(),
+                );
+                let own_bulkhead_cfg = route.and_then(|r| r.bulkhead.as_ref());
+                let eff_bulkhead_cfg = own_bulkhead_cfg.or(site.bulkhead.as_ref());
+                let bulkhead = match own_bulkhead_cfg {
+                    Some(cfg) => build_route_bulkhead(Some(cfg)),
+                    None => site_bulkhead.clone(),
+                };
+                let has_upstream_bulkhead =
+                    eff_bulkhead_cfg.is_some_and(|b| b.max_upstream_in_flight > 0);
+                let built_upstreams: Vec<Arc<Upstream>> = upstreams
+                    .iter()
+                    .map(|u| {
+                        let ubh = eff_bulkhead_cfg
+                            .filter(|b| b.max_upstream_in_flight > 0)
+                            .map(|b| {
+                                crate::bulkhead::Bulkhead::new(
+                                    b.max_upstream_in_flight,
+                                    Duration::from_millis(b.queue_timeout_ms),
+                                    b.retry_after_secs,
+                                    false,
+                                    1,
+                                )
+                            });
+                        Upstream::with_bulkhead(u, ubh)
+                    })
+                    .collect();
                 Ok(ProxyRoute {
                     prefix: prefix.into(),
                     strip,
-                    upstreams: upstreams.iter().map(|u| Upstream::new(u)).collect(),
+                    upstreams: built_upstreams,
                     files,
                     auth,
                     tls,
-                    balancer: crate::balance::Balancer::new(
+                    balancer: crate::balance::Balancer::new_with_slow_start(
                         route.and_then(|r| r.lb.as_ref()).or(site.lb.as_ref()),
                         upstreams.len(),
+                        config.circuit.slow_start_ms,
                     ),
                     retries: route
                         .and_then(|r| r.retries.clone())
                         .or_else(|| site.retries.clone())
                         .unwrap_or_default(),
-                    first_byte: timeouts
-                        .and_then(|t| t.first_byte_ms)
-                        .map(Duration::from_millis),
+                    first_byte,
+                    idle_timeout,
+                    total_timeout,
+                    bulkhead,
+                    has_upstream_bulkhead,
                     headers: match route {
                         Some(r) => crate::rules::Headers::new(&r.headers)?,
                         None => crate::rules::Headers::default(),

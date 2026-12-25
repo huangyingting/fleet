@@ -27,6 +27,7 @@ pub struct Balancer {
     policy: LbPolicy,
     weights: Vec<u32>,
     equal_weights: bool,
+    slow_start_ms: u64,
     header: Option<HeaderName>,
     cookie: String,
     cookie_max_age: Option<u64>,
@@ -37,6 +38,14 @@ pub struct Balancer {
 
 impl Balancer {
     pub fn new(lb: Option<&LoadBalancing>, upstreams: usize) -> Self {
+        Self::new_with_slow_start(lb, upstreams, 0)
+    }
+
+    pub fn new_with_slow_start(
+        lb: Option<&LoadBalancing>,
+        upstreams: usize,
+        slow_start_ms: u64,
+    ) -> Self {
         let lb = lb.cloned().unwrap_or_default();
         let weights = if lb.weights.len() == upstreams {
             lb.weights.clone()
@@ -50,6 +59,7 @@ impl Balancer {
             policy: lb.policy,
             weights,
             equal_weights,
+            slow_start_ms,
             header: lb
                 .header
                 .as_deref()
@@ -99,25 +109,41 @@ impl Balancer {
         }
         let idx = if n <= STACK_CANDIDATES {
             let mut healthy_mask: u64 = 0;
+            let mut ready_mask: u64 = 0;
             for (i, u) in upstreams.iter().enumerate() {
                 if u.healthy() {
                     healthy_mask |= 1u64 << i;
+                    if u.has_bulkhead_capacity() {
+                        ready_mask |= 1u64 << i;
+                    }
                 }
             }
+            let effective_mask = if ready_mask != 0 {
+                ready_mask
+            } else {
+                healthy_mask
+            };
             let all_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-            if healthy_mask == all_mask || healthy_mask == 0 {
+            if effective_mask == all_mask || effective_mask == 0 {
                 self.select_all(upstreams, pick)
             } else {
-                self.select_masked(upstreams, healthy_mask, pick)
+                self.select_masked(upstreams, effective_mask, pick)
             }
-        } else if upstreams.iter().all(|u| u.healthy()) {
+        } else if upstreams.iter().all(|u| u.healthy() && u.has_bulkhead_capacity()) {
             self.select_all(upstreams, pick)
         } else {
-            let healthy: Vec<usize> = (0..n).filter(|&i| upstreams[i].healthy()).collect();
-            if healthy.is_empty() {
+            let ready: Vec<usize> = (0..n)
+                .filter(|&i| upstreams[i].healthy() && upstreams[i].has_bulkhead_capacity())
+                .collect();
+            let chosen = if !ready.is_empty() {
+                ready
+            } else {
+                (0..n).filter(|&i| upstreams[i].healthy()).collect()
+            };
+            if chosen.is_empty() {
                 self.select_all(upstreams, pick)
             } else {
-                self.select(upstreams, &healthy, pick)
+                self.select(upstreams, &chosen, pick)
             }
         };
         Some(upstreams[idx].clone())
@@ -133,19 +159,28 @@ impl Balancer {
         }
         if n <= STACK_CANDIDATES {
             let mut healthy_mask: u64 = 0;
+            let mut ready_mask: u64 = 0;
             for (i, u) in upstreams.iter().enumerate() {
                 if u.healthy() {
                     healthy_mask |= 1u64 << i;
+                    if u.has_bulkhead_capacity() {
+                        ready_mask |= 1u64 << i;
+                    }
                 }
             }
+            let effective_mask = if ready_mask != 0 {
+                ready_mask
+            } else {
+                healthy_mask
+            };
             let all_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-            if healthy_mask == all_mask || healthy_mask == 0 {
+            if effective_mask == all_mask || effective_mask == 0 {
                 let first = self.select_all(upstreams, pick);
                 return (0..n).map(|k| upstreams[(first + k) % n].clone()).collect();
             }
             let mut stack = [0usize; STACK_CANDIDATES];
             let mut len = 0;
-            let mut mask = healthy_mask;
+            let mut mask = effective_mask;
             while mask != 0 {
                 let i = mask.trailing_zeros() as usize;
                 stack[len] = i;
@@ -158,6 +193,14 @@ impl Balancer {
             let mut order = Vec::with_capacity(n);
             for k in 0..len {
                 order.push(upstreams[candidates[(position + k) % len]].clone());
+            }
+            // Healthy but saturated peers next, then unhealthy peers last.
+            let saturated_mask = healthy_mask & !effective_mask;
+            let mut sm = saturated_mask;
+            while sm != 0 {
+                let i = sm.trailing_zeros() as usize;
+                order.push(upstreams[i].clone());
+                sm &= sm - 1;
             }
             for (i, u) in upstreams.iter().enumerate() {
                 if (healthy_mask & (1u64 << i)) == 0 {
@@ -220,16 +263,16 @@ impl Balancer {
             (LbPolicy::Header, Some(pick)) => {
                 match self.header.as_ref().and_then(|h| pick.headers.get(h)) {
                     Some(value) => self.rendezvous(upstreams, candidates, value.as_bytes()),
-                    None => self.round_robin(candidates),
+                    None => self.round_robin(upstreams, candidates),
                 }
             }
             (LbPolicy::Cookie, Some(pick)) => {
                 match self.sticky(upstreams, candidates, pick.headers) {
                     Some(i) => i,
-                    None => self.round_robin(candidates),
+                    None => self.round_robin(upstreams, candidates),
                 }
             }
-            _ => self.round_robin(candidates),
+            _ => self.round_robin(upstreams, candidates),
         }
     }
 
@@ -245,31 +288,49 @@ impl Balancer {
             (LbPolicy::Header, Some(pick)) => {
                 match self.header.as_ref().and_then(|h| pick.headers.get(h)) {
                     Some(value) => self.rendezvous_all(upstreams, value.as_bytes()),
-                    None => self.round_robin_all(upstreams.len()),
+                    None => self.round_robin_all(upstreams),
                 }
             }
             (LbPolicy::Cookie, Some(pick)) => match self.sticky_all(upstreams, pick.headers) {
                 Some(i) => i,
-                None => self.round_robin_all(upstreams.len()),
+                None => self.round_robin_all(upstreams),
             },
-            _ => self.round_robin_all(upstreams.len()),
+            _ => self.round_robin_all(upstreams),
         }
     }
 
-    fn round_robin(&self, candidates: &[usize]) -> usize {
-        if self.equal_weights
-            || candidates
+    #[inline]
+    fn effective_weight(&self, upstreams: &[Arc<Upstream>], idx: usize) -> i64 {
+        let base = i64::from(self.weights[idx].max(1));
+        if self.slow_start_ms == 0 {
+            return base;
+        }
+        let factor = i64::from(upstreams[idx].slow_start_factor(self.slow_start_ms));
+        (base * factor).max(1)
+    }
+
+    fn round_robin(&self, upstreams: &[Arc<Upstream>], candidates: &[usize]) -> usize {
+        let slow_active = self.slow_start_ms > 0
+            && candidates
                 .iter()
-                .all(|&i| self.weights[i] == self.weights[candidates[0]])
+                .any(|&i| upstreams[i].slow_start_factor(self.slow_start_ms) < 100);
+        if !slow_active
+            && (self.equal_weights
+                || candidates
+                    .iter()
+                    .all(|&i| self.weights[i] == self.weights[candidates[0]]))
         {
             return candidates[self.next.fetch_add(1, Ordering::Relaxed) % candidates.len()];
         }
-        // nginx's smooth weighted round robin: spreads the heavier ones out.
+        // nginx's smooth weighted round robin (with slow-start weight scaling
+        // when recovering upstreams are ramping up).
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        let total: i64 = candidates.iter().map(|&i| i64::from(self.weights[i])).sum();
+        let mut total = 0i64;
         let mut best = candidates[0];
         for &i in candidates {
-            current[i] += i64::from(self.weights[i]);
+            let w = self.effective_weight(upstreams, i);
+            total += w;
+            current[i] += w;
             if current[i] > current[best] {
                 best = i;
             }
@@ -278,15 +339,24 @@ impl Balancer {
         best
     }
 
-    fn round_robin_all(&self, n: usize) -> usize {
-        if self.equal_weights || self.weights[..n].iter().all(|&w| w == self.weights[0]) {
+    fn round_robin_all(&self, upstreams: &[Arc<Upstream>]) -> usize {
+        let n = upstreams.len();
+        let slow_active = self.slow_start_ms > 0
+            && upstreams
+                .iter()
+                .any(|u| u.slow_start_factor(self.slow_start_ms) < 100);
+        if !slow_active
+            && (self.equal_weights || self.weights[..n].iter().all(|&w| w == self.weights[0]))
+        {
             return self.next.fetch_add(1, Ordering::Relaxed) % n;
         }
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        let total: i64 = self.weights[..n].iter().map(|&w| i64::from(w)).sum();
+        let mut total = 0i64;
         let mut best = 0;
         for i in 0..n {
-            current[i] += i64::from(self.weights[i]);
+            let w = self.effective_weight(upstreams, i);
+            total += w;
+            current[i] += w;
             if current[i] > current[best] {
                 best = i;
             }

@@ -71,8 +71,12 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
             first_byte_ms: 2_000,
             idle_ms: 2_000,
             total_ms: 20_000,
+            ..Timeouts::default()
         },
-        circuit: Circuit { open_ms: 5_000 },
+        circuit: Circuit {
+            open_ms: 5_000,
+            ..Circuit::default()
+        },
         tls: None,
         edge: Edge::default(),
         waf: None,

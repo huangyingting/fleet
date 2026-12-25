@@ -579,7 +579,10 @@ where
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::ConnectionRefused, "connection limit reached")
                 })?;
-            stream.set_nodelay(true)?;
+            crate::upstream_pool::configure_tcp_socket(
+                &stream,
+                crate::upstream_pool::PoolPolicy::default(),
+            );
             let handshake = async {
                 // Fingerprint the ClientHello before the TLS library reads it.
                 let fingerprint = match &ja4 {
@@ -859,7 +862,10 @@ async fn serve_redirect_inner(
                     drop(tcp);
                     continue;
                 };
-                let _ = tcp.set_nodelay(true);
+                crate::upstream_pool::configure_tcp_socket(
+                    &tcp,
+                    crate::upstream_pool::PoolPolicy::default(),
+                );
                 let acme = acme.clone();
                 let drain = drain_rx.clone();
                 conns.spawn(async move {

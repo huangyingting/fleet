@@ -10,8 +10,8 @@ use wafi_http::Body;
 use http::{Request, Response};
 
 pub use wafi_http::h1::client::{
-    ClientConfig as Connector, Error, Origin, ResponseBody, UpgradeOutcome, UpgradedStream,
-    UpstreamStream, strip_hop_by_hop, upgrade,
+    ClientConfig as Connector, Error, Origin, PoolPolicy, ResponseBody, UpgradeOutcome,
+    UpgradedStream, UpstreamStream, configure_tcp_socket, strip_hop_by_hop, upgrade,
 };
 
 /// Sends `req` (origin-form target) to `origin` on an idle connection of this

@@ -19,6 +19,9 @@ pub struct Metrics {
     pub cache_bytes: IntGaugeVec,
     pub trace_dropped: IntCounterVec,
     pub upstream_retries: IntCounterVec,
+    pub bulkhead_rejected: IntCounterVec,
+    pub upstream_circuit_trips: IntCounterVec,
+    pub body_budget_bytes: IntGauge,
     pub connections_rejected: IntCounter,
     pub connections_closed: IntCounterVec,
     pub waf: IntCounterVec,
@@ -91,6 +94,27 @@ impl Metrics {
                 "Requests sent again to an upstream, by reason",
             ),
             &["site", "reason"],
+        )
+        .unwrap();
+        let bulkhead_rejected = IntCounterVec::new(
+            Opts::new(
+                "bulkhead_rejected_total",
+                "Requests shed by route/upstream bulkheads, adaptive concurrency, or body memory budget",
+            ),
+            &["site", "scope"],
+        )
+        .unwrap();
+        let upstream_circuit_trips = IntCounterVec::new(
+            Opts::new(
+                "upstream_circuit_trips_total",
+                "Passive circuit breaker ejections per site, upstream, and reason",
+            ),
+            &["site", "upstream", "reason"],
+        )
+        .unwrap();
+        let body_budget_bytes = IntGauge::new(
+            "body_budget_bytes",
+            "Bytes currently reserved for concurrently buffered HTTP request bodies",
         )
         .unwrap();
         let connections_rejected = IntCounter::new(
@@ -246,6 +270,9 @@ impl Metrics {
             Box::new(cache_bytes.clone()),
             Box::new(trace_dropped.clone()),
             Box::new(upstream_retries.clone()),
+            Box::new(bulkhead_rejected.clone()),
+            Box::new(upstream_circuit_trips.clone()),
+            Box::new(body_budget_bytes.clone()),
             Box::new(connections_rejected.clone()),
             Box::new(connections_closed.clone()),
             Box::new(waf.clone()),
@@ -284,6 +311,9 @@ impl Metrics {
             cache_bytes,
             trace_dropped,
             upstream_retries,
+            bulkhead_rejected,
+            upstream_circuit_trips,
+            body_budget_bytes,
             connections_rejected,
             connections_closed,
             waf,

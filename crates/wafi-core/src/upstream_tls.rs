@@ -46,6 +46,20 @@ pub fn connector(
 pub fn default_connector(
     connect_timeout: Duration,
 ) -> anyhow::Result<crate::upstream_pool::Connector> {
+    default_connector_with_policy(
+        connect_timeout,
+        crate::upstream_pool::PoolPolicy::default(),
+        None,
+    )
+}
+
+/// Like [`default_connector`], applying the configured pool lifecycle policy
+/// and optional upstream request write timeout.
+pub fn default_connector_with_policy(
+    connect_timeout: Duration,
+    pool: crate::upstream_pool::PoolPolicy,
+    write_timeout: Option<Duration>,
+) -> anyhow::Result<crate::upstream_pool::Connector> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
     let tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -53,7 +67,9 @@ pub fn default_connector(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    Ok(connector(tls, connect_timeout))
+    Ok(connector(tls, connect_timeout)
+        .with_pool_policy(pool)
+        .with_write_timeout(write_timeout))
 }
 
 pub struct Clients {
@@ -70,6 +86,8 @@ pub struct Clients {
 pub struct TlsClients {
     settings: UpstreamTls,
     connect_timeout: Duration,
+    pool_policy: crate::upstream_pool::PoolPolicy,
+    write_timeout: Option<Duration>,
     current: ArcSwap<Clients>,
     /// When the files were last looked at, and what they held.
     seen: Mutex<(Instant, Vec<Vec<u8>>)>,
@@ -77,11 +95,27 @@ pub struct TlsClients {
 
 impl TlsClients {
     pub fn new(settings: &UpstreamTls, connect_timeout: Duration) -> anyhow::Result<Self> {
+        Self::new_with_policy(
+            settings,
+            connect_timeout,
+            crate::upstream_pool::PoolPolicy::default(),
+            None,
+        )
+    }
+
+    pub fn new_with_policy(
+        settings: &UpstreamTls,
+        connect_timeout: Duration,
+        pool_policy: crate::upstream_pool::PoolPolicy,
+        write_timeout: Option<Duration>,
+    ) -> anyhow::Result<Self> {
         let contents = read_all(settings)?;
-        let clients = build(settings, connect_timeout, &contents)?;
+        let clients = build(settings, connect_timeout, pool_policy, write_timeout, &contents)?;
         Ok(Self {
             settings: settings.clone(),
             connect_timeout,
+            pool_policy,
+            write_timeout,
             current: ArcSwap::from_pointee(clients),
             seen: Mutex::new((Instant::now(), contents)),
         })
@@ -106,7 +140,13 @@ impl TlsClients {
         if contents == seen.1 {
             return;
         }
-        match build(&self.settings, self.connect_timeout, &contents) {
+        match build(
+            &self.settings,
+            self.connect_timeout,
+            self.pool_policy,
+            self.write_timeout,
+            &contents,
+        ) {
             Ok(clients) => {
                 self.current.store(Arc::new(clients));
                 seen.1 = contents;
@@ -139,6 +179,8 @@ fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
 fn build(
     settings: &UpstreamTls,
     connect_timeout: Duration,
+    pool_policy: crate::upstream_pool::PoolPolicy,
+    write_timeout: Option<Duration>,
     contents: &[Vec<u8>],
 ) -> anyhow::Result<Clients> {
     let (cert_pem, key_pem, ca_pem) = (&contents[0], &contents[1], &contents[2]);
@@ -206,7 +248,9 @@ fn build(
     };
     Ok(Clients {
         http: http.build()?,
-        upstream: http_client(tls.clone(), connect_timeout),
+        upstream: http_client(tls.clone(), connect_timeout)
+            .with_pool_policy(pool_policy)
+            .with_write_timeout(write_timeout),
         grpc: crate::grpc::client_with(tls.clone()),
         tcp: Arc::new(tls),
     })

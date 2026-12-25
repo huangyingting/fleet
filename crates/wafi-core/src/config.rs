@@ -40,6 +40,8 @@ pub struct Config {
     #[serde(default)]
     pub circuit: Circuit,
     #[serde(default)]
+    pub upstream_pool: UpstreamPoolConfig,
+    #[serde(default)]
     pub edge: Edge,
     /// Embedded OWASP CRS evaluation; disabled when absent.
     pub waf: Option<crate::waf::WafConfig>,
@@ -190,6 +192,8 @@ pub struct Site {
     pub retries: Option<Retries>,
     /// Proxy sites: instead of the global `[timeouts]`.
     pub timeouts: Option<RouteTimeouts>,
+    /// Proxy sites: per-site and per-upstream concurrency bulkhead isolation.
+    pub bulkhead: Option<BulkheadConfig>,
     /// Proxy sites: responses kept in memory and served again (RFC 9111).
     pub cache: Option<Cache>,
     /// Ask TLS clients for a certificate (`[client_certs]`): `required`
@@ -259,6 +263,8 @@ pub struct SiteRoute {
     pub lb: Option<LoadBalancing>,
     pub retries: Option<Retries>,
     pub timeouts: Option<RouteTimeouts>,
+    /// Instead of the site's `bulkhead`.
+    pub bulkhead: Option<BulkheadConfig>,
 }
 
 /// Header changes: `set` replaces, `add` appends, `default` sets when
@@ -459,6 +465,48 @@ pub struct RouteTimeouts {
     pub connect_ms: Option<u64>,
     /// Until the response headers.
     pub first_byte_ms: Option<u64>,
+    /// Longest silence between response stream chunks (`Some(0)` disables).
+    pub idle_ms: Option<u64>,
+    /// Hard wall-clock deadline for the entire request/response (`Some(0)` disables).
+    pub total_ms: Option<u64>,
+    /// Maximum time allowed to write the upstream request body (`Some(0)` disables).
+    pub write_ms: Option<u64>,
+}
+
+/// Concurrency bulkhead and optional adaptive concurrency limiter isolating
+/// slow or overloaded upstreams from healthy sibling sites on the same gateway.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BulkheadConfig {
+    /// Maximum concurrent in-flight requests allowed for this site/route
+    /// (`0` = unlimited).
+    pub max_in_flight: usize,
+    /// Maximum concurrent in-flight requests allowed per individual upstream
+    /// (`0` = unlimited).
+    pub max_upstream_in_flight: usize,
+    /// Wait up to this many milliseconds for a bulkhead slot before shedding
+    /// with `503 Service Unavailable` (`0` = fail immediately).
+    pub queue_timeout_ms: u64,
+    /// Value emitted in `Retry-After` on `503` bulkhead shedding.
+    pub retry_after_secs: u64,
+    /// Enable Gradient2 / Little's Law adaptive concurrency limiting bounded
+    /// by `[adaptive_min_limit, max_in_flight]` when `max_in_flight > 0`.
+    pub adaptive: bool,
+    /// Minimum concurrency floor when `adaptive = true`.
+    pub adaptive_min_limit: usize,
+}
+
+impl Default for BulkheadConfig {
+    fn default() -> Self {
+        Self {
+            max_in_flight: 0,
+            max_upstream_in_flight: 0,
+            queue_timeout_ms: 0,
+            retry_after_secs: 1,
+            adaptive: false,
+            adaptive_min_limit: 4,
+        }
+    }
 }
 
 /// An in-memory HTTP cache (RFC 9111) for a proxy site.
@@ -1127,6 +1175,9 @@ pub struct Edge {
     /// Refuse requests without this header value (e.g. Azure Front Door's
     /// X-Azure-FDID), so the origin cannot be reached around the proxy.
     pub require_header: Option<RequiredHeader>,
+    /// Process-wide cap on concurrently buffered HTTP request bodies (bytes;
+    /// `0` = unlimited). Prevents many slow uploads from exhausting gateway RAM.
+    pub max_buffered_body_bytes: usize,
 }
 
 impl Default for Edge {
@@ -1147,6 +1198,7 @@ impl Default for Edge {
             trusted_proxies: Vec::new(),
             client_ip_header: "x-forwarded-for".into(),
             require_header: None,
+            max_buffered_body_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -1157,9 +1209,12 @@ pub struct Timeouts {
     pub connect_ms: u64,
     /// Until response headers and, for streams, the first chunk arrive.
     pub first_byte_ms: u64,
-    /// Longest silence between stream chunks.
+    /// Longest silence between stream chunks (`0` = disabled).
     pub idle_ms: u64,
+    /// Hard wall-clock deadline for an entire proxied request (`0` = disabled).
     pub total_ms: u64,
+    /// Maximum time to write a request body to an upstream (`0` = disabled).
+    pub write_ms: u64,
 }
 
 impl Default for Timeouts {
@@ -1169,6 +1224,7 @@ impl Default for Timeouts {
             first_byte_ms: 60_000,
             idle_ms: 60_000,
             total_ms: 1_800_000,
+            write_ms: 0,
         }
     }
 }
@@ -1183,21 +1239,105 @@ impl Timeouts {
     pub fn idle(&self) -> Duration {
         Duration::from_millis(self.idle_ms)
     }
+    pub fn idle_opt(&self) -> Option<Duration> {
+        (self.idle_ms > 0).then(|| Duration::from_millis(self.idle_ms))
+    }
     pub fn total(&self) -> Duration {
         Duration::from_millis(self.total_ms)
     }
+    pub fn total_opt(&self) -> Option<Duration> {
+        (self.total_ms > 0).then(|| Duration::from_millis(self.total_ms))
+    }
+    pub fn write_opt(&self) -> Option<Duration> {
+        (self.write_ms > 0).then(|| Duration::from_millis(self.write_ms))
+    }
 }
 
-/// Passive circuit breaking on connection failures and 502/503/504.
+/// Passive circuit breaking and outlier eviction for upstreams.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Circuit {
+    /// How long an ejected upstream stays out of rotation.
     pub open_ms: u64,
+    /// Consecutive transport/timeout failures required before tripping the
+    /// circuit (`1` trips immediately on the first error).
+    pub consecutive_failures: u32,
+    /// Consecutive 502/503/504 upstream responses required before tripping
+    /// (`0` disables 5xx-only passive ejection unless retried).
+    pub consecutive_5xx: u32,
+    /// Maximum percentage of a route's upstreams that may be ejected at once
+    /// (`0..=100`; e.g. `50` keeps at least half the pool serving during
+    /// partial outages).
+    pub max_ejection_percent: u8,
+    /// Gradual traffic ramp-up window after an ejected upstream recovers
+    /// (`0` = immediate full weight).
+    pub slow_start_ms: u64,
 }
 
 impl Default for Circuit {
     fn default() -> Self {
-        Self { open_ms: 10_000 }
+        Self {
+            open_ms: 10_000,
+            consecutive_failures: 1,
+            consecutive_5xx: 0,
+            max_ejection_percent: 100,
+            slow_start_ms: 0,
+        }
+    }
+}
+
+impl Circuit {
+    /// True when only legacy 1-failure trip semantics are active (keeps the
+    /// zero-overhead reverse-proxy fast path active).
+    #[inline]
+    pub fn is_simple(&self) -> bool {
+        self.consecutive_failures <= 1
+            && self.consecutive_5xx == 0
+            && self.max_ejection_percent >= 100
+            && self.slow_start_ms == 0
+    }
+}
+
+/// Upstream HTTP/1.1 connection pool lifecycle and TCP liveness settings.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpstreamPoolConfig {
+    /// Evict idle pooled upstream connections after this many milliseconds.
+    pub idle_timeout_ms: u64,
+    /// Maximum idle connections retained per upstream origin per worker thread.
+    pub max_idle_per_origin: usize,
+    /// Maximum wall-clock lifetime of a pooled upstream connection (`0` = unlimited).
+    pub max_lifetime_ms: u64,
+    /// TCP keepalive idle probe time on upstream sockets (`0` = OS default).
+    pub tcp_keepalive_ms: u64,
+    /// Linux `TCP_USER_TIMEOUT` on upstream sockets (`0` = OS default).
+    pub tcp_user_timeout_ms: u64,
+}
+
+impl Default for UpstreamPoolConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_ms: 90_000,
+            max_idle_per_origin: 1024,
+            max_lifetime_ms: 300_000,
+            tcp_keepalive_ms: 60_000,
+            tcp_user_timeout_ms: 30_000,
+        }
+    }
+}
+
+impl UpstreamPoolConfig {
+    pub fn policy(&self) -> crate::upstream_pool::PoolPolicy {
+        crate::upstream_pool::PoolPolicy {
+            idle_timeout: Duration::from_millis(self.idle_timeout_ms),
+            max_idle_per_origin: self.max_idle_per_origin,
+            max_conn_lifetime: (self.max_lifetime_ms > 0)
+                .then(|| Duration::from_millis(self.max_lifetime_ms)),
+            tcp_keepalive: (self.tcp_keepalive_ms > 0)
+                .then(|| Duration::from_millis(self.tcp_keepalive_ms)),
+            tcp_user_timeout: (self.tcp_user_timeout_ms > 0)
+                .then(|| Duration::from_millis(self.tcp_user_timeout_ms)),
+        }
     }
 }
 
@@ -1228,6 +1368,7 @@ impl Default for Config {
             max_body_bytes: default_max_body_bytes(),
             timeouts: Timeouts::default(),
             circuit: Circuit::default(),
+            upstream_pool: UpstreamPoolConfig::default(),
             edge: Edge::default(),
             waf: None,
             security: SecurityConfig::default(),
@@ -1347,6 +1488,10 @@ impl Config {
         ensure!(
             self.max_body_bytes >= 1024,
             "max_body_bytes is unreasonably small"
+        );
+        ensure!(
+            self.circuit.max_ejection_percent <= 100,
+            "circuit.max_ejection_percent must be 0..=100"
         );
         if let Some(certs) = &self.client_certs {
             for file in std::iter::once(&certs.ca_file).chain(&certs.crl_files) {

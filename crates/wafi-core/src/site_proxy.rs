@@ -81,6 +81,14 @@ fn status(code: StatusCode, text: &'static str) -> Response {
         .into_response()
 }
 
+fn shed_503(retry_after_secs: u64, text: &'static str) -> Response {
+    let mut resp = status(StatusCode::SERVICE_UNAVAILABLE, text);
+    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
 /// Whether `name` (lowercase ASCII from `HeaderName::as_str()`) is nominated
 /// in any `Connection` header of `headers`.
 fn connection_lists(headers: &HeaderMap, name: &str) -> bool {
@@ -849,6 +857,8 @@ pub(crate) async fn handle_fast(
             upstream: Arc<crate::sites::Upstream>,
             in_flight: crate::balance::InFlight,
             first_byte: Duration,
+            idle_timeout: Option<Duration>,
+            total_timeout: Option<Duration>,
             request: http::Request<Body>,
         },
         Immediate(Response),
@@ -857,6 +867,7 @@ pub(crate) async fn handle_fast(
 
     let prepared = {
         let can_fast = policy.sites.is_empty()
+            && app.config.circuit.is_simple()
             && !site.forward_client_cert
             && site.origin_auth.is_none()
             && site.rules.headers.request.is_empty()
@@ -876,6 +887,8 @@ pub(crate) async fn handle_fast(
             if route.files.is_some()
                 || route.auth.is_some()
                 || route.tls.is_some()
+                || route.bulkhead.is_some()
+                || route.has_upstream_bulkhead
                 || !route.headers.request.is_empty()
                 || route.balancer.is_cookie()
                 || !single_attempt
@@ -954,10 +967,16 @@ pub(crate) async fn handle_fast(
                                     let first_byte = route
                                         .first_byte
                                         .unwrap_or(app.config.timeouts.first_byte());
+                                    let first_byte = match route.total_timeout {
+                                        Some(tot) => first_byte.min(tot),
+                                        None => first_byte,
+                                    };
                                     Prepared::Ready {
                                         upstream,
                                         in_flight,
                                         first_byte,
+                                        idle_timeout: route.idle_timeout,
+                                        total_timeout: route.total_timeout,
                                         request,
                                     }
                                 }
@@ -969,13 +988,22 @@ pub(crate) async fn handle_fast(
         }
     };
 
-    let (upstream, in_flight, first_byte, request) = match prepared {
+    let (upstream, in_flight, first_byte, idle_timeout, total_timeout, request) = match prepared {
         Prepared::Ready {
             upstream,
             in_flight,
             first_byte,
+            idle_timeout,
+            total_timeout,
             request,
-        } => (upstream, in_flight, first_byte, request),
+        } => (
+            upstream,
+            in_flight,
+            first_byte,
+            idle_timeout,
+            total_timeout,
+            request,
+        ),
         Prepared::Immediate(response) => return response,
         Prepared::Slow(req) => {
             return Box::pin(handle_slow_from_fast(
@@ -989,6 +1017,7 @@ pub(crate) async fn handle_fast(
         site.inc_request_status(502, &app.metrics.site_requests);
         return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
     };
+    let req_start = total_timeout.map(|_| tokio::time::Instant::now());
     match timeout(
         first_byte,
         crate::upstream_pool::send_raw_proxied(&app.upstream, origin, request),
@@ -1008,10 +1037,17 @@ pub(crate) async fn handle_fast(
                     drop(in_flight);
                     Body::empty()
                 }
-                crate::upstream_pool::ResponseBody::Streaming(stream) => Body::new(Held {
-                    inner: *stream,
-                    _held: in_flight,
-                }),
+                crate::upstream_pool::ResponseBody::Streaming(mut stream) => {
+                    let deadline = match (req_start, total_timeout) {
+                        (Some(start), Some(tot)) => Some(start + tot),
+                        _ => None,
+                    };
+                    stream.set_timeouts(idle_timeout, deadline);
+                    Body::new(Held {
+                        inner: *stream,
+                        _held: in_flight,
+                    })
+                }
             };
             site.inc_request_status(code.as_u16(), &app.metrics.site_requests);
             let mut out = Response::new(out_body);
@@ -1021,12 +1057,21 @@ pub(crate) async fn handle_fast(
         }
         Ok(Err(e)) => {
             upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+            let reason = if e.is_connect() { "connect" } else { "error" };
+            app.metrics
+                .upstream_circuit_trips
+                .with_label_values(&[site.name.as_str(), upstream.base.as_str(), reason])
+                .inc();
             tracing::warn!(site = %site.name, upstream = %upstream.base, error = %e, "upstream request failed");
             site.inc_request_status(502, &app.metrics.site_requests);
             status(StatusCode::BAD_GATEWAY, "upstream unavailable")
         }
         Err(_) => {
             upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+            app.metrics
+                .upstream_circuit_trips
+                .with_label_values(&[site.name.as_str(), upstream.base.as_str(), "timeout"])
+                .inc();
             site.inc_request_status(504, &app.metrics.site_requests);
             status(StatusCode::GATEWAY_TIMEOUT, "upstream timed out")
         }
@@ -1218,6 +1263,28 @@ async fn handle_inner(
         log.finish(&app, &site, 413, None, "rejected:body_too_large");
         return status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     }
+
+    // Acquire route/site concurrency bulkhead BEFORE buffering bodies so floods
+    // against a slow site never consume memory or upstream connections.
+    let mut route_permit = match &route.bulkhead {
+        Some(bh) => match bh.acquire().await {
+            Ok(permit) => Some(permit),
+            Err(reason) => {
+                let scope = match reason {
+                    crate::bulkhead::RejectReason::Saturated => "route",
+                    crate::bulkhead::RejectReason::Adaptive => "adaptive",
+                };
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), scope])
+                    .inc();
+                log.finish(&app, &site, 503, None, "rejected:bulkhead");
+                return shed_503(bh.retry_after_secs(), "upstream concurrency limit reached");
+            }
+        },
+        None => None,
+    };
+    let req_start = tokio::time::Instant::now();
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::guard::declares_body(req.headers(), req.body());
@@ -1260,6 +1327,8 @@ async fn handle_inner(
     // Bodies are buffered when something must inspect them (and so can be
     // retried); otherwise they stream straight through, size-limited.
     let mut buffered: Option<Bytes> = (!has_body).then(Bytes::new);
+    let mut _mem_permit: Option<crate::bulkhead::MemoryPermit> = None;
+    let mut _mem_extra: Option<crate::bulkhead::MemoryPermit> = None;
     let mut api_violation = None;
     if has_body
         && (mode != WafMode::Off
@@ -1268,6 +1337,22 @@ async fn handle_inner(
             || api_operation.is_some())
     {
         crate::guard::ensure_request_id(&mut ctx);
+        let initial_reserve = declared.unwrap_or_else(|| {
+            let cap = app.body_budget.max_bytes();
+            if cap > 0 {
+                site.max_body_bytes.min(cap)
+            } else {
+                site.max_body_bytes
+            }
+        });
+        let Some(mut mem_permit) = app.body_budget.try_reserve(initial_reserve) else {
+            app.metrics
+                .bulkhead_rejected
+                .with_label_values(&[site.name.as_str(), "memory"])
+                .inc();
+            log.finish(&app, &site, 503, None, "rejected:memory_budget");
+            return shed_503(1, "gateway body buffer capacity reached");
+        };
         let limited =
             http_body_util::Limited::new(body.take().expect("unread"), site.max_body_bytes);
         let read = timeout(
@@ -1289,6 +1374,21 @@ async fn handle_inner(
                 );
             }
         };
+        if bytes.len() > mem_permit.reserved() {
+            let delta = bytes.len() - mem_permit.reserved();
+            let Some(extra) = app.body_budget.try_reserve(delta) else {
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), "memory"])
+                    .inc();
+                log.finish(&app, &site, 503, None, "rejected:memory_budget");
+                return shed_503(1, "gateway body buffer capacity reached");
+            };
+            _mem_extra = Some(extra);
+        } else {
+            mem_permit.shrink_to(bytes.len());
+        }
+        _mem_permit = Some(mem_permit);
         // Everything below inspects the body as the upstream will read it.
         let inspected = match crate::coding::decoded(&parts.headers, &bytes, site.max_body_bytes) {
             Ok(std::borrow::Cow::Borrowed(_)) => bytes.clone(),
@@ -1489,7 +1589,7 @@ async fn handle_inner(
             ip,
             headers: &parts.headers,
         };
-        if !may_retry || route.upstreams.len() <= 1 {
+        if (!may_retry && !route.has_upstream_bulkhead) || route.upstreams.len() <= 1 {
             let Some(upstream) = route.first_for(&pick) else {
                 log.finish(&app, &site, 502, None, "upstream_error");
                 return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
@@ -1540,6 +1640,10 @@ async fn handle_inner(
 
     let track_in_flight = route.balancer.tracks_in_flight(route.upstreams.len());
     let first_byte = route.first_byte.unwrap_or(app.config.timeouts.first_byte());
+    let first_byte = match route.total_timeout {
+        Some(tot) => first_byte.min(tot),
+        None => first_byte,
+    };
     let trace = parts
         .extensions
         .get::<crate::trace::TraceContext>()
@@ -1551,12 +1655,85 @@ async fn handle_inner(
             .inc();
     };
     let mut attempt = 0;
+    let mut upstream_cursor = 0usize;
     'attempts: while attempt < tries {
-        let upstream = match &upstreams {
-            Upstreams::One(u) => u,
-            Upstreams::Many(list) => &list[attempt % list.len()],
+        // Select an upstream (acquiring its per-upstream bulkhead if configured;
+        // spilling over to a peer with spare capacity BEFORE sending anything).
+        let (upstream, upstream_permit) = match &upstreams {
+            Upstreams::One(u) => {
+                let perm = match &u.bulkhead {
+                    Some(ubh) => match ubh.acquire().await {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            app.metrics
+                                .bulkhead_rejected
+                                .with_label_values(&[site.name.as_str(), "upstream"])
+                                .inc();
+                            log.finish(&app, &site, 503, Some(&u.base), "rejected:upstream_bulkhead");
+                            return shed_503(
+                                ubh.retry_after_secs(),
+                                "upstream concurrency limit reached",
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                (u, perm)
+            }
+            Upstreams::Many(list) => {
+                let mut chosen: Option<(&Arc<crate::sites::Upstream>, Option<crate::bulkhead::BulkheadPermit>)> = None;
+                for offset in 0..list.len() {
+                    let idx = (upstream_cursor + offset) % list.len();
+                    let cand = &list[idx];
+                    match &cand.bulkhead {
+                        Some(ubh) => {
+                            if let Ok(p) = ubh.try_acquire() {
+                                upstream_cursor = idx + 1;
+                                chosen = Some((cand, Some(p)));
+                                break;
+                            }
+                        }
+                        None => {
+                            upstream_cursor = idx + 1;
+                            chosen = Some((cand, None));
+                            break;
+                        }
+                    }
+                }
+                match chosen {
+                    Some(pair) => pair,
+                    None => {
+                        // Every peer's bulkhead is immediately full: wait on the
+                        // primary peer (honoring `queue_timeout_ms`) or shed 503.
+                        let cand = &list[upstream_cursor % list.len()];
+                        upstream_cursor += 1;
+                        let ubh = cand.bulkhead.as_ref().expect("all peers have bulkheads");
+                        match ubh.acquire().await {
+                            Ok(p) => (cand, Some(p)),
+                            Err(_) => {
+                                app.metrics
+                                    .bulkhead_rejected
+                                    .with_label_values(&[site.name.as_str(), "upstream"])
+                                    .inc();
+                                log.finish(
+                                    &app,
+                                    &site,
+                                    503,
+                                    Some(&cand.base),
+                                    "rejected:upstream_bulkhead",
+                                );
+                                return shed_503(
+                                    ubh.retry_after_secs(),
+                                    "upstream concurrency limit reached",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         };
         attempt += 1;
+        let attempt_start = Instant::now();
         // The full URL only where it is used.
         let url = if route.auth.is_some() || trace.is_some() || upstream.origin.is_none() {
             format!("{}{}", upstream.base, target)
@@ -1628,8 +1805,19 @@ async fn handle_inner(
                 Some(tls) => &tls.upstream,
                 None => &app.upstream,
             };
+            let wait = match route.total_timeout {
+                Some(tot) => {
+                    let rem = tot.saturating_sub(req_start.elapsed());
+                    if rem.is_zero() {
+                        log.finish(&app, &site, 504, Some(&upstream.base), "upstream_timeout");
+                        return status(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+                    }
+                    first_byte.min(rem)
+                }
+                None => first_byte,
+            };
             let sent = timeout(
-                first_byte,
+                wait,
                 crate::upstream_pool::send_raw_proxied(connector, origin, request),
             )
             .await;
@@ -1658,14 +1846,48 @@ async fn handle_inner(
                     || code == 504 && retry_on(crate::config::RetryOn::Status504);
                 if can_retry && resend_allowed && listed {
                     if matches!(code, 502..=504) {
-                        upstream.trip(open);
+                        let tripped = if app.config.circuit.consecutive_5xx > 0 {
+                            upstream.record_failure(&app.config.circuit, &route.upstreams, true)
+                        } else {
+                            upstream.trip(open);
+                            true
+                        };
+                        if tripped {
+                            app.metrics
+                                .upstream_circuit_trips
+                                .with_label_values(&[
+                                    site.name.as_str(),
+                                    upstream.base.as_str(),
+                                    "5xx",
+                                ])
+                                .inc();
+                        }
                     }
                     retried(&code.to_string());
                     continue;
                 }
-                upstream.reset();
+                if matches!(code, 502..=504) && app.config.circuit.consecutive_5xx > 0 {
+                    if upstream.record_failure(&app.config.circuit, &route.upstreams, true) {
+                        app.metrics
+                            .upstream_circuit_trips
+                            .with_label_values(&[
+                                site.name.as_str(),
+                                upstream.base.as_str(),
+                                "5xx",
+                            ])
+                            .inc();
+                    }
+                } else {
+                    let elapsed_us = attempt_start.elapsed().as_micros() as u64;
+                    upstream.record_success(Some(elapsed_us), app.config.circuit.slow_start_ms);
+                    if let Some(p) = route_permit.as_mut() {
+                        p.record_completion();
+                    }
+                }
                 let code = resp.status();
-                let (response_parts, response_body) = resp.into_parts();
+                let (response_parts, mut response_body) = resp.into_parts();
+                let total_deadline = route.total_timeout.map(|tot| req_start + tot);
+                response_body.apply_stream_timeouts(route.idle_timeout, total_deadline);
                 // Hop-by-hop and Connection-nominated response headers were
                 // already omitted during `send_raw_proxied` parsing.
                 let headers = response_parts.headers;
@@ -1702,7 +1924,7 @@ async fn handle_inner(
                         match inspected {
                             Ok(body) => Body::new(Held {
                                 inner: body,
-                                _held: in_flight,
+                                _held: (in_flight, route_permit.take(), upstream_permit),
                             }),
                             Err(denial) => {
                                 log.finish(
@@ -1727,16 +1949,16 @@ async fn handle_inner(
                         crate::upstream_pool::ResponseBody::Complete(Some(bytes))
                             if !bytes.is_empty() =>
                         {
-                            drop(in_flight);
+                            drop((in_flight, route_permit.take(), upstream_permit));
                             Body::from(bytes)
                         }
                         crate::upstream_pool::ResponseBody::Complete(_) => {
-                            drop(in_flight);
+                            drop((in_flight, route_permit.take(), upstream_permit));
                             Body::empty()
                         }
                         crate::upstream_pool::ResponseBody::Streaming(stream) => Body::new(Held {
                             inner: *stream,
-                            _held: in_flight,
+                            _held: (in_flight, route_permit.take(), upstream_permit),
                         }),
                     },
                 };
@@ -1756,7 +1978,13 @@ async fn handle_inner(
                 return out;
             }
             Ok(Err(e)) => {
-                upstream.trip(open);
+                if upstream.record_failure(&app.config.circuit, &route.upstreams, false) {
+                    let reason = if e.is_connect() { "connect" } else { "error" };
+                    app.metrics
+                        .upstream_circuit_trips
+                        .with_label_values(&[site.name.as_str(), upstream.base.as_str(), reason])
+                        .inc();
+                }
                 tracing::warn!(site = %site.name, upstream = %upstream.base, error = %e, "upstream request failed");
                 // Not connected: nothing was sent, any method may go on.
                 // Dropped after connecting: idempotent ones only.
@@ -1770,7 +1998,16 @@ async fn handle_inner(
                 break;
             }
             Err(_) => {
-                upstream.trip(open);
+                if upstream.record_failure(&app.config.circuit, &route.upstreams, false) {
+                    app.metrics
+                        .upstream_circuit_trips
+                        .with_label_values(&[
+                            site.name.as_str(),
+                            upstream.base.as_str(),
+                            "timeout",
+                        ])
+                        .inc();
+                }
                 if can_retry && resend_allowed && retry_on(crate::config::RetryOn::Timeout) {
                     retried("timeout");
                     continue;

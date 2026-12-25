@@ -10,6 +10,7 @@ pub mod admin_auth;
 pub mod api;
 pub mod azure;
 pub mod balance;
+pub mod bulkhead;
 pub mod cache;
 pub mod cli;
 pub mod coding;
@@ -78,6 +79,8 @@ pub struct App {
     pub upstream: upstream_pool::Connector,
     /// Open public connections and what they are doing.
     pub connections: edge::Connections,
+    /// Process-wide cap on concurrently buffered HTTP request bodies.
+    pub body_budget: Arc<bulkhead::MemoryBudget>,
     pub metrics: Metrics,
     pub reqlog: RequestLog,
     /// General outbound client (feeds, identity providers, APIs).
@@ -123,8 +126,16 @@ impl App {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             imds: reqwest::Client::builder().no_proxy().build()?,
-            upstream: upstream_tls::default_connector(config.timeouts.connect())?,
+            upstream: upstream_tls::default_connector_with_policy(
+                config.timeouts.connect(),
+                config.upstream_pool.policy(),
+                config.timeouts.write_opt(),
+            )?,
             connections: edge::Connections::default(),
+            body_budget: bulkhead::MemoryBudget::new(
+                config.edge.max_buffered_body_bytes,
+                Some(metrics.body_budget_bytes.clone()),
+            ),
             config,
             metrics,
             reqlog,

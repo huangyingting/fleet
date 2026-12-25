@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -36,16 +37,71 @@ use crate::h1::parse::{
 use crate::headers::ParsedHeaders;
 use crate::simd::is_valid_header_value;
 
-/// How long an idle upstream connection is kept in the per-thread pool.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-/// Maximum idle connections retained per `(origin, client)` per thread.
-const MAX_IDLE: usize = 1024;
+/// Default idle lifetime of an upstream connection in the per-thread pool.
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Default maximum idle connections retained per `(origin, client)` per thread.
+const DEFAULT_MAX_IDLE: usize = 1024;
+/// Default maximum wall-clock lifetime of a pooled upstream connection so
+/// deployments / DNS rotations never pin sockets indefinitely.
+const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(300);
+/// Default TCP keepalive idle time on upstream sockets.
+const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+/// Default Linux `TCP_USER_TIMEOUT` so unacknowledged packets on a blackholed
+/// upstream reap the socket in 30 s instead of ~15 min.
+const DEFAULT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum response body size read into a single contiguous buffer if already
 /// completely present in `ConnBuf` after reading the response head.
 const INLINE_BODY_CAP: usize = 64 * 1024;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ORIGIN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Connection-pool hygiene and TCP socket liveness settings for HTTP/1.1
+/// upstreams.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolPolicy {
+    pub idle_timeout: Duration,
+    pub max_idle_per_origin: usize,
+    pub max_conn_lifetime: Option<Duration>,
+    pub tcp_keepalive: Option<Duration>,
+    pub tcp_user_timeout: Option<Duration>,
+}
+
+impl Default for PoolPolicy {
+    fn default() -> Self {
+        Self {
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_idle_per_origin: DEFAULT_MAX_IDLE,
+            max_conn_lifetime: Some(DEFAULT_MAX_LIFETIME),
+            tcp_keepalive: Some(DEFAULT_TCP_KEEPALIVE),
+            tcp_user_timeout: Some(DEFAULT_TCP_USER_TIMEOUT),
+        }
+    }
+}
+
+/// Apply TCP_NODELAY, TCP keepalive, and (on Linux) TCP_USER_TIMEOUT to an
+/// upstream socket without `unsafe`.
+pub fn configure_tcp_socket(tcp: &TcpStream, policy: PoolPolicy) {
+    let _ = tcp.set_nodelay(true);
+    let sock = socket2::SockRef::from(tcp);
+    if let Some(idle) = policy.tcp_keepalive
+        && !idle.is_zero()
+    {
+        let interval = Duration::from_secs(15).min(idle).max(Duration::from_secs(1));
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(idle)
+            .with_interval(interval);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+        let ka = ka.with_retries(3);
+        let _ = sock.set_tcp_keepalive(&ka);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(ut) = policy.tcp_user_timeout
+        && !ut.is_zero()
+    {
+        let _ = sock.set_tcp_user_timeout(Some(ut));
+    }
+}
 
 /// Configuration for dialing HTTP/1.1 upstreams (plain TCP or TLS).
 /// Each instance gets a unique `id` so reloaded `upstream_tls` certificates
@@ -55,6 +111,8 @@ pub struct ClientConfig {
     id: u64,
     tls: TlsConnector,
     connect_timeout: Duration,
+    write_timeout: Option<Duration>,
+    pool: PoolPolicy,
     limits: Limits,
 }
 
@@ -67,6 +125,8 @@ impl ClientConfig {
             id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             tls: TlsConnector::from(Arc::new(tls)),
             connect_timeout,
+            write_timeout: None,
+            pool: PoolPolicy::default(),
             limits: Limits {
                 max_header_bytes: 64 * 1024,
                 max_headers: 128,
@@ -87,8 +147,22 @@ impl ClientConfig {
         Ok(Self::new(tls, connect_timeout))
     }
 
+    pub fn with_pool_policy(mut self, pool: PoolPolicy) -> Self {
+        self.pool = pool;
+        self
+    }
+
+    pub fn with_write_timeout(mut self, write_timeout: Option<Duration>) -> Self {
+        self.write_timeout = write_timeout.filter(|d| !d.is_zero());
+        self
+    }
+
     pub fn connect_timeout(&self) -> Duration {
         self.connect_timeout
+    }
+
+    pub fn pool_policy(&self) -> PoolPolicy {
+        self.pool
     }
 }
 
@@ -258,6 +332,7 @@ struct UpstreamConn {
     read_buf: ConnBuf,
     write_buf: PooledBuf,
     parsed_headers: ParsedHeaders,
+    created_at: Instant,
 }
 
 impl UpstreamConn {
@@ -270,7 +345,7 @@ impl UpstreamConn {
         .await
         .map_err(|_| Error::Connect(io::Error::new(io::ErrorKind::TimedOut, "connect timeout")))?
         .map_err(Error::Connect)?;
-        let _ = tcp.set_nodelay(true);
+        configure_tcp_socket(&tcp, client.pool);
         let io = if origin.https {
             let server_name = ServerName::try_from(host.to_string()).map_err(|_| {
                 Error::Connect(io::Error::new(
@@ -299,6 +374,7 @@ impl UpstreamConn {
             read_buf: ConnBuf::new_large(),
             write_buf: PooledBuf::new(),
             parsed_headers: ParsedHeaders::with_capacity(24),
+            created_at: Instant::now(),
         })
     }
 }
@@ -328,14 +404,24 @@ thread_local! {
     static IDLE: RefCell<Vec<(PoolKey, VecDeque<IdleEntry>)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn checkout(key: &PoolKey) -> Option<UpstreamConn> {
+fn checkout(key: &PoolKey, policy: PoolPolicy) -> Option<UpstreamConn> {
+    if policy.max_idle_per_origin == 0 {
+        return None;
+    }
     IDLE.try_with(|lists| {
         let mut lists = lists.borrow_mut();
         let list = &mut lists.iter_mut().find(|(k, _)| k == key)?.1;
+        let now = Instant::now();
         while let Some(idle) = list.pop_back() {
-            if idle.since.elapsed() >= IDLE_TIMEOUT {
+            if now.duration_since(idle.since) >= policy.idle_timeout {
                 list.clear();
                 return None;
+            }
+            if policy
+                .max_conn_lifetime
+                .is_some_and(|max| now.duration_since(idle.conn.created_at) >= max)
+            {
+                continue;
             }
             if idle.conn.read_buf.is_empty() && idle.conn.io.is_cleanly_idle() {
                 return Some(idle.conn);
@@ -347,9 +433,16 @@ fn checkout(key: &PoolKey) -> Option<UpstreamConn> {
     .flatten()
 }
 
-fn checkin(key: PoolKey, conn: UpstreamConn) {
+fn checkin(key: PoolKey, conn: UpstreamConn, policy: PoolPolicy) {
     // Security invariant: never pool a connection with leftover unread bytes.
-    if !conn.read_buf.is_empty() {
+    if !conn.read_buf.is_empty() || policy.max_idle_per_origin == 0 {
+        return;
+    }
+    let now = Instant::now();
+    if policy
+        .max_conn_lifetime
+        .is_some_and(|max| now.duration_since(conn.created_at) >= max)
+    {
         return;
     }
     let _ = IDLE.try_with(|lists| {
@@ -362,14 +455,13 @@ fn checkin(key: PoolKey, conn: UpstreamConn) {
             }
         };
         let list = &mut lists[idx].1;
-        let now = Instant::now();
         while list
             .front()
-            .is_some_and(|idle| now.duration_since(idle.since) >= IDLE_TIMEOUT)
+            .is_some_and(|idle| now.duration_since(idle.since) >= policy.idle_timeout)
         {
             list.pop_front();
         }
-        if list.len() < MAX_IDLE {
+        if list.len() < policy.max_idle_per_origin {
             list.push_back(IdleEntry { conn, since: now });
         }
     });
@@ -399,6 +491,20 @@ impl ResponseBody {
         match self {
             Self::Complete(bytes) => Ok(bytes.unwrap_or_default()),
             other => Err(other),
+        }
+    }
+
+    /// Attach lazy idle-read and total-duration timeouts to a streaming
+    /// response body. No-op (zero allocation, zero timer) when the response
+    /// body is already `Complete`.
+    #[inline]
+    pub fn apply_stream_timeouts(
+        &mut self,
+        idle_timeout: Option<Duration>,
+        total_deadline: Option<tokio::time::Instant>,
+    ) {
+        if let Self::Streaming(stream) = self {
+            stream.set_timeouts(idle_timeout, total_deadline);
         }
     }
 }
@@ -443,11 +549,20 @@ impl HttpBody for ResponseBody {
 
 /// Streaming response body that owns the `UpstreamConn` while bytes remain on
 /// the wire, returning it to the per-thread idle pool on clean completion and
-/// closing it if dropped early.
+/// closing it if dropped early or timed out.
 pub struct StreamingBody {
     conn: Option<UpstreamConn>,
     pool_key: Option<PoolKey>,
+    pool_policy: PoolPolicy,
     state: StreamBodyState,
+    idle_timeout: Option<Duration>,
+    total_deadline: Option<tokio::time::Instant>,
+    /// Lazily created only when a socket read returns `Poll::Pending` while at
+    /// least one timeout is active.
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// True once `timer` is armed for the current pending wait; cleared on
+    /// receiving any new bytes from the upstream socket.
+    timer_armed: bool,
 }
 
 enum StreamBodyState {
@@ -458,13 +573,91 @@ enum StreamBodyState {
 }
 
 impl StreamingBody {
+    fn new(
+        conn: UpstreamConn,
+        pool_key: Option<PoolKey>,
+        pool_policy: PoolPolicy,
+        state: StreamBodyState,
+    ) -> Self {
+        Self {
+            conn: Some(conn),
+            pool_key,
+            pool_policy,
+            state,
+            idle_timeout: None,
+            total_deadline: None,
+            timer: None,
+            timer_armed: false,
+        }
+    }
+
+    pub fn set_timeouts(
+        &mut self,
+        idle_timeout: Option<Duration>,
+        total_deadline: Option<tokio::time::Instant>,
+    ) {
+        self.idle_timeout = idle_timeout.filter(|d| !d.is_zero());
+        self.total_deadline = total_deadline;
+        self.timer_armed = false;
+    }
+
     fn finish(&mut self, clean: bool) {
         self.state = StreamBodyState::Done;
+        self.timer = None;
+        self.timer_armed = false;
         if let Some(conn) = self.conn.take()
             && clean
             && let Some(key) = self.pool_key.take()
         {
-            checkin(key, conn);
+            checkin(key, conn, self.pool_policy);
+        }
+    }
+
+    /// Enforce `idle_timeout` / `total_deadline` when a socket read yields
+    /// `Poll::Pending`, registering the Tokio timer waker cleanly.
+    fn poll_pending_timeout(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        if self.idle_timeout.is_none() && self.total_deadline.is_none() {
+            return Poll::Pending;
+        }
+        if !self.timer_armed {
+            let now = tokio::time::Instant::now();
+            let deadline = match (self.idle_timeout, self.total_deadline) {
+                (Some(idle), Some(tot)) => (now + idle).min(tot),
+                (Some(idle), None) => now + idle,
+                (None, Some(tot)) => tot,
+                (None, None) => return Poll::Pending,
+            };
+            if deadline <= now {
+                let msg = if self.total_deadline.is_some_and(|t| now >= t) {
+                    "upstream response total timeout"
+                } else {
+                    "upstream response idle timeout"
+                };
+                self.finish(false);
+                return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut, msg))));
+            }
+            if let Some(sleep) = self.timer.as_mut() {
+                sleep.as_mut().reset(deadline);
+            } else {
+                self.timer = Some(Box::pin(tokio::time::sleep_until(deadline)));
+            }
+            self.timer_armed = true;
+        }
+        match self.timer.as_mut().unwrap().as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(()) => {
+                let now = tokio::time::Instant::now();
+                let msg = if self.total_deadline.is_some_and(|t| now >= t) {
+                    "upstream response total timeout"
+                } else {
+                    "upstream response idle timeout"
+                };
+                self.finish(false);
+                Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut, msg))))
+            }
         }
     }
 }
@@ -479,6 +672,16 @@ impl HttpBody for StreamingBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.as_mut().get_mut();
         loop {
+            if let Some(total) = this.total_deadline
+                && !matches!(this.state, StreamBodyState::Done)
+                && tokio::time::Instant::now() >= total
+            {
+                this.finish(false);
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream response total timeout",
+                ))));
+            }
             match &mut this.state {
                 StreamBodyState::Done => return Poll::Ready(None),
                 StreamBodyState::Fixed(remaining) => {
@@ -503,7 +706,7 @@ impl HttpBody for StreamingBody {
                     // Read directly from the upstream socket into `conn.read_buf` without stack zeroing.
                     let want = (*remaining).min(16 * 1024) as usize;
                     match conn.read_buf.poll_read_more(cx, &mut conn.io, want.max(4096)) {
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => return this.poll_pending_timeout(cx),
                         Poll::Ready(Err(e)) => {
                             this.finish(false);
                             return Poll::Ready(Some(Err(e)));
@@ -516,6 +719,7 @@ impl HttpBody for StreamingBody {
                             ))));
                         }
                         Poll::Ready(Ok(_)) => {
+                            this.timer_armed = false;
                             // Loop around to emit from `conn.read_buf`.
                         }
                     }
@@ -549,7 +753,7 @@ impl HttpBody for StreamingBody {
                         }
                         Ok(ChunkStep::NeedMore) => {
                             match conn.read_buf.poll_read_more(cx, &mut conn.io, 8192) {
-                                Poll::Pending => return Poll::Pending,
+                                Poll::Pending => return this.poll_pending_timeout(cx),
                                 Poll::Ready(Err(e)) => {
                                     this.finish(false);
                                     return Poll::Ready(Some(Err(e)));
@@ -561,7 +765,9 @@ impl HttpBody for StreamingBody {
                                         "upstream closed mid-chunked body",
                                     ))));
                                 }
-                                Poll::Ready(Ok(_)) => {}
+                                Poll::Ready(Ok(_)) => {
+                                    this.timer_armed = false;
+                                }
                             }
                         }
                         Err(e) => {
@@ -584,7 +790,7 @@ impl HttpBody for StreamingBody {
                         return Poll::Ready(Some(Ok(Frame::data(chunk))));
                     }
                     match conn.read_buf.poll_read_more(cx, &mut conn.io, 16 * 1024) {
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => return this.poll_pending_timeout(cx),
                         Poll::Ready(Err(e)) => {
                             this.finish(false);
                             return Poll::Ready(Some(Err(e)));
@@ -593,7 +799,9 @@ impl HttpBody for StreamingBody {
                             this.finish(false);
                             return Poll::Ready(None);
                         }
-                        Poll::Ready(Ok(_)) => {}
+                        Poll::Ready(Ok(_)) => {
+                            this.timer_armed = false;
+                        }
                     }
                 }
             }
@@ -700,7 +908,7 @@ where
     let is_head = parts.method == Method::HEAD;
 
     // 1. Try a checked-out idle connection first.
-    if let Some(mut conn) = checkout(&pool_key) {
+    if let Some(mut conn) = checkout(&pool_key, client.pool) {
         match send_on_conn(
             &mut conn,
             origin,
@@ -712,12 +920,13 @@ where
                 None
             },
             client.limits,
+            client.write_timeout,
             is_head,
             strip_hop_by_hop,
         )
         .await
         {
-            Ok(resp) => return Ok(finish_response(conn, pool_key, resp)),
+            Ok(resp) => return Ok(finish_response(conn, pool_key, client.pool, resp)),
             Err(SendConnError::Retryable(_))
                 if replay_body.is_some() && parts.method.is_idempotent() =>
             {
@@ -773,12 +982,13 @@ where
             None
         },
         client.limits,
+        client.write_timeout,
         is_head,
         strip_hop_by_hop,
     )
     .await
     .map_err(|e| Error::Failed(e.into_boxed()))?;
-    Ok(finish_response(conn, pool_key, resp))
+    Ok(finish_response(conn, pool_key, client.pool, resp))
 }
 
 #[cold]
@@ -888,6 +1098,7 @@ async fn send_on_conn<B>(
     buffered_body: Option<&[u8]>,
     mut streaming_body: Option<&mut B>,
     limits: Limits,
+    write_timeout: Option<Duration>,
     is_head: bool,
     strip_hop_by_hop: bool,
 ) -> Result<ParsedUpstreamResponse, SendConnError>
@@ -910,7 +1121,9 @@ where
     // Fast path: coalesce tiny buffered bodies (<= 2 KiB) into `write_buf`, or
     // send larger bodies zero-copy via `poll_write_vectored` in a single write.
     if let Some(body) = buffered_body {
-        if body.is_empty() {
+        if let Some(wt) = write_timeout {
+            Box::pin(write_buffered_with_timeout(conn, body, wt)).await?;
+        } else if body.is_empty() {
             conn.io
                 .write_all(&conn.write_buf)
                 .await
@@ -936,7 +1149,18 @@ where
                 .map_err(SendConnError::Retryable)?;
         }
     } else if let Some(stream) = streaming_body.as_mut() {
-        Box::pin(write_streaming_body(conn, stream, streaming_len)).await?;
+        if let Some(wt) = write_timeout {
+            tokio::time::timeout(wt, Box::pin(write_streaming_body(conn, stream, streaming_len)))
+                .await
+                .map_err(|_| {
+                    SendConnError::Fatal(
+                        io::Error::new(io::ErrorKind::TimedOut, "upstream request write timeout")
+                            .into(),
+                    )
+                })??;
+        } else {
+            Box::pin(write_streaming_body(conn, stream, streaming_len)).await?;
+        }
     }
 
     // Read response head, skipping any `1xx` interim responses (except `101`,
@@ -1012,15 +1236,59 @@ where
     }
 }
 
+#[cold]
+#[inline(never)]
+async fn write_buffered_with_timeout(
+    conn: &mut UpstreamConn,
+    body: &[u8],
+    write_timeout: Duration,
+) -> Result<(), SendConnError> {
+    let write_fut = async {
+        if body.is_empty() {
+            conn.io
+                .write_all(&conn.write_buf)
+                .await
+                .map_err(SendConnError::Retryable)
+        } else if body.len() > 2048 && conn.io.is_write_vectored() {
+            write_all_slices(&mut conn.io, &conn.write_buf, &[body])
+                .await
+                .map_err(SendConnError::Retryable)
+        } else if body.len() <= 32 * 1024 {
+            conn.write_buf.extend_from_slice(body);
+            conn.io
+                .write_all(&conn.write_buf)
+                .await
+                .map_err(SendConnError::Retryable)
+        } else {
+            conn.io
+                .write_all(&conn.write_buf)
+                .await
+                .map_err(SendConnError::Retryable)?;
+            conn.io
+                .write_all(body)
+                .await
+                .map_err(SendConnError::Retryable)
+        }
+    };
+    tokio::time::timeout(write_timeout, write_fut)
+        .await
+        .map_err(|_| {
+            SendConnError::Fatal(
+                io::Error::new(io::ErrorKind::TimedOut, "upstream request write timeout").into(),
+            )
+        })?
+}
+
 fn finish_response(
     mut conn: UpstreamConn,
     pool_key: PoolKey,
+    pool_policy: PoolPolicy,
     parsed: ParsedUpstreamResponse,
 ) -> Response<ResponseBody> {
     let body = match parsed.framing {
         BodyFraming::Empty => {
             if parsed.keep_alive {
-                checkin(pool_key, conn);
+                checkin(pool_key, conn, pool_policy);
             }
             ResponseBody::Complete(None)
         }
@@ -1034,27 +1302,30 @@ fn finish_response(
                 let data = Bytes::copy_from_slice(&conn.read_buf.filled()[..n]);
                 conn.read_buf.consume(n);
                 if parsed.keep_alive {
-                    checkin(pool_key, conn);
+                    checkin(pool_key, conn, pool_policy);
                 }
                 ResponseBody::Complete(Some(data))
             } else {
-                ResponseBody::Streaming(Box::new(StreamingBody {
-                    conn: Some(conn),
-                    pool_key: parsed.keep_alive.then_some(pool_key),
-                    state: StreamBodyState::Fixed(len),
-                }))
+                ResponseBody::Streaming(Box::new(StreamingBody::new(
+                    conn,
+                    parsed.keep_alive.then_some(pool_key),
+                    pool_policy,
+                    StreamBodyState::Fixed(len),
+                )))
             }
         }
-        BodyFraming::Chunked => ResponseBody::Streaming(Box::new(StreamingBody {
-            conn: Some(conn),
-            pool_key: parsed.keep_alive.then_some(pool_key),
-            state: StreamBodyState::Chunked(ChunkDecoder::new()),
-        })),
-        BodyFraming::UntilEof => ResponseBody::Streaming(Box::new(StreamingBody {
-            conn: Some(conn),
-            pool_key: None,
-            state: StreamBodyState::UntilEof,
-        })),
+        BodyFraming::Chunked => ResponseBody::Streaming(Box::new(StreamingBody::new(
+            conn,
+            parsed.keep_alive.then_some(pool_key),
+            pool_policy,
+            StreamBodyState::Chunked(ChunkDecoder::new()),
+        ))),
+        BodyFraming::UntilEof => ResponseBody::Streaming(Box::new(StreamingBody::new(
+            conn,
+            None,
+            pool_policy,
+            StreamBodyState::UntilEof,
+        ))),
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = parsed.status;
@@ -1309,6 +1580,7 @@ pub async fn upgrade(
                     return Ok(UpgradeOutcome::Rejected(finish_response(
                         conn,
                         pool_key,
+                        client.pool,
                         ParsedUpstreamResponse {
                             status,
                             headers: header_map,
@@ -1384,5 +1656,189 @@ pub fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
         header::UPGRADE,
     ] {
         headers.remove(&name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_client(policy: PoolPolicy) -> ClientConfig {
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        ClientConfig::new(tls, Duration::from_secs(2)).with_pool_policy(policy)
+    }
+
+    #[tokio::test]
+    async fn streaming_body_idle_timeout_aborts_and_closes_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let n_conn = count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    if tcp.read(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if n_conn == 0 {
+                        // Send headers + first chunk, then stall forever.
+                        let _ = tcp
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    } else {
+                        let _ = tcp
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let client = test_client(PoolPolicy::default());
+        let origin = Origin::parse(&format!("http://{addr}")).unwrap();
+        let req = Request::builder()
+            .uri("/")
+            .body(crate::Body::empty())
+            .unwrap();
+        let mut resp = send(&client, &origin, req).await.unwrap();
+        resp.body_mut()
+            .apply_stream_timeouts(Some(Duration::from_millis(80)), None);
+
+        let mut body = resp.into_body();
+        // First chunk arrives immediately.
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&first[..], b"hello");
+
+        // Next read stalls and must fail with TimedOut around 80 ms.
+        let start = Instant::now();
+        let err = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // Subsequent request must open a fresh connection (broken one was NOT pooled).
+        let req2 = Request::builder()
+            .uri("/")
+            .body(crate::Body::empty())
+            .unwrap();
+        let resp2 = send(&client, &origin, req2).await.unwrap();
+        let bytes = resp2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"ok");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn streaming_body_total_timeout_defeats_trickle_upstream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tcp.read(&mut buf).await;
+            let _ = tcp
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            // Trickle 1 byte every 20 ms forever (defeats a 200 ms idle timeout).
+            for _ in 0..100 {
+                if tcp.write_all(b"1\r\nx\r\n").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let client = test_client(PoolPolicy::default());
+        let origin = Origin::parse(&format!("http://{addr}")).unwrap();
+        let req = Request::builder()
+            .uri("/")
+            .body(crate::Body::empty())
+            .unwrap();
+        let mut resp = send(&client, &origin, req).await.unwrap();
+        resp.body_mut().apply_stream_timeouts(
+            Some(Duration::from_millis(500)),
+            Some(tokio::time::Instant::now() + Duration::from_millis(120)),
+        );
+
+        let start = Instant::now();
+        let res = resp.into_body().collect().await;
+        let err = res.expect_err("trickle stream must trip total timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn pool_max_conn_lifetime_rotates_old_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while tcp.read(&mut buf).await.unwrap_or(0) > 0 {
+                        if tcp
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let policy = PoolPolicy {
+            max_conn_lifetime: Some(Duration::from_millis(60)),
+            ..PoolPolicy::default()
+        };
+        let client = test_client(policy);
+        let origin = Origin::parse(&format!("http://{addr}")).unwrap();
+
+        for _ in 0..2 {
+            let req = Request::builder()
+                .uri("/")
+                .body(crate::Body::empty())
+                .unwrap();
+            let resp = send(&client, &origin, req).await.unwrap();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&bytes[..], b"ok");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let req = Request::builder()
+            .uri("/")
+            .body(crate::Body::empty())
+            .unwrap();
+        let resp = send(&client, &origin, req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"ok");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "connection past max_conn_lifetime must be rotated"
+        );
     }
 }
