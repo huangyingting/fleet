@@ -225,6 +225,52 @@ struct Loaded {
     waf: Option<Option<Waf>>,
     fingerprint: Fingerprint,
     trusted_refs: Option<policy::TrustedPolicyRefs>,
+    from_api: bool,
+}
+
+/// Persisted provenance of an API-distributed policy written over `policy_file`,
+/// preserving the original disk-trusted references and the API-written SHA-256
+/// across process restarts so API-submitted policies are never promoted into
+/// host-trusted references upon restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PolicyProvenance {
+    api_policy_sha256: [u8; 32],
+    trusted_refs: policy::TrustedPolicyRefs,
+}
+
+fn provenance_path(config: &Config) -> Option<PathBuf> {
+    let policy_file = config.security.policy_file.as_ref()?;
+    match &config.security.state_dir {
+        Some(dir) => Some(dir.join("policy-provenance.json")),
+        None => Some(PathBuf::from(format!(
+            "{}.provenance.json",
+            policy_file.display()
+        ))),
+    }
+}
+
+fn load_provenance(path: Option<&PathBuf>) -> Option<PolicyProvenance> {
+    let path = path?;
+    let raw = std::fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn save_provenance(path: Option<&PathBuf>, prov: &PolicyProvenance) -> anyhow::Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bytes = serde_json::to_vec(prov)?;
+    wafi_common::util::atomic_write(path, &bytes, 0o640)
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+fn clear_provenance(path: Option<&PathBuf>) {
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub struct Security {
@@ -237,8 +283,10 @@ pub struct Security {
     /// loaded from local disk (never expanded by HTTP policy APIs).
     trusted_refs: Mutex<policy::TrustedPolicyRefs>,
     /// SHA-256 of the last policy text written by `apply_version()` so the
-    /// subsequent reload/file-watch does not treat API-written URLs as host-local.
+    /// subsequent reload/file-watch (and process restarts via `provenance_file`)
+    /// do not treat API-written URLs as host-local.
     last_api_policy_hash: Mutex<Option<[u8; 32]>>,
+    provenance_file: Option<PathBuf>,
     reload_lock: tokio::sync::Mutex<()>,
     pub feeds: Feeds,
     pub state: State,
@@ -320,7 +368,26 @@ impl Security {
                 .unwrap_or_default(),
         };
         let patch_set = patches::PatchSet::compile(local_patches, &config, state::now())?;
-        let loaded = Self::load(&config, &feeds, None, true, &patch_set.seclang, None, None)?;
+        let provenance_file = provenance_path(&config);
+        let saved_prov = load_provenance(provenance_file.as_ref());
+        let loaded = Self::load(
+            &config,
+            &feeds,
+            None,
+            true,
+            &patch_set.seclang,
+            saved_prov.as_ref().map(|p| &p.trusted_refs),
+            saved_prov.as_ref().map(|p| p.api_policy_sha256),
+        )?;
+        let (initial_trusted_refs, initial_api_hash) = if loaded.from_api {
+            let prov = saved_prov.expect("from_api requires matching saved provenance");
+            (prov.trusted_refs, Some(prov.api_policy_sha256))
+        } else {
+            if saved_prov.is_some() {
+                clear_provenance(provenance_file.as_ref());
+            }
+            (loaded.trusted_refs.unwrap_or_default(), None)
+        };
         let shared = config
             .security
             .redis
@@ -360,8 +427,9 @@ impl Security {
             waf: ArcSwapOption::new(loaded.waf.flatten().map(Arc::new)),
             tuning: Mutex::new(loaded.tuning),
             fingerprint: Mutex::new(loaded.fingerprint),
-            trusted_refs: Mutex::new(loaded.trusted_refs.unwrap_or_default()),
-            last_api_policy_hash: Mutex::new(None),
+            trusted_refs: Mutex::new(initial_trusted_refs),
+            last_api_policy_hash: Mutex::new(initial_api_hash),
+            provenance_file,
             reload_lock: tokio::sync::Mutex::new(()),
             feeds,
             state: State::with_shared(state_dir.map(|d| d.join("bans.json")), shared.clone()),
@@ -440,6 +508,7 @@ impl Security {
             tuning,
             waf,
             trusted_refs: new_trusted_refs,
+            from_api,
         })
     }
 
@@ -455,6 +524,11 @@ impl Security {
     /// On error everything stays as it was.
     pub async fn reload(self: &Arc<Self>, force_waf: bool) -> anyhow::Result<()> {
         let _guard = self.reload_lock.lock().await;
+        self.reload_locked(force_waf).await
+    }
+
+    /// Internal reload helper; caller MUST hold `self.reload_lock`.
+    async fn reload_locked(self: &Arc<Self>, force_waf: bool) -> anyhow::Result<()> {
         let this = self.clone();
         let previous = self.tuning.lock().unwrap().clone();
         let trusted_snapshot = self.trusted_refs.lock().unwrap().clone();
@@ -485,6 +559,10 @@ impl Security {
                 }
                 if let Some(refs) = loaded.trusted_refs {
                     *self.trusted_refs.lock().unwrap() = refs;
+                }
+                if !loaded.from_api {
+                    *self.last_api_policy_hash.lock().unwrap() = None;
+                    clear_provenance(self.provenance_file.as_ref());
                 }
                 *self.tuning.lock().unwrap() = loaded.tuning;
                 *self.fingerprint.lock().unwrap() = loaded.fingerprint;
@@ -662,8 +740,8 @@ impl Security {
         .context("validation task failed")?
     }
 
-    /// Apply a published version here: validated, written over the policy
-    /// file, reloaded; reported either way.
+    /// Apply a published version here: validated, provenance persisted, written
+    /// over the policy file, and reloaded under `reload_lock`; reported either way.
     pub async fn apply_version(self: &Arc<Self>, version: u64) -> anyhow::Result<()> {
         use sha2::Digest;
 
@@ -677,11 +755,22 @@ impl Security {
                 .await?
                 .with_context(|| format!("no policy version {version}"))?;
             let text = found.text.context("the version has no text")?;
+            let _guard = self.reload_lock.lock().await;
             self.validate_policy(&text).await?;
             let digest: [u8; 32] = sha2::Sha256::digest(text.as_bytes()).into();
+            let trusted_snapshot = self.trusted_refs.lock().unwrap().clone();
+            let prov = PolicyProvenance {
+                api_policy_sha256: digest,
+                trusted_refs: trusted_snapshot,
+            };
+            save_provenance(self.provenance_file.as_ref(), &prov)?;
+            let prev_hash = *self.last_api_policy_hash.lock().unwrap();
             *self.last_api_policy_hash.lock().unwrap() = Some(digest);
-            distribution.write(&text)?;
-            self.reload(false).await
+            if let Err(e) = distribution.write(&text) {
+                *self.last_api_policy_hash.lock().unwrap() = prev_hash;
+                return Err(e);
+            }
+            self.reload_locked(false).await
         }
         .await;
         match &result {
@@ -1787,5 +1876,88 @@ mod tests {
             r.resolve(proxy, &only_trusted_right),
             "147.243.1.1".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn pass6_alert13_api_policy_provenance_survives_restart() {
+        use sha2::Digest;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wafi-prov-{}",
+            wafi_common::rand::u64(..)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("policy.toml");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let token_path = dir.join("partner.token");
+        std::fs::write(&token_path, "secret-partner-token\n").unwrap();
+
+        let disk_policy = format!(
+            r#"
+[ip_sets.partner]
+url = "https://partner.internal/feed"
+bearer_token_file = "{}"
+"#,
+            token_path.display()
+        );
+        std::fs::write(&policy_path, &disk_policy).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.security.policy_file = Some(policy_path.clone());
+        cfg.security.state_dir = Some(state_dir.clone());
+        let cfg = Arc::new(cfg);
+
+        // Simulate an API-submitted policy that was validated and written to
+        // `policy.toml` alongside its persisted provenance sidecar.
+        let api_policy = r#"
+[[rules]]
+name = "api-rule"
+action = "block"
+when = { path = ["/api-added"] }
+"#;
+        let orig = Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap();
+        let orig_trusted = orig.trusted_refs.lock().unwrap().clone();
+        assert!(orig_trusted.feed_urls.contains("https://partner.internal/feed"));
+        let prov = PolicyProvenance {
+            api_policy_sha256: sha2::Sha256::digest(api_policy.as_bytes()).into(),
+            trusted_refs: orig_trusted.clone(),
+        };
+        save_provenance(orig.provenance_file.as_ref(), &prov).unwrap();
+        std::fs::write(&policy_path, api_policy).unwrap();
+        drop(orig);
+
+        // Restarting Security::new with the API-written policy on disk MUST
+        // preserve the original disk-trusted refs (not drop or promote the API text)
+        // and continue enforcing remote submission checks.
+        let restarted =
+            Arc::new(Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap());
+        assert_eq!(
+            *restarted.last_api_policy_hash.lock().unwrap(),
+            Some(prov.api_policy_sha256)
+        );
+        assert_eq!(*restarted.trusted_refs.lock().unwrap(), orig_trusted);
+        assert!(
+            restarted
+                .validate_policy("[ip_sets.evil]\nfile = \"/etc/passwd\"")
+                .await
+                .is_err()
+        );
+
+        // If an operator subsequently edits `policy.toml` on disk (hash mismatch),
+        // reload clears the stale provenance sidecar and promotes the operator edit.
+        let op_policy = r#"
+[[rules]]
+name = "op-rule"
+action = "block"
+when = { path = ["/operator"] }
+"#;
+        std::fs::write(&policy_path, op_policy).unwrap();
+        restarted.reload(false).await.unwrap();
+        assert_eq!(*restarted.last_api_policy_hash.lock().unwrap(), None);
+        assert!(!restarted.provenance_file.as_ref().unwrap().exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

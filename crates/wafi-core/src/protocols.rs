@@ -1612,12 +1612,16 @@ impl PostgresInspector {
     }
 
     fn inspect_sql(&mut self, sql: &str, track_ready: bool) -> Result<(), String> {
-        let verbs = inspect_sql_verbs(sql, SqlDialect::Postgres, self.policy.has_sql_policy())
+        let enforce = self.policy.has_sql_policy();
+        let verbs = inspect_sql_verbs(sql, SqlDialect::Postgres, enforce)
             .map_err(|reason| reason.to_string())?;
         for verb in &verbs {
             if self.policy.sql_verb_blocked(verb) {
                 return Err(verb.clone());
             }
+        }
+        if enforce && postgres_changes_encoding_unsafely(sql) {
+            return Err("UNSAFE_ENCODING_CHANGE".to_string());
         }
         let bucket = verbs
             .first()
@@ -1892,8 +1896,55 @@ impl ProtocolInspector for PostgresInspector {
             if self.upstream_buf.len() < total {
                 break;
             }
-            let _frame = self.upstream_buf.split_to(total);
+            let frame = self.upstream_buf.split_to(total);
             match msg_type {
+                b'S' if self.policy.has_sql_policy() => {
+                    // ParameterStatus: name\0value\0 — if the server reports a
+                    // multibyte or non-allowlisted `client_encoding` (whether at
+                    // startup, via ALTER ROLE, or via runtime SET/set_config),
+                    // terminate immediately so E'...' / lexer state cannot desync.
+                    let payload = &frame[5..];
+                    let mut parts = payload.split(|&b| b == 0);
+                    let name = parts
+                        .next()
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .unwrap_or("");
+                    let value = parts
+                        .next()
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .unwrap_or("");
+                    if name.eq_ignore_ascii_case("client_encoding")
+                        && !is_safe_pg_client_encoding(value)
+                    {
+                        self.metrics
+                            .blocked
+                            .with_label_values(&[
+                                self.policy.listener.as_str(),
+                                "postgres",
+                                "unsafe_encoding",
+                            ])
+                            .inc();
+                        tracing::warn!(
+                            listener = %self.policy.listener,
+                            protocol = "postgres",
+                            peer = %self.peer,
+                            user = %self.user,
+                            database = %self.database,
+                            encoding = %value,
+                            "terminated PostgreSQL session due to unsafe server ParameterStatus client_encoding"
+                        );
+                        return InspectAction {
+                            forward: Bytes::new(),
+                            reply_to_client: pg_error_response(
+                                "FATAL",
+                                "0A000",
+                                "unsafe PostgreSQL client_encoding blocked by gateway policy",
+                            ),
+                            close: true,
+                            close_outcome: Some("protocol_blocked"),
+                        };
+                    }
+                }
                 b'E' => {
                     self.metrics
                         .errors
@@ -2000,76 +2051,252 @@ fn is_safe_mysql_charset(collation_id: u16) -> bool {
     )
 }
 
+/// Returns `true` if a PostgreSQL SQL statement attempts to mutate
+/// `client_encoding`, `standard_conforming_strings`, or `backslash_quote` at
+/// runtime (via `SET`, `RESET`, or `set_config(...)` — the latter being usable
+/// inside `SELECT` even under `read_only = true`). Allows only single-clause
+/// `SET [SESSION|LOCAL] client_encoding (=|TO) <safe>` and `SET NAMES <safe>`
+/// where `<safe>` passes [`is_safe_pg_client_encoding`].
+fn postgres_changes_encoding_unsafely(sql: &str) -> bool {
+    let sql = sql.trim();
+    let sql = sql.strip_suffix(';').unwrap_or(sql).trim();
+    let upper = sql.to_ascii_uppercase();
+    // Fail closed on PostgreSQL Unicode-escaped identifiers (`U&"..."`), which
+    // can spell `set_config` / `client_encoding` without ASCII substrings.
+    if upper.contains("U&\"") {
+        return true;
+    }
+    let mentions = upper.contains("CLIENT_ENCODING")
+        || upper.contains("SET_CONFIG")
+        || upper.contains("STANDARD_CONFORMING_STRINGS")
+        || upper.contains("BACKSLASH_QUOTE")
+        || (upper.contains("RESET") && upper.contains("ALL"))
+        || (upper.contains("SET") && upper.contains("NAMES"));
+    if !mentions {
+        return false;
+    }
+    // Check strict single-clause safe allowlist (no comments, commas, or `;`):
+    //   SET [SESSION|LOCAL] client_encoding (=|TO) '<safe>'
+    //   SET NAMES '<safe>'
+    if !sql.contains(';') && !sql.contains("/*") && !sql.contains("--") && !sql.contains(',') {
+        let norm = sql.replace('=', " = ");
+        let tokens: Vec<String> = norm
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c| matches!(c, '\'' | '"')).to_ascii_lowercase())
+            .collect();
+        let safe_set = match tokens.as_slice() {
+            [s, n, enc] if s == "set" && n == "names" && is_safe_pg_client_encoding(enc) => true,
+            [s, ce, op, enc]
+                if s == "set"
+                    && ce == "client_encoding"
+                    && (op == "to" || op == "=")
+                    && is_safe_pg_client_encoding(enc) =>
+            {
+                true
+            }
+            [s, scope, ce, op, enc]
+                if s == "set"
+                    && (scope == "session" || scope == "local")
+                    && ce == "client_encoding"
+                    && (op == "to" || op == "=")
+                    && is_safe_pg_client_encoding(enc) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if safe_set {
+            return false;
+        }
+    }
+    // Scan bare and double-quoted identifiers: fail closed on unterminated
+    // literals, any `set_config` call, or any `SET`/`RESET` mentioning sensitive
+    // encoding/quoting GUCs.
+    let Ok(idents) = extract_sql_identifiers(sql, SqlDialect::Postgres) else {
+        return true;
+    };
+    if idents.iter().any(|id| id == "set_config") {
+        return true;
+    }
+    let has_set_or_reset = idents.iter().any(|id| id == "set" || id == "reset");
+    if !has_set_or_reset {
+        return false;
+    }
+    if sql.contains(';') || sql.contains("/*") || sql.contains("--") {
+        return true;
+    }
+    idents.iter().any(|id| {
+        matches!(
+            id.as_str(),
+            "client_encoding"
+                | "names"
+                | "standard_conforming_strings"
+                | "backslash_quote"
+                | "all"
+        )
+    })
+}
+
+/// Extract lowercase bare and delimited SQL identifiers outside single-quoted
+/// string literals (and double-quoted literals in MySQL). Returns `Err(())` on
+/// unterminated quotes/identifiers so callers fail closed.
+fn extract_sql_identifiers(sql: &str, dialect: SqlDialect) -> Result<Vec<String>, ()> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' || (dialect == SqlDialect::Mysql && b == b'"') {
+            let quote = b;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    if i < len && bytes[i] == quote {
+                        i += 1;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(());
+            }
+            continue;
+        }
+        if (dialect == SqlDialect::Mysql && b == b'`')
+            || (dialect == SqlDialect::Postgres && b == b'"')
+        {
+            let delim = b;
+            i += 1;
+            let mut ident = String::new();
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == delim {
+                    i += 1;
+                    if i < len && bytes[i] == delim {
+                        ident.push(delim as char);
+                        i += 1;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                ident.push((bytes[i] as char).to_ascii_lowercase());
+                i += 1;
+            }
+            if !closed {
+                return Err(());
+            }
+            if !ident.is_empty() {
+                out.push(ident);
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(sql[start..i].to_ascii_lowercase());
+            continue;
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Returns `true` if a MySQL `SET` query attempts to change the client
-/// character set or lexer-affecting `sql_mode` to an unsafe value (even when
-/// `read_only = false` and only `blocked_commands` / `allowed_databases` is
-/// active). Allows simple `SET NAMES <safe>` / `SET CHARACTER SET <safe>`
-/// where `<safe>` is utf8/utf8mb3/utf8mb4/ascii/latin1/binary/default.
+/// character set, collation, or lexer-affecting `sql_mode` to an unsafe value
+/// (even when `read_only = false` and only `blocked_commands` /
+/// `allowed_databases` is active). Allows ONLY single-clause
+/// `SET NAMES <safe> [COLLATE <col>]` / `SET CHARACTER SET <safe>` /
+/// `SET CHARSET <safe>` (no commas, comments, `=`, `:=`, or `@`) where `<safe>`
+/// is utf8/utf8mb3/utf8mb4/ascii/latin1/binary/default.
 fn mysql_set_changes_charset_unsafely(sql: &str) -> bool {
+    let sql = sql.trim();
+    let sql = sql.strip_suffix(';').unwrap_or(sql).trim();
     let upper = sql.to_ascii_uppercase();
     let mentions_sensitive = upper.contains("NAMES")
         || upper.contains("CHARSET")
         || upper.contains("CHARACTER")
+        || upper.contains("COLLATION")
         || upper.contains("SQL_MODE");
     if !mentions_sensitive {
         return false;
     }
-    // Reject comments, multi-statements, or session-variable assignments on
-    // charset/sql_mode unless it is a simple `SET NAMES <safe>` /
-    // `SET CHARACTER SET <safe>` / `SET CHARSET <safe>`.
+    // Reject comments or multi-statements outright.
     if sql.contains(';') || sql.contains("/*") || sql.contains("--") || sql.contains('#') {
         return true;
     }
-    let tokens: Vec<String> = sql
-        .split_whitespace()
-        .map(|t| {
-            t.trim_matches(|c: char| matches!(c, '\'' | '"' | '`'))
-                .to_ascii_lowercase()
-        })
-        .collect();
-    let is_safe_name = |name: &str| {
-        matches!(
-            name,
-            "utf8" | "utf8mb3" | "utf8mb4" | "ascii" | "latin1" | "binary" | "default"
-        )
-    };
-    match tokens.as_slice() {
-        [s, n, cs] if s == "set" && (n == "names" || n == "charset") && is_safe_name(cs) => false,
-        [s, n, cs, col, _]
-            if s == "set" && n == "names" && is_safe_name(cs) && col == "collate" =>
-        {
-            false
-        }
-        [s, ch, s2, cs]
-            if s == "set" && ch == "character" && s2 == "set" && is_safe_name(cs) =>
-        {
-            false
-        }
-        _ => {
-            // Only flag if one of the sensitive keywords actually appears as a
-            // standalone/variable identifier (not e.g. a column named `usernames`).
-            tokens.iter().any(|t| {
-                let norm = t
-                    .trim_start_matches('@')
-                    .trim_start_matches("session.")
-                    .trim_start_matches("global.")
-                    .trim_start_matches("local.")
-                    .split('=')
-                    .next()
-                    .unwrap_or("");
-                matches!(
-                    norm,
-                    "names"
-                        | "charset"
-                        | "character"
-                        | "character_set_client"
-                        | "character_set_connection"
-                        | "character_set_results"
-                        | "sql_mode"
-                )
+    // Strict allowlist for simple single-clause `SET NAMES` / `SET CHARSET` /
+    // `SET CHARACTER SET` (no comma-chained assignments, `=`, `:=`, or `@`).
+    if !sql.contains(',') && !sql.contains('=') && !sql.contains(':') && !sql.contains('@') {
+        let tokens: Vec<String> = sql
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c: char| matches!(c, '\'' | '"' | '`'))
+                    .to_ascii_lowercase()
             })
+            .collect();
+        let is_safe_name = |name: &str| {
+            matches!(
+                name,
+                "utf8" | "utf8mb3" | "utf8mb4" | "ascii" | "latin1" | "binary" | "default"
+            )
+        };
+        let allowed = match tokens.as_slice() {
+            [s, n, cs] if s == "set" && (n == "names" || n == "charset") && is_safe_name(cs) => {
+                true
+            }
+            [s, n, cs, col, _]
+                if s == "set" && n == "names" && is_safe_name(cs) && col == "collate" =>
+            {
+                true
+            }
+            [s, ch, s2, cs]
+                if s == "set" && ch == "character" && s2 == "set" && is_safe_name(cs) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if allowed {
+            return false;
         }
     }
+    // Tokenize all bare and backtick-quoted identifiers across `,`, `=`, `:=`,
+    // `@@`, `PERSIST`, `PERSIST_ONLY`, `SESSION`, `GLOBAL`, `LOCAL`, and `.`.
+    // Fail closed on unterminated literals or any sensitive system variable.
+    let Ok(idents) = extract_sql_identifiers(sql, SqlDialect::Mysql) else {
+        return true;
+    };
+    idents.iter().any(|id| {
+        matches!(
+            id.as_str(),
+            "names"
+                | "charset"
+                | "character"
+                | "character_set_client"
+                | "character_set_connection"
+                | "character_set_results"
+                | "character_set_database"
+                | "character_set_server"
+                | "character_set_system"
+                | "collation_connection"
+                | "collation_database"
+                | "collation_server"
+                | "sql_mode"
+        )
+    })
 }
 
 /// Parse `COM_CHANGE_USER` (`0x11`) payload (`&payload[1..]`) to extract the
@@ -5650,5 +5877,148 @@ mod tests {
         assert!(!mysql_set_changes_charset_unsafely(
             "SET NAMES 'utf8mb4' COLLATE utf8mb4_unicode_ci"
         ));
+    }
+
+    #[test]
+    fn pass6_alert11_mysql_set_guard_blocks_comma_walrus_backticks_and_persist() {
+        // Comma-chained without spaces, walrus `:=`, inner backticks, PERSIST,
+        // and collation variables must all fail closed.
+        for bad in [
+            "SET @a=1,character_set_client=gbk",
+            "SET @a:=1,@@session.sql_mode:='NO_BACKSLASH_ESCAPES'",
+            "SET @@`session`.`character_set_client` = 'gbk'",
+            "SET PERSIST sql_mode = 'ANSI_QUOTES'",
+            "SET PERSIST_ONLY character_set_connection = 'sjis'",
+            "SET collation_connection = 'gbk_chinese_ci'",
+            "SET NAMES utf8mb4, sql_mode = 'ANSI_QUOTES'",
+            "SET @x = 'unterminated, character_set_client = gbk",
+        ] {
+            assert!(
+                mysql_set_changes_charset_unsafely(bad),
+                "MySQL SET guard must block: {bad}"
+            );
+        }
+        // Safe single-clause SET NAMES (including trailing semicolon) and
+        // unrelated user variables remain permitted.
+        for good in [
+            "SET NAMES utf8mb4;",
+            "SET CHARACTER SET utf8;",
+            "SET @usernames = 'alice'",
+        ] {
+            assert!(
+                !mysql_set_changes_charset_unsafely(good),
+                "MySQL SET guard must allow: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn pass6_alert12_postgres_blocks_runtime_encoding_mutation_and_unsafe_parameter_status() {
+        let policy = CompiledProtocolPolicy::compile(
+            "pg-enc",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let metrics = Metrics::new();
+        let peer: SocketAddr = "127.0.0.1:54329".parse().unwrap();
+
+        let make_query = |sql: &str| {
+            let mut body = sql.as_bytes().to_vec();
+            body.push(0);
+            let mut frame = vec![b'Q'];
+            frame.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            frame.extend_from_slice(&body);
+            frame
+        };
+
+        // 1. Runtime SET/RESET/set_config/U&"" attempts are blocked.
+        for bad_sql in [
+            "SET client_encoding = 'GBK'",
+            "SET NAMES 'GBK'",
+            "SET standard_conforming_strings = off",
+            "SET backslash_quote = on",
+            "RESET client_encoding",
+            "RESET ALL",
+            "SELECT set_config('client_encoding', 'GBK', false)",
+            "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false)",
+            "SELECT U&\"\\0073et_config\"('client_encoding', 'GBK', false)",
+        ] {
+            let mut insp = PostgresInspector::new(
+                peer,
+                "u".into(),
+                "db".into(),
+                policy.clone(),
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            let act = insp.on_client(&make_query(bad_sql));
+            assert!(
+                act.forward.is_empty() && !act.reply_to_client.is_empty(),
+                "Postgres must block runtime encoding mutation: {bad_sql}"
+            );
+        }
+
+        // 2. Safe SET client_encoding = 'UTF8' and normal SELECT mentioning
+        //    a column named `client_encoding` remain allowed.
+        for ok_sql in [
+            "SELECT a, client_encoding FROM pg_settings",
+            "SELECT 1",
+        ] {
+            let mut insp = PostgresInspector::new(
+                peer,
+                "u".into(),
+                "db".into(),
+                policy.clone(),
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            let act = insp.on_client(&make_query(ok_sql));
+            assert!(
+                !act.forward.is_empty() && act.reply_to_client.is_empty(),
+                "Postgres must allow benign query: {ok_sql}"
+            );
+        }
+        assert!(!postgres_changes_encoding_unsafely("SET client_encoding = 'UTF8';"));
+        assert!(!postgres_changes_encoding_unsafely("SET NAMES 'UTF8'"));
+
+        // 3. Upstream ParameterStatus reporting unsafe client_encoding terminates session.
+        let mut insp = PostgresInspector::new(
+            peer,
+            "u".into(),
+            "db".into(),
+            policy,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let ps_body = b"client_encoding\0GBK\0";
+        let mut ps = vec![b'S'];
+        ps.extend_from_slice(&((4 + ps_body.len()) as u32).to_be_bytes());
+        ps.extend_from_slice(ps_body);
+        let up = insp.on_upstream(&ps);
+        assert!(up.close, "unsafe upstream ParameterStatus must close session");
+        assert!(up.forward.is_empty());
+        assert_eq!(up.reply_to_client[0], b'E');
+
+        // Safe upstream ParameterStatus (`UTF8`) passes through cleanly.
+        let mut insp_ok = PostgresInspector::new(
+            peer,
+            "u".into(),
+            "db".into(),
+            CompiledProtocolPolicy::compile(
+                "pg-enc-ok",
+                TcpProtocol::Postgres,
+                &ProtocolPolicy {
+                    read_only: true,
+                    ..Default::default()
+                },
+            ),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let ps_ok_body = b"client_encoding\0UTF8\0";
+        let mut ps_ok = vec![b'S'];
+        ps_ok.extend_from_slice(&((4 + ps_ok_body.len()) as u32).to_be_bytes());
+        ps_ok.extend_from_slice(ps_ok_body);
+        let up_ok = insp_ok.on_upstream(&ps_ok);
+        assert!(!up_ok.close && up_ok.forward.as_ref() == ps_ok.as_slice());
     }
 }

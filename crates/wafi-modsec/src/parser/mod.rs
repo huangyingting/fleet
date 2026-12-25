@@ -94,6 +94,112 @@ pub trait ParserHost: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Validate an untrusted inline SecLang virtual patch without touching the
+/// host filesystem. Enforces that `rule` parses into exactly one standalone
+/// `SecRule` directive (no `Include`, `SecRuleEngine`, `SecAction`, chained
+/// continuation, or extra directives) and uses no filesystem-reading or
+/// external-lookup operators (`@pmFromFile`, `@pmf`, `@ipMatchFromFile`,
+/// `@ipMatchF`, `@inspectFile`, `@geoLookup`, `@rbl`, `@gsbLookup`,
+/// `@validateDtd`, `@validateSchema`, `@fuzzyHash`).
+pub fn validate_inline_secrule(rule: &str) -> Result<()> {
+    struct NoFsHost;
+
+    impl ParserHost for NoFsHost {
+        fn includes(
+            &self,
+            _declaring_file: Option<&Path>,
+            _operand: &Path,
+        ) -> Result<Vec<PathBuf>> {
+            Err(Error::Parse {
+                message: "Include directives are forbidden in inline rules".to_string(),
+                location: "1:1".to_string(),
+                source_text: None,
+            })
+        }
+
+        fn data_file(&self, _declaring_file: Option<&Path>, _operand: &Path) -> Result<PathBuf> {
+            Err(Error::Parse {
+                message: "filesystem data files are forbidden in inline rules".to_string(),
+                location: "1:1".to_string(),
+                source_text: None,
+            })
+        }
+
+        fn unknown_directive(
+            &self,
+            name: &str,
+            _argument: &str,
+            location: &SourceLocation,
+        ) -> Result<()> {
+            Err(Error::Parse {
+                message: format!("directive '{name}' is forbidden in inline rules"),
+                location: location.to_string(),
+                source_text: None,
+            })
+        }
+    }
+
+    let mut parser = Parser::new().with_host(Arc::new(NoFsHost));
+    parser.parse(rule)?;
+    let directives = parser.directives();
+    if directives.len() != 1 {
+        return Err(Error::Parse {
+            message: format!(
+                "inline patch must contain exactly one SecRule directive (got {})",
+                directives.len()
+            ),
+            location: "1:1".to_string(),
+            source_text: None,
+        });
+    }
+    let sec_rule = match &directives[0] {
+        Directive::SecRule(r) => r,
+        _ => {
+            return Err(Error::Parse {
+                message: "inline patch must be a single SecRule directive".to_string(),
+                location: "1:1".to_string(),
+                source_text: None,
+            });
+        }
+    };
+    if matches!(
+        sec_rule.operator.name,
+        OperatorName::PmFromFile
+            | OperatorName::Pmf
+            | OperatorName::IpMatchFromFile
+            | OperatorName::IpMatchF
+            | OperatorName::InspectFile
+            | OperatorName::GeoLookup
+            | OperatorName::Rbl
+            | OperatorName::GsbLookup
+            | OperatorName::ValidateDtd
+            | OperatorName::ValidateSchema
+            | OperatorName::FuzzyHash
+    ) {
+        return Err(Error::Parse {
+            message: format!(
+                "operator '@{:?}' is forbidden in inline rules",
+                sec_rule.operator.name
+            ),
+            location: sec_rule.location.to_string(),
+            source_text: None,
+        });
+    }
+    if sec_rule
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::Flow(FlowAction::Chain)))
+    {
+        return Err(Error::Parse {
+            message: "chained SecRule actions are forbidden in inline rules".to_string(),
+            location: sec_rule.location.to_string(),
+            source_text: None,
+        });
+    }
+    crate::operators::compile_operator(&sec_rule.operator)?;
+    Ok(())
+}
+
 /// Parser for ModSecurity configuration files.
 pub struct Parser {
     /// Who resolves files and takes unknown directives, if not the parser.

@@ -104,13 +104,11 @@ impl IpSet {
     /// without one, such as their metadata, are skipped).
     pub fn parse_text(text: &str) -> anyhow::Result<Self> {
         let mut entries: Vec<String> = Vec::new();
-        for line in text.lines() {
+        for (line_no, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with('{') {
-                let value: serde_json::Value =
-                    serde_json::from_str(trimmed).with_context(|| {
-                        format!("invalid JSON line: {}", &trimmed[..trimmed.len().min(80)])
-                    })?;
+                let value: serde_json::Value = serde_json::from_str(trimmed)
+                    .with_context(|| format!("invalid JSON entry on line {}", line_no + 1))?;
                 if let Some(cidr) = value.get("cidr").and_then(|v| v.as_str()) {
                     entries.push(cidr.to_string());
                 }
@@ -288,5 +286,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(set, again);
+    }
+
+    #[test]
+    fn pass6_alert15_invalid_json_line_error_redacts_file_contents() {
+        let secret = "{\"secret_token\":\"super-secret-value-99999\"";
+        let err = format!("{:#}", IpSet::parse_text(secret).unwrap_err());
+        assert!(
+            !err.contains("super-secret-value-99999"),
+            "invalid JSON error leaked secret text: {err}"
+        );
     }
 }

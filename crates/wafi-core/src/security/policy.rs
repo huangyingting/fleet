@@ -787,18 +787,33 @@ fn regex(field: &str, rule: &str, pattern: &str) -> anyhow::Result<Regex> {
         .with_context(|| format!("rule {rule}: invalid {field} regex"))
 }
 
-/// Host-trusted local filesystem paths, secret-bearing feeds, and endpoints
-/// loaded from the local on-disk `policy_file`. Remote HTTP policy submissions
-/// (`POST /admin/v1/security/policy/validate` and `POST /admin/v1/security/policy`)
-/// may keep these unchanged, but cannot introduce new local filesystem paths,
-/// redirect `bearer_token_file` to a different URL, mutate `antivirus.clamd`,
-/// or alter extension endpoints/credential files.
-#[derive(Clone, Debug, Default)]
+/// Host-trusted local filesystem paths (scoped strictly by role), secret-bearing
+/// feeds, and endpoints loaded from the local on-disk `policy_file`. Remote HTTP
+/// policy submissions (`POST /admin/v1/security/policy/validate` and
+/// `POST /admin/v1/security/policy`) may keep these unchanged in their original
+/// role, but cannot introduce new local filesystem paths, reuse a path across
+/// roles (e.g. `intel.export_token_file` as an `ip_sets.*.file`), redirect
+/// `bearer_token_file` to a different URL, mutate `antivirus.clamd`, or alter
+/// extension endpoints/credential files.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TrustedPolicyRefs {
-    pub local_files: HashSet<PathBuf>,
+    #[serde(default)]
+    pub ip_set_files: HashSet<PathBuf>,
+    #[serde(default)]
+    pub geo_country_db: Option<PathBuf>,
+    #[serde(default)]
+    pub geo_asn_db: Option<PathBuf>,
+    #[serde(default)]
+    pub schema_files: HashSet<PathBuf>,
+    #[serde(default)]
+    pub intel_export_token_file: Option<PathBuf>,
+    #[serde(default)]
     pub bearer_token_feeds: HashSet<(String, PathBuf)>,
+    #[serde(default)]
     pub feed_urls: HashSet<String>,
+    #[serde(default)]
     pub antivirus_clamd: Option<String>,
+    #[serde(default)]
     pub ext_sensitive: BTreeMap<String, toml::Value>,
 }
 
@@ -841,7 +856,7 @@ impl PolicyFile {
         let mut refs = TrustedPolicyRefs::default();
         for source in self.ip_sets.values() {
             if let Some(p) = &source.file {
-                refs.local_files.insert(p.clone());
+                refs.ip_set_files.insert(p.clone());
             }
             if let Some(url) = &source.url {
                 refs.feed_urls.insert(url.clone());
@@ -850,20 +865,14 @@ impl PolicyFile {
                 }
             }
         }
-        if let Some(p) = &self.geo.country_database {
-            refs.local_files.insert(p.clone());
-        }
-        if let Some(p) = &self.geo.asn_database {
-            refs.local_files.insert(p.clone());
-        }
+        refs.geo_country_db = self.geo.country_database.clone();
+        refs.geo_asn_db = self.geo.asn_database.clone();
         for site in self.sites.values() {
             for route in &site.schemas {
-                refs.local_files.insert(route.schema_file.clone());
+                refs.schema_files.insert(route.schema_file.clone());
             }
         }
-        if let Some(intel) = &self.intel {
-            refs.local_files.insert(intel.export_token_file.clone());
-        }
+        refs.intel_export_token_file = self.intel.as_ref().map(|i| i.export_token_file.clone());
         if let Some(av) = &self.antivirus {
             refs.antivirus_clamd = Some(av.clamd.clone());
         }
@@ -874,14 +883,14 @@ impl PolicyFile {
     }
 
     /// Verify that a policy submitted over the HTTP admin API does not
-    /// introduce arbitrary host filesystem paths, redirect secret token files
-    /// to new URLs, target private/internal SSRF destinations, or alter
-    /// host-only sockets/endpoints.
+    /// introduce arbitrary host filesystem paths, swap paths across roles,
+    /// redirect secret token files to new URLs, target private/internal SSRF
+    /// destinations, or alter host-only sockets/endpoints.
     pub fn validate_remote_submission(&self, trusted: &TrustedPolicyRefs) -> anyhow::Result<()> {
         for (name, source) in &self.ip_sets {
             if let Some(path) = &source.file {
                 ensure!(
-                    trusted.local_files.contains(path),
+                    trusted.ip_set_files.contains(path),
                     "ip_sets.{name}.file cannot introduce or change local filesystem paths via HTTP policy API"
                 );
             }
@@ -905,27 +914,27 @@ impl PolicyFile {
         }
         if let Some(path) = &self.geo.country_database {
             ensure!(
-                trusted.local_files.contains(path),
+                trusted.geo_country_db.as_ref() == Some(path),
                 "geo.country_database cannot introduce or change local filesystem paths via HTTP policy API"
             );
         }
         if let Some(path) = &self.geo.asn_database {
             ensure!(
-                trusted.local_files.contains(path),
+                trusted.geo_asn_db.as_ref() == Some(path),
                 "geo.asn_database cannot introduce or change local filesystem paths via HTTP policy API"
             );
         }
         for (host, site) in &self.sites {
             for route in &site.schemas {
                 ensure!(
-                    trusted.local_files.contains(&route.schema_file),
+                    trusted.schema_files.contains(&route.schema_file),
                     "sites.\"{host}\".schemas.schema_file cannot introduce or change local filesystem paths via HTTP policy API"
                 );
             }
         }
         if let Some(intel) = &self.intel {
             ensure!(
-                trusted.local_files.contains(&intel.export_token_file),
+                trusted.intel_export_token_file.as_ref() == Some(&intel.export_token_file),
                 "intel.export_token_file cannot introduce or change local filesystem paths via HTTP policy API"
             );
         }
@@ -1749,5 +1758,38 @@ mod tests {
             http::HeaderValue::from_static("text/html"),
         );
         assert!(insp.inspects_headers(&dup));
+    }
+
+    #[test]
+    fn pass6_alert15_trusted_refs_are_role_scoped() {
+        let trusted_file = Policy::parse(
+            r#"
+            [geo]
+            country_database = "/var/lib/wafi/geo.mmdb"
+            [intel]
+            export_token_file = "/etc/wafi/intel-export.token"
+            [[sites.api.schemas]]
+            path = "/v1"
+            schema_file = "/etc/wafi/api-schema.json"
+            "#,
+        )
+        .unwrap();
+        let trusted = trusted_file.extract_trusted_refs();
+
+        // Cross-role file reuse must fail: none of the non-ip_set files may be
+        // referenced as an `ip_sets.*.file` (nor may a schema be swapped into geo).
+        for bad_toml in [
+            "[ip_sets.leak1]\nfile = \"/etc/wafi/intel-export.token\"",
+            "[ip_sets.leak2]\nfile = \"/etc/wafi/api-schema.json\"",
+            "[ip_sets.leak3]\nfile = \"/var/lib/wafi/geo.mmdb\"",
+            "[geo]\nasn_database = \"/var/lib/wafi/geo.mmdb\"",
+            "[[sites.api.schemas]]\npath = \"/v1\"\nschema_file = \"/etc/wafi/intel-export.token\"",
+        ] {
+            let parsed = Policy::parse(bad_toml).unwrap();
+            assert!(
+                parsed.validate_remote_submission(&trusted).is_err(),
+                "cross-role file reuse must be rejected: {bad_toml}"
+            );
+        }
     }
 }

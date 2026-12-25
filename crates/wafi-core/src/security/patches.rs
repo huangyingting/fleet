@@ -100,19 +100,36 @@ impl Patch {
                 );
             }
             (None, Some(text)) => {
-                // One directive, one line: nothing else (`SecRuleEngine
-                // Off`, `Include`) rides along.
+                // One directive, one line: reject ASCII/Unicode line
+                // terminators, control characters, and line continuations so
+                // nothing else (`SecRuleEngine Off`, `Include`) rides along.
+                let trimmed = text.trim();
+                let has_forbidden_char = trimmed.chars().any(|c| {
+                    matches!(
+                        c,
+                        '\n' | '\r' | '\0' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}'
+                            | '\u{2029}'
+                    ) || (c.is_control() && c != '\t')
+                });
                 ensure!(
-                    text.trim_start().starts_with("SecRule ")
-                        && !text.trim().contains(['\n', '\r']),
+                    trimmed.starts_with("SecRule ")
+                        && !has_forbidden_char
+                        && !trimmed.ends_with('\\'),
                     "patch {}: seclang must be one SecRule, on one line",
                     self.id
                 );
                 ensure!(
-                    Self::seclang_id(text).is_some(),
+                    Self::seclang_id(trimmed).is_some(),
                     "patch {}: the rule needs an id:",
                     self.id
                 );
+                // Parse and validate via wafi-modsec with filesystem access
+                // disabled so `@ipMatchFromFile`, `@pmFromFile`, `Include`,
+                // chained rules, or injected directives are rejected before
+                // touching the host filesystem.
+                wafi_modsec::validate_inline_secrule(trimmed).map_err(|e| {
+                    anyhow::anyhow!("patch {}: invalid or forbidden SecRule: {e}", self.id)
+                })?;
             }
             _ => bail!("patch {}: one of when or seclang", self.id),
         }
@@ -343,5 +360,36 @@ mod tests {
             set.seclang
                 .contains("SecRuleUpdateActionById 9000002 \"pass\"")
         );
+    }
+
+    #[test]
+    fn pass6_alert14_patch_seclang_rejects_unicode_newlines_continuations_and_fs_operators() {
+        let base = "SecRule ARGS \"@rx evil\" \"id:9000010,phase:2,deny,log\"";
+        // Unicode line terminators and control chars rejected.
+        for bad in [
+            format!("{base}\u{0085}SecRuleEngine Off"),
+            format!("{base}\u{2028}SecRuleEngine Off"),
+            format!("{base}\u{2029}SecRuleEngine Off"),
+            format!("{base}\x0bSecRuleEngine Off"),
+            format!("{base}\x0cSecRuleEngine Off"),
+            format!("{base} \\"),
+            // Filesystem / external-oracle operators rejected.
+            "SecRule REMOTE_ADDR \"@ipMatchFromFile /etc/passwd\" \"id:9000011,phase:1,deny\""
+                .to_string(),
+            "SecRule ARGS \"@pmFromFile /etc/passwd\" \"id:9000012,phase:2,deny\"".to_string(),
+            "SecRule ARGS \"@pmf /etc/passwd\" \"id:9000013,phase:2,deny\"".to_string(),
+            "SecRule FILES_TMPNAMES \"@inspectFile /bin/sh\" \"id:9000014,phase:2,deny\""
+                .to_string(),
+            "SecRule REMOTE_ADDR \"@geoLookup\" \"id:9000015,phase:1,pass\"".to_string(),
+            // Chaining rejected on single-rule patches.
+            "SecRule ARGS \"@rx a\" \"id:9000016,phase:2,deny,chain\"".to_string(),
+        ] {
+            assert!(
+                patch(serde_json::json!({"id": "p", "seclang": bad}))
+                    .validate()
+                    .is_err(),
+                "patch seclang must reject: {bad:?}"
+            );
+        }
     }
 }

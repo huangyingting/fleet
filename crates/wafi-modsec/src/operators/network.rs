@@ -187,16 +187,18 @@ impl IpMatchOperator {
             source: e,
         })?;
 
-        let networks = content
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(Self::parse_network)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| Error::InvalidIp {
+        let mut networks = Vec::new();
+        for (line_no, raw) in content.lines().enumerate() {
+            let l = raw.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let net = Self::parse_network(l).map_err(|_| Error::InvalidIp {
                 value: path.to_string(),
-                message: e.to_string(),
+                message: format!("invalid IP address or network on line {}", line_no + 1),
             })?;
+            networks.push(net);
+        }
 
         Ok(Self::from_networks(networks))
     }
@@ -664,5 +666,27 @@ mod tests {
         let op = IpMatchOperator::new("10.0.0.0/8, 192.168.0.0/16").unwrap();
         assert!(op.execute("10.1.2.3").matched);
         assert!(op.execute("192.168.1.1").matched);
+    }
+
+    #[test]
+    fn from_file_invalid_line_redacts_raw_contents() {
+        let path = std::env::temp_dir().join(format!(
+            "wafi-modsec-ipmatch-redact-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "secret-line-alpha-98765\n").unwrap();
+        let err = match IpMatchOperator::from_file(path.to_str().unwrap()) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&path);
+                panic!("expected invalid IP error");
+            }
+            Err(e) => e,
+        };
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("secret-line-alpha-98765"),
+            "from_file error must not echo raw file contents: {msg}"
+        );
     }
 }
