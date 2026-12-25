@@ -73,6 +73,11 @@ struct Parser {
 
 const SYNTAX: &str = "^$\\.*+?()[]{}|";
 
+/// How deeply groups and lookarounds may nest. The parser recurses once per
+/// level, so without a bound a pattern of thousands of `(` (which a request
+/// can carry, in a field with `format: regex`) would overflow the stack.
+const MAX_NESTING: usize = 256;
+
 /// A class atom: a character, or a class escape (`\d`, `\p{...}`), which
 /// cannot end a range.
 enum ClassAtom {
@@ -103,6 +108,9 @@ impl Parser {
     }
 
     fn disjunction(&mut self) -> Result<(), String> {
+        if self.path.len() >= MAX_NESTING {
+            return self.error("groups nested too deeply");
+        }
         let id = self.disjunctions;
         self.disjunctions += 1;
         let mut alternative = 0;
@@ -731,5 +739,23 @@ mod tests {
         ] {
             assert!(!is_valid(p), "{p:?} accepted");
         }
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_not_a_stack_overflow() {
+        // On a 2 MiB stack, like a tokio worker's.
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(|| {
+                let nested = |n: usize, open: &str| open.repeat(n) + &")".repeat(n);
+                assert!(is_valid(&nested(MAX_NESTING - 1, "(")));
+                for open in ["(", "(?:", "(?=", "(?<!"] {
+                    assert!(!is_valid(&nested(MAX_NESTING + 1, open)), "{open}");
+                    assert!(!is_valid(&nested(100_000, open)), "{open}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
