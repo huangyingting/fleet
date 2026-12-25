@@ -634,7 +634,11 @@ pub mod percent {
     /// Where the first `%` is (or `+`, if `plus`): by a kernel, then
     /// eight bytes at a time.
     fn find(bytes: &[u8], plus: bool, path: Path) -> Option<usize> {
-        let (done, found) = path.find(bytes, plus);
+        // Below 32 bytes calling a kernel costs more than it saves.
+        let (done, found) = match bytes.len() {
+            32.. => path.find(bytes, plus),
+            _ => (0, None),
+        };
         if found.is_some() {
             return found;
         }
@@ -661,12 +665,14 @@ pub mod percent {
     /// `%XX` sequences decoded, and `+` as a space if `plus`; anything
     /// else, malformed sequences included, kept as it is.
     pub(super) fn decode_with(bytes: &[u8], plus: bool, path: Path) -> Cow<'_, [u8]> {
-        // The standard library's search is faster than `find` at telling
-        // there is nothing to decode.
-        if !bytes.contains(&b'%') && !(plus && bytes.contains(&b'+')) {
+        // Whether there is anything to decode: on long texts the standard
+        // library's search is faster than `find`; on short ones (form
+        // fields) one pass of `find` for both bytes is (measured).
+        let plain = bytes.len() >= 64 && !bytes.contains(&b'%') && !(plus && bytes.contains(&b'+'));
+        let first = if plain { None } else { find(bytes, plus, path) };
+        let Some(first) = first else {
             return Cow::Borrowed(bytes);
-        }
-        let first = find(bytes, plus, path).expect("a % or +");
+        };
         let mut out = Vec::with_capacity(bytes.len());
         out.extend_from_slice(&bytes[..first]);
         let mut rest = &bytes[first..];

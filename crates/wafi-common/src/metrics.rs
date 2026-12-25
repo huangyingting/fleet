@@ -310,14 +310,17 @@ impl IntCounter {
         Ok(Self::child(&desc, Box::default()))
     }
 
+    #[inline]
     pub fn inc(&self) {
         self.inc_by(1);
     }
 
+    #[inline]
     pub fn inc_by(&self, n: u64) {
         self.0.value.fetch_add(n, Relaxed);
     }
 
+    #[inline]
     pub fn get(&self) -> u64 {
         self.0.value.load(Relaxed)
     }
@@ -333,26 +336,32 @@ impl IntGauge {
         Ok(Self::child(&desc, Box::default()))
     }
 
+    #[inline]
     pub fn set(&self, v: i64) {
         self.0.value.store(v, Relaxed);
     }
 
+    #[inline]
     pub fn inc(&self) {
         self.add(1);
     }
 
+    #[inline]
     pub fn dec(&self) {
         self.sub(1);
     }
 
+    #[inline]
     pub fn add(&self, v: i64) {
         self.0.value.fetch_add(v, Relaxed);
     }
 
+    #[inline]
     pub fn sub(&self, v: i64) {
         self.0.value.fetch_sub(v, Relaxed);
     }
 
+    #[inline]
     pub fn get(&self) -> i64 {
         self.0.value.load(Relaxed)
     }
@@ -428,6 +437,7 @@ impl Histogram {
         Ok(Self::child(&desc, Box::default()))
     }
 
+    #[inline]
     pub fn observe(&self, v: f64) {
         let b = &self.0.value;
         let bounds = &self.0.desc.buckets;
@@ -627,12 +637,40 @@ struct Shared<T> {
 struct Recent {
     vector: u64,
     generation: u64,
-    key: Arc<[u8]>,
+    key: Recalled,
     child: Erased,
 }
 
-/// How many children a thread recalls (a power of two): each in the place
-/// its vector and label values hash to, the latest of those there.
+/// A recalled child's key: in place when short (most are), so comparing
+/// it follows no pointer.
+enum Recalled {
+    Inline(u8, [u8; 47]),
+    Shared(Arc<[u8]>),
+}
+
+impl Recalled {
+    fn new(key: Arc<[u8]>) -> Self {
+        let mut inline = [0; 47];
+        match inline.get_mut(..key.len()) {
+            Some(at) => {
+                at.copy_from_slice(&key);
+                Recalled::Inline(key.len() as u8, inline)
+            }
+            None => Recalled::Shared(key),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Recalled::Inline(len, bytes) => &bytes[..*len as usize],
+            Recalled::Shared(key) => key,
+        }
+    }
+}
+
+/// How many children a thread recalls (a power of two): in pairs, each
+/// pair the place its vector and label values hash to, holding the latest
+/// two there (so two that share a place do not evict each other).
 const RECALLED: usize = 512;
 
 thread_local! {
@@ -649,13 +687,14 @@ struct Children<T> {
     collided: Vec<(Arc<[u8]>, T)>,
 }
 
-/// Label values as one string, each after its length: compared to the
+/// Label values as one string, each after its length (4 bytes): compared to the
 /// values looked up without following pointers into the child.
 fn key(values: &[impl AsRef<str>]) -> Arc<[u8]> {
     let mut key = Vec::new();
     for v in values {
         let v = v.as_ref().as_bytes();
-        key.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        let len = u32::try_from(v.len()).expect("a label value under 4 GiB");
+        key.extend_from_slice(&len.to_le_bytes());
         key.extend_from_slice(v);
     }
     key.into()
@@ -666,10 +705,10 @@ fn is_key(key: &[u8], values: &[impl AsRef<str>]) -> bool {
     let mut rest = key;
     for v in values {
         let v = v.as_ref().as_bytes();
-        let Some((len, tail)) = rest.split_first_chunk::<8>() else {
+        let Some((len, tail)) = rest.split_first_chunk::<4>() else {
             return false;
         };
-        if u64::from_le_bytes(*len) != v.len() as u64 {
+        if u32::from_le_bytes(*len) as usize != v.len() {
             return false;
         }
         let Some((value, tail)) = tail.split_at_checked(v.len()) else {
@@ -763,6 +802,34 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
         0 => true,
         _ => a == b,
     }
+}
+
+/// Where a thread recalls the child of these label values of vector `id`
+/// (`RECENT`): a lighter hash than `hash`, which only the vector's map
+/// needs. Each value's first and last 8 bytes (overlapping, or fewer) and
+/// length are folded without multiplying, then mixed once; values that
+/// differ only in the middle of 17 bytes or more share a place (each
+/// recalled in turn).
+fn place(values: &[impl AsRef<str>], id: u64) -> u64 {
+    let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+    let half = |b: &[u8]| u64::from(u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    let mut h = id;
+    for v in values {
+        let b = v.as_ref().as_bytes();
+        let n = b.len();
+        let (x, y) = match n {
+            8.. => (word(&b[..8]), word(&b[n - 8..])),
+            4.. => (half(&b[..4]), half(&b[n - 4..])),
+            1.. => (
+                u64::from(b[0]) << 16 | u64::from(b[n / 2]) << 8 | u64::from(b[n - 1]),
+                0,
+            ),
+            0 => (0, 0),
+        };
+        h = h.rotate_left(23) ^ x ^ y.rotate_left(32) ^ n as u64;
+    }
+    let m = u128::from(h ^ 0xa076_1d64_78bd_642f) * 0xe703_7ed1_a0b4_28db;
+    (m as u64) ^ (m >> 64) as u64
 }
 
 /// A hash of label values, fast rather than keyed.
@@ -867,28 +934,29 @@ impl<T: Child> MetricVec<T> {
             self.desc.name,
             self.desc.labels
         );
-        let hash = hash(values);
         let shared = &*self.shared;
-        let slot = hash ^ shared.id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let slot = place(values, shared.id);
         let generation = shared.generation.load(Acquire);
         let recalled = RECENT.try_with(|recent| {
             let recent = recent.try_borrow().ok()?;
-            let r = recent.get(slot as usize % RECALLED)?.as_ref()?;
-            if r.vector != shared.id || r.generation != generation || !is_key(&r.key, values) {
-                return None;
-            }
+            let at = slot as usize % (RECALLED / 2) * 2;
+            let pair = recent.get(at..at + 2)?;
+            let r = pair.iter().flatten().find(|r| {
+                r.vector == shared.id && r.generation == generation && is_key(r.key.bytes(), values)
+            })?;
             T::unerase(&r.child).cloned()
         });
         if let Ok(Some(child)) = recalled {
             return child;
         }
-        self.look_up(hash, slot, generation, values)
+        self.look_up(slot, generation, values)
     }
 
     /// The child from the vector's map (added the first time), recalled
     /// on this thread from now on.
     #[cold]
-    fn look_up(&self, hash: u64, slot: u64, generation: u64, values: &[impl AsRef<str>]) -> T {
+    fn look_up(&self, slot: u64, generation: u64, values: &[impl AsRef<str>]) -> T {
+        let hash = hash(values);
         let found = self.read().find(hash, values).cloned();
         let (key, child) = found.unwrap_or_else(|| {
             let mut children = self.write();
@@ -908,10 +976,13 @@ impl<T: Child> MetricVec<T> {
             if recent.is_empty() {
                 *recent = (0..RECALLED).map(|_| None).collect();
             }
-            recent[slot as usize % RECALLED] = Some(Recent {
+            // The newer of the pair first; the older goes.
+            let at = slot as usize % (RECALLED / 2) * 2;
+            recent.swap(at, at + 1);
+            recent[at] = Some(Recent {
                 vector: self.shared.id,
                 generation,
-                key,
+                key: Recalled::new(key),
                 child: child.clone().erase(),
             });
         });
@@ -1224,6 +1295,14 @@ wafi_test_temperature -42
                     let child = vector.with_label_values(&[format!("{n}"), format!("{}", n % 7)]);
                     assert_eq!(child.get(), (round + 1) * (v as u64 + 1));
                 }
+            }
+        }
+        // Keys too long to recall in place.
+        let long = IntCounterVec::new(Opts::new("long", "L"), &["a"]).unwrap();
+        for n in 0..3 {
+            for v in ["x".repeat(60), "y".repeat(60)] {
+                long.with_label_values(&[&v]).inc();
+                assert_eq!(long.with_label_values(&[&v]).get(), n + 1);
             }
         }
         let held = vectors[0].with_label_values(&["1", "1"]);
