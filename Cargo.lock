@@ -3314,6 +3314,7 @@ dependencies = [
  "rayon",
  "regex",
  "serde_json",
+ "tracing",
  "wafi-common",
 ]
 

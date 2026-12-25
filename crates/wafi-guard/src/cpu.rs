@@ -125,6 +125,9 @@ pub enum Dot {
     Avx512,
     /// Arm BF16 `bfmmla`, I8MM `usmmla`: 2 × 2 blocks of products.
     Mmla,
+    /// Arm dot products `sdot` (Armv8.2 DotProd; int8 only), in CPUs
+    /// without I8MM such as Neoverse N1.
+    Sdot,
 }
 
 impl Dot {
@@ -133,11 +136,12 @@ impl Dot {
             Dot::Amx => "amx",
             Dot::Avx512 => "avx512",
             Dot::Mmla => "mmla",
+            Dot::Sdot => "sdot",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        [Dot::Amx, Dot::Avx512, Dot::Mmla]
+        [Dot::Amx, Dot::Avx512, Dot::Mmla, Dot::Sdot]
             .into_iter()
             .find(|d| d.name() == name)
     }
@@ -173,8 +177,13 @@ pub fn dots(precision: Precision) -> &'static [Dot] {
             if has!("bf16") {
                 bf16.push(Dot::Mmla);
             }
+            // Only one of the two: their layouts differ (4 or 8 inputs of a
+            // column together), and the weights are packed for the first.
+            // `usmmla` does twice the work of `sdot` per instruction.
             if has!("i8mm") {
                 int8.push(Dot::Mmla);
+            } else if has!("dotprod") {
+                int8.push(Dot::Sdot);
             }
         }
         [bf16, int8]
@@ -271,7 +280,7 @@ pub fn precision(requested: Precision) -> Precision {
 /// long text, measured once per precision, or the one `WAFI_GUARD_DOT`
 /// names.
 pub fn dot_for(precision: Precision, rows: usize) -> Option<Dot> {
-    let choice = dot_choice(precision)?;
+    let choice = dot_plan(precision)?;
     Some(if rows <= SHORT_ROWS {
         choice.short
     } else {
@@ -306,16 +315,75 @@ impl std::fmt::Display for DotChoice {
     }
 }
 
+static DOT_CHOICES: [OnceLock<Option<DotChoice>>; 2] = [OnceLock::new(), OnceLock::new()];
+
+/// The slot of a reduced precision in [`DOT_CHOICES`].
+fn dot_slot(precision: Precision) -> Option<usize> {
+    match precision {
+        Precision::Bf16 => Some(0),
+        Precision::Int8 => Some(1),
+        Precision::F32 | Precision::F16 => None,
+    }
+}
+
 /// The choice of instructions for weights in `precision` (none for f32 and
-/// f16, or where the CPU has none).
+/// f16, or where the CPU has none), measured now if not yet.
 pub fn dot_choice(precision: Precision) -> Option<&'static DotChoice> {
-    static CHOICES: [OnceLock<Option<DotChoice>>; 2] = [OnceLock::new(), OnceLock::new()];
-    let slot = match precision {
-        Precision::Bf16 => 0,
-        Precision::Int8 => 1,
-        Precision::F32 | Precision::F16 => return None,
+    DOT_CHOICES[dot_slot(precision)?]
+        .get_or_init(|| choose_dot(precision))
+        .as_ref()
+}
+
+/// The instructions in use for `precision`: the measured choice, or until
+/// it is measured (see [`prepare`]) the CPU's first (they take the same
+/// layout).
+fn dot_plan(precision: Precision) -> Option<&'static DotChoice> {
+    static DEFAULTS: [OnceLock<Option<DotChoice>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let slot = dot_slot(precision)?;
+    if let Some(choice) = DOT_CHOICES[slot].get() {
+        return choice.as_ref();
+    }
+    DEFAULTS[slot]
+        .get_or_init(|| {
+            dots(precision).first().map(|&dot| DotChoice {
+                long: dot,
+                short: dot,
+                by: "default, not yet measured",
+                timings: Vec::new(),
+            })
+        })
+        .as_ref()
+}
+
+/// Measure how products with weights in `precision` run (f16 widening and
+/// bf16x3; bf16 or int8 instructions), as a model loads: in a background
+/// thread, while texts are scored with a default plan, so loading takes no
+/// longer than without these measurements; or, with
+/// `WAFI_GUARD_CALIBRATE=wait` (tests, benchmarks), before returning.
+pub fn prepare(precision: Precision) {
+    let measure = move || {
+        match precision {
+            Precision::F16 => {
+                f16_choice();
+            }
+            Precision::Bf16 | Precision::Int8 => {
+                dot_choice(precision);
+            }
+            Precision::F32 => return,
+        }
+        tracing::info!("prompt-injection model: measured: {}", plan(precision));
     };
-    CHOICES[slot].get_or_init(|| choose_dot(precision)).as_ref()
+    static STARTED: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
+    if std::env::var("WAFI_GUARD_CALIBRATE").as_deref() == Ok("wait") {
+        return STARTED[precision as usize].call_once(measure);
+    }
+    STARTED[precision as usize].call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("wafi-guard-calibrate".into())
+            .spawn(measure);
+        // Without a thread, the default plan stays (and is still right).
+        drop(spawned);
+    });
 }
 
 fn choose_dot(precision: Precision) -> Option<DotChoice> {
@@ -502,10 +570,37 @@ pub fn bf16x3_available() -> bool {
     (dots.contains(&Dot::Amx) && dots.contains(&Dot::Avx512)) || dots.contains(&Dot::Mmla)
 }
 
+/// How products with weights in `precision` run now, in a line: the
+/// measured choice, or the default plan while it is being measured.
+pub fn plan(precision: Precision) -> String {
+    match precision {
+        Precision::F32 => "f32 products".into(),
+        Precision::F16 => match f16_chosen() {
+            Some(choice) => format!("f16 weights {choice}"),
+            None => format!(
+                "f16 weights {} (default while measuring)",
+                if f16_plan().widen.1 {
+                    "widened by blocks"
+                } else {
+                    "widened as read"
+                }
+            ),
+        },
+        Precision::Bf16 | Precision::Int8 => {
+            let slot = dot_slot(precision).expect("a reduced precision");
+            match (DOT_CHOICES[slot].get(), dot_plan(precision)) {
+                (Some(Some(choice)), _) => format!("{} products: {choice}", precision.name()),
+                (_, Some(plan)) => format!("{} products: {plan}", precision.name()),
+                _ => format!("{} products: none", precision.name()),
+            }
+        }
+    }
+}
+
 /// Whether products of `rows` rows with f16 weights widen them a block at
 /// a time.
 pub fn widen_for(rows: usize) -> bool {
-    let choice = f16_choice();
+    let choice = f16_plan();
     if rows <= SHORT_ROWS {
         choice.widen.0
     } else {
@@ -516,7 +611,7 @@ pub fn widen_for(rows: usize) -> bool {
 /// Whether products of `rows` rows with f16 weights run as three bf16
 /// products.
 pub fn bf16x3_for(rows: usize) -> bool {
-    let choice = f16_choice();
+    let choice = f16_plan();
     if rows <= SHORT_ROWS {
         choice.bf16x3.0
     } else {
@@ -556,6 +651,26 @@ pub fn f16_chosen() -> Option<&'static F16Choice> {
     F16_CHOICE.get()
 }
 
+/// How products with f16 weights run now: as measured, or until then (see
+/// [`prepare`]) as the old kernels did, except that Arm CPUs and the
+/// portable kernels widen the weights by blocks (25–35 % faster on
+/// Neoverse N1, N2 and V3 in every measurement, and bit-identical).
+fn f16_plan() -> &'static F16Choice {
+    static DEFAULT: OnceLock<F16Choice> = OnceLock::new();
+    F16_CHOICE.get().unwrap_or_else(|| {
+        DEFAULT.get_or_init(|| {
+            // (And the portable kernels, whose conversions are plain code.)
+            let widen = cfg!(target_arch = "aarch64") || choice().isa == Isa::Portable;
+            F16Choice {
+                widen: (widen, widen),
+                widen_timings: [(f64::INFINITY, f64::INFINITY); 2],
+                bf16x3: (false, false),
+                bf16x3_by: Bf16x3By::Named,
+            }
+        })
+    })
+}
+
 fn choose() -> Choice {
     let (isa, short, by, timings) = choose_level();
     Choice {
@@ -578,10 +693,8 @@ fn choose_f16() -> F16Choice {
         _ => {
             for _ in 0..2 {
                 for (t, (m, level)) in widen_timings.iter_mut().zip([(16, short), (96, isa)]) {
-                    if level != Isa::Portable {
-                        t.0 = t.0.min(sample_weights(Weights::Widen(level, true), m));
-                        t.1 = t.1.min(sample_weights(Weights::Widen(level, false), m));
-                    }
+                    t.0 = t.0.min(sample_weights(Weights::Widen(level, true), m));
+                    t.1 = t.1.min(sample_weights(Weights::Widen(level, false), m));
                 }
             }
             // For a short text, only by a clear margin: there the sample
@@ -806,7 +919,7 @@ mod tests {
         ] {
             let dots = dots(precision);
             assert!(has || dots.is_empty());
-            for dot in [Dot::Amx, Dot::Avx512, Dot::Mmla] {
+            for dot in [Dot::Amx, Dot::Avx512, Dot::Mmla, Dot::Sdot] {
                 assert_eq!(Dot::from_name(dot.name()), Some(dot));
             }
             match dot_choice(precision) {

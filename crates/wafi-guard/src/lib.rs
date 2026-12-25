@@ -87,6 +87,30 @@ impl Classifier {
             .thread_name(|i| format!("wafi-guard-{i}"))
             .build()?;
         let model = pool.install(|| Model::load(dir, options.precision))?;
+        // One line on what runs, as operators cannot tell otherwise (a
+        // precision the CPU has no instructions for falls back to f16).
+        let requested = cpu::precision(options.precision);
+        let held = model.precision();
+        let fallback = if held == requested {
+            String::new()
+        } else {
+            format!(" ({} not supported on this CPU)", requested.name())
+        };
+        // (The levels only: naming the attention tiles would measure them
+        // all now rather than as texts first need them.)
+        let choice = cpu::choice();
+        let short = if choice.short == choice.isa {
+            String::new()
+        } else {
+            format!(", {} for short texts", choice.short.name())
+        };
+        tracing::info!(
+            "prompt-injection model: {} weights{fallback}; kernels {}{short} ({}); {}",
+            held.name(),
+            choice.isa.name(),
+            choice.by,
+            cpu::plan(held),
+        );
         // tokenizer.json's truncation and padding settings are not applied:
         // windows are cut here, so text past the first window is scored too.
         let tokenizer = tokenizer::Tokenizer::from_file(&dir.join("tokenizer.json"))?;
@@ -117,6 +141,8 @@ impl Classifier {
             "overlap must be smaller than the window"
         );
         ensure!(options.max_windows >= 1, "max_windows must be at least 1");
+        // Last, so a background measurement does not slow loading down.
+        model.prepare();
         Ok(Self {
             model,
             tokenizer,

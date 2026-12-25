@@ -31,7 +31,7 @@ fn main() {
         }
     }
     if cpu::bf16x3_available() {
-        variants.push(("amx bf16x3 (f16)".into(), Box::new(Packed::for_bf16x3)));
+        variants.push(("bf16x3 (f16)".into(), Box::new(Packed::for_bf16x3)));
     }
     for precision in [Precision::Bf16, Precision::Int8] {
         for &dot in cpu::dots(precision) {

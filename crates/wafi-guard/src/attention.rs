@@ -51,7 +51,6 @@ struct Block {
     /// `k` steps of `width` values, `b_rs` apart (the packed panel's
     /// width; NEON kernels also read B's rows in place, see [`run`]).
     b: *const f32,
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     b_rs: usize,
     k: usize,
     dst: *mut f32,
@@ -97,13 +96,6 @@ fn tiles(isa: Isa) -> &'static [Tile] {
         _ => &PORTABLE,
     }
 }
-
-static PORTABLE: [Tile; 1] = [Tile {
-    name: "4x32",
-    rows: 4,
-    lane: 32,
-    kernels: &[portable_tile],
-}];
 
 /// The two kinds of product attention has, whose best tiles differ: B given
 /// transposed with short k and many columns (`q·kᵀ` and the positional
@@ -410,23 +402,7 @@ fn dots(
         Isa::Neon => unsafe {
             neon::dots(dst, lhs, lhs_rs, rhs, rhs_rs, m, n, k, scale, accumulate)
         },
-        _ => {
-            for i in 0..m {
-                let a = &lhs[i * lhs_rs..i * lhs_rs + k];
-                for (j, o) in dst[i * n..(i + 1) * n].iter_mut().enumerate() {
-                    let dot: f32 = a
-                        .iter()
-                        .zip(&rhs[j * rhs_rs..j * rhs_rs + k])
-                        .map(|(x, y)| x * y)
-                        .sum();
-                    *o = if accumulate {
-                        *o + scale * dot
-                    } else {
-                        scale * dot
-                    };
-                }
-            }
-        }
+        _ => portable_dots(dst, lhs, lhs_rs, rhs, rhs_rs, m, n, k, scale, accumulate),
     }
 }
 
@@ -491,6 +467,62 @@ unsafe fn dots_tail(
             }
         }
     }
+}
+
+/// [`dots`] in plain code: 8 partial sums per product, so the compiler
+/// vectorises along k (a single running sum is sequential in floating
+/// point).
+#[allow(clippy::too_many_arguments)]
+fn portable_dots(
+    dst: &mut [f32],
+    lhs: &[f32],
+    lhs_rs: usize,
+    rhs: &[f32],
+    rhs_rs: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    scale: f32,
+    accumulate: bool,
+) {
+    // The 2 × 4 dot products of rows of the same length, 8 values a step.
+    macro_rules! block {
+        ($a:expr, $b:expr, $k:expr) => {{
+            let (a, b, k): ([*const f32; 2], [*const f32; 4], usize) = ($a, $b, $k);
+            let mut acc = [[[0.0f32; 8]; 4]; 2];
+            let mut kk = 0;
+            while kk + 8 <= k {
+                // SAFETY: rows of k values, 8 from kk, kk + 8 <= k.
+                let av: [[f32; 8]; 2] = std::array::from_fn(|i| unsafe {
+                    a[i].add(kk).cast::<[f32; 8]>().read_unaligned()
+                });
+                for j in 0..4 {
+                    // SAFETY: as above.
+                    let bv = unsafe { b[j].add(kk).cast::<[f32; 8]>().read_unaligned() };
+                    for i in 0..2 {
+                        for l in 0..8 {
+                            acc[i][j][l] += av[i][l] * bv[l];
+                        }
+                    }
+                }
+                kk += 8;
+            }
+            let mut out = [[0.0f32; 4]; 2];
+            for i in 0..2 {
+                for j in 0..4 {
+                    out[i][j] = acc[i][j].iter().sum();
+                }
+            }
+            if kk < k {
+                // SAFETY: each row holds k values.
+                unsafe { dots_tail(&mut out, a, b, kk, k) };
+            }
+            out
+        }};
+    }
+    dots_with!(
+        block, dst, lhs, lhs_rs, rhs, rhs_rs, m, n, k, scale, accumulate
+    );
 }
 
 thread_local! {
@@ -764,23 +796,25 @@ unsafe fn store_row(block: &Block, r: usize, acc: &[f32]) {
     }
 }
 
-/// Plain code, 4 × 32.
+/// Plain code, `R` rows of `V` groups of 4 values: the compiler makes each
+/// group one vector of the target's baseline (SSE2 on x86-64), so the
+/// shapes keep accumulators within its 16 registers or close.
 ///
 /// # Safety
-/// The block's A holds the tile (4 rows of k), its panel k steps of 32
-/// values; its real rows and columns are inside dst.
-unsafe fn portable_tile(block: &Block) {
-    const R: usize = 4;
-    const W: usize = 32;
-    let mut acc = [[0.0f32; W]; R];
-    // SAFETY: as documented.
-    let b = unsafe { std::slice::from_raw_parts(block.b, block.k * W) };
-    for (kk, bv) in b.as_chunks::<W>().0.iter().enumerate() {
+/// The block's A holds the tile (R rows of k), its panel k steps of 4·V
+/// values, `b_rs` apart; its real rows and columns are inside dst.
+unsafe fn portable_tile<const R: usize, const V: usize>(block: &Block) {
+    let mut acc = [[[0.0f32; 4]; V]; R];
+    for kk in 0..block.k {
+        // SAFETY: as documented: step kk of the panel, column kk of A's rows.
+        let bv: &[[f32; 4]; V] = unsafe { &*block.b.add(kk * block.b_rs).cast() };
         for (r, acc) in acc.iter_mut().enumerate() {
-            // SAFETY: A holds the tile.
+            // SAFETY: as documented.
             let x = unsafe { *block.a.add(r * block.a_rs + kk) };
-            for (o, v) in acc.iter_mut().zip(bv) {
-                *o += x * v;
+            for (acc, b) in acc.iter_mut().zip(bv) {
+                for (o, b) in acc.iter_mut().zip(b) {
+                    *o += x * b;
+                }
             }
         }
     }
@@ -789,13 +823,12 @@ unsafe fn portable_tile(block: &Block) {
             continue;
         }
         // SAFETY: r is a real row.
-        unsafe { store_row(block, r, acc) };
+        unsafe { store_row(block, r, acc.as_flattened()) };
     }
 }
 
 /// A tile shape of `R` rows of a level's registers (`lane` values each),
 /// with its kernels for 1..=V registers a row.
-#[allow(unused_macros)]
 macro_rules! shape {
     ($kernel:ident, $name:literal, $lane:literal, $r:literal, $($v:literal),+) => {
         Tile {
@@ -806,6 +839,13 @@ macro_rules! shape {
         }
     };
 }
+
+/// Plain code: `R` rows of `V` groups of 4 values.
+static PORTABLE: [Tile; 3] = [
+    shape!(portable_tile, "4x8", 4, 4, 1, 2),
+    shape!(portable_tile, "6x8", 4, 6, 1, 2),
+    shape!(portable_tile, "4x16", 4, 4, 1, 2, 3, 4),
+];
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {

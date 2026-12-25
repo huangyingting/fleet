@@ -78,8 +78,9 @@ impl Precision {
 fn group(precision: Precision, dot: Dot) -> usize {
     match (precision, dot) {
         (Precision::Bf16, Dot::Amx | Dot::Avx512) => 2,
-        (Precision::Bf16, Dot::Mmla) | (Precision::Int8, Dot::Amx | Dot::Avx512) => 4,
+        (Precision::Bf16, Dot::Mmla) | (Precision::Int8, Dot::Amx | Dot::Avx512 | Dot::Sdot) => 4,
         (Precision::Int8, Dot::Mmla) => 8,
+        (Precision::Bf16, Dot::Sdot) => unreachable!("sdot multiplies bytes only"),
         (Precision::F32 | Precision::F16, _) => unreachable!("not a reduced precision"),
     }
 }
@@ -96,6 +97,56 @@ pub fn bf16_bits(x: f32) -> u16 {
 #[inline(always)]
 pub fn bf16_value(h: u16) -> f32 {
     f32::from_bits(u32::from(h) << 16)
+}
+
+/// Writes `weight` (rows of `k`) into panels of NR rows, each `k × NR`
+/// (element `(kk, column)` at `kk·NR + column`), as `value` encodes them.
+/// A block of 16 inputs of a panel's rows at a time: each row's cache line
+/// is read whole and the block's writes stay in L1 (row by row, a panel's
+/// writes are NR·SIZE bytes apart over all of k).
+fn transpose_panels<T: Copy, const SIZE: usize>(
+    bytes: &mut [u8],
+    weight: &[T],
+    k: usize,
+    panel_bytes: usize,
+    value: impl Fn(T) -> [u8; SIZE],
+) {
+    const KB: usize = 16;
+    for (rows, panel) in weight.chunks(k * NR).zip(bytes.chunks_mut(panel_bytes)) {
+        for k0 in (0..k).step_by(KB) {
+            let kn = KB.min(k - k0);
+            for (column, row) in rows.chunks_exact(k).enumerate() {
+                for (i, w) in row[k0..k0 + kn].iter().enumerate() {
+                    let at = ((k0 + i) * NR + column) * SIZE;
+                    panel[at..at + SIZE].copy_from_slice(&value(*w));
+                }
+            }
+        }
+    }
+}
+
+/// [`f16_bits`] of each value: with the CPU's conversion where it has one
+/// (F16C's `vcvtps2ph`, AArch64's `fcvtn`; the same bits), 8 or 4 at a
+/// time, as converting one at a time is most of a model's loading.
+fn halves(values: &[f32]) -> Vec<u16> {
+    let mut out = vec![0u16; values.len()];
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("f16c") {
+        // SAFETY: the CPU has F16C (and AVX, which std requires for it);
+        // out holds as many values.
+        unsafe { x86::halves(&mut out, values) };
+        return out;
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: out holds as many values.
+    unsafe {
+        neon::halves(&mut out, values)
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    for (h, v) in out.iter_mut().zip(values) {
+        *h = f16_bits(*v);
+    }
+    out
 }
 
 /// IEEE 754 binary16 bits of `x`, rounded to nearest, ties to even (as
@@ -179,6 +230,8 @@ enum Format {
         group: usize,
         scales: Vec<f32>,
         sums: Vec<f32>,
+        /// Per column, `Σ q` (for the `sdot` kernel's offset).
+        qsums: Vec<i32>,
     },
 }
 
@@ -313,22 +366,14 @@ impl Packed {
         let bytes: &mut [u8] =
             unsafe { std::slice::from_raw_parts_mut(lines.as_mut_ptr().cast(), lines.len() * 64) };
         let format = match precision {
-            Precision::F32 | Precision::F16 => {
-                let half = precision == Precision::F16;
-                for (c, row) in weight.chunks_exact(k).enumerate() {
-                    let panel = (c / NR) * panel_bytes;
-                    for (kk, w) in row.iter().enumerate() {
-                        let at = kk * NR + c % NR;
-                        if half {
-                            let at = panel + at * 2;
-                            bytes[at..at + 2].copy_from_slice(&f16_bits(*w).to_le_bytes());
-                        } else {
-                            let at = panel + at * 4;
-                            bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
-                        }
-                    }
-                }
-                if half { Format::F16 } else { Format::F32 }
+            Precision::F32 => {
+                transpose_panels(bytes, weight, k, panel_bytes, |w| w.to_le_bytes());
+                Format::F32
+            }
+            Precision::F16 => {
+                let halves = halves(weight);
+                transpose_panels(bytes, &halves, k, panel_bytes, |h: u16| h.to_le_bytes());
+                Format::F16
             }
             Precision::Bf16 => {
                 let group = group(precision, dot.expect("bf16 instructions"));
@@ -345,6 +390,7 @@ impl Packed {
                 let group = group(precision, dot.expect("int8 instructions"));
                 let mut scales = vec![0.0f32; n];
                 let mut sums = vec![0.0f32; n];
+                let mut qsums = vec![0i32; n];
                 for (c, row) in weight.chunks_exact(k).enumerate() {
                     let max = row.iter().fold(0.0f32, |m, w| m.max(w.abs()));
                     let scale = if max > 0.0 { max / 127.0 } else { 1.0 };
@@ -357,11 +403,13 @@ impl Packed {
                         bytes[panel + ((kk / group) * NR + c % NR) * group + kk % group] = q as u8;
                     }
                     sums[c] = scale * sum as f32;
+                    qsums[c] = sum;
                 }
                 Format::Int8 {
                     group,
                     scales,
                     sums,
+                    qsums,
                 }
             }
         };
@@ -462,6 +510,7 @@ impl Packed {
                 group,
                 scales,
                 sums,
+                qsums,
             } => {
                 let dot = self
                     .dot
@@ -478,7 +527,8 @@ impl Packed {
                             n,
                             panel(p).as_ptr(),
                             &scales[columns.clone()],
-                            &sums[columns],
+                            &sums[columns.clone()],
+                            &qsums[columns],
                         )
                     }
                 });
@@ -579,6 +629,9 @@ fn with_wide<R>(f: impl FnOnce(*mut f32) -> R) -> R {
 const MR512: usize = 12;
 const MR256: usize = 6;
 const MR128: usize = 6;
+/// Rows per tile of the portable kernel: 4 rows × 8 columns (two 4-lane
+/// vectors of the baseline, SSE2 on x86-64) = 8 accumulator registers.
+const MR_PORTABLE: usize = 4;
 
 /// Panel rows (`k`) per block: a block of an f32 weight panel (32 KB) stays
 /// in L1 while every row tile is multiplied with it.
@@ -603,7 +656,7 @@ impl<'a> Rows<'a> {
             Isa::X86V4 => MR512,
             Isa::X86V3 => MR256,
             Isa::Neon => MR128,
-            Isa::Portable => 0,
+            Isa::Portable => MR_PORTABLE,
         };
         let mut packed = Vec::new();
         if mr > 0 {
@@ -670,6 +723,7 @@ fn low_rows(dot: Dot) -> usize {
         Dot::Amx => 16,
         Dot::Avx512 => MR_DOT,
         Dot::Mmla => MR_MMLA,
+        Dot::Sdot => MR_SDOT,
     }
 }
 
@@ -677,6 +731,9 @@ fn low_rows(dot: Dot) -> usize {
 const MR_DOT: usize = 12;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 const MR_MMLA: usize = 6;
+/// Rows per tile of the `sdot` kernel: three registers of 4 rows' steps.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const MR_SDOT: usize = 12;
 
 /// A tile of rows with its scales and minima.
 type TileOf<'a, T> = (&'a mut [T], (&'a mut [f32], &'a mut [f32]));
@@ -822,8 +879,8 @@ impl Low<u8> {
     /// (`sums` holds `sw[c]·Σ w`).
     ///
     /// # Safety
-    /// As [`Low::panel_bf16`], for an int8 panel; `scales` and `sums` hold
-    /// NR columns.
+    /// As [`Low::panel_bf16`], for an int8 panel; `scales`, `sums` and
+    /// `qsums` (each column's `Σ w`) hold NR columns.
     unsafe fn panel_int8(
         &self,
         dst: *mut f32,
@@ -831,9 +888,12 @@ impl Low<u8> {
         b: *const u8,
         scales: &[f32],
         sums: &[f32],
+        qsums: &[i32],
     ) {
-        assert!(scales.len() >= NR && sums.len() >= NR);
+        assert!(scales.len() >= NR && sums.len() >= NR && qsums.len() >= NR);
         let a = self.packed.as_ptr();
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = qsums;
         let columns: Scales = Some((&self.scales, &self.mins, scales, sums));
         // SAFETY: as documented; the tiles cover m rows of k_pad.
         unsafe {
@@ -844,6 +904,10 @@ impl Low<u8> {
                 Dot::Avx512 => x86::panel_vnni(dst, dst_rs, self, b, scales, sums),
                 #[cfg(target_arch = "aarch64")]
                 Dot::Mmla => neon::panel_i8mm(dst, dst_rs, a, self.m, b, self.k_pad, columns),
+                #[cfg(target_arch = "aarch64")]
+                Dot::Sdot => {
+                    neon::panel_sdot(dst, dst_rs, a, self.m, b, self.k_pad, columns, qsums)
+                }
                 #[allow(unreachable_patterns)]
                 _ => unreachable!("{:?} on this architecture", self.dot),
             }
@@ -887,12 +951,14 @@ unsafe fn panel_product(
         let b = b.as_ptr();
         // SAFETY: the CPU has the features (isa()); the packed tiles cover
         // m rows of k; bounds of dst as documented; `wide` holds KC·NR f32.
-        let run = |wide| unsafe {
-            match (rows.isa, half) {
-                (Isa::X86V4, false) => x86::panel_avx512::<false>(dst, dst_rs, a, m, b, k, wide),
-                (Isa::X86V4, true) => x86::panel_avx512::<true>(dst, dst_rs, a, m, b, k, wide),
-                (Isa::X86V3, false) => x86::panel_avx2::<false>(dst, dst_rs, a, m, b, k, wide),
-                (Isa::X86V3, true) => x86::panel_avx2::<true>(dst, dst_rs, a, m, b, k, wide),
+        let run = |wide: Option<*mut f32>| unsafe {
+            match (rows.isa, half, wide) {
+                (Isa::X86V4, false, _) => x86::panel_avx512::<false>(dst, dst_rs, a, m, b, k),
+                (Isa::X86V4, true, None) => x86::panel_avx512::<true>(dst, dst_rs, a, m, b, k),
+                (Isa::X86V4, true, Some(w)) => x86::panel_avx512_wide(dst, dst_rs, a, m, b, k, w),
+                (Isa::X86V3, false, _) => x86::panel_avx2::<false>(dst, dst_rs, a, m, b, k),
+                (Isa::X86V3, true, None) => x86::panel_avx2::<true>(dst, dst_rs, a, m, b, k),
+                (Isa::X86V3, true, Some(w)) => x86::panel_avx2_wide(dst, dst_rs, a, m, b, k, w),
                 _ => unreachable!(),
             }
         };
@@ -914,14 +980,26 @@ unsafe fn panel_product(
     if cols == NR && rows.isa == Isa::Neon {
         let (a, b) = (rows.packed.as_ptr(), b.as_ptr());
         // SAFETY: as above (NEON is in every AArch64 CPU).
-        let run = |wide| unsafe {
-            if half {
-                neon::panel::<true>(dst, dst_rs, a, m, b, k, wide)
-            } else {
-                neon::panel::<false>(dst, dst_rs, a, m, b, k, wide)
+        let run = |wide: Option<*mut f32>| unsafe {
+            match (half, wide) {
+                (true, Some(w)) => neon::panel_wide(dst, dst_rs, a, m, b, k, w),
+                (true, None) => neon::panel::<true>(dst, dst_rs, a, m, b, k),
+                (false, _) => neon::panel::<false>(dst, dst_rs, a, m, b, k),
             }
         };
         if half && widen && m > MR128 {
+            with_wide(|wide| run(Some(wide)));
+        } else {
+            run(None);
+        }
+        return;
+    }
+    if cols == NR && rows.isa == Isa::Portable {
+        let run = |wide| {
+            // SAFETY: as documented; `wide` holds KC·NR f32.
+            unsafe { portable::panel(dst, dst_rs, rows.packed.as_ptr(), m, b, k, half, wide) }
+        };
+        if half && widen && m > MR_PORTABLE {
             with_wide(|wide| run(Some(wide)));
         } else {
             run(None);
@@ -944,6 +1022,140 @@ unsafe fn panel_product(
             for (c, d) in row.iter_mut().enumerate() {
                 *d += a * weight(kk, c);
             }
+        }
+    }
+}
+
+/// The portable kernel: plain code the compiler vectorises for the
+/// target's baseline. A panel is taken 8 columns at a time (two 4-lane
+/// vectors), 4 rows a tile.
+mod portable {
+    use super::{KC, MR_PORTABLE, NR};
+
+    /// An f16 weight as f32, without branches (so loops over it vectorise):
+    /// the magnitude bits moved into an f32 and scaled by 2^112 re-bias the
+    /// exponent, subnormals included. Weights are finite.
+    #[inline(always)]
+    fn widen(h: u16) -> f32 {
+        let h = u32::from(h);
+        let value = f32::from_bits((h & 0x7fff) << 13) * f32::from_bits(0x7780_0000);
+        f32::from_bits(value.to_bits() | ((h & 0x8000) << 16))
+    }
+
+    /// `a` is the packed activations (tiles of MR_PORTABLE rows); `b` a
+    /// panel of f32 or (`half`) f16 weights. With `wide` (KC·NR f32), f16
+    /// weights are widened there a block at a time, for all row tiles.
+    ///
+    /// # Safety
+    /// As `panel_product` documents, for a whole panel.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn panel(
+        dst: *mut f32,
+        dst_rs: usize,
+        a: *const f32,
+        m: usize,
+        b: &[u8],
+        k: usize,
+        half: bool,
+        wide: Option<*mut f32>,
+    ) {
+        for kb in (0..k).step_by(KC) {
+            let kc = KC.min(k - kb);
+            let block = &b[kb * NR * if half { 2 } else { 4 }..];
+            let widened;
+            let weights = match (half, wide) {
+                (false, _) => {
+                    // SAFETY: panels start on cache lines (f32 alignment)
+                    // and hold f32 values as bytes.
+                    let (head, f32s, _) = unsafe { block[..kc * NR * 4].align_to::<f32>() };
+                    assert!(head.is_empty());
+                    Weights::F32(f32s)
+                }
+                (true, None) => Weights::F16(block[..kc * NR * 2].as_chunks::<2>().0),
+                (true, Some(wide)) => {
+                    // SAFETY: the buffer holds KC·NR f32, only this call's.
+                    widened = unsafe { std::slice::from_raw_parts_mut(wide, kc * NR) };
+                    for (w, h) in widened.iter_mut().zip(block.as_chunks::<2>().0) {
+                        *w = widen(u16::from_le_bytes(*h));
+                    }
+                    Weights::Wide(widened)
+                }
+            };
+            for r0 in (0..m).step_by(MR_PORTABLE) {
+                // SAFETY: tile r0 / MR_PORTABLE of a starts at r0·k (tiles
+                // of MR_PORTABLE rows of k), step kb·MR_PORTABLE.
+                let a = unsafe {
+                    std::slice::from_raw_parts(a.add(r0 * k + kb * MR_PORTABLE), kc * MR_PORTABLE)
+                };
+                let rows = (m - r0).min(MR_PORTABLE);
+                for c0 in (0..NR).step_by(8) {
+                    let d = dst.wrapping_add(r0 * dst_rs + c0);
+                    // SAFETY: rows r0..r0+rows of dst, columns c0..c0+8.
+                    unsafe {
+                        match weights {
+                            Weights::F32(w) | Weights::Wide(w) => {
+                                tile(d, dst_rs, a, |at| w[at], c0, rows)
+                            }
+                            Weights::F16(w) => tile(
+                                d,
+                                dst_rs,
+                                a,
+                                |at| widen(u16::from_le_bytes(w[at])),
+                                c0,
+                                rows,
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A block of a panel's weights, as stored or widened.
+    enum Weights<'a> {
+        F32(&'a [f32]),
+        F16(&'a [[u8; 2]]),
+        Wide(&'a [f32]),
+    }
+
+    /// MR_PORTABLE rows (`rows` real) of 8 columns from `c0`; `w(i)` is the
+    /// block's weight i (step i / NR, column i % NR).
+    ///
+    /// # Safety
+    /// `dst` valid for `rows` rows (stride `dst_rs`) of 8 columns.
+    #[inline(always)]
+    unsafe fn tile(
+        dst: *mut f32,
+        dst_rs: usize,
+        a: &[f32],
+        w: impl Fn(usize) -> f32,
+        c0: usize,
+        rows: usize,
+    ) {
+        let mut acc = [[0.0f32; 8]; MR_PORTABLE];
+        for (r, acc) in acc.iter_mut().enumerate().take(rows) {
+            // SAFETY: as documented.
+            *acc = unsafe { dst.add(r * dst_rs).cast::<[f32; 8]>().read_unaligned() };
+        }
+        let steps = a.len() / MR_PORTABLE;
+        for (kk, x) in a
+            .as_chunks::<MR_PORTABLE>()
+            .0
+            .iter()
+            .enumerate()
+            .take(steps)
+        {
+            let at = kk * NR + c0;
+            let bv: [f32; 8] = std::array::from_fn(|j| w(at + j));
+            for (acc, x) in acc.iter_mut().zip(x) {
+                for (o, b) in acc.iter_mut().zip(bv) {
+                    *o += x * b;
+                }
+            }
+        }
+        for (r, acc) in acc.iter().enumerate().take(rows) {
+            // SAFETY: as documented.
+            unsafe { dst.add(r * dst_rs).cast::<[f32; 8]>().write_unaligned(*acc) };
         }
     }
 }
@@ -980,6 +1192,27 @@ mod x86 {
         };
     }
 
+    /// [`f16_bits`](super::f16_bits) of each value, 8 at a time
+    /// (`vcvtps2ph`, rounding to nearest even).
+    ///
+    /// # Safety
+    /// The CPU has F16C; `out` holds as many values as `values`.
+    #[target_feature(enable = "avx,f16c")]
+    pub(super) unsafe fn halves(out: &mut [u16], values: &[f32]) {
+        let ((v, v_rest), (h, h_rest)) = (values.as_chunks::<8>(), out.as_chunks_mut::<8>());
+        for (v, h) in v.iter().zip(h) {
+            // SAFETY: 8 values each.
+            unsafe {
+                let x = _mm256_loadu_ps(v.as_ptr());
+                let bits = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(x);
+                _mm_storeu_si128(h.as_mut_ptr().cast(), bits);
+            }
+        }
+        for (h, v) in h_rest.iter_mut().zip(v_rest) {
+            *h = super::f16_bits(*v);
+        }
+    }
+
     /// 16 weights of a panel row as f32.
     #[target_feature(enable = "avx512f")]
     #[inline]
@@ -995,8 +1228,7 @@ mod x86 {
     }
 
     /// `a` is the packed activations (tiles of MR512 rows); `b` a panel of
-    /// f32 or (H) f16 weights. With `wide` (KC·NR f32), f16 weights are
-    /// widened there a block at a time, for all row tiles.
+    /// f32 or (H) f16 weights.
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn panel_avx512<const H: bool>(
         dst: *mut f32,
@@ -1005,7 +1237,6 @@ mod x86 {
         m: usize,
         b: *const u8,
         k: usize,
-        wide: Option<*mut f32>,
     ) {
         const MR: usize = MR512;
         let size = if H { 2 } else { 4 };
@@ -1015,20 +1246,6 @@ mod x86 {
             for kb in (0..k).step_by(KC) {
                 let kc = KC.min(k - kb);
                 let bk = b.add(kb * NR * size);
-                if let Some(wide) = wide.filter(|_| H) {
-                    for i in (0..kc * NR).step_by(16) {
-                        _mm512_store_ps(wide.add(i), load16::<true>(bk.add(i * 2)));
-                    }
-                    let mut r = 0;
-                    while r + MR <= m {
-                        let ar = a.add(r * k + kb * MR);
-                        tile512::<MR, false>(dst.add(r * dst_rs), dst_rs, ar, wide.cast(), kc);
-                        r += MR;
-                    }
-                    let (d, ar, w) = (dst.add(r * dst_rs), a.add(r * k + kb * MR), wide.cast());
-                    remainder!(m - r, tile512, false, (d, dst_rs, ar, w, kc), 1 2 3 4 5 6 7 8 9 10 11);
-                    continue;
-                }
                 let mut r = 0;
                 while r + MR <= m {
                     tile512::<MR, H>(dst.add(r * dst_rs), dst_rs, a.add(r * k + kb * MR), bk, kc);
@@ -1036,6 +1253,40 @@ mod x86 {
                 }
                 let (d, ar) = (dst.add(r * dst_rs), a.add(r * k + kb * MR));
                 remainder!(m - r, tile512, H, (d, dst_rs, ar, bk, kc), 1 2 3 4 5 6 7 8 9 10 11);
+            }
+        }
+    }
+
+    /// As [`panel_avx512`] for f16 weights, widened a block at a time into
+    /// `wide` (KC·NR f32) for all row tiles. (A function of its own, so the
+    /// f32 kernels compile as before.)
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn panel_avx512_wide(
+        dst: *mut f32,
+        dst_rs: usize,
+        a: *const f32,
+        m: usize,
+        b: *const u8,
+        k: usize,
+        wide: *mut f32,
+    ) {
+        const MR: usize = MR512;
+        // SAFETY: as panel_avx512; `wide` holds KC·NR f32, 64-byte aligned.
+        unsafe {
+            for kb in (0..k).step_by(KC) {
+                let kc = KC.min(k - kb);
+                let bk = b.add(kb * NR * 2);
+                for i in (0..kc * NR).step_by(16) {
+                    _mm512_store_ps(wide.add(i), load16::<true>(bk.add(i * 2)));
+                }
+                let mut r = 0;
+                while r + MR <= m {
+                    let ar = a.add(r * k + kb * MR);
+                    tile512::<MR, false>(dst.add(r * dst_rs), dst_rs, ar, wide.cast(), kc);
+                    r += MR;
+                }
+                let (d, ar, w) = (dst.add(r * dst_rs), a.add(r * k + kb * MR), wide.cast());
+                remainder!(m - r, tile512, false, (d, dst_rs, ar, w, kc), 1 2 3 4 5 6 7 8 9 10 11);
             }
         }
     }
@@ -1088,8 +1339,7 @@ mod x86 {
         }
     }
 
-    /// `a` is the packed activations (tiles of MR256 rows); `wide` as for
-    /// [`panel_avx512`].
+    /// `a` is the packed activations (tiles of MR256 rows).
     #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) unsafe fn panel_avx2<const H: bool>(
         dst: *mut f32,
@@ -1098,7 +1348,6 @@ mod x86 {
         m: usize,
         b: *const u8,
         k: usize,
-        wide: Option<*mut f32>,
     ) {
         const MR: usize = MR256;
         let size = if H { 2 } else { 4 };
@@ -1106,24 +1355,6 @@ mod x86 {
         unsafe {
             for kb in (0..k).step_by(KC) {
                 let kc = KC.min(k - kb);
-                if let Some(wide) = wide.filter(|_| H) {
-                    let bk = b.add(kb * NR * 2);
-                    for i in (0..kc * NR).step_by(8) {
-                        _mm256_store_ps(wide.add(i), load8::<true>(bk.add(i * 2)));
-                    }
-                    for half in [0, 16] {
-                        let bk = wide.add(half).cast::<u8>();
-                        let mut r = 0;
-                        while r + MR <= m {
-                            let ar = a.add(r * k + kb * MR);
-                            tile256::<MR, false>(dst.add(r * dst_rs + half), dst_rs, ar, bk, kc);
-                            r += MR;
-                        }
-                        let (d, ar) = (dst.add(r * dst_rs + half), a.add(r * k + kb * MR));
-                        remainder!(m - r, tile256, false, (d, dst_rs, ar, bk, kc), 1 2 3 4 5);
-                    }
-                    continue;
-                }
                 for half in [0, 16] {
                     let bk = b.add((kb * NR + half) * size);
                     let mut r = 0;
@@ -1139,6 +1370,42 @@ mod x86 {
                     }
                     let (d, ar) = (dst.add(r * dst_rs + half), a.add(r * k + kb * MR));
                     remainder!(m - r, tile256, H, (d, dst_rs, ar, bk, kc), 1 2 3 4 5);
+                }
+            }
+        }
+    }
+
+    /// As [`panel_avx2`] for f16 weights widened a block at a time (see
+    /// [`panel_avx512_wide`]).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn panel_avx2_wide(
+        dst: *mut f32,
+        dst_rs: usize,
+        a: *const f32,
+        m: usize,
+        b: *const u8,
+        k: usize,
+        wide: *mut f32,
+    ) {
+        const MR: usize = MR256;
+        // SAFETY: as panel_avx512_wide.
+        unsafe {
+            for kb in (0..k).step_by(KC) {
+                let kc = KC.min(k - kb);
+                let bk = b.add(kb * NR * 2);
+                for i in (0..kc * NR).step_by(8) {
+                    _mm256_store_ps(wide.add(i), load8::<true>(bk.add(i * 2)));
+                }
+                for half in [0, 16] {
+                    let bk = wide.add(half).cast::<u8>();
+                    let mut r = 0;
+                    while r + MR <= m {
+                        let ar = a.add(r * k + kb * MR);
+                        tile256::<MR, false>(dst.add(r * dst_rs + half), dst_rs, ar, bk, kc);
+                        r += MR;
+                    }
+                    let (d, ar) = (dst.add(r * dst_rs + half), a.add(r * k + kb * MR));
+                    remainder!(m - r, tile256, false, (d, dst_rs, ar, bk, kc), 1 2 3 4 5);
                 }
             }
         }
@@ -1628,7 +1895,48 @@ mod neon {
     use std::arch::aarch64::*;
     use std::arch::asm;
 
-    use super::{KC, MR_MMLA, MR128, NR, Scales};
+    use super::{KC, MR_MMLA, MR_SDOT, MR128, NR, Scales};
+
+    /// A tile of `min(rows, MR128)` rows (the last may have fewer).
+    macro_rules! rows {
+        ($rows:expr, $tile:ident, $h:tt, $args:tt) => {
+            match $rows {
+                1 => $tile::<$h, 1> $args,
+                2 => $tile::<$h, 2> $args,
+                3 => $tile::<$h, 3> $args,
+                4 => $tile::<$h, 4> $args,
+                5 => $tile::<$h, 5> $args,
+                _ => $tile::<$h, MR128> $args,
+            }
+        };
+    }
+
+    /// [`f16_bits`](super::f16_bits) of each value, 4 at a time (`fcvtn`,
+    /// in every AArch64 CPU, rounding as FPCR says: to nearest even unless
+    /// a program changed it; assembly as for `load4`).
+    ///
+    /// # Safety
+    /// `out` holds as many values as `values`.
+    pub(super) unsafe fn halves(out: &mut [u16], values: &[f32]) {
+        let ((v, v_rest), (h, h_rest)) = (values.as_chunks::<4>(), out.as_chunks_mut::<4>());
+        for (v, h) in v.iter().zip(h) {
+            // SAFETY: 4 values each.
+            unsafe {
+                let x = vld1q_f32(v.as_ptr());
+                let bits: uint16x4_t;
+                asm!(
+                    "fcvtn {0:v}.4h, {1:v}.4s",
+                    out(vreg) bits,
+                    in(vreg) x,
+                    options(pure, nomem, nostack),
+                );
+                vst1_u16(h.as_mut_ptr(), bits);
+            }
+        }
+        for (h, v) in h_rest.iter_mut().zip(v_rest) {
+            *h = super::f16_bits(*v);
+        }
+    }
 
     /// Four f16 weights as f32 (`fcvtl`, in every AArch64 CPU; inline
     /// assembly, as Rust's intrinsic for it asks for the FP16 extension,
@@ -1666,7 +1974,6 @@ mod neon {
         m: usize,
         b: *const u8,
         k: usize,
-        wide: Option<*mut f32>,
     ) {
         let size = if H { 2 } else { 4 };
         // SAFETY: rows r..r+R are below m; panel rows kb..kb+kc below k;
@@ -1674,64 +1981,69 @@ mod neon {
         unsafe {
             for kb in (0..k).step_by(KC) {
                 let kc = KC.min(k - kb);
-                if let Some(wide) = wide.filter(|_| H) {
-                    let bk = b.add(kb * NR * 2);
-                    for i in (0..kc * NR).step_by(4) {
-                        vst1q_f32(wide.add(i), load4::<true>(bk.add(i * 2)));
-                    }
-                    for half in [0, 16] {
-                        let bk = wide.add(half).cast::<u8>();
-                        let mut r = 0;
-                        while r < m {
-                            let rows = (m - r).min(MR128);
-                            let ar = a.add(r * k + kb * MR128);
-                            tile::<false>(dst.add(r * dst_rs + half), dst_rs, ar, bk, kc, rows);
-                            r += MR128;
-                        }
-                    }
-                    continue;
-                }
                 for half in [0, 16] {
                     let bk = b.add((kb * NR + half) * size);
                     let mut r = 0;
-                    while r + MR128 <= m {
-                        tile::<H>(
-                            dst.add(r * dst_rs + half),
-                            dst_rs,
-                            a.add(r * k + kb * MR128),
-                            bk,
-                            kc,
-                            MR128,
-                        );
+                    while r < m {
+                        let (d, ar) = (dst.add(r * dst_rs + half), a.add(r * k + kb * MR128));
+                        rows!(m - r, tile, H, (d, dst_rs, ar, bk, kc));
                         r += MR128;
-                    }
-                    if r < m {
-                        tile::<H>(
-                            dst.add(r * dst_rs + half),
-                            dst_rs,
-                            a.add(r * k + kb * MR128),
-                            bk,
-                            kc,
-                            m - r,
-                        );
                     }
                 }
             }
         }
     }
 
-    /// Up to MR128 rows (`rows` real) of 16 columns: 24 accumulators, four
-    /// rows' inputs in one register and two in another, multiplied by lane.
+    /// As [`panel`] for f16 weights, widened a block at a time into `wide`
+    /// (KC·NR f32) for all row tiles.
+    ///
+    /// # Safety
+    /// As `panel_product` documents; `wide` holds KC·NR f32.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn panel_wide(
+        dst: *mut f32,
+        dst_rs: usize,
+        a: *const f32,
+        m: usize,
+        b: *const u8,
+        k: usize,
+        wide: *mut f32,
+    ) {
+        // SAFETY: as panel.
+        unsafe {
+            for kb in (0..k).step_by(KC) {
+                let kc = KC.min(k - kb);
+                let bk = b.add(kb * NR * 2);
+                for i in (0..kc * NR).step_by(4) {
+                    vst1q_f32(wide.add(i), load4::<true>(bk.add(i * 2)));
+                }
+                for half in [0, 16] {
+                    let bk = wide.add(half).cast::<u8>();
+                    let mut r = 0;
+                    while r < m {
+                        let (d, ar) = (dst.add(r * dst_rs + half), a.add(r * k + kb * MR128));
+                        rows!(m - r, tile, false, (d, dst_rs, ar, bk, kc));
+                        r += MR128;
+                    }
+                }
+            }
+        }
+    }
+
+    /// R ≤ MR128 rows of 16 columns: up to 24 accumulators, four rows'
+    /// inputs in one register and two in another, multiplied by lane (a
+    /// last tile of fewer rows, as one text's [CLS] row, multiplies only
+    /// those).
     #[target_feature(enable = "neon")]
     #[inline]
-    unsafe fn tile<const H: bool>(
+    unsafe fn tile<const H: bool, const R: usize>(
         dst: *mut f32,
         dst_rs: usize,
         a: *const f32,
         b: *const u8,
         kc: usize,
-        rows: usize,
     ) {
+        let rows = R;
         let size = if H { 2 } else { 4 };
         // SAFETY: the caller keeps `rows` rows of dst (16 columns), kc
         // packed steps of a (MR128 values each; padding rows are zero) and
@@ -1751,11 +2063,21 @@ mod neon {
                 let y = vld1_f32(a.add(kk * MR128 + 4));
                 for v in 0..4 {
                     acc[0][v] = vfmaq_laneq_f32::<0>(acc[0][v], bv[v], x);
-                    acc[1][v] = vfmaq_laneq_f32::<1>(acc[1][v], bv[v], x);
-                    acc[2][v] = vfmaq_laneq_f32::<2>(acc[2][v], bv[v], x);
-                    acc[3][v] = vfmaq_laneq_f32::<3>(acc[3][v], bv[v], x);
-                    acc[4][v] = vfmaq_lane_f32::<0>(acc[4][v], bv[v], y);
-                    acc[5][v] = vfmaq_lane_f32::<1>(acc[5][v], bv[v], y);
+                    if R > 1 {
+                        acc[1][v] = vfmaq_laneq_f32::<1>(acc[1][v], bv[v], x);
+                    }
+                    if R > 2 {
+                        acc[2][v] = vfmaq_laneq_f32::<2>(acc[2][v], bv[v], x);
+                    }
+                    if R > 3 {
+                        acc[3][v] = vfmaq_laneq_f32::<3>(acc[3][v], bv[v], x);
+                    }
+                    if R > 4 {
+                        acc[4][v] = vfmaq_lane_f32::<0>(acc[4][v], bv[v], y);
+                    }
+                    if R > 5 {
+                        acc[5][v] = vfmaq_lane_f32::<1>(acc[5][v], bv[v], y);
+                    }
                 }
             }
             for (r, acc) in acc.iter().enumerate().take(rows) {
@@ -1799,6 +2121,93 @@ mod neon {
     ) {
         // SAFETY: as documented.
         unsafe { panel_mmla::<true>(dst, dst_rs, a, m, b, k_pad, scales) }
+    }
+
+    /// One int8 panel for all rows with `sdot` (signed bytes only, so the
+    /// activations' bytes q are taken as q - 128 and the 128·Σw it leaves
+    /// out added back to the exact integer sums, which are then those of the
+    /// other int8 kernels): tiles of MR_SDOT rows × 8 columns, a weight
+    /// register holding 4 columns' 4 inputs, an activation register 4 rows'
+    /// (by lane).
+    ///
+    /// # Safety
+    /// The CPU has DotProd; `a` holds tiles of MR_SDOT rows (groups of 4
+    /// bytes, rows past m zero), the panel `k_pad` inputs in groups of 4;
+    /// `dst` valid for m rows (stride `dst_rs`) of NR columns; `scales`
+    /// given; `qsums` holds NR columns' `Σ w`.
+    #[target_feature(enable = "neon,dotprod")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn panel_sdot(
+        dst: *mut f32,
+        dst_rs: usize,
+        a: *const u8,
+        m: usize,
+        b: *const u8,
+        k_pad: usize,
+        scales: Scales,
+        qsums: &[i32],
+    ) {
+        let (sx, mins, sw, sums) = scales.expect("int8 scales");
+        let steps = k_pad / 4;
+        // SAFETY: as documented; tile t of a starts at t·MR_SDOT·k_pad.
+        unsafe {
+            let mut r = 0;
+            while r < m {
+                let rows = (m - r).min(MR_SDOT);
+                for c0 in (0..NR).step_by(8) {
+                    let mut acc = [[vdupq_n_s32(0); 2]; MR_SDOT];
+                    let at = a.add(r * k_pad);
+                    for step in 0..steps {
+                        let flip = vdupq_n_u8(0x80);
+                        let av: [int8x16_t; 3] = std::array::from_fn(|i| {
+                            vreinterpretq_s8_u8(veorq_u8(
+                                vld1q_u8(at.add((step * MR_SDOT + 4 * i) * 4)),
+                                flip,
+                            ))
+                        });
+                        let bs = b.add((step * NR + c0) * 4);
+                        let bv = [vld1q_s8(bs.cast()), vld1q_s8(bs.add(16).cast())];
+                        macro_rules! sdot {
+                            ($lane:literal) => {
+                                for (i, a) in av.iter().enumerate() {
+                                    for (h, b) in bv.iter().enumerate() {
+                                        asm!(
+                                            concat!("sdot {acc:v}.4s, {b:v}.16b, {a:v}.4b[", $lane, "]"),
+                                            acc = inout(vreg) acc[4 * i + $lane][h],
+                                            b = in(vreg) *b,
+                                            a = in(vreg) *a,
+                                            options(pure, nomem, nostack),
+                                        );
+                                    }
+                                }
+                            };
+                        }
+                        sdot!(0);
+                        sdot!(1);
+                        sdot!(2);
+                        sdot!(3);
+                    }
+                    let back = [
+                        vmulq_n_s32(vld1q_s32(qsums.as_ptr().add(c0)), 128),
+                        vmulq_n_s32(vld1q_s32(qsums.as_ptr().add(c0 + 4)), 128),
+                    ];
+                    for (rr, acc) in acc.iter().enumerate().take(rows) {
+                        let row = r + rr;
+                        let min = mins[row];
+                        for (h, v) in acc.iter().enumerate() {
+                            let c = c0 + 4 * h;
+                            let d = dst.add(row * dst_rs + c);
+                            let v = vcvtq_f32_s32(vaddq_s32(*v, back[h]));
+                            let w = vld1q_f32(sw.as_ptr().add(c));
+                            let offset = vld1q_f32(sums.as_ptr().add(c));
+                            let with_offset = vfmaq_n_f32(vld1q_f32(d), offset, min);
+                            vst1q_f32(d, vfmaq_f32(with_offset, v, vmulq_n_f32(w, sx[row])));
+                        }
+                    }
+                }
+                r += MR_SDOT;
+            }
+        }
     }
 
     /// One f16 panel for all rows in three bf16 products, as AMX's
@@ -2275,6 +2684,24 @@ mod tests {
             } else {
                 assert_eq!(f16_bits(v), h, "{h:#06x}");
             }
+        }
+        // Many at a time (the CPU's conversions, where it has them) as one
+        // at a time: a sweep of f32 values, ties and every binary16 value.
+        let mut values: Vec<f32> = [1.0 + 1.0 / 2048.0, 1.0 + 3.0 / 2048.0, 65520.0, 65519.0]
+            .into_iter()
+            .chain([f32::INFINITY, f32::NEG_INFINITY, 2f32.powi(-25) * 1.5])
+            .chain((0..=u16::MAX).map(f16_value).filter(|v| !v.is_nan()))
+            .chain(
+                (0..0x7f80_0000u32)
+                    .step_by(0x1_2345)
+                    .flat_map(|x| [f32::from_bits(x), -f32::from_bits(x)]),
+            )
+            .collect();
+        // A remainder past whole vectors too (of 8 and of 4).
+        values.truncate(values.len() / 8 * 8 - 3);
+        let many = halves(&values);
+        for (v, h) in values.iter().zip(many) {
+            assert_eq!(h, f16_bits(*v), "{v:e}");
         }
         // Rounding: ties to even, overflow, underflow, subnormals.
         assert_eq!(f16_bits(1.0 + 1.0 / 2048.0), 0x3c00);

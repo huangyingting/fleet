@@ -10,6 +10,7 @@ publish.workspace = true
 wafi-common = { path = "../wafi-common" }
 anyhow.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 regex = "1"
 rayon = "1"
 memmap2 = "0.9"

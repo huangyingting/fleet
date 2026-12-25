@@ -346,22 +346,6 @@ impl Model {
                 pos_key,
             });
         }
-        // How the products of the precisions in use run is measured now
-        // (once each), not at the first text.
-        for linear in layers
-            .iter()
-            .flat_map(|l| [&l.qkv, &l.attn_out, &l.intermediate, &l.output])
-        {
-            match linear.weight.precision() {
-                Precision::F16 => {
-                    crate::cpu::f16_choice();
-                }
-                precision @ (Precision::Bf16 | Precision::Int8) => {
-                    crate::cpu::dot_choice(precision);
-                }
-                Precision::F32 => {}
-            }
-        }
         let labels = config.labels.len();
         let pooler = linear("pooler.dense", h, h, Precision::F32)?;
         let classifier = linear("classifier", h, labels, Precision::F32)?;
@@ -385,6 +369,28 @@ impl Model {
             pooler,
             classifier,
         })
+    }
+
+    /// How the encoder's weights are held: the precision asked for, or f16
+    /// where the CPU has no instructions for it (int8 keeps its
+    /// feed-forward output layers in f16 either way).
+    pub fn precision(&self) -> Precision {
+        self.layers
+            .first()
+            .map_or(Precision::F32, |l| l.qkv.weight.precision())
+    }
+
+    /// Start measuring how the products of the precisions in use run (once
+    /// each; in the background unless waited for, see
+    /// [`crate::cpu::prepare`]).
+    pub fn prepare(&self) {
+        for linear in self
+            .layers
+            .iter()
+            .flat_map(|l| [&l.qkv, &l.attn_out, &l.intermediate, &l.output])
+        {
+            crate::cpu::prepare(linear.weight.precision());
+        }
     }
 
     fn embedding(&self, id: u32, out: &mut [f32]) -> anyhow::Result<()> {
