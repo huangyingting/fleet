@@ -368,6 +368,8 @@ struct Buckets {
     lines: Box<[Line]>,
     /// Words per stripe.
     stride: usize,
+    /// Stripes (a power of two).
+    stripes: usize,
     /// Counts per stripe.
     counts: usize,
 }
@@ -386,6 +388,7 @@ impl Buckets {
                 .map(|_| Line::default())
                 .collect(),
             stride: lines * 16,
+            stripes: stripe_count(),
             counts,
         }
     }
@@ -428,8 +431,11 @@ impl Histogram {
     pub fn observe(&self, v: f64) {
         let b = &self.0.value;
         let bounds = &self.0.desc.buckets;
-        let i = bounds.iter().position(|b| v <= *b).unwrap_or(bounds.len());
-        let base = stripe_of_thread(b.lines.len() * 16 / b.stride) * b.stride;
+        // The first bound at or above `v` (`+Inf`'s for NaN): the bounds
+        // below it counted without branches.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        let i = bounds.iter().filter(|b| !(v <= **b)).count();
+        let base = stripe_of_thread(b.stripes) * b.stride;
         b.word(base + i).fetch_add(1, Relaxed);
         let sum = b.word(base + b.counts);
         let mut bits = sum.load(Relaxed);

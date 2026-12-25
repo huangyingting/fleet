@@ -71,6 +71,52 @@ pub mod httpdate {
         Some((field(h)?, field(m)?, field(s)?))
     }
 
+    /// A two-digit year in full (RFC 9110 §5.6.7): in this century, unless
+    /// that is more than 50 years ahead, then in the past one.
+    pub(super) fn full_year(yy: i64) -> i64 {
+        let now = this_year();
+        let year = now - now.rem_euclid(100) + yy;
+        if year > now + 50 { year - 100 } else { year }
+    }
+
+    /// The current year, as this thread last read the clock: again every
+    /// 1024 calls (a date read costs less than the clock), so for a few
+    /// calls after a New Year it may still be the last.
+    fn this_year() -> i64 {
+        use std::cell::Cell;
+        thread_local! {
+            static YEAR: Cell<(u32, i64)> = const { Cell::new((0, 0)) };
+        }
+        YEAR.with(|cached| {
+            let (calls, year) = cached.get();
+            if calls % 1024 != 0 {
+                cached.set((calls.wrapping_add(1), year));
+                return year;
+            }
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let year = civil(secs.div_euclid(86_400)).0;
+            cached.set((calls.wrapping_add(1), year));
+            year
+        })
+    }
+
+    /// The year, month and day of a day since 1970-01-01 (Howard
+    /// Hinnant's `civil_from_days`).
+    fn civil(d: i64) -> (i64, i64, i64) {
+        let z = d + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        (yoe + era * 400 + i64::from(month <= 2), month, day)
+    }
+
     fn at(year: i64, month: &str, day: i64, clock: &str, weekday: usize) -> Option<SystemTime> {
         let month = MONTHS.iter().position(|m| *m == month)? as i64 + 1;
         at_time(year, month, day, time(clock)?, weekday)
@@ -123,10 +169,7 @@ pub mod httpdate {
                 return None;
             };
             let [d, mon, yy] = fields(date, '-')?;
-            // Two-digit years: RFC 9110 has recipients read ones more than
-            // 50 years ahead as the past century; from 70 on is the 1900s.
-            let yy = number(yy, 2..=2)?;
-            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let year = full_year(number(yy, 2..=2)?);
             return at(year, mon, number(d, 2..=2)?, clock, weekday);
         }
         // asctime: the day of the month padded with a space.
@@ -192,11 +235,7 @@ pub mod httpdate {
             if &rest[18..] != b" GMT" {
                 return None;
             }
-            // Two-digit years: RFC 9110 has recipients read ones more
-            // than 50 years ahead as the past century; from 70 on is the
-            // 1900s.
-            let yy = digits(&rest[7..9])?;
-            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let year = full_year(digits(&rest[7..9])?);
             let (day, clock) = (digits(&rest[..2])?, clock(&rest[10..18])?);
             at_time(year, month(&rest[3..6])?, day, clock, weekday)
         })();
@@ -231,16 +270,7 @@ pub mod httpdate {
             .unwrap_or_default()
             .as_secs() as i64;
         let (d, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-        // civil_from_days.
-        let z = d + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097);
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = doy - (153 * mp + 2) / 5 + 1;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = yoe + era * 400 + i64::from(month <= 2);
+        let (year, month, day) = civil(d);
         if !(0..10_000).contains(&year) {
             return format!(
                 "{}, {day:02} {} {year:04} {:02}:{:02}:{:02} GMT",
@@ -645,6 +675,14 @@ mod tests {
             assert_eq!(httpdate::parse(text), Some(t), "{text}");
         }
         assert_eq!(httpdate::format(t), "Sun, 06 Nov 1994 08:49:37 GMT");
+        // Two-digit years: this century unless more than 50 years ahead.
+        let now: i64 = httpdate::format(std::time::SystemTime::now())[12..16]
+            .parse()
+            .unwrap();
+        assert_eq!(httpdate::full_year(now % 100), now);
+        assert_eq!(httpdate::full_year((now + 50) % 100), now + 50);
+        assert_eq!(httpdate::full_year((now + 51) % 100), now - 49);
+        assert_eq!(httpdate::full_year((now + 99) % 100), now - 1);
         let leap = httpdate::parse("Tue, 29 Feb 2000 00:00:00 GMT").unwrap();
         assert_eq!(httpdate::format(leap), "Tue, 29 Feb 2000 00:00:00 GMT");
         for bad in [

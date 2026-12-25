@@ -170,6 +170,17 @@ impl Path {
     }
 }
 
+/// An encoder's output, every byte of which it took from its alphabet
+/// (or `=`), as a string, not checked again: checking measured 4 of 34 ns
+/// encoding 16 bytes of Base64 (quiet Ice Lake VM), the size of keys and
+/// basic credentials.
+fn ascii(out: Vec<u8>) -> String {
+    debug_assert!(out.is_ascii());
+    // SAFETY: callers fill `out` with bytes of their ASCII alphabets only,
+    // so it is valid UTF-8.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
 /// Each character's value as a hexadecimal digit, or 255.
 const HEX_VALUES: [u8; 256] = {
     let mut table = [255; 256];
@@ -215,7 +226,7 @@ pub mod hex {
         for (pair, b) in pairs.iter_mut().zip(&bytes[done..]) {
             *pair = PAIRS[*b as usize];
         }
-        String::from_utf8(out).expect("ASCII")
+        super::ascii(out)
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -294,7 +305,8 @@ pub mod hex {
 /// one without. Decoding is strict, as the encoders write it: padding as
 /// the alphabet has it, no stray characters, unused bits zero. Both
 /// directions go through tables into output sized beforehand, six bytes to
-/// eight characters (or back) at a time where they can; decoding checks
+/// eight characters (or back) at a time: encoding looks up two characters
+/// per 12 bits, decoding or-s four pre-shifted values per group and checks
 /// the characters all at once.
 pub mod base64 {
     use super::Path;
@@ -316,6 +328,44 @@ pub mod base64 {
     const STANDARD_VALUES: [u8; 256] = values(STANDARD);
     const URL_SAFE_VALUES: [u8; 256] = values(URL_SAFE);
 
+    /// The two characters of each 12-bit value: encoding looks up two
+    /// characters at once.
+    const fn pairs(alphabet: &[u8; 64]) -> [[u8; 2]; 4096] {
+        let mut table = [[0; 2]; 4096];
+        let mut v = 0;
+        while v < 4096 {
+            table[v] = [alphabet[v >> 6], alphabet[v & 63]];
+            v += 1;
+        }
+        table
+    }
+
+    /// Each character's value already shifted to its place in a group of
+    /// four (18, 12, 6 or 0 bits), or `0xff00_0000` if not in the
+    /// alphabet: decoding a group is four lookups or-ed, the top byte
+    /// flagging bad characters (Nick Galbreath's modp_b64 tables).
+    const fn place(values: &[u8; 256]) -> [[u32; 256]; 4] {
+        let mut table = [[0; 256]; 4];
+        let mut k = 0;
+        while k < 4 {
+            let mut c = 0;
+            while c < 256 {
+                table[k][c] = match values[c] {
+                    255 => 0xff00_0000,
+                    v => (v as u32) << (18 - 6 * k),
+                };
+                c += 1;
+            }
+            k += 1;
+        }
+        table
+    }
+
+    static STANDARD_PAIRS: [[u8; 2]; 4096] = pairs(STANDARD);
+    static URL_SAFE_PAIRS: [[u8; 2]; 4096] = pairs(URL_SAFE);
+    static STANDARD_PLACED: [[u32; 256]; 4] = place(&STANDARD_VALUES);
+    static URL_SAFE_PLACED: [[u32; 256]; 4] = place(&URL_SAFE_VALUES);
+
     #[derive(Debug, PartialEq, Eq)]
     pub struct Error;
 
@@ -335,35 +385,45 @@ pub mod base64 {
             (n, false) => triples.len() * 4 + n + 1,
         };
         let mut out = vec![b'='; len];
-        let done = path.base64_encode(bytes, &mut out, alphabet);
+        // The kernels pay from 28 bytes on (measured).
+        let done = match bytes.len() {
+            28.. => path.base64_encode(bytes, &mut out, alphabet),
+            _ => 0,
+        };
         encode_rest(&bytes[done..], &mut out[done / 3 * 4..], alphabet);
-        String::from_utf8(out).expect("ASCII")
+        super::ascii(out)
     }
 
     /// `bytes` into `out` (sized for them, padding already in place).
     fn encode_rest(bytes: &[u8], out: &mut [u8], alphabet: &[u8; 64]) {
+        let pairs = match alphabet[62] {
+            b'+' => &STANDARD_PAIRS,
+            _ => &URL_SAFE_PAIRS,
+        };
         let (triples, rest) = bytes.as_chunks::<3>();
         let char = |v: u64, shift: u32| alphabet[(v >> shift & 63) as usize];
-        // Four times eight bytes read (six used, the last while two more
-        // follow), to thirty-two characters; then three bytes to four.
-        let blocks = bytes.len().saturating_sub(2) / 24;
-        let (out_blocks, _) = out.as_chunks_mut::<32>();
-        for (k, block) in out_blocks[..blocks].iter_mut().enumerate() {
-            let input: &[u8; 26] = bytes[24 * k..][..26].try_into().expect("26 bytes");
-            let (eights, _) = block.as_chunks_mut::<8>();
-            for (j, eight) in eights.iter_mut().enumerate() {
-                let word: [u8; 8] = input[6 * j..][..8].try_into().expect("8 bytes");
-                let v = u64::from_be_bytes(word);
-                for (i, c) in eight.iter_mut().enumerate() {
-                    *c = char(v, 58 - 6 * i as u32);
-                }
-            }
+        let pair = |v: u64, shift: u32| pairs[(v >> shift & 0xfff) as usize];
+        // Twelve bytes (two words, eight bytes read for six used each) to
+        // sixteen characters, two by two; then three bytes to four.
+        let wide = bytes.len().saturating_sub(4) / 12;
+        let (sixteens, _) = out.as_chunks_mut::<16>();
+        for (k, sixteen) in sixteens[..wide].iter_mut().enumerate() {
+            let word =
+                |at: usize| u64::from_be_bytes(bytes[at..][..8].try_into().expect("8 bytes"));
+            let (v, w) = (word(12 * k), word(12 * k + 6));
+            let [a, b, c, d] = [pair(v, 52), pair(v, 40), pair(v, 28), pair(v, 16)];
+            let [e, f, g, h] = [pair(w, 52), pair(w, 40), pair(w, 28), pair(w, 16)];
+            *sixteen = [
+                a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1], e[0], e[1], f[0], f[1], g[0], g[1],
+                h[0], h[1],
+            ];
         }
-        let wide = 4 * blocks;
+        let wide = 2 * wide;
         let quads = out[8 * wide..].as_chunks_mut::<4>().0;
         for (quad, [a, b, c]) in quads.iter_mut().zip(&triples[2 * wide..]) {
             let v = u64::from(*a) << 16 | u64::from(*b) << 8 | u64::from(*c);
-            *quad = [char(v, 18), char(v, 12), char(v, 6), char(v, 0)];
+            let [a, b] = [pair(v, 12), pair(v, 0)];
+            *quad = [a[0], a[1], b[0], b[1]];
         }
         if let [a, more @ ..] = rest {
             let v = u64::from(*a) << 16 | u64::from(more.first().copied().unwrap_or(0)) << 8;
@@ -397,13 +457,19 @@ pub mod base64 {
         if rest.len() == 1 {
             return Err(Error);
         }
-        let mut out = vec![0; quads.len() * 3 + rest.len().saturating_sub(1)];
-        // Below 32 characters the plain code is as fast.
+        let len = quads.len() * 3 + rest.len().saturating_sub(1);
+        // Short texts are appended to the output, which then needs no
+        // zeroing first (`calloc`); longer ones are written into it, which
+        // is faster per byte, by the kernels where the CPU has them (all
+        // measured: 64 characters is about where each starts to pay).
         let full = quads.as_flattened();
-        let (done, good) = match full.len() {
-            32.. => path.base64_decode(full, &mut out, alphabet, values),
-            _ => (0, true),
-        };
+        if full.len() < 64 {
+            return decode_plain(body, len, values);
+        }
+        // Filled with a non-zero byte, which allocates plainly (zeros make
+        // it `calloc`, slower for short outputs); every byte is written.
+        let mut out = vec![0xff; len];
+        let (done, good) = path.base64_decode(full, &mut out, alphabet, values);
         if !good {
             return Err(Error);
         }
@@ -411,47 +477,104 @@ pub mod base64 {
         Ok(out)
     }
 
-    /// `body` (unpadded) into `out` (sized for it).
-    fn decode_rest(body: &[u8], out: &mut [u8], values: &[u8; 256]) -> Result<(), Error> {
+    /// The pre-shifted tables for the alphabet of `values`.
+    fn placed(values: &[u8; 256]) -> &'static [[u32; 256]; 4] {
+        match values[usize::from(b'+')] {
+            62 => &STANDARD_PLACED,
+            _ => &URL_SAFE_PLACED,
+        }
+    }
+
+    /// A group of four characters' 24 bits (top byte set if one is bad).
+    fn group(placed: &[[u32; 256]; 4], q: &[u8; 4]) -> u32 {
+        placed[0][q[0] as usize]
+            | placed[1][q[1] as usize]
+            | placed[2][q[2] as usize]
+            | placed[3][q[3] as usize]
+    }
+
+    /// The last 2 or 3 characters' one or two bytes (as `group`); the bits
+    /// past the last byte must be zero (one encoding each).
+    fn last(placed: &[[u32; 256]; 4], rest: &[u8]) -> Result<u32, Error> {
+        let mut v = 0;
+        for (k, &c) in rest.iter().enumerate() {
+            v |= placed[k][c as usize];
+        }
+        let bytes = rest.len() - 1;
+        if v << (8 * bytes) & 0x00ff_ffff != 0 {
+            return Err(Error);
+        }
+        Ok(v)
+    }
+
+    /// `body` (unpadded), appended to output of `len` bytes reserved.
+    fn decode_plain(body: &[u8], len: usize, values: &[u8; 256]) -> Result<Vec<u8>, Error> {
+        let placed = placed(values);
         let (quads, rest) = body.as_chunks::<4>();
-        // The values or-ed: above 63 if any character is not in the
-        // alphabet.
+        let mut out = Vec::with_capacity(len);
         let mut bad = 0;
         // Eight characters to six bytes, then four to three.
         let (pairs, odd) = quads.as_chunks::<2>();
-        for (six, pair) in out.as_chunks_mut::<6>().0.iter_mut().zip(pairs) {
-            let mut v = 0;
-            for c in pair.as_flattened() {
-                let d = values[*c as usize];
-                bad |= d;
-                v = v << 6 | u64::from(d);
-            }
-            six.copy_from_slice(&v.to_be_bytes()[2..]);
+        for [a, b] in pairs {
+            let (a, b) = (group(placed, a), group(placed, b));
+            bad |= a | b;
+            let v = u64::from(a) << 24 | u64::from(b);
+            out.extend_from_slice(&v.to_be_bytes()[2..]);
         }
-        let (triples, tail) = out[6 * pairs.len()..].as_chunks_mut::<3>();
-        for (triple, quad) in triples.iter_mut().zip(odd) {
-            let [a, b, c, d] = quad.map(|c| values[c as usize]);
+        for quad in odd {
+            let v = group(placed, quad);
+            bad |= v;
+            out.extend_from_slice(&v.to_be_bytes()[1..]);
+        }
+        if !rest.is_empty() {
+            let v = last(placed, rest)?;
+            bad |= v;
+            match rest.len() {
+                2 => out.push((v >> 16) as u8),
+                _ => out.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8]),
+            }
+        }
+        match bad >> 24 {
+            0 => Ok(out),
+            _ => Err(Error),
+        }
+    }
+
+    /// `body` (unpadded) into `out` (sized for it).
+    fn decode_rest(body: &[u8], out: &mut [u8], values: &[u8; 256]) -> Result<(), Error> {
+        let placed = placed(values);
+        let (quads, rest) = body.as_chunks::<4>();
+        // The groups or-ed: the top byte set if any character is not in
+        // the alphabet.
+        let mut bad = 0;
+        // Sixteen characters to twelve bytes (four groups a round, which
+        // overlap in the processor), then four to three.
+        let (fours, odd) = quads.as_chunks::<4>();
+        for (twelve, [a, b, c, d]) in out.as_chunks_mut::<12>().0.iter_mut().zip(fours) {
+            let [a, b, c, d] = [a, b, c, d].map(|q| group(placed, q));
             bad |= a | b | c | d;
-            let v = u32::from(a) << 18 | u32::from(b) << 12 | u32::from(c) << 6 | u32::from(d);
+            let x = (u64::from(a) << 40 | u64::from(b) << 16).to_be_bytes();
+            let y = (u64::from(c) << 40 | u64::from(d) << 16).to_be_bytes();
+            twelve[..6].copy_from_slice(&x[..6]);
+            twelve[6..].copy_from_slice(&y[..6]);
+        }
+        let (triples, tail) = out[12 * fours.len()..].as_chunks_mut::<3>();
+        for (triple, quad) in triples.iter_mut().zip(odd) {
+            let v = group(placed, quad);
+            bad |= v;
             *triple = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
         }
         if !rest.is_empty() {
-            let mut v = 0;
-            for (i, &c) in rest.iter().enumerate() {
-                let d = values[c as usize];
-                bad |= d;
-                v |= u32::from(d) << (18 - 6 * i);
+            let v = last(placed, rest)?;
+            bad |= v;
+            for (i, o) in tail.iter_mut().enumerate() {
+                *o = (v >> (16 - 8 * i)) as u8;
             }
-            // The bits past the last byte must be zero (one encoding each).
-            if v << (8 * tail.len()) & 0x00ff_ffff != 0 {
-                return Err(Error);
-            }
-            tail.copy_from_slice(&v.to_be_bytes()[1..1 + tail.len()]);
         }
-        if bad > 63 {
-            return Err(Error);
+        match bad >> 24 {
+            0 => Ok(()),
+            _ => Err(Error),
         }
-        Ok(())
     }
 
     /// Standard alphabet, padded.

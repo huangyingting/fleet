@@ -8,18 +8,21 @@
 //! are chained). A lookup takes its shard's read lock only: it stamps the
 //! entry with a tick of the monotonic clock (`tick`) and records the use
 //! (tick and slot) in a buffer of the thread's group. The eviction policy,
-//! under its own lock, keeps a heap of uses, oldest first, which full
-//! buffers join; insertions empty every buffer into it first, so they
-//! evict by every finished use. The least recently used entry is the first
-//! use in the heap whose entry still bears its tick (older, stale uses are
-//! skipped); the heap is rebuilt from the entries once stale uses
-//! outnumber them. Keys are hashed and dropped values freed outside the
-//! locks.
+//! under its own lock, keeps a heap of uses, oldest first. Buffers join it
+//! when full if the policy is free (else later, waiting only when far
+//! over), and an insertion first adds its own thread's: insertions do not
+//! wait on other threads' buffers (as moka's do not on its maintenance).
+//! The least recently used entry is the first use in the heap whose entry
+//! still bears its tick; older, stale uses are skipped, told under the
+//! shard's read lock, and the heap is rebuilt from the entries once stale
+//! uses outnumber them three to one. Keys are hashed and dropped values
+//! freed outside the locks.
 //!
-//! Limits: uses at the same moment on different threads are ordered by
-//! the clock alone, and an insertion may evict an entry whose use is
-//! still on its way to a buffer. Locks nest only as the policy's, then a
-//! shard's or a buffer's.
+//! Limits: one thread's uses are ordered exactly; other threads' count
+//! once their buffers join, so under concurrency eviction is nearly least
+//! recently used (an entry whose last use is still in a buffer is not
+//! evicted until it joins, or until the heap runs dry and is rebuilt).
+//! Locks nest only as the policy's, then a shard's or a buffer's.
 
 use std::borrow::Borrow;
 use std::cell::Cell;
@@ -233,9 +236,17 @@ impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
             slot: i,
         });
         if uses.len() >= BUFFERED {
+            // Into the heap if the policy is free; else later (blocking
+            // only once the buffer is far over).
+            let policy = match uses.len() >= 8 * BUFFERED {
+                true => Some(lock(&self.policy)),
+                false => self.policy.try_lock().ok(),
+            };
+            let Some(mut policy) = policy else {
+                return Some(value);
+            };
             let full = std::mem::replace(&mut *uses, Vec::with_capacity(BUFFERED));
             drop(uses);
-            let mut policy = lock(&self.policy);
             policy.extend(full);
             self.compact(&mut policy, false);
         }
@@ -289,6 +300,11 @@ impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
                 self.compact(&mut policy, true);
                 continue;
             };
+            // Stale uses (most) are told under the shard's read lock,
+            // which does not wait for its readers.
+            if !self.read(oldest.shard).bears(oldest) {
+                continue;
+            }
             let mut slab = self.write(oldest.shard);
             if slab.bears(oldest) {
                 dropped.push(policy.remove(&mut slab, oldest.slot));
@@ -316,8 +332,18 @@ impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
         self.compact(&mut policy, false);
     }
 
-    /// The policy, with every buffered use in its heap.
+    /// The policy, with the calling thread's buffered uses in its heap
+    /// (other threads' join as their buffers fill: entries they used
+    /// since are left out of the heap, so not evicted, until then).
     fn policy(&self) -> MutexGuard<'_, Policy> {
+        let mut policy = lock(&self.policy);
+        let buffer = &self.buffers[buffer_of_thread(self.buffers.len())];
+        policy.extend(lock(&buffer.0).drain(..));
+        policy
+    }
+
+    /// The policy, with every buffered use in its heap.
+    fn policy_all(&self) -> MutexGuard<'_, Policy> {
         let mut policy = lock(&self.policy);
         for buffer in &self.buffers {
             policy.extend(lock(&buffer.0).drain(..));
@@ -326,9 +352,9 @@ impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
     }
 
     /// The heap rebuilt from the entries' last uses once stale uses
-    /// outnumber them (or `now`).
+    /// outnumber them three to one (or `now`).
     fn compact(&self, policy: &mut Policy, now: bool) {
-        if !now && policy.order.len() <= 2 * policy.len + BUFFERED * self.buffers.len() {
+        if !now && policy.order.len() <= 4 * policy.len + BUFFERED * self.buffers.len() {
             return;
         }
         let mut uses = Vec::with_capacity(policy.len);
@@ -369,7 +395,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
 
     pub fn clear(&self) {
         let mut dropped = Vec::new();
-        let mut policy = self.policy();
+        let mut policy = self.policy_all();
         for shard in 0..self.shards.len() {
             let mut slab = self.write(shard);
             dropped.push(std::mem::take(&mut slab.slots));
