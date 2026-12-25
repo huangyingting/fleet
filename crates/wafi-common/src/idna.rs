@@ -74,9 +74,12 @@ pub mod punycode {
         if input.len() > MAX_DECODE {
             return None;
         }
+        // The last delimiter ends the basic code points, if there are any
+        // before it (RFC 3492, 6.2): a leading one is no delimiter, and
+        // then not a digit either.
         let (basic, digits) = match input.rfind('-') {
-            Some(i) => (&input[..i], &input[i + 1..]),
-            None => ("", input),
+            Some(i) if i > 0 => (&input[..i], &input[i + 1..]),
+            _ => ("", input),
         };
         if !basic.is_ascii() || !digits.is_ascii() {
             return None;
@@ -319,9 +322,9 @@ fn each_label(
     let mut rtl = false;
     let mut decoded = String::new();
     for source in normalized.split('.') {
-        // An A-label too long for DNS (its Punycode, made again, has at
-        // least all but one of its bytes) is refused before it is decoded.
-        if dns_lengths && source.len() > 64 && strip_ace(source).is_some() {
+        // An A-label too long for DNS (it stays as it is) is refused before
+        // it is decoded.
+        if dns_lengths && source.len() > 63 && strip_ace(source).is_some() {
             error.get_or_insert("A4_2");
             continue;
         }
@@ -469,15 +472,11 @@ fn ascii_length(label: &str, source: &str, encoded: &mut String) -> Option<usize
     }
 }
 
-/// A label of the mapped name that [`labels`] decoded from Punycode, if
-/// encoding what it decoded to gives it back, as is so but for one form
-/// (shown in the tests): a Punycode part starting with the delimiter and
-/// no other (no basic code points, yet a delimiter). Its Punycode need
-/// not be made again then.
+/// A label of the mapped name that [`each_label`] decoded from Punycode:
+/// encoding what it decoded to gives it back (Punycode is canonical, as
+/// the tests check), so its Punycode need not be made again.
 fn given_a_label(source: &str) -> Option<&str> {
-    let body = strip_ace(source)?;
-    let lone_delimiter = body.starts_with('-') && !body[1..].contains('-');
-    (!lone_delimiter).then_some(source)
+    strip_ace(source).map(|_| source)
 }
 
 /// The label after `xn--` (in any case), if it has the prefix.
@@ -841,18 +840,17 @@ pub fn idn_hostname(s: &str) -> bool {
     if empty {
         return false;
     }
-    // ToASCII's checks (to_ascii), on to_unicode's labels; A-labels must
-    // be canonical Punycode too (`given_a_label`: the decoded label, valid
-    // and in NFC, encodes back to it); the labels must be valid U-labels
-    // (they are in NFC: those of the mapped name are, decoded ones were
-    // held to it).
+    // ToASCII's checks (to_ascii), on to_unicode's labels (A-labels are
+    // canonical Punycode as decoded: see `given_a_label`); the labels must
+    // be valid U-labels (they are in NFC: those of the mapped name are,
+    // decoded ones were held to it).
     let (mapped, disallowed) = map(s);
-    // A label of more than 64 characters cannot fit DNS's 63 bytes in
-    // ASCII (Punycode has a byte for each character but at most a dropped
-    // delimiter): refused before Punycode is decoded or made.
+    // A label of more than 63 characters cannot fit DNS's 63 bytes in
+    // ASCII (Punycode has a byte for each character, A-labels stay as they
+    // are): refused before Punycode is decoded or made.
     if mapped
         .split('.')
-        .any(|label| label.len() > 64 && label.chars().count() > 64)
+        .any(|label| label.len() > 63 && label.chars().count() > 63)
     {
         return false;
     }
@@ -865,9 +863,7 @@ pub fn idn_hostname(s: &str) -> bool {
         |label, source| {
             let fits = ascii_length(label, source, &mut encoded).filter(|n| (1..=63).contains(n));
             length += fits.unwrap_or(0) + 1;
-            valid &= fits.is_some()
-                && (strip_ace(source).is_none() || given_a_label(source).is_some())
-                && (label.is_ascii() || valid_nfc_u_label(label));
+            valid &= fits.is_some() && (label.is_ascii() || valid_nfc_u_label(label));
         },
     );
     checked.is_ok() && valid && (1..=253).contains(&(length - 1))
@@ -897,8 +893,8 @@ fn ascii_idn_hostname(s: &str) -> Option<bool> {
             std3 &= matches!(m, b'a'..=b'z' | b'0'..=b'9' | b'-');
         }
         let a_label = bytes.len() >= 4 && head.eq_ignore_ascii_case(b"xn--");
-        // A4_2 (an A-label may lose a lone delimiter when encoded again).
-        if bytes.len() > 64 || bytes.len() > 63 && !a_label {
+        // A4_2 (A-labels stay as they are).
+        if bytes.len() > 63 {
             return Some(false);
         }
         if a_label {
@@ -956,9 +952,10 @@ mod tests {
         assert!(punycode::encode(&"\u{e9}".repeat(1001)).is_none());
     }
 
-    /// Punycode is canonical: what decodes encodes back to itself, but for
-    /// a leading delimiter with no basic code points before it (see
-    /// `given_a_label`), checked on bodies of random digits.
+    /// Punycode is canonical: what decodes encodes back to itself (so
+    /// `given_a_label` may keep A-labels as they are), checked on bodies of
+    /// random digits; a leading delimiter alone is no delimiter (RFC 3492,
+    /// 6.2), and so no Punycode.
     #[test]
     fn decoded_punycode_encodes_back() {
         let digits = b"abcdefghijklmnopqrstuvwxyz0123456789-";
@@ -981,16 +978,17 @@ mod tests {
             if u.is_empty() || u.is_ascii() {
                 continue;
             }
-            let source = format!("xn--{body}");
-            let again = punycode::encode(&u).map(|e| format!("xn--{e}"));
-            assert_eq!(
-                given_a_label(&source).is_some(),
-                again.as_deref() == Some(source.as_str()),
-                "{body}"
-            );
+            assert_eq!(punycode::encode(&u).as_deref(), Some(body.as_str()));
             checked += 1;
         }
         assert!(checked > 100_000, "{checked}");
+        for body in ["-", "-C3cA", "-b1ac0a", "-cb1b"] {
+            assert_eq!(punycode::decode(body), None, "{body}");
+        }
+        assert!(to_ascii("xn---b1ac0a", Options::default()).is_err());
+        assert!(to_unicode("xn---cb1b.", Options::default()).is_err());
+        assert!(!idn_hostname("xn---b1ac0a") && !hostname("xn---b1ac0a", true));
+        assert_eq!(punycode::decode("a-").as_deref(), Some("a"));
     }
 
     #[test]
