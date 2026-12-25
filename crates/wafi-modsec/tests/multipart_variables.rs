@@ -80,10 +80,17 @@ fn an_extended_filename_is_decoded_and_a_quoted_one_is_a_body_error() {
          SecRule MULTIPART_INVALID_QUOTING \"@eq 1\" \"id:3,phase:2,pass\"\n{STRICT}"
     );
     let input = body(
-        r#"form-data; name="f"; filename*=utf-8''evil%3B.txt"#,
+        r#"form-data; name="f"; filename="evil;.txt"; filename*=utf-8''evil%3B.txt"#,
         "abc",
     );
     assert_eq!(matched(&rules, &input), ["1", "2"]);
+    // `filename*` alone (v3.0.19): a form field, as to backends that know
+    // only `filename`, and an invalid part
+    let input = body(
+        r#"form-data; name="f"; filename*=utf-8''evil%3B.txt"#,
+        "abc",
+    );
+    assert_eq!(matched(&rules, &input), ["2", "200003"]);
     // An extended value is not a quoted string: ModSecurity rejects the
     // header, and the part has no filename.
     let input = body(
@@ -93,11 +100,12 @@ fn an_extended_filename_is_decoded_and_a_quoted_one_is_a_body_error() {
     assert_eq!(matched(&rules, &input), ["200002"]);
 }
 
-/// ModSecurity v3 (`request_body_processor/multipart.cc`,
+/// ModSecurity v3.0.19 (`request_body_processor/multipart.cc`,
 /// `parse_content_disposition`) keys `MULTIPART_FILENAME_CHARSET` and
-/// `MULTIPART_FILENAME_LANGUAGE` by part name, and sets them only when the
-/// part's filename comes from `filename*`, the language only when it is not
-/// empty.
+/// `MULTIPART_FILENAME_LANGUAGE` by part name, and sets them only with a
+/// non-empty `filename*`, the language only when it is not empty. With
+/// `filename` and `filename*` both, `MULTIPART_FILENAME` and `FILES` hold
+/// both when they differ.
 const EXTENDED: &str = r#"SecRule MULTIPART_FILENAME:f "@streq my file;.txt" "id:1,phase:2,pass"
 SecRule FILES:f "@streq my file;.txt" "id:2,phase:2,pass"
 SecRule MULTIPART_FILENAME_CHARSET:f "@streq UTF-8" "id:3,phase:2,pass"
@@ -113,13 +121,14 @@ fn an_extended_filename_gives_its_charset_and_language_keyed_by_part_name() {
         r#"form-data; name="f"; filename="a.txt"; filename*=UTF-8'en'my%20file%3B.txt"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["1", "2", "3", "4"]);
-    // The language is optional; an empty one is not set
+    assert_eq!(matched(&rules, &input), ["1", "2", "3", "4", "7"]);
+    // The language is optional; an empty one is not set. Without `filename`
+    // the part is a form field, not in `FILES`, and an invalid part
     let input = body(
         r#"form-data; name="f"; filename*=UTF-8''my%20file%3b.txt"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["1", "2", "3", "6"]);
+    assert_eq!(matched(&rules, &input), ["1", "3", "6", "200003"]);
 }
 
 #[test]
@@ -128,12 +137,12 @@ fn a_plain_or_empty_extended_filename_sets_no_charset_or_language() {
     let input = body(r#"form-data; name="f"; filename="a.txt""#, "abc");
     assert_eq!(matched(&rules, &input), ["5", "6", "7"]);
     // An empty `filename*` value leaves the plain filename in place, and
-    // with it no charset or language
+    // with it no charset or language, but it is an invalid part
     let input = body(
         r#"form-data; name="f"; filename="a.txt"; filename*=UTF-8'en'"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["5", "6", "7"]);
+    assert_eq!(matched(&rules, &input), ["5", "6", "7", "200003"]);
 }
 
 #[test]

@@ -84,16 +84,21 @@ impl MultipartFlags {
 pub struct Part {
     /// The Content-Disposition `name`.
     pub name: String,
-    /// The file name, `filename*` (decoded) over `filename`, for a file part.
-    pub filename: Option<String>,
-    /// The charset of `filename*`, when the file name is that one
-    /// (`MULTIPART_FILENAME_CHARSET`).
-    pub filename_charset: Option<String>,
-    /// The language of `filename*`, when the file name is that one and the
-    /// language is not empty (`MULTIPART_FILENAME_LANGUAGE`).
-    pub filename_language: Option<String>,
+    /// The part's `FILES` values; empty for a form field. A part is a file
+    /// only with a non-empty `filename`, as in v3.0.19 and PHP: `filename*`
+    /// alone leaves it a form field (and sets `invalid_part`). With both,
+    /// the decoded `filename*` comes first, then `filename` when it differs,
+    /// so a rule on `FILES` sees the name whichever one a backend takes.
+    pub filenames: Vec<String>,
     /// The part's content, its framing removed.
     pub value: Vec<u8>,
+}
+
+impl Part {
+    /// Whether the part is a file upload (`FILES`) rather than a form field.
+    pub fn is_file(&self) -> bool {
+        !self.filenames.is_empty()
+    }
 }
 
 /// What the processor extracted, and what it found wrong.
@@ -106,6 +111,20 @@ pub struct Multipart {
     /// without its line ending; a folded header joined with one space), for
     /// every part, named or not.
     pub part_headers: Vec<(String, String)>,
+    /// `MULTIPART_FILENAME`: (part name, file name) for every
+    /// Content-Disposition that parsed, as v3 sets it: `filename*` when not
+    /// empty, else `filename`; both, `filename` first, when they differ.
+    pub filenames: Vec<(String, String)>,
+    /// `MULTIPART_FILENAME_CHARSET`: (part name, charset) of a non-empty
+    /// `filename*`.
+    pub filename_charsets: Vec<(String, String)>,
+    /// `MULTIPART_FILENAME_LANGUAGE`: (part name, language) of a non-empty
+    /// `filename*` that gives one.
+    pub filename_languages: Vec<(String, String)>,
+    /// A part's `filename` and `filename*` differ (v3.0.19 sets
+    /// `TX:MSC_MULTIPART_FILENAME_MISMATCH`, which the recommended rule
+    /// 200005 denies on). Not part of the strict error.
+    pub filename_mismatch: bool,
     /// The flags.
     pub flags: MultipartFlags,
     /// The first error, for `REQBODY_ERROR_MSG`; any error sets `REQBODY_ERROR`.
@@ -259,12 +278,16 @@ impl Ending {
 #[derive(Default)]
 struct Current {
     name: String,
-    filename: Option<Vec<u8>>,
-    filename_star: Option<Vec<u8>>,
-    /// `filename*`'s charset and language, kept only from a
-    /// Content-Disposition that parsed
-    filename_charset: Option<String>,
-    filename_language: Option<String>,
+    /// Whether each parameter was given, whatever its value: a repeat is a
+    /// duplicate even after an empty first value
+    has_name: bool,
+    has_filename: bool,
+    has_filename_star: bool,
+    filename: Vec<u8>,
+    /// `filename*`, decoded
+    filename_star: Vec<u8>,
+    filename_charset: String,
+    filename_language: String,
     /// (name, value, the line as received)
     headers: Vec<(String, String, String)>,
     value: Vec<u8>,
@@ -436,24 +459,21 @@ impl<'a> Parser<'a> {
             self.mp.flags.invalid_part = true;
             return;
         }
-        let star = c.filename_star.filter(|f| !f.is_empty());
-        // v3 sets the charset and language only with the filename from
-        // `filename*`, the language only when not empty
-        // (`parse_content_disposition`, multipart.cc:540-552)
-        let (filename_charset, filename_language) = if star.is_some() {
-            (
-                c.filename_charset,
-                c.filename_language.filter(|l| !l.is_empty()),
-            )
-        } else {
-            (None, None)
-        };
-        let plain = c.filename.filter(|f| !f.is_empty());
+        // Only a non-empty `filename` makes a part a file (v3.0.19's
+        // `process_part_header`); `FILES` then holds `filename*` and
+        // `filename` both when they differ (`multipart_complete`)
+        let mut filenames = Vec::new();
+        if !c.filename.is_empty() {
+            if !c.filename_star.is_empty() {
+                filenames.push(crate::bytes::text(&c.filename_star));
+            }
+            if c.filename != c.filename_star {
+                filenames.push(crate::bytes::text(&c.filename));
+            }
+        }
         self.mp.parts.push(Part {
             name: c.name,
-            filename: star.or(plain).map(|f| crate::bytes::text(&f)),
-            filename_charset,
-            filename_language,
+            filenames,
             value: c.value,
         });
     }
@@ -541,14 +561,12 @@ impl<'a> Parser<'a> {
             return;
         };
         if let Err(rc) = content_disposition(disposition.as_bytes(), current, &mut self.mp.flags) {
-            // v3 sets them only once the whole header has parsed
-            current.filename_charset = None;
-            current.filename_language = None;
             self.mp.fail(format!(
                 "Multipart: Invalid Content-Disposition header ({rc})."
             ));
             return;
         }
+        file_names(current, self.mp);
         if current.name.is_empty() {
             self.mp
                 .fail("Multipart: Content-Disposition header missing name field.");
@@ -637,8 +655,8 @@ fn content_disposition(
         let mut quote = 0u8;
         let value = if param == b"filename*" {
             let (charset, language, value) = ext_value(v, &mut p, flags)?;
-            part.filename_charset = Some(charset);
-            part.filename_language = Some(language);
+            part.filename_charset = charset;
+            part.filename_language = language;
             value
         } else if v[p] == b'"' || v[p] == b'\'' {
             quote = v[p];
@@ -685,25 +703,28 @@ fn content_disposition(
         }
         match param {
             b"name" => {
-                if !part.name.is_empty() {
+                if part.has_name {
                     flags.duplicate_part_header = true;
                     return Err(-14);
                 }
+                part.has_name = true;
                 part.name = crate::bytes::text(&value);
             }
             b"filename" => {
-                if part.filename.as_ref().is_some_and(|f| !f.is_empty()) {
+                if part.has_filename {
                     flags.duplicate_part_header = true;
                     return Err(-15);
                 }
-                part.filename = Some(value);
+                part.has_filename = true;
+                part.filename = value;
             }
             _ => {
-                if part.filename_star.as_ref().is_some_and(|f| !f.is_empty()) {
+                if part.has_filename_star {
                     flags.duplicate_part_header = true;
                     return Err(-15);
                 }
-                part.filename_star = Some(value);
+                part.has_filename_star = true;
+                part.filename_star = value;
             }
         }
         skip(&mut p);
@@ -717,6 +738,45 @@ fn content_disposition(
             return Err(-12);
         }
         p += 1;
+    }
+}
+
+/// The end of v3.0.19's `parse_content_disposition`, once the header has
+/// parsed: what `filename` and `filename*` together mean. Backends disagree
+/// on which one they use (PHP and RFC 7578 take `filename`, RFC 2231
+/// decoders `filename*`), so a difference is flagged and both are exposed.
+fn file_names(part: &Current, mp: &mut Multipart) {
+    let control = |s: &[u8]| s.iter().any(|&c| c < 0x20 || c == 0x7f);
+    // `filename*` without a non-empty `filename`: a form field to backends
+    // that know only `filename`, and so here (`close_part`)
+    if part.has_filename_star && part.filename.is_empty() {
+        mp.flags.invalid_part = true;
+    }
+    if part.has_filename_star && part.has_filename && part.filename_star != part.filename {
+        mp.filename_mismatch = true;
+        mp.filenames
+            .push((part.name.clone(), crate::bytes::text(&part.filename)));
+    }
+    if (part.has_filename_star && part.filename_star.is_empty() && !part.filename.is_empty())
+        || control(&part.filename)
+        || control(&part.filename_star)
+    {
+        mp.flags.invalid_part = true;
+    }
+    if !part.filename_star.is_empty() {
+        mp.filenames
+            .push((part.name.clone(), crate::bytes::text(&part.filename_star)));
+        if !part.filename_charset.is_empty() {
+            mp.filename_charsets
+                .push((part.name.clone(), part.filename_charset.clone()));
+        }
+        if !part.filename_language.is_empty() {
+            mp.filename_languages
+                .push((part.name.clone(), part.filename_language.clone()));
+        }
+    } else if !part.filename.is_empty() {
+        mp.filenames
+            .push((part.name.clone(), crate::bytes::text(&part.filename)));
     }
 }
 
@@ -806,7 +866,7 @@ mod tests {
         assert_eq!(mp.parts.len(), 2);
         assert_eq!(mp.parts[0].name, "field1");
         assert_eq!(mp.parts[0].value, b"value1");
-        assert_eq!(mp.parts[1].filename.as_deref(), Some("a.txt"));
+        assert_eq!(mp.parts[1].filenames, ["a.txt"]);
         assert_eq!(mp.parts[1].value, b"line one\r\nline two");
         assert!(mp
             .part_headers
@@ -966,7 +1026,7 @@ mod tests {
         let (r, c, f) = cd(r#"form-data; name="a\"b"; filename="C:\dir\x.txt""#);
         assert_eq!(r, Ok(()));
         assert_eq!(c.name, "a\"b");
-        assert_eq!(c.filename.as_deref(), Some(&b"C:\\dir\\x.txt"[..]));
+        assert_eq!(c.filename, b"C:\\dir\\x.txt");
         assert!(!f.invalid_quoting);
         let (r, _, f) = cd("form-data; name='a'");
         assert_eq!(r, Ok(()));
@@ -985,7 +1045,7 @@ mod tests {
         let (r, c, _) = cd("form-data; name=f; filename*=UTF-8''%E2%82%AC%20rates.txt");
         assert_eq!(r, Ok(()));
         assert_eq!(
-            String::from_utf8(c.filename_star.unwrap()).unwrap(),
+            String::from_utf8(c.filename_star).unwrap(),
             "\u{20ac} rates.txt"
         );
         assert_eq!(cd("form-data; name=f; filename*=UTF-8''a%zz").0, Err(-18));

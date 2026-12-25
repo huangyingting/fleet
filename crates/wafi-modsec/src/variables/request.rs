@@ -58,6 +58,9 @@ pub struct RequestData {
     /// What the multipart processor's strict checks found, backing the
     /// `MULTIPART_*` flag variables; `None` when it did not run.
     pub multipart: Option<super::MultipartFlags>,
+    /// A multipart part's `filename` and `filename*` differ; the
+    /// transaction sets `TX:MSC_MULTIPART_FILENAME_MISMATCH` from it.
+    pub multipart_filename_mismatch: bool,
     /// Identifier unique to this transaction. Backs `UNIQUE_ID`.
     pub unique_id: String,
     /// When the transaction was created. `DURATION` counts from here, on
@@ -199,11 +202,11 @@ impl RequestData {
     /// Populates `args_post` from form fields, `files` and `files_sizes` from
     /// file parts, `multipart_part_headers` with every part header line keyed
     /// by the part name (ModSecurity `MULTIPART_PART_HEADERS` semantics),
-    /// `multipart_names` and `multipart_filenames` with the name of every
-    /// part and the filename of every file part (`MULTIPART_NAME`,
-    /// `MULTIPART_FILENAME`), `multipart_filename_charsets` and
-    /// `multipart_filename_languages` from a `filename*` filename
-    /// (`MULTIPART_FILENAME_CHARSET`, `MULTIPART_FILENAME_LANGUAGE`), and
+    /// `multipart_names` with the name of every part, `multipart_filenames`,
+    /// `multipart_filename_charsets` and `multipart_filename_languages` from
+    /// each Content-Disposition (`MULTIPART_FILENAME`,
+    /// `MULTIPART_FILENAME_CHARSET`, `MULTIPART_FILENAME_LANGUAGE`),
+    /// `multipart_filename_mismatch`, and
     /// `multipart` with what the strict checks found (the `MULTIPART_*`
     /// variables). An error is recorded in `body_error`, as v3 records it
     /// (`REQBODY_ERROR`); the arguments read before it are kept. Returns
@@ -217,29 +220,29 @@ impl RequestData {
         for (name, line) in mp.part_headers {
             self.multipart_part_headers.add(name, line);
         }
+        for (name, filename) in mp.filenames {
+            self.multipart_filenames.add(name, filename);
+        }
+        for (name, charset) in mp.filename_charsets {
+            self.multipart_filename_charsets.add(name, charset);
+        }
+        for (name, language) in mp.filename_languages {
+            self.multipart_filename_languages.add(name, language);
+        }
+        self.multipart_filename_mismatch |= mp.filename_mismatch;
         for part in mp.parts {
             self.multipart_names
                 .add(part.name.clone(), part.name.clone());
-            if let Some(charset) = part.filename_charset {
-                self.multipart_filename_charsets
-                    .add(part.name.clone(), charset);
-            }
-            if let Some(language) = part.filename_language {
-                self.multipart_filename_languages
-                    .add(part.name.clone(), language);
-            }
-            match part.filename {
-                Some(filename) => {
-                    let size = part.value.len() as u64;
-                    self.files_sizes.add(part.name.clone(), size.to_string());
-                    self.files_combined_size += size;
-                    self.multipart_filenames
-                        .add(part.name.clone(), filename.clone());
-                    self.files.add(part.name, filename);
+            if part.is_file() {
+                let size = part.value.len() as u64;
+                self.files_sizes.add(part.name.clone(), size.to_string());
+                self.files_combined_size += size;
+                for filename in part.filenames {
+                    self.files.add(part.name.clone(), filename);
                 }
-                None => self
-                    .args_post
-                    .add(part.name, crate::bytes::text_from_vec(part.value)),
+            } else {
+                self.args_post
+                    .add(part.name, crate::bytes::text_from_vec(part.value));
             }
         }
         self.body_processor = "MULTIPART".to_string();
