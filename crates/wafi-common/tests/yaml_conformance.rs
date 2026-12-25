@@ -2,7 +2,8 @@
 //! than the specification (and serde_yaml/libyaml) do, found by
 //! tools/compare's differential tests and reported 2026-12-25 (the
 //! report: ~/wafi-work/reports/test-hardening.md) and fixed the same
-//! day. Each test is the regression test for one.
+//! day. Each test is the regression test for one. The last two, found by
+//! the long fuzzing campaign, are open (`#[ignore]`d until fixed).
 
 use serde_json::json;
 use wafi_common::yaml::to_json;
@@ -92,4 +93,26 @@ fn hex_escapes_take_no_sign() {
 fn tagged_empty_nodes_in_flow() {
     assert!(to_json("k: {!!null : 1}\n").map_or(true, |v| v["k"].get("!!null").is_none()));
     assert_eq!(read("k: [!!str , a]\n"), json!({"k": ["", "a"]}));
+}
+
+/// A block scalar ending the document without a line break keeps none
+/// (b-chomped-last: a line break, or the end of the input).
+#[test]
+#[ignore = "open: reported 2026-12-25; remove when fixed"]
+fn block_scalar_at_the_end_without_a_line_break() {
+    assert_eq!(read("a: |\n  x"), json!({"a": "x"}));
+    assert_eq!(read("a: >\n  x"), json!({"a": "x"}));
+    assert_eq!(read("a: |+\n  x"), json!({"a": "x"}));
+    assert_eq!(read("- |\n  x"), json!(["x"]));
+    assert_eq!(read("|\n x"), json!("x"));
+    assert_eq!(read("a: |\n  x\n"), json!({"a": "x\n"}));
+}
+
+/// A node has at most one anchor and one tag; what follows them is no
+/// plain scalar (`&` starts none).
+#[test]
+#[ignore = "open: reported 2026-12-25; remove when fixed"]
+fn a_second_anchor_is_refused() {
+    assert!(to_json("a: &x &y\n").is_err());
+    assert!(to_json("a: &- &b c\n").is_err());
 }

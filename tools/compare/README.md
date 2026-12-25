@@ -124,15 +124,21 @@ describes its own. All of them:
 - `007` is the integer 7.
 - Anchors may hold any non-flow character.
 - `[:x]` is a plain scalar, and `{a:}` is `a` with an empty value.
+- In flow, `#` right after an indicator (`{a,#x}`) starts no comment (ours
+  refuses it), `{?x}` is the plain scalar `?x`, and keys may run over lines
+  (`{a\n b: c}`, yaml-test-suite NJ66).
 - Ours refuses things it does not read: several documents, complex keys, tags
   other than the standard ones, merge keys, anchors or tags on implicit keys,
   repeated keys, single-pair mappings in flow sequences.
 - Ours refuses flow collections that go back to their key's indentation, and a
   block scalar indicator on the line after its key at the key's indentation.
 - Ours keeps integers past 64 bits and `.inf`/`.nan` as text.
-- Ours accepts plain scalars that start with an indicator (a bug, reported
-  and excluded until fixed), and control
-  characters YAML does not allow in a stream (NUL among them).
+- Ours accepts control characters YAML does not allow in a stream (NUL among
+  them).
+- Reported 2026-12-25, excluded until fixed: ours adds a line break to a block
+  scalar ending the document without one (such documents are compared with a
+  final line break); it reads a second property on a node as text
+  (`a: &x &y`); it takes tags libyaml cannot scan on flow keys (`{!d": 1}`).
 - libyaml refuses some long multi-line scalars, tabs before comments, and
   `!!null` without a value.
 

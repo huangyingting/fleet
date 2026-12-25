@@ -6,7 +6,7 @@
 #   fuzz/vm.sh start <vm> <size> <seconds per target> [target...]
 #   fuzz/vm.sh run <vm> <seconds per target> [target...]   # again, on HEAD
 #   fuzz/vm.sh status <vm>
-#   fuzz/vm.sh fetch <vm>      # artifacts, logs, corpus to ~/wafi-work/fuzz-vm/<vm>/
+#   fuzz/vm.sh fetch <vm>      # artifacts, logs (FETCH_CORPUS=1: corpus) to ~/wafi-work/fuzz-vm/<vm>/
 #   fuzz/vm.sh delete <vm>
 #
 # e.g. JOBS=8 AT_ONCE=6 fuzz/vm.sh start fuzz1 Standard_D48s_v5 3600
@@ -94,7 +94,7 @@ fetch)
   cat >"$TMP/fetch.sh" <<EOF
 #!/bin/bash
 cd /root/Fleet/fuzz && cp /root/campaign.log logs/ 2>/dev/null
-tar -czf /root/out.tgz artifacts logs corpus
+tar -czf /root/out.tgz artifacts logs ${FETCH_CORPUS:+corpus}
 curl -sf -X PUT -H 'x-ms-blob-type: BlockBlob' --data-binary @/root/out.tgz '$URL' && echo uploaded
 EOF
   on_vm "$TMP/fetch.sh"
