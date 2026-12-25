@@ -32,7 +32,7 @@ pub(super) fn vbmi<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// # Safety
 /// `o + 16 <= out.len()`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn store16(out: &mut [MaybeUninit<u8>], o: usize, v: __m128i) {
     debug_assert!(o + 16 <= out.len());
@@ -42,7 +42,7 @@ unsafe fn store16(out: &mut [MaybeUninit<u8>], o: usize, v: __m128i) {
 
 /// 16 bytes of `bytes` from `i`, in the low half (the high half zero:
 /// 128-bit steps run the 256-bit code, which costs the same).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn load16(bytes: &[u8], i: usize) -> __m256i {
     assert!(i + 16 <= bytes.len());
@@ -51,7 +51,7 @@ fn load16(bytes: &[u8], i: usize) -> __m256i {
 }
 
 /// 32 bytes of `bytes` from `i`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn load32(bytes: &[u8], i: usize) -> __m256i {
     debug_assert!(i + 32 <= bytes.len());
@@ -63,7 +63,7 @@ fn load32(bytes: &[u8], i: usize) -> __m256i {
 /// characters (Wojciech Muła's method: bytes moved into place by a
 /// shuffle, 6-bit fields cut out by two multiplications, characters made
 /// by adding a per-range offset looked up by a shuffle).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn base64_encode_lanes(v: __m256i, offsets: __m256i) -> __m256i {
     let shuffle = _mm256_setr_epi8(
@@ -83,7 +83,7 @@ fn base64_encode_lanes(v: __m256i, offsets: __m256i) -> __m256i {
 }
 
 /// A 16-byte table, in each lane.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn table(t: &[u8; 16]) -> __m256i {
     // SAFETY: 16 bytes read from a 16-byte array.
@@ -99,7 +99,7 @@ fn first(n: usize) -> u16 {
 
 /// Base64: 24 bytes to 32 characters at a time, then 12 to 16. Returns
 /// the bytes consumed (a multiple of 3).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn base64_encode(
     input: &[u8],
@@ -139,7 +139,7 @@ pub(super) fn base64_encode(
 
 /// Base64: the 32 characters of `c` to their 6-bit fields, and a non-zero
 /// byte for each not in the alphabet.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn base64_fields(c: __m256i, tables: &super::Vectors) -> (__m256i, __m256i) {
     let nibble = _mm256_set1_epi8(0x0f);
@@ -157,7 +157,7 @@ fn base64_fields(c: __m256i, tables: &super::Vectors) -> (__m256i, __m256i) {
 
 /// Base64: 32 fields to 24 bytes, packed at the start of each 128-bit
 /// lane (12 each), by two multiply-adds and a shuffle.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn base64_join(fields: __m256i) -> __m256i {
     let gather = _mm256_setr_epi8(
@@ -173,7 +173,7 @@ fn base64_join(fields: __m256i) -> __m256i {
 /// last 16 again if some are left (overlapping: the same bytes come out).
 /// Returns the characters consumed (a multiple of 4) and whether they
 /// were all in the alphabet.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn base64_decode(
     text: &[u8],
@@ -242,7 +242,7 @@ pub(super) fn base64_decode(
 
 /// Hexadecimal: each byte of the low 16 of `v` to two digits, in order
 /// (low 16 digits, high 16), each nibble looked up by a shuffle.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn hex_encode_lane(v: __m256i) -> (__m128i, __m128i) {
     let (high, low) = hex_digits(v);
@@ -251,7 +251,7 @@ fn hex_encode_lane(v: __m256i) -> (__m128i, __m128i) {
 }
 
 /// Hexadecimal: the digits of each byte's high and low nibbles.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn hex_digits(v: __m256i) -> (__m256i, __m256i) {
     let digits = _mm256_broadcastsi128_si256(_mm_setr_epi8(
@@ -268,7 +268,7 @@ fn hex_digits(v: __m256i) -> (__m256i, __m256i) {
 /// Hexadecimal: 32 bytes to 64 digits at a time, then 16 to 32, then the
 /// last 16 (or 8) again if some are left (overlapping: the same digits
 /// come out). Returns the bytes consumed.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn hex_encode(input: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
     let n = input.len();
@@ -327,7 +327,7 @@ pub(super) fn hex_encode(input: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
 
 /// Hexadecimal: the 32 digits (either case) of `c` to their values, and
 /// all ones in each byte that is a digit.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn hex_values(c: __m256i) -> (__m256i, __m256i) {
     let set = |b: u8| _mm256_set1_epi8(b as i8);
@@ -346,7 +346,7 @@ fn hex_values(c: __m256i) -> (__m256i, __m256i) {
 
 /// Hexadecimal: 32 digit values to 16 bytes, in 16-bit words (high digit
 /// times 16 plus the low), packed to bytes by the caller.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn hex_join(values: __m256i) -> __m256i {
     _mm256_maddubs_epi16(values, _mm256_set1_epi16(0x0110))
@@ -356,7 +356,7 @@ fn hex_join(values: __m256i) -> __m256i {
 /// 16, then 16 to 8, then the last 16 again if some are left (overlapping:
 /// the same bytes come out). Returns the digits consumed and whether they
 /// all were digits.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn hex_decode(text: &[u8], out: &mut [MaybeUninit<u8>]) -> (usize, bool) {
     let n = text.len();
@@ -415,7 +415,7 @@ pub(super) fn hex_decode(text: &[u8], out: &mut [MaybeUninit<u8>]) -> (usize, bo
 
 /// The first `%` (or `+`, if `plus`), 32 bytes at a time: how far whole
 /// blocks were searched, and where it is if found there.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn find(bytes: &[u8], plus: bool) -> (usize, Option<usize>) {
     let percent = _mm256_set1_epi8(b'%' as i8);
@@ -437,7 +437,7 @@ pub(super) fn find(bytes: &[u8], plus: bool) -> (usize, Option<usize>) {
 /// `base64_decode` (fewer than 16 characters): whole groups of four, read
 /// and written through masks. Returns the characters consumed and whether
 /// they all were in the alphabet.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,avx512bw,avx512vl")]
 pub(super) fn base64_decode_masked(
     text: &[u8],
@@ -463,7 +463,7 @@ pub(super) fn base64_decode_masked(
 
 /// Hexadecimal with AVX-512 masks (x86-64-v4), for inputs too short for
 /// `hex_encode` (fewer than 8 bytes). Returns the bytes consumed.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,avx512bw,avx512vl")]
 pub(super) fn hex_encode_masked(input: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
     let n = input.len().min(8);
@@ -483,7 +483,7 @@ pub(super) fn hex_encode_masked(input: &[u8], out: &mut [MaybeUninit<u8>]) -> us
 /// Hexadecimal with AVX-512 masks (x86-64-v4), for texts too short for
 /// `hex_decode` (fewer than 16 digits). Returns the digits consumed and
 /// whether they all were digits.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,avx512bw,avx512vl")]
 pub(super) fn hex_decode_masked(text: &[u8], out: &mut [MaybeUninit<u8>]) -> (usize, bool) {
     let n = text.len().min(16) / 2 * 2;
@@ -509,7 +509,7 @@ pub(super) fn hex_decode_masked(text: &[u8], out: &mut [MaybeUninit<u8>]) -> (us
 /// permutation in the 64-byte alphabet), four blocks a round; then the
 /// remaining whole groups of three by masked loads and stores. Returns the
 /// bytes consumed (a multiple of 3).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 pub(super) fn base64_encode_vbmi(
     input: &[u8],
@@ -592,7 +592,7 @@ pub(super) fn base64_encode_vbmi(
 /// remaining whole groups of four by masked loads and stores. Returns the
 /// characters consumed (a multiple of 4) and whether they all were in the
 /// alphabet.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 pub(super) fn base64_decode_vbmi(
     text: &[u8],

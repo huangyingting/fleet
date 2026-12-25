@@ -9,7 +9,7 @@ use std::arch::aarch64::*;
 use std::mem::MaybeUninit;
 
 /// 16 bytes of `bytes` from `i`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 fn load16(bytes: &[u8], i: usize) -> uint8x16_t {
     assert!(i + 16 <= bytes.len());
@@ -21,7 +21,7 @@ fn load16(bytes: &[u8], i: usize) -> uint8x16_t {
 ///
 /// # Safety
 /// `o + 16 <= out.len()`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 unsafe fn store16(out: &mut [MaybeUninit<u8>], o: usize, v: uint8x16_t) {
     debug_assert!(o + 16 <= out.len());
@@ -30,7 +30,7 @@ unsafe fn store16(out: &mut [MaybeUninit<u8>], o: usize, v: uint8x16_t) {
 }
 
 /// A 16-byte table.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 fn table(t: &[u8; 16]) -> uint8x16_t {
     // SAFETY: 16 bytes read from a 16-byte array.
@@ -38,7 +38,7 @@ fn table(t: &[u8; 16]) -> uint8x16_t {
 }
 
 /// The alphabet as four 16-byte tables, for 64-entry lookups.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 fn alphabet_table(alphabet: &[u8; 64]) -> uint8x16x4_t {
     // SAFETY: each read is 16 bytes within the 64 of `alphabet`.
@@ -58,7 +58,7 @@ fn alphabet_table(alphabet: &[u8; 64]) -> uint8x16x4_t {
 /// alphabet whole, the characters interleaved as they store; then 12 bytes
 /// (of 16 loaded) to 16 characters, each group of three in a 32-bit lane.
 /// Returns the bytes consumed (a multiple of 3).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn base64_encode(
     input: &[u8],
@@ -119,7 +119,7 @@ struct Tables {
 
 /// Base64: the characters of `c` to their 6-bit fields, and a non-zero
 /// byte for each not in the alphabet (by nibbles: see `Vectors`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 fn base64_fields(c: uint8x16_t, tables: &Tables) -> (uint8x16_t, uint8x16_t) {
     let high = vshrq_n_u8(c, 4);
@@ -137,7 +137,7 @@ fn base64_fields(c: uint8x16_t, tables: &Tables) -> (uint8x16_t, uint8x16_t) {
 /// last 16 again if some are left (overlapping: the same bytes come out).
 /// Returns the characters consumed (a multiple of 4) and whether they all
 /// were in the alphabet.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn base64_decode(
     text: &[u8],
@@ -218,7 +218,7 @@ pub(super) fn base64_decode(
 /// a table, the digits interleaved as they store; then the last 16 again
 /// (or 8, and the last 8) if some are left (overlapping: the same digits
 /// come out). Returns the bytes consumed.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn hex_encode(input: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
     let n = input.len();
@@ -266,7 +266,7 @@ pub(super) fn hex_encode(input: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
 
 /// Hexadecimal: digits (either case) to their values, and all ones in
 /// each byte that is not a digit.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 fn hex_values(c: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
     let digit = vsubq_u8(c, vdupq_n_u8(b'0'));
@@ -281,7 +281,7 @@ fn hex_values(c: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
 /// low digits split as they load; then 16 to 8, and the last 16 again if
 /// some are left (overlapping: the same bytes come out). Returns the
 /// digits consumed and whether they all were digits.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn hex_decode(text: &[u8], out: &mut [MaybeUninit<u8>]) -> (usize, bool) {
     let n = text.len();
