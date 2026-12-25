@@ -885,7 +885,12 @@ fn normalize_segment(s: &str, out: &mut String, chars: &mut Vec<(char, u8)>) {
     for c in s.chars() {
         decompose(c, chars);
     }
-    // Canonical order: each run of non-starters sorted (stably) by class.
+    compose_into(chars, out);
+}
+
+/// Canonical order (each run of non-starters sorted, stably, by class)
+/// of decomposed `chars`.
+fn reorder(chars: &mut [(char, u8)]) {
     let mut i = 0;
     while i < chars.len() {
         if chars[i].1 == 0 {
@@ -898,6 +903,11 @@ fn normalize_segment(s: &str, out: &mut String, chars: &mut Vec<(char, u8)>) {
         }
         chars[start..i].sort_by_key(|c| c.1);
     }
+}
+
+/// Decomposed `chars` put in canonical order and composed, onto `out`.
+fn compose_into(chars: &mut [(char, u8)], out: &mut String) {
+    reorder(chars);
     // Canonical composition, in place: `kept` characters stay.
     let mut kept = 0;
     let mut starter: Option<usize> = None;
@@ -927,6 +937,88 @@ fn normalize_segment(s: &str, out: &mut String, chars: &mut Vec<(char, u8)>) {
 
 pub fn is_nfc(s: &str) -> bool {
     !may_change(s) || nfc(s) == s
+}
+
+static COMPAT_DECOMPOSITIONS: Points<{ data::COMPAT_DECOMPOSITIONS.len() }> =
+    Points::new(&data::COMPAT_DECOMPOSITIONS);
+static DEFAULT_IGNORABLE: Set = Set::new(&data::DEFAULT_IGNORABLE);
+static CONFUSABLES: Points<{ data::CONFUSABLES.len() }> = Points::new(&data::CONFUSABLES);
+
+/// The first character with a compatibility decomposition (U+00A0).
+const FIRST_COMPAT: u32 = data::COMPAT_DECOMPOSITIONS[0].0;
+
+/// `c`'s full compatibility decomposition, appended to `out` with each
+/// character's combining class.
+fn decompose_compat(c: char, out: &mut Vec<(char, u8)>) {
+    let cp = c as u32;
+    if cp >= FIRST_COMPAT
+        && let Some(&(at, offset, len)) = COMPAT_DECOMPOSITIONS.at_or_after(cp, 0)
+        && at == cp
+    {
+        let text = &data::COMPAT_TEXT[offset as usize..(offset + len) as usize];
+        out.extend(text.chars().map(|c| (c, combining_class(c))));
+        return;
+    }
+    decompose(c, out);
+}
+
+/// `s` in Normalization Form D.
+pub fn nfd(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let mut chars = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        decompose(c, &mut chars);
+    }
+    reorder(&mut chars);
+    chars.iter().map(|c| c.0).collect()
+}
+
+/// `s` in Normalization Form KC: compatibility characters (styled and
+/// full-width letters, ligatures, super- and subscripts, ...) replaced by
+/// their plain forms, then composed.
+pub fn nfkc(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let mut chars = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        decompose_compat(c, &mut chars);
+    }
+    let mut out = String::with_capacity(s.len());
+    compose_into(&mut chars, &mut out);
+    out
+}
+
+/// Whether `c` is a `Default_Ignorable_Code_Point` (zero-width characters,
+/// bidi controls, variation selectors, tags, ...).
+pub fn is_default_ignorable(c: char) -> bool {
+    (c as u32) >= 0xAD && DEFAULT_IGNORABLE.contains(c)
+}
+
+/// The UTS #39 skeleton of `s`: NFD, default-ignorable characters removed,
+/// each character replaced by its confusables.txt prototype, NFD again.
+/// Strings that look alike have the same skeleton.
+pub fn skeleton(s: &str) -> String {
+    let mut chars = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        decompose(c, &mut chars);
+    }
+    reorder(&mut chars);
+    let mut mapped = String::with_capacity(s.len());
+    for &(c, _) in &chars {
+        if is_default_ignorable(c) {
+            continue;
+        }
+        match CONFUSABLES.at_or_after(c as u32, 0) {
+            Some(&(at, offset, len)) if at == c as u32 => {
+                mapped.push_str(&data::PROTOTYPES[offset as usize..(offset + len) as usize]);
+            }
+            _ => mapped.push(c),
+        }
+    }
+    nfd(&mapped)
 }
 
 #[cfg(test)]
@@ -1037,7 +1129,7 @@ mod tests {
 
     /// Unicode's own test (NormalizationTest.txt), where at hand
     /// (WAFI_TEST_UCD names its directory): NFC(c1..c3) = c2,
-    /// NFC(c4, c5) = c4, for every line.
+    /// NFC(c4, c5) = c4, NFD and NFKC likewise, for every line.
     #[test]
     fn unicode_normalization_test() {
         let Ok(dir) = std::env::var("WAFI_TEST_UCD") else {
@@ -1058,6 +1150,13 @@ mod tests {
             let c: Vec<String> = line.split(';').take(5).map(column).collect();
             for (source, want) in [(0, 1), (1, 1), (2, 1), (3, 3), (4, 3)] {
                 assert_eq!(nfc(&c[source]), c[want], "{line}");
+            }
+            // NFD(c1..c3) = c3, NFD(c4, c5) = c5; NFKC(c1..c5) = c4.
+            for (source, want) in [(0, 2), (1, 2), (2, 2), (3, 4), (4, 4)] {
+                assert_eq!(nfd(&c[source]), c[want], "NFD {line}");
+            }
+            for source in 0..5 {
+                assert_eq!(nfkc(&c[source]), c[3], "NFKC {line}");
             }
             lines += 1;
         }

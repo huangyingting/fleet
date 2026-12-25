@@ -15,6 +15,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::lru` | moka 0.12.16 | `lru.rs` | `cache` |
 | `wafi_common::yaml` | serde_yaml 0.9.34 | `yaml.rs` | `text` |
 | `wafi_common::{unicode, idna, ecma_regex}` | icu_normalizer 2.4.0, idna 1.1.0, jsonschema 0.67.0's formats; V8 for ECMA-262 | `unicode.rs` | `text` |
+| `wafi_common::unicode::{nfd, nfkc, skeleton, is_default_ignorable}` | unicode-normalization 0.1.26, unicode-security 0.1.4 | `nfkc_skeleton.rs` | `text` |
 | `wafi_core::json_schema` (validator and JSON reader) | jsonschema 0.67.0, serde_json 1.0.157 | `json_schema.rs`, `json.rs` | `json` |
 | `wafi_core::redis` (reply reader) | redis 1.8.5 | `resp.rs` | `io` |
 | `wafi_core::dns` (answer reader) | hickory-proto 0.26.4 (hickory-resolver's) | `dns.rs` | `io` |

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate src/unicode_data.rs: the Unicode tables of `idna` (IDNA2008 and
-UTS #46 host names), `normalize` (NFC) and `ecma_regex` (ECMAScript pattern
-syntax), from the Unicode Character Database.
+UTS #46 host names), `normalize` (NFC, NFKC), UTS #39 skeletons and
+`ecma_regex` (ECMAScript pattern syntax), from the Unicode Character
+Database and confusables.txt.
 
 Usage (Unicode 18.0.0):
     U=https://www.unicode.org/Public/18.0.0
@@ -12,6 +13,7 @@ Usage (Unicode 18.0.0):
              extracted/DerivedBidiClass.txt extracted/DerivedCombiningClass.txt \\
              extracted/DerivedGeneralCategory.txt; do curl -fsSLO $U/ucd/$f; done
     curl -fsSLO $U/idna/IdnaMappingTable.txt
+    curl -fsSLO $U/security/confusables.txt
     # Optional check of the IDNA2008 derivation against IANA's table:
     curl -fsSLO https://www.iana.org/assignments/idna-tables-12.0.0/idna-tables-properties.csv
     cd .. && python3 -I scripts/gen_unicode.py ucd > src/unicode_data.rs
@@ -187,6 +189,45 @@ for cp, parts in sorted(decompositions.items()):
         compositions.append((parts[0], parts[1], cp))
 compositions.sort()
 
+# Full compatibility decompositions (NFKD), where they differ from the full
+# canonical ones (NFD); Hangul syllables are decomposed in code.
+any_decomposition = {}
+with open(path("UnicodeData.txt"), encoding="utf-8") as f:
+    for line in f:
+        fields = line.split(";")
+        d = fields[5]
+        if d:
+            any_decomposition[int(fields[0], 16)] = [int(x, 16) for x in d.split(">")[-1].split()]
+
+
+def full(cp, mapping):
+    if 0xAC00 <= cp < 0xAC00 + 11172:
+        s = cp - 0xAC00
+        out = [0x1100 + s // 588, 0x1161 + (s % 588) // 28]
+        if s % 28:
+            out.append(0x11A7 + s % 28)
+        return out
+    if cp not in mapping:
+        return [cp]
+    return [x for part in mapping[cp] for x in full(part, mapping)]
+
+
+compat = {}
+for cp in sorted(any_decomposition):
+    kd = full(cp, any_decomposition)
+    if kd != full(cp, decompositions):
+        compat[cp] = kd
+
+# UTS #39 confusables: each source's prototype.
+confusables = {}
+with open(path("confusables.txt"), encoding="utf-8-sig") as f:
+    for line in f:
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        fields = [x.strip() for x in line.split(";")]
+        confusables[int(fields[0], 16)] = [int(x, 16) for x in fields[1].split()]
+
 nfc_qc = {}
 for lo, hi, fields in records("DerivedNormalizationProps.txt"):
     if fields[0] == "NFC_QC":
@@ -213,7 +254,7 @@ w(f"// @generated from Unicode {version()} by scripts/gen_unicode.py. Do not edi
 for name in ["UnicodeData.txt", "DerivedGeneralCategory.txt", "PropList.txt", "DerivedCoreProperties.txt",
              "DerivedNormalizationProps.txt", "Blocks.txt", "HangulSyllableType.txt", "Scripts.txt",
              "DerivedJoiningType.txt", "DerivedBidiClass.txt", "DerivedCombiningClass.txt",
-             "PropertyValueAliases.txt", "IdnaMappingTable.txt"]:
+             "PropertyValueAliases.txt", "IdnaMappingTable.txt", "confusables.txt"]:
     with open(path(name), "rb") as f:
         w(f"// {name} sha256 {hashlib.sha256(f.read()).hexdigest()}")
 w("//")
@@ -281,6 +322,33 @@ for a, b, c in compositions:
 w("];")
 w("")
 emit_set("NFC_NOT", "NFC_Quick_Check No or Maybe.", [cp for cp, v in nfc_qc.items() if v in ("N", "M")])
+
+
+def emit_strings(name, pool, doc, mapping):
+    """A code point -> string map: (code point, offset, length) into a pool."""
+    text, entries = [], []
+    offset = 0
+    for cp in sorted(mapping):
+        chars = "".join(chr(x) for x in mapping[cp])
+        entries.append((cp, offset, len(chars.encode("utf-8"))))
+        text.append(chars)
+        offset += len(chars.encode("utf-8"))
+    w(f"/// {doc} (code point, offset and length in {pool}).")
+    w(f"pub(crate) static {name}: [(u32, u32, u32); {len(entries)}] = [")
+    for cp, o, n in entries:
+        w(f"    (0x{cp:04X}, {o}, {n}),")
+    w("];")
+    w("")
+    w(f"pub(crate) static {pool}: &str = \"" + "".join(
+        c if (0x20 <= ord(c) < 0x7F and c not in '"\\') else f"\\u{{{ord(c):X}}}" for c in "".join(text)) + "\";")
+    w("")
+
+
+emit_strings("COMPAT_DECOMPOSITIONS", "COMPAT_TEXT",
+             "Full compatibility decompositions (NFKD) that differ from the canonical ones", compat)
+emit_set("DEFAULT_IGNORABLE", "Default_Ignorable_Code_Point.",
+         [cp for cp in range(MAX) if has(cp, "Default_Ignorable_Code_Point")])
+emit_strings("CONFUSABLES", "PROTOTYPES", "UTS #39 confusables.txt: each source's prototype", confusables)
 BIDI = {"L", "R", "AL", "AN", "EN", "ES", "CS", "ET", "ON", "BN", "NSM"}
 emit_map("BIDI", "Bidi_Class, for the classes the Bidi rule names (others: L, or none).", "Bidi",
          {cp: v for cp, v in bidi.items() if v in BIDI and v != "L"}, lambda v: f"Bidi::{v.title() if len(v) > 2 else v}")

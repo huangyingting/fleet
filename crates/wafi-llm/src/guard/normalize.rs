@@ -1,10 +1,10 @@
 //! Unicode canonicalization for prompt-injection heuristics and classification,
-//! following Unicode TR15 (NFKC), Unicode UTS #39 (`unicode-security`
-//! `Default_Ignorable_Code_Point` and `confusables.txt` prototypes), and
-//! invisible-text stripping (as in ProtectAI `llm-guard`).
+//! following Unicode TR15 (NFKC), Unicode UTS #39 (`Default_Ignorable_Code_Point`
+//! and `confusables.txt` prototypes), and invisible-text stripping (as in
+//! ProtectAI `llm-guard`). The Unicode 18 data and algorithms are
+//! `wafi_common::unicode`'s.
 
-use unicode_normalization::UnicodeNormalization;
-use unicode_security::confusable_detection::skeleton;
+use wafi_common::unicode::{nfd, nfkc, skeleton};
 
 /// Latin script letters (Basic Latin, Latin-1, Latin Extended-A/B, and
 /// Latin Extended Additional).
@@ -49,9 +49,7 @@ fn fold_enclosed_latin(c: char) -> Option<char> {
 /// variation selectors, etc.) per UTS #39.
 #[inline]
 fn is_default_ignorable(c: char) -> bool {
-    let mut buf = [0u8; 4];
-    let s = c.encode_utf8(&mut buf);
-    skeleton(s).next().is_none()
+    wafi_common::unicode::is_default_ignorable(c)
 }
 
 /// Returns `true` for CJK ideographs / Kana / Hangul, where words are not
@@ -100,7 +98,7 @@ pub fn fold_confusable_to_ascii(c: char) -> Option<char> {
     let mut buf = [0u8; 4];
     let s = c.encode_utf8(&mut buf);
     let mut proto: Option<char> = None;
-    for ch in skeleton(s) {
+    for ch in skeleton(s).chars() {
         if is_latin_combining_mark(ch) {
             continue;
         }
@@ -123,7 +121,7 @@ pub fn fold_confusable_to_ascii(c: char) -> Option<char> {
 /// Greek text retains its script identity.
 fn strip_and_nfkc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.nfkc() {
+    for c in nfkc(text).chars() {
         let c = fold_enclosed_latin(c).unwrap_or(c);
         if c.is_ascii() {
             if !c.is_ascii_control() || matches!(c, '\t' | '\n' | '\r') {
@@ -139,7 +137,7 @@ fn strip_and_nfkc(text: &str) -> String {
         if is_latin_letter(c) {
             let mut buf = [0u8; 4];
             let s = c.encode_utf8(&mut buf);
-            for dc in s.nfd() {
+            for dc in nfd(s).chars() {
                 if !is_latin_combining_mark(dc) {
                     out.push(dc);
                 }

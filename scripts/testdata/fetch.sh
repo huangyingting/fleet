@@ -183,6 +183,9 @@ suite_ucd() { # Unicode 18.0.0 test files (Unicode License v3); WAFI_TEST_UCD is
 		b0cf047ee94485bbdc846de2b902f5f8a815f6b674f9d04223cddadd91c9df31
 	url ucd18 IdnaTestV2.txt $ucd/idna/IdnaTestV2.txt \
 		0236b75c5b20dfd857b3b5cf75509887959d6ab00d6c7bda9b7dc3df518c1fde
+	# (Not a test: wafi-common's generator reads it for UTS #39 skeletons.)
+	url ucd18 confusables.txt $ucd/security/confusables.txt \
+		6ed3ee967c9dfdf6677d563c9985182fbc50a2efb7d6059cd57b2e2ce18f5b92
 }
 
 HF=https://huggingface.co/datasets
