@@ -74,7 +74,7 @@ impl OnUpgrade {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "upgrade already taken"))?;
+            .ok_or_else(|| io::Error::other("upgrade already taken"))?;
         rx.await
             .map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, "upgrade canceled"))
     }
@@ -162,7 +162,7 @@ impl HttpBody for ServerBody {
         match self {
             Self::Empty => SizeHint::with_exact(0),
             Self::Full(opt) => SizeHint::with_exact(opt.as_ref().map_or(0, |b| b.len()) as u64),
-            Self::Stream(s) => s.size_hint.clone(),
+            Self::Stream(s) => s.size_hint,
         }
     }
 }
@@ -209,7 +209,7 @@ impl HttpBody for StreamingRequestBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.size_hint.clone()
+        self.size_hint
     }
 }
 
@@ -387,23 +387,22 @@ where
         }
 
         // 5. Handle `101 Switching Protocols` upgrade handoff.
-        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            if let Some(tx) = upgrade_tx {
-                let res =
-                    write_upgrade_response(&mut io, &mut write_buf, response.headers(), &hooks)
-                        .await;
-                drop(response);
-                hooks.on_upgrade();
-                hooks.on_request_end();
-                res?;
-                let leftover = if read_buf.is_empty() {
-                    Vec::new()
-                } else {
-                    read_buf.filled().to_vec()
-                };
-                let _ = tx.send(Box::new(UpgradedStream::new(io, leftover)));
-                return Ok(());
-            }
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS
+            && let Some(tx) = upgrade_tx
+        {
+            let res =
+                write_upgrade_response(&mut io, &mut write_buf, response.headers(), &hooks).await;
+            drop(response);
+            hooks.on_upgrade();
+            hooks.on_request_end();
+            res?;
+            let leftover = if read_buf.is_empty() {
+                Vec::new()
+            } else {
+                read_buf.filled().to_vec()
+            };
+            let _ = tx.send(Box::new(UpgradedStream::new(io, leftover)));
+            return Ok(());
         }
 
         // 6. Write HTTP/1.x response (coalesced single-write fast path or streaming).
@@ -866,9 +865,7 @@ where
     };
 
     // Determine wire framing.
-    let use_chunked = if bodyless {
-        false
-    } else if exact_len.is_some() {
+    let use_chunked = if bodyless || exact_len.is_some() {
         false
     } else if req_version == Version::HTTP_11 {
         true
@@ -899,8 +896,7 @@ where
             let mut multi: Option<Vec<u8>> = None;
             let mut total: usize = 0;
             while let Some(frame) = body.frame().await {
-                let frame =
-                    frame.map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                let frame = frame.map_err(|e| io::Error::other(e.to_string()))?;
                 if let Ok(data) = frame.into_data() {
                     if data.is_empty() {
                         continue;
@@ -989,14 +985,13 @@ where
         } else if use_chunked {
             write_buf.extend_from_slice(b"transfer-encoding: chunked\r\n");
         }
-    } else if code == 304 || is_head_req {
-        if !emitted_cl
-            && let Some(len) = body.size_hint().exact()
-        {
-            write_buf.extend_from_slice(b"content-length: ");
-            write_u64(write_buf, len);
-            write_buf.extend_from_slice(b"\r\n");
-        }
+    } else if (code == 304 || is_head_req)
+        && !emitted_cl
+        && let Some(len) = body.size_hint().exact()
+    {
+        write_buf.extend_from_slice(b"content-length: ");
+        write_u64(write_buf, len);
+        write_buf.extend_from_slice(b"\r\n");
     }
 
     if !*keep_alive {
@@ -1052,7 +1047,7 @@ where
                 Ok(f) => f,
                 Err(e) => {
                     *keep_alive = false;
-                    return Err(io::Error::new(io::ErrorKind::Other, e.to_string()));
+                    return Err(io::Error::other(e.to_string()));
                 }
             };
             match frame.into_data() {
@@ -1121,7 +1116,7 @@ where
                 Ok(f) => f,
                 Err(e) => {
                     *keep_alive = false;
-                    return Err(io::Error::new(io::ErrorKind::Other, e.to_string()));
+                    return Err(io::Error::other(e.to_string()));
                 }
             };
             if let Ok(data) = frame.into_data()

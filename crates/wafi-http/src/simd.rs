@@ -34,9 +34,11 @@ pub const H2_HEADER_NAME_LUT: [bool; 256] = {
 /// raw wire header line with this function simultaneously locates `\r\n`
 /// and rejects bare `\n`, NUL, and all forbidden control characters in one
 /// pass.
+type ScanFn = fn(&[u8]) -> Option<usize>;
+
 #[inline]
 pub fn find_ctl_or_crlf(buf: &[u8]) -> Option<usize> {
-    static FN: OnceLock<fn(&[u8]) -> Option<usize>> = OnceLock::new();
+    static FN: OnceLock<ScanFn> = OnceLock::new();
     let f = *FN.get_or_init(|| match wafi_common::simd::level() {
         #[cfg(target_arch = "x86_64")]
         Level::X86V4 => find_ctl_avx512,
@@ -83,7 +85,7 @@ pub fn is_valid_h2_header_name(buf: &[u8]) -> bool {
 /// escaping per RFC 8259 §7: `b < 0x20 || b == b'"' || b == b'\\'`.
 #[inline]
 pub fn find_json_escape(buf: &[u8]) -> Option<usize> {
-    static FN: OnceLock<fn(&[u8]) -> Option<usize>> = OnceLock::new();
+    static FN: OnceLock<ScanFn> = OnceLock::new();
     let f = *FN.get_or_init(|| match wafi_common::simd::level() {
         #[cfg(target_arch = "x86_64")]
         Level::X86V4 => find_json_escape_avx512,
@@ -436,10 +438,10 @@ unsafe fn is_valid_h2_name_avx2_inner(buf: &[u8]) -> bool {
             let is_lower = _mm256_cmpeq_epi8(_mm256_min_epu8(sub, v25), sub);
             let is_dash = _mm256_cmpeq_epi8(v, vdash);
             let fast_ok = _mm256_or_si256(is_lower, is_dash);
-            if _mm256_movemask_epi8(fast_ok) as u32 != u32::MAX {
-                if !is_valid_h2_name_portable(&buf[i..i + 32]) {
-                    return false;
-                }
+            if _mm256_movemask_epi8(fast_ok) as u32 != u32::MAX
+                && !is_valid_h2_name_portable(&buf[i..i + 32])
+            {
+                return false;
             }
             i += 32;
         }

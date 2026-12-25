@@ -3455,12 +3455,16 @@ name = "wafi-http"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-core",
  "http",
  "http-body",
  "http-body-util",
  "rcgen",
  "rustls",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
  "tokio",
  "tokio-rustls",
  "tracing",

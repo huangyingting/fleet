@@ -11,8 +11,13 @@
 //!    SIMD kernels dispatch through [`wafi_common::simd`] and are tested
 //!    bit-for-bit against the portable implementation (`WAFI_SIMD=portable`).
 
+pub mod body;
 pub mod buf;
 pub mod h1;
 pub mod h2;
 pub mod headers;
+pub mod router;
 pub mod simd;
+pub mod sse;
+
+pub use body::{Body, Error};

@@ -172,20 +172,13 @@ impl UpstreamStream {
     /// returns `false` if the peer has already sent FIN/RST or unsolicited
     /// bytes (which must never be reused!).
     fn is_cleanly_idle(&self) -> bool {
+        let mut probe = [0u8; 1];
         match self {
             Self::Tcp(tcp) => {
-                let mut probe = [0u8; 1];
-                match tcp.try_read(&mut probe) {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
-                    _ => false,
-                }
+                matches!(tcp.try_read(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
             }
             Self::Tls(tls) => {
-                let mut probe = [0u8; 1];
-                match tls.get_ref().0.try_read(&mut probe) {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
-                    _ => false,
-                }
+                matches!(tls.get_ref().0.try_read(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
             }
         }
     }
@@ -630,13 +623,12 @@ where
     let (parts, mut body) = req.into_parts();
     // Determine if the body is known-empty or can be taken inline without
     // losing replayability on a stale keep-alive connection.
-    let mut replay_body: Option<Bytes> = if body.is_end_stream() {
-        Some(Bytes::new())
-    } else if body.size_hint().exact() == Some(0) {
-        Some(Bytes::new())
-    } else {
-        None
-    };
+    let mut replay_body: Option<Bytes> =
+        if body.is_end_stream() || body.size_hint().exact() == Some(0) {
+            Some(Bytes::new())
+        } else {
+            None
+        };
 
     // If the body has a small exact size <= 64 KiB and is not yet marked empty,
     // check if it yields in one immediate poll (e.g. `Body::from(Bytes)`).
