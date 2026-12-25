@@ -185,6 +185,14 @@ fn is_forwarding(n: &str) -> bool {
 }
 
 #[inline]
+fn is_protected_from_connection_list(n: &str) -> bool {
+    matches!(
+        n,
+        "host" | "content-length" | "content-type" | "content-encoding" | "content-range"
+    )
+}
+
+#[inline]
 fn has_connection_extras(headers: &HeaderMap) -> bool {
     headers.contains_key(header::CONNECTION)
         && headers
@@ -196,6 +204,49 @@ fn has_connection_extras(headers: &HeaderMap) -> bool {
                 let t = t.trim();
                 !t.is_empty() && !HOP_BY_HOP.iter().any(|h| t.eq_ignore_ascii_case(h))
             })
+}
+
+/// Strip client-nominated hop-by-hop headers listed in `Connection` at ingress,
+/// *before* `forward_auth` or WASM request filters inject trusted headers. This
+/// prevents a client from sending `Connection: X-Auth-User` to make the
+/// outbound proxy strip gateway-injected identity headers or `Content-Type`.
+/// Preserves `Connection: upgrade` when the client requested an upgrade.
+pub(crate) fn strip_client_connection_headers(headers: &mut HeaderMap) {
+    if !has_connection_extras(headers) {
+        return;
+    }
+    let mut keep_upgrade = false;
+    let mut to_remove: Vec<HeaderName> = Vec::new();
+    for val in headers.get_all(header::CONNECTION) {
+        let Ok(s) = val.to_str() else { continue };
+        for token in s.split(',') {
+            let t = token.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.eq_ignore_ascii_case("upgrade") {
+                keep_upgrade = true;
+                continue;
+            }
+            if t.eq_ignore_ascii_case("connection") {
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            if is_protected_from_connection_list(&lower) {
+                continue;
+            }
+            if let Ok(name) = HeaderName::from_bytes(lower.as_bytes()) {
+                to_remove.push(name);
+            }
+        }
+    }
+    for name in to_remove {
+        headers.remove(&name);
+    }
+    headers.remove(header::CONNECTION);
+    if keep_upgrade {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    }
 }
 
 /// Request headers for the upstream: hop-by-hop and spoofable forwarding
@@ -223,7 +274,10 @@ fn upstream_headers_with(
         let n = name.as_str();
         let upgrade_header = keep_upgrade && (n == "upgrade" || n == "connection");
         if (!upgrade_header
-            && (is_hop_by_hop(n) || (extras && connection_lists(incoming, n))))
+            && (is_hop_by_hop(n)
+                || (extras
+                    && !is_protected_from_connection_list(n)
+                    && connection_lists(incoming, n))))
             || is_forwarding(n)
         {
             continue;
@@ -819,6 +873,7 @@ pub async fn forward_auth(
 ) -> Option<Response> {
     use crate::forward_auth::{Decision, check, excluded, strip_identity};
     let auth = site.forward_auth.as_ref()?;
+    strip_client_connection_headers(req.headers_mut());
     strip_identity(auth, req.headers_mut());
     let path = req.uri().path().to_string();
     if excluded(auth, &path) {
@@ -3020,5 +3075,87 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn pass2_alert6_connection_header_cannot_strip_injected_or_protected_headers() {
+        let peer: SocketAddr = "198.51.100.7:54321".parse().unwrap();
+        let peer_ip = HeaderValue::from_str(&peer.ip().to_string()).unwrap();
+        let site_host = HeaderValue::from_static("example.com");
+
+        // 1. Client sends Connection naming identity header + Content-Type + hop header.
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(header::HOST, HeaderValue::from_static("example.com"));
+        req_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        req_headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("X-Auth-User, Content-Type, X-Client-Hop"),
+        );
+        req_headers.insert(
+            HeaderName::from_static("x-client-hop"),
+            HeaderValue::from_static("drop-me"),
+        );
+        req_headers.insert(
+            HeaderName::from_static("x-auth-user"),
+            HeaderValue::from_static("spoofed"),
+        );
+
+        // Ingress strips client-nominated hop headers BEFORE forward_auth / WASM runs.
+        strip_client_connection_headers(&mut req_headers);
+        assert!(req_headers.get("x-client-hop").is_none());
+        assert!(req_headers.get("x-auth-user").is_none());
+        assert!(req_headers.get(header::CONNECTION).is_none());
+        assert_eq!(
+            req_headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+
+        // Trusted forward_auth injects X-Auth-User after ingress stripping.
+        req_headers.insert(
+            HeaderName::from_static("x-auth-user"),
+            HeaderValue::from_static("alice"),
+        );
+        let out = upstream_headers_with(true, &req_headers, peer.ip(), "example.com", false);
+        assert_eq!(out.get("x-auth-user").unwrap(), "alice");
+        assert_eq!(out.get(header::CONTENT_TYPE).unwrap(), "application/json");
+
+        let mut in_place = req_headers.clone();
+        prepare_upstream_headers_in_place_with(
+            true,
+            Some(&site_host),
+            &mut in_place,
+            peer.ip(),
+            peer,
+            Some(&peer_ip),
+            "example.com",
+        );
+        assert_eq!(in_place.get("x-auth-user").unwrap(), "alice");
+        assert_eq!(in_place.get(header::CONTENT_TYPE).unwrap(), "application/json");
+
+        // 2. Direct upstream_headers_with also refuses to strip protected headers via Connection.
+        let mut direct = HeaderMap::new();
+        direct.insert(header::HOST, HeaderValue::from_static("example.com"));
+        direct.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        direct.insert(header::CONTENT_LENGTH, HeaderValue::from_static("42"));
+        direct.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("Content-Type, Content-Length, Host"),
+        );
+        let direct_out = upstream_headers_with(true, &direct, peer.ip(), "example.com", false);
+        assert_eq!(direct_out.get(header::CONTENT_TYPE).unwrap(), "application/json");
+        assert_eq!(direct_out.get(header::CONTENT_LENGTH).unwrap(), "42");
+        assert_eq!(direct_out.get(header::HOST).unwrap(), "example.com");
+
+        // 3. WebSocket Upgrade token is preserved when client combines Upgrade with extra Connection tokens.
+        let mut ws_headers = HeaderMap::new();
+        ws_headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        ws_headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("Upgrade, X-Auth-User"),
+        );
+        strip_client_connection_headers(&mut ws_headers);
+        assert!(has_connection_upgrade(&ws_headers));
+        assert_eq!(ws_headers.get(header::UPGRADE).unwrap(), "websocket");
+        assert!(!has_connection_extras(&ws_headers));
     }
 }

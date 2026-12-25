@@ -934,6 +934,7 @@ pub async fn dispatch(
     if let Some(resp) = crate::site_proxy::check_rss_shed(&app, &site, &req) {
         return resp;
     }
+    crate::site_proxy::strip_client_connection_headers(req.headers_mut());
     let web = site.kind.is_web();
     if web
         && site.forward_auth.is_some()
@@ -987,11 +988,12 @@ pub(crate) async fn dispatch_fast(
     site: Arc<Site>,
     ip: std::net::IpAddr,
     policy: Arc<crate::security::policy::Policy>,
-    req: wafi_http::router::Request,
+    mut req: wafi_http::router::Request,
 ) -> Response {
     if let Some(resp) = crate::site_proxy::check_rss_shed(&gw.app, &site, &req) {
         return resp;
     }
+    crate::site_proxy::strip_client_connection_headers(req.headers_mut());
     let web = site.kind.is_web();
     if (web && site.forward_auth.is_some())
         || site.cache.is_some()
@@ -1041,6 +1043,7 @@ pub(crate) async fn dispatch_direct(
     if let Some(resp) = crate::site_proxy::check_rss_shed(app, &site, &req) {
         return resp;
     }
+    crate::site_proxy::strip_client_connection_headers(req.headers_mut());
     let web = site.kind.is_web();
     if web && site.forward_auth.is_some() {
         crate::guard::ensure_request_id(&mut ctx);
