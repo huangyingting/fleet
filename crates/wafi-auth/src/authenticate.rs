@@ -124,7 +124,7 @@ pub async fn authenticate(
     if methods.providers.is_some_and(|p| p.is_empty()) {
         return Err(AuthError::InvalidKey);
     }
-    match oauth.validate(token).await {
+    match oauth.validate_for(token, methods.providers).await {
         Ok(principal) if methods.allows_provider(&principal.provider) => {
             Ok(principal_entry(auth, &principal))
         }

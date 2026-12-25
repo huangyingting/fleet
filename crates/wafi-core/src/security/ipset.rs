@@ -72,7 +72,7 @@ impl IpSet {
     pub fn parse<'a>(entries: impl IntoIterator<Item = &'a str>) -> anyhow::Result<Self> {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
-        for raw in entries {
+        for (idx, raw) in entries.into_iter().enumerate() {
             let entry = raw.split(['#', ';']).next().unwrap_or("").trim();
             if entry.is_empty() {
                 continue;
@@ -82,7 +82,9 @@ impl IpSet {
                 Err(_) => entry
                     .parse::<IpAddr>()
                     .map(ipnet::IpNet::from)
-                    .with_context(|| format!("not an IP address or CIDR: {entry:?}"))?,
+                    .with_context(|| {
+                        format!("entry {}: not an IP address or CIDR", idx + 1)
+                    })?,
             };
             match net {
                 ipnet::IpNet::V4(n) => v4.push((u32::from(n.network()), u32::from(n.broadcast()))),

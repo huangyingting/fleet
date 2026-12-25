@@ -72,27 +72,36 @@ pub trait AdminAuthenticator: Send + Sync {
     }
 }
 
-/// Paths whose writes are security administration.
-const SECURITY_ADMIN: &[&str] = &[
-    "/admin/v1/security/policy",
-    "/admin/v1/security/patches",
-    "/admin/v1/security/ja4_bans",
-    "/admin/v1/security/reputation",
-    "/admin/v1/security/reload",
-    "/admin/v1/security/rules",
-    "/admin/v1/security/waf",
-    "/admin/v1/keys",
-    "/admin/v1/crs",
+/// Write paths permitted to `Role::Operator` (operational triage only).
+/// Every other non-`GET`/`HEAD` route — including security policy, rules,
+/// keys, CRS, LLM node routing (`/admin/v1/nodes`), and future extensions —
+/// fails closed to `Role::SecurityAdmin`.
+const OPERATOR_WRITES: &[&str] = &[
+    "/admin/v1/security/bans",
+    "/admin/v1/security/throttles",
+    "/admin/v1/security/asn_flags",
+    "/admin/v1/security/under_attack",
+    "/admin/v1/cache",
 ];
+
+fn matches_route_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
 
 /// The role a request needs.
 pub fn required_role(method: &Method, path: &str) -> Role {
     if method == Method::GET || method == Method::HEAD {
         Role::Reader
-    } else if SECURITY_ADMIN.iter().any(|p| path.starts_with(p)) {
-        Role::SecurityAdmin
-    } else {
+    } else if OPERATOR_WRITES
+        .iter()
+        .any(|p| matches_route_prefix(path, p))
+    {
         Role::Operator
+    } else {
+        Role::SecurityAdmin
     }
 }
 
@@ -284,6 +293,28 @@ mod tests {
         assert_eq!(
             required_role(&Method::DELETE, "/admin/v1/security/reputation/1.2.3.4"),
             Role::SecurityAdmin
+        );
+        // Pass 5 Alert 5: unlisted write routes (e.g. LLM node table & future
+        // extensions) and prefix-collision paths fail closed to SecurityAdmin.
+        assert_eq!(
+            required_role(&Method::PUT, "/admin/v1/nodes"),
+            Role::SecurityAdmin
+        );
+        assert_eq!(
+            required_role(&Method::POST, "/admin/v1/future_extension"),
+            Role::SecurityAdmin
+        );
+        assert_eq!(
+            required_role(&Method::DELETE, "/admin/v1/cache_evil"),
+            Role::SecurityAdmin
+        );
+        assert_eq!(
+            required_role(&Method::PUT, "/admin/v1/security/throttles/1.2.3.4"),
+            Role::Operator
+        );
+        assert_eq!(
+            required_role(&Method::PUT, "/admin/v1/security/under_attack"),
+            Role::Operator
         );
         assert!(Role::Reader < Role::Operator && Role::Operator < Role::SecurityAdmin);
     }

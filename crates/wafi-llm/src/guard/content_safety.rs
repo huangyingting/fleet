@@ -16,6 +16,7 @@ const MAX_ANALYZE_CALLS: usize = 10;
 const SHIELD_PROMPT_CHARS: usize = 10_000;
 const SHIELD_DOCUMENT_CHARS: usize = 10_000;
 const MAX_DOCUMENTS: usize = 5;
+const MAX_SHIELD_CALLS: usize = 32;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,39 +191,83 @@ impl ContentSafety {
     }
 
     /// Prompt Shields; Some(description) when an attack is detected.
+    /// Splits oversized prompts/documents at character boundaries and batches
+    /// documents in groups of `MAX_DOCUMENTS` so nothing is silently skipped.
     pub async fn shield(
         &self,
         imds: &reqwest::Client,
         prompt: &str,
         documents: &[&str],
     ) -> anyhow::Result<Option<String>> {
-        let documents: Vec<&str> = documents
-            .iter()
-            .take(MAX_DOCUMENTS)
-            .map(|d| clip(d, SHIELD_DOCUMENT_CHARS))
-            .collect();
-        let result = self
-            .post(
-                imds,
-                "shieldPrompt",
-                json!({"userPrompt": clip(prompt, SHIELD_PROMPT_CHARS), "documents": documents}),
-            )
-            .await?;
-        if result
-            .pointer("/userPromptAnalysis/attackDetected")
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            return Ok(Some("prompt attack".into()));
+        let prompt_parts: Vec<&str> = if prompt.is_empty() {
+            Vec::new()
+        } else {
+            pieces(prompt, SHIELD_PROMPT_CHARS)
+        };
+        let mut doc_parts: Vec<&str> = Vec::new();
+        for doc in documents {
+            if !doc.is_empty() {
+                doc_parts.extend(pieces(doc, SHIELD_DOCUMENT_CHARS));
+            }
         }
-        let document_attack = result
-            .get("documentsAnalysis")
-            .and_then(Value::as_array)
-            .is_some_and(|docs| {
-                docs.iter()
-                    .any(|d| d["attackDetected"].as_bool() == Some(true))
-            });
-        Ok(document_attack.then(|| "document attack".into()))
+        if prompt_parts.is_empty() && doc_parts.is_empty() {
+            return Ok(None);
+        }
+
+        let prompt_first = prompt_parts.first().copied().unwrap_or("");
+        let extra_prompts = if prompt_parts.len() > 1 {
+            &prompt_parts[1..]
+        } else {
+            &[]
+        };
+
+        let mut batches: Vec<(&str, &[&str])> = Vec::new();
+        let doc_chunks: Vec<&[&str]> = if doc_parts.is_empty() {
+            vec![&[]]
+        } else {
+            doc_parts.chunks(MAX_DOCUMENTS).collect()
+        };
+        batches.push((prompt_first, doc_chunks[0]));
+        for chunk in &doc_chunks[1..] {
+            batches.push(("", chunk));
+        }
+        for extra in extra_prompts {
+            batches.push((extra, &[]));
+        }
+        if batches.len() > MAX_SHIELD_CALLS {
+            anyhow::bail!(
+                "request exceeds Prompt Shields batch limit ({} > {MAX_SHIELD_CALLS})",
+                batches.len()
+            );
+        }
+
+        for (batch_prompt, batch_docs) in batches {
+            let result = self
+                .post(
+                    imds,
+                    "shieldPrompt",
+                    json!({"userPrompt": batch_prompt, "documents": batch_docs}),
+                )
+                .await?;
+            if result
+                .pointer("/userPromptAnalysis/attackDetected")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Ok(Some("prompt attack".into()));
+            }
+            let document_attack = result
+                .get("documentsAnalysis")
+                .and_then(Value::as_array)
+                .is_some_and(|docs| {
+                    docs.iter()
+                        .any(|d| d["attackDetected"].as_bool() == Some(true))
+                });
+            if document_attack {
+                return Ok(Some("document attack".into()));
+            }
+        }
+        Ok(None)
     }
 
     /// Harm analysis; Some("Category:severity") at or above the threshold.

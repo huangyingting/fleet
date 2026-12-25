@@ -224,6 +224,7 @@ struct Loaded {
     tuning: String,
     waf: Option<Option<Waf>>,
     fingerprint: Fingerprint,
+    trusted_refs: Option<policy::TrustedPolicyRefs>,
 }
 
 pub struct Security {
@@ -232,6 +233,12 @@ pub struct Security {
     waf: ArcSwapOption<Waf>,
     tuning: Mutex<String>,
     fingerprint: Mutex<Fingerprint>,
+    /// Host-trusted local file paths, secret-bearing feeds, and endpoints
+    /// loaded from local disk (never expanded by HTTP policy APIs).
+    trusted_refs: Mutex<policy::TrustedPolicyRefs>,
+    /// SHA-256 of the last policy text written by `apply_version()` so the
+    /// subsequent reload/file-watch does not treat API-written URLs as host-local.
+    last_api_policy_hash: Mutex<Option<[u8; 32]>>,
     reload_lock: tokio::sync::Mutex<()>,
     pub feeds: Feeds,
     pub state: State,
@@ -313,7 +320,7 @@ impl Security {
                 .unwrap_or_default(),
         };
         let patch_set = patches::PatchSet::compile(local_patches, &config, state::now())?;
-        let loaded = Self::load(&config, &feeds, None, true, &patch_set.seclang)?;
+        let loaded = Self::load(&config, &feeds, None, true, &patch_set.seclang, None, None)?;
         let shared = config
             .security
             .redis
@@ -353,6 +360,8 @@ impl Security {
             waf: ArcSwapOption::new(loaded.waf.flatten().map(Arc::new)),
             tuning: Mutex::new(loaded.tuning),
             fingerprint: Mutex::new(loaded.fingerprint),
+            trusted_refs: Mutex::new(loaded.trusted_refs.unwrap_or_default()),
+            last_api_policy_hash: Mutex::new(None),
             reload_lock: tokio::sync::Mutex::new(()),
             feeds,
             state: State::with_shared(state_dir.map(|d| d.join("bans.json")), shared.clone()),
@@ -385,18 +394,36 @@ impl Security {
         previous: Option<&str>,
         force_waf: bool,
         patches: &str,
+        trusted_refs: Option<&policy::TrustedPolicyRefs>,
+        last_api_hash: Option<[u8; 32]>,
     ) -> anyhow::Result<Loaded> {
+        use sha2::Digest;
+
         let mut paths = Vec::new();
-        let file = match &config.security.policy_file {
+        let (file, from_api) = match &config.security.policy_file {
             Some(path) => {
                 paths.push(path.clone());
                 let text = std::fs::read_to_string(path)
                     .with_context(|| format!("reading {}", path.display()))?;
-                Policy::parse(&text).with_context(|| format!("parsing {}", path.display()))?
+                let digest: [u8; 32] = sha2::Sha256::digest(text.as_bytes()).into();
+                let from_api = last_api_hash == Some(digest);
+                let parsed =
+                    Policy::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+                (parsed, from_api)
             }
-            None => PolicyFile::default(),
+            None => (PolicyFile::default(), false),
         };
-        let policy = Policy::compile(file, feeds, config)?;
+        let new_trusted_refs = if from_api {
+            None
+        } else {
+            Some(file.extract_trusted_refs())
+        };
+        let trusted_feed_urls = if from_api {
+            trusted_refs.map(|r| &r.feed_urls)
+        } else {
+            None
+        };
+        let policy = Policy::compile_with_trusted_feeds(file, feeds, config, trusted_feed_urls)?;
         let mut tuning = waf_tuning::generate(config, &policy.waf)?;
         tuning.push_str(&waf_tuning::response_directives(&policy));
         tuning.push_str(patches);
@@ -412,6 +439,7 @@ impl Security {
             policy,
             tuning,
             waf,
+            trusted_refs: new_trusted_refs,
         })
     }
 
@@ -419,7 +447,7 @@ impl Security {
     /// (`wafi-gateway check`).
     pub fn check(config: &Config) -> anyhow::Result<(Policy, Option<Waf>)> {
         let feeds = Feeds::new(None);
-        let loaded = Self::load(config, &feeds, None, true, "")?;
+        let loaded = Self::load(config, &feeds, None, true, "", None, None)?;
         Ok((loaded.policy, loaded.waf.flatten()))
     }
 
@@ -429,6 +457,8 @@ impl Security {
         let _guard = self.reload_lock.lock().await;
         let this = self.clone();
         let previous = self.tuning.lock().unwrap().clone();
+        let trusted_snapshot = self.trusted_refs.lock().unwrap().clone();
+        let last_api_hash = *self.last_api_policy_hash.lock().unwrap();
         let result = tokio::task::spawn_blocking(move || {
             let patches = this.patches.load().seclang.clone();
             Self::load(
@@ -437,6 +467,8 @@ impl Security {
                 Some(&previous),
                 force_waf,
                 &patches,
+                Some(&trusted_snapshot),
+                last_api_hash,
             )
         })
         .await
@@ -450,6 +482,9 @@ impl Security {
                 if let Some(waf) = loaded.waf {
                     self.waf.store(waf.map(Arc::new));
                     tracing::info!("WAF rules reloaded");
+                }
+                if let Some(refs) = loaded.trusted_refs {
+                    *self.trusted_refs.lock().unwrap() = refs;
                 }
                 *self.tuning.lock().unwrap() = loaded.tuning;
                 *self.fingerprint.lock().unwrap() = loaded.fingerprint;
@@ -599,14 +634,23 @@ impl Security {
         Ok(())
     }
 
-    /// Check a policy text the way a reload would (rules, IP lists, geo
-    /// databases, the WAF with its tuning), without touching anything.
+    /// Check a policy text submitted via HTTP API the way a reload would
+    /// (rules, IP lists, geo databases, the WAF with its tuning), without
+    /// touching anything — rejecting any new/altered host filesystem paths,
+    /// redirected token files, or private/internal SSRF feed URLs.
     pub async fn validate_policy(&self, text: &str) -> anyhow::Result<()> {
         let config = self.config.clone();
         let text = text.to_string();
+        let trusted = self.trusted_refs.lock().unwrap().clone();
         tokio::task::spawn_blocking(move || {
             let file = Policy::parse(&text)?;
-            let policy = Policy::compile(file, &Feeds::new(None), &config)?;
+            file.validate_remote_submission(&trusted)?;
+            let policy = Policy::compile_with_trusted_feeds(
+                file,
+                &Feeds::new(None),
+                &config,
+                Some(&trusted.feed_urls),
+            )?;
             let mut tuning = waf_tuning::generate(&config, &policy.waf)?;
             tuning.push_str(&waf_tuning::response_directives(&policy));
             if let Some(waf) = &config.waf {
@@ -621,6 +665,8 @@ impl Security {
     /// Apply a published version here: validated, written over the policy
     /// file, reloaded; reported either way.
     pub async fn apply_version(self: &Arc<Self>, version: u64) -> anyhow::Result<()> {
+        use sha2::Digest;
+
         let distribution = self
             .distribution
             .as_ref()
@@ -632,6 +678,8 @@ impl Security {
                 .with_context(|| format!("no policy version {version}"))?;
             let text = found.text.context("the version has no text")?;
             self.validate_policy(&text).await?;
+            let digest: [u8; 32] = sha2::Sha256::digest(text.as_bytes()).into();
+            *self.last_api_policy_hash.lock().unwrap() = Some(digest);
             distribution.write(&text)?;
             self.reload(false).await
         }

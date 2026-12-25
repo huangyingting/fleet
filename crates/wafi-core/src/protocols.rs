@@ -1984,11 +1984,100 @@ fn strip_mysql_server_greeting_caps(frame: &mut [u8]) {
     }
 }
 
+/// Allowlist of MySQL/MariaDB client character-set collation IDs whose wire
+/// encoding cannot swallow ASCII delimiters (`'`, `"`, `\`, `` ` ``) as the
+/// trailing byte of a multibyte character. Excludes `big5`, `sjis`, `cp932`,
+/// `gb2312`, `gbk`, `gb18030` (248..=254), `euckr`, `ucs2`, `utf16`, `utf32`.
+fn is_safe_mysql_charset(collation_id: u16) -> bool {
+    matches!(
+        collation_id,
+        0 // unspecified / server default
+        | 5 | 8 | 15 | 31 | 47 | 48 | 49 | 94 // latin1_*
+        | 11 | 65 // ascii_*
+        | 63 // binary
+        | 33 | 83 | 192..=215 | 223 // utf8mb3_*
+        | 45 | 46 | 224..=247 | 255..=309 // utf8mb4_* (excludes 248..=254 gb18030)
+    )
+}
+
+/// Returns `true` if a MySQL `SET` query attempts to change the client
+/// character set or lexer-affecting `sql_mode` to an unsafe value (even when
+/// `read_only = false` and only `blocked_commands` / `allowed_databases` is
+/// active). Allows simple `SET NAMES <safe>` / `SET CHARACTER SET <safe>`
+/// where `<safe>` is utf8/utf8mb3/utf8mb4/ascii/latin1/binary/default.
+fn mysql_set_changes_charset_unsafely(sql: &str) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    let mentions_sensitive = upper.contains("NAMES")
+        || upper.contains("CHARSET")
+        || upper.contains("CHARACTER")
+        || upper.contains("SQL_MODE");
+    if !mentions_sensitive {
+        return false;
+    }
+    // Reject comments, multi-statements, or session-variable assignments on
+    // charset/sql_mode unless it is a simple `SET NAMES <safe>` /
+    // `SET CHARACTER SET <safe>` / `SET CHARSET <safe>`.
+    if sql.contains(';') || sql.contains("/*") || sql.contains("--") || sql.contains('#') {
+        return true;
+    }
+    let tokens: Vec<String> = sql
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| matches!(c, '\'' | '"' | '`'))
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let is_safe_name = |name: &str| {
+        matches!(
+            name,
+            "utf8" | "utf8mb3" | "utf8mb4" | "ascii" | "latin1" | "binary" | "default"
+        )
+    };
+    match tokens.as_slice() {
+        [s, n, cs] if s == "set" && (n == "names" || n == "charset") && is_safe_name(cs) => false,
+        [s, n, cs, col, _]
+            if s == "set" && n == "names" && is_safe_name(cs) && col == "collate" =>
+        {
+            false
+        }
+        [s, ch, s2, cs]
+            if s == "set" && ch == "character" && s2 == "set" && is_safe_name(cs) =>
+        {
+            false
+        }
+        _ => {
+            // Only flag if one of the sensitive keywords actually appears as a
+            // standalone/variable identifier (not e.g. a column named `usernames`).
+            tokens.iter().any(|t| {
+                let norm = t
+                    .trim_start_matches('@')
+                    .trim_start_matches("session.")
+                    .trim_start_matches("global.")
+                    .trim_start_matches("local.")
+                    .split('=')
+                    .next()
+                    .unwrap_or("");
+                matches!(
+                    norm,
+                    "names"
+                        | "charset"
+                        | "character"
+                        | "character_set_client"
+                        | "character_set_connection"
+                        | "character_set_results"
+                        | "sql_mode"
+                )
+            })
+        }
+    }
+}
+
 /// Parse `COM_CHANGE_USER` (`0x11`) payload (`&payload[1..]`) to extract the
-/// requested `(user, database)` so re-authentication cannot bypass ACLs.
+/// requested `(user, database, charset)` so re-authentication cannot bypass ACLs
+/// or switch to an unsafe multibyte client character set.
 /// Always reads the 1-byte length-prefixed `auth_response` matching MySQL 8+/9+
 /// (`parse_com_change_user_packet`) and verifies bounds strictly.
-fn parse_mysql_change_user(rest: &[u8]) -> Option<(String, String)> {
+fn parse_mysql_change_user(rest: &[u8]) -> Option<(String, String, u16)> {
     let nul = rest.iter().position(|&b| b == 0)?;
     let user = String::from_utf8_lossy(&rest[..nul]).into_owned();
     let mut pos = nul + 1;
@@ -1997,17 +2086,23 @@ fn parse_mysql_change_user(rest: &[u8]) -> Option<(String, String)> {
     if pos > rest.len() {
         return None;
     }
-    let database = if pos < rest.len() {
+    let (database, charset) = if pos < rest.len() {
         let db_slice = &rest[pos..];
         let db_end = db_slice
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(db_slice.len());
-        String::from_utf8_lossy(&db_slice[..db_end]).into_owned()
+        let db = String::from_utf8_lossy(&db_slice[..db_end]).into_owned();
+        let cs = if db_end < db_slice.len() && db_end + 1 + 2 <= db_slice.len() {
+            u16::from_le_bytes([db_slice[db_end + 1], db_slice[db_end + 2]])
+        } else {
+            0
+        };
+        (db, cs)
     } else {
-        String::new()
+        (String::new(), 0)
     };
-    Some((user, database))
+    Some((user, database, charset))
 }
 
 /// Build a valid MySQL v4.1+ `ERR_Packet`.
@@ -2046,12 +2141,13 @@ fn read_mysql_lenenc_int(data: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-fn parse_mysql_handshake_response(payload: &[u8]) -> Option<(String, String)> {
+fn parse_mysql_handshake_response(payload: &[u8]) -> Option<(String, String, u8)> {
     // 4B client_flags + 4B max_packet + 1B charset + 23B reserved = 32 bytes
     if payload.len() < 32 {
         return None;
     }
     let flags = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let charset = payload[8];
     let rest = &payload[32..];
     let nul = rest.iter().position(|&b| b == 0)?;
     let user = String::from_utf8_lossy(&rest[..nul]).into_owned();
@@ -2082,7 +2178,7 @@ fn parse_mysql_handshake_response(payload: &[u8]) -> Option<(String, String)> {
     } else {
         String::new()
     };
-    Some((user, database))
+    Some((user, database, charset))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2324,7 +2420,40 @@ impl ProtocolInspector for MysqlInspector {
                         }
                     }
                     match parse_mysql_handshake_response(payload) {
-                        Some((user, db)) => {
+                        Some((user, db, charset)) => {
+                            if (self.policy.has_sql_policy()
+                                || !self.policy.allowed_databases.is_empty())
+                                && !is_safe_mysql_charset(u16::from(charset))
+                            {
+                                self.metrics
+                                    .blocked
+                                    .with_label_values(&[
+                                        self.policy.listener.as_str(),
+                                        "mysql",
+                                        "charset",
+                                    ])
+                                    .inc();
+                                tracing::warn!(
+                                    listener = %self.policy.listener,
+                                    protocol = "mysql",
+                                    peer = %self.peer,
+                                    %user,
+                                    charset,
+                                    "blocked unsafe MySQL client character set by gateway policy"
+                                );
+                                reply.put_slice(&mysql_err_packet(
+                                    seq_id.wrapping_add(1),
+                                    1115,
+                                    b"42000",
+                                    "Unsupported MySQL client character set blocked by gateway policy",
+                                ));
+                                return InspectAction {
+                                    forward: forward.freeze(),
+                                    reply_to_client: reply.freeze(),
+                                    close: true,
+                                    close_outcome: Some("protocol_blocked"),
+                                };
+                            }
                             if !self.policy.user_allowed(&user) {
                                 self.metrics
                                     .blocked
@@ -2494,7 +2623,27 @@ impl ProtocolInspector for MysqlInspector {
                     match cmd {
                         // COM_INIT_DB
                         0x02 => {
-                            let db = String::from_utf8_lossy(&payload[1..]).into_owned();
+                            let db = match std::str::from_utf8(&payload[1..]) {
+                                Ok(s) => s.to_string(),
+                                Err(_) if !self.policy.allowed_databases.is_empty() => {
+                                    self.metrics
+                                        .blocked
+                                        .with_label_values(&[
+                                            self.policy.listener.as_str(),
+                                            "mysql",
+                                            "database",
+                                        ])
+                                        .inc();
+                                    reply.put_slice(&mysql_err_packet(
+                                        seq_id.wrapping_add(1),
+                                        1044,
+                                        b"42000",
+                                        "Database access denied by gateway policy",
+                                    ));
+                                    continue;
+                                }
+                                Err(_) => String::from_utf8_lossy(&payload[1..]).into_owned(),
+                            };
                             if !self.policy.database_allowed(&db) {
                                 self.metrics
                                     .blocked
@@ -2526,7 +2675,32 @@ impl ProtocolInspector for MysqlInspector {
                         }
                         // COM_CHANGE_USER (re-authentication / database switch)
                         0x11 => match parse_mysql_change_user(&payload[1..]) {
-                            Some((user, db)) => {
+                            Some((user, db, charset)) => {
+                                if (self.policy.has_sql_policy()
+                                    || !self.policy.allowed_databases.is_empty())
+                                    && !is_safe_mysql_charset(charset)
+                                {
+                                    self.metrics
+                                        .blocked
+                                        .with_label_values(&[
+                                            self.policy.listener.as_str(),
+                                            "mysql",
+                                            "charset",
+                                        ])
+                                        .inc();
+                                    reply.put_slice(&mysql_err_packet(
+                                        seq_id.wrapping_add(1),
+                                        1115,
+                                        b"42000",
+                                        "Unsupported MySQL client character set blocked by gateway policy",
+                                    ));
+                                    return InspectAction {
+                                        forward: forward.freeze(),
+                                        reply_to_client: reply.freeze(),
+                                        close: true,
+                                        close_outcome: Some("protocol_blocked"),
+                                    };
+                                }
                                 if !self.policy.user_allowed(&user) {
                                     self.metrics
                                         .blocked
@@ -2650,9 +2824,33 @@ impl ProtocolInspector for MysqlInspector {
                         }
                         // COM_QUERY (0x03) or COM_STMT_PREPARE (0x16)
                         0x03 | 0x16 => {
-                            let sql = String::from_utf8_lossy(&payload[1..]);
+                            let strict_utf8 = self.policy.has_sql_policy()
+                                || !self.policy.allowed_databases.is_empty();
+                            let sql_owned: std::borrow::Cow<'_, str> =
+                                match std::str::from_utf8(&payload[1..]) {
+                                    Ok(s) => std::borrow::Cow::Borrowed(s),
+                                    Err(_) if strict_utf8 => {
+                                        self.metrics
+                                            .blocked
+                                            .with_label_values(&[
+                                                self.policy.listener.as_str(),
+                                                "mysql",
+                                                "command",
+                                            ])
+                                            .inc();
+                                        reply.put_slice(&mysql_err_packet(
+                                            seq_id.wrapping_add(1),
+                                            1142,
+                                            b"42000",
+                                            "SQL query 'NON_UTF8_QUERY' blocked by gateway policy",
+                                        ));
+                                        continue;
+                                    }
+                                    Err(_) => String::from_utf8_lossy(&payload[1..]),
+                                };
+                            let sql: &str = &sql_owned;
                             if !self.policy.allowed_databases.is_empty() {
-                                match extract_mysql_use_databases_checked(&sql) {
+                                match extract_mysql_use_databases_checked(sql) {
                                     Ok(dbs) => {
                                         if let Some(denied_db) = dbs
                                             .into_iter()
@@ -2706,7 +2904,7 @@ impl ProtocolInspector for MysqlInspector {
                                 }
                             }
                             let verbs = match inspect_sql_verbs(
-                                &sql,
+                                sql,
                                 SqlDialect::Mysql,
                                 self.policy.has_sql_policy(),
                             ) {
@@ -2732,6 +2930,26 @@ impl ProtocolInspector for MysqlInspector {
                                     continue;
                                 }
                             };
+                            if strict_utf8
+                                && verbs.iter().any(|v| v == "SET")
+                                && mysql_set_changes_charset_unsafely(sql)
+                            {
+                                self.metrics
+                                    .blocked
+                                    .with_label_values(&[
+                                        self.policy.listener.as_str(),
+                                        "mysql",
+                                        "charset",
+                                    ])
+                                    .inc();
+                                reply.put_slice(&mysql_err_packet(
+                                    seq_id.wrapping_add(1),
+                                    1115,
+                                    b"42000",
+                                    "Unsafe MySQL character set or sql_mode change blocked by gateway policy",
+                                ));
+                                continue;
+                            }
                             if let Some(blocked) =
                                 verbs.iter().find(|v| self.policy.sql_verb_blocked(v))
                             {
@@ -4035,9 +4253,10 @@ mod tests {
         pkt.extend_from_slice(&[1, 2, 3, 4]);
         pkt.extend_from_slice(b"analytics\0");
 
-        let (user, db) = parse_mysql_handshake_response(&pkt).unwrap();
+        let (user, db, charset) = parse_mysql_handshake_response(&pkt).unwrap();
         assert_eq!(user, "app_ro");
         assert_eq!(db, "analytics");
+        assert_eq!(charset, 45);
     }
 
     #[test]
@@ -4848,7 +5067,7 @@ mod tests {
         hs.extend_from_slice(b"secret_db\0");
 
         // Parser must match MySQL 8+/9+ 1-byte length prefix and see `secret_db`.
-        let (user, db) = parse_mysql_handshake_response(&hs).unwrap();
+        let (user, db, _) = parse_mysql_handshake_response(&hs).unwrap();
         assert_eq!(user, "app");
         assert_eq!(db, "secret_db");
 
@@ -4858,7 +5077,7 @@ mod tests {
         cu.push(auth_payload.len() as u8);
         cu.extend_from_slice(auth_payload);
         cu.extend_from_slice(b"secret_db\0");
-        let (cu_user, cu_db) = parse_mysql_change_user(&cu).unwrap();
+        let (cu_user, cu_db, _) = parse_mysql_change_user(&cu).unwrap();
         assert_eq!(cu_user, "app");
         assert_eq!(cu_db, "secret_db");
 
@@ -5329,5 +5548,107 @@ mod tests {
         let mut r_insp = RedisInspector::new(peer, redis_policy, pmetrics);
         let r_act = r_insp.on_client(b"FLUSHALL\x00\r\n");
         assert!(r_act.close && r_act.forward.is_empty());
+    }
+
+    #[test]
+    fn pass5_alert1_mysql_multibyte_charset_and_non_utf8_query_blocked() {
+        let mysql_packet = |seq: u8, payload: &[u8]| -> Vec<u8> {
+            let len = payload.len();
+            let mut out = vec![
+                (len & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                ((len >> 16) & 0xff) as u8,
+                seq,
+            ];
+            out.extend_from_slice(payload);
+            out
+        };
+        let policy = CompiledProtocolPolicy::compile(
+            "mysql-ro-p5",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                allowed_databases: vec!["app".into()],
+                ..Default::default()
+            },
+        );
+        let metrics = Metrics::new();
+        let pmetrics = ProtocolMetrics::from_metrics(&metrics);
+        let peer: SocketAddr = "127.0.0.1:33061".parse().unwrap();
+
+        // 1. HandshakeResponse41 requesting GBK (28), SJIS (13), BIG5 (1), GB18030 (248) is blocked.
+        for bad_cs in [1u8, 13, 28, 95, 248] {
+            let mut insp = MysqlInspector::new(peer, policy.clone(), pmetrics.clone());
+            let greeting = mysql_packet(0, &[10, b'8', b'.', b'0', 0]);
+            let _ = insp.on_upstream(&greeting);
+
+            let mut hs = Vec::new();
+            let flags = MYSQL_CLIENT_SECURE_CONNECTION | MYSQL_CLIENT_CONNECT_WITH_DB;
+            hs.extend_from_slice(&flags.to_le_bytes());
+            hs.extend_from_slice(&16_777_216u32.to_le_bytes());
+            hs.push(bad_cs);
+            hs.extend_from_slice(&[0u8; 23]);
+            hs.extend_from_slice(b"app\0");
+            hs.push(0);
+            hs.extend_from_slice(b"app\0");
+            let act = insp.on_client(&mysql_packet(1, &hs));
+            assert!(
+                act.close && act.forward.is_empty() && !act.reply_to_client.is_empty(),
+                "MySQL HandshakeResponse41 with unsafe charset {bad_cs} must be blocked"
+            );
+        }
+
+        // 2. Valid UTF8MB4 handshake succeeds, then non-UTF-8 COM_QUERY (GBK 0x81 0x60) is blocked.
+        let mut insp = MysqlInspector::new(peer, policy.clone(), pmetrics.clone());
+        let _ = insp.on_upstream(&mysql_packet(0, &[10, b'8', b'.', b'0', 0]));
+        let mut hs = Vec::new();
+        let flags = MYSQL_CLIENT_SECURE_CONNECTION | MYSQL_CLIENT_CONNECT_WITH_DB;
+        hs.extend_from_slice(&flags.to_le_bytes());
+        hs.extend_from_slice(&16_777_216u32.to_le_bytes());
+        hs.push(45); // utf8mb4_general_ci
+        hs.extend_from_slice(&[0u8; 23]);
+        hs.extend_from_slice(b"app\0");
+        hs.push(0);
+        hs.extend_from_slice(b"app\0");
+        let act = insp.on_client(&mysql_packet(1, &hs));
+        assert!(!act.close && !act.forward.is_empty());
+        let _ = insp.on_upstream(&mysql_packet(2, &[0x00, 0, 0, 2, 0, 0, 0])); // OK_Packet
+
+        let mut gbk_q = vec![0x03]; // COM_QUERY
+        gbk_q.extend_from_slice(b"SELECT ");
+        gbk_q.extend_from_slice(&[0x81, 0x60]);
+        gbk_q.extend_from_slice(b"; DROP TABLE users; -- `");
+        let q_act = insp.on_client(&mysql_packet(0, &gbk_q));
+        assert!(
+            q_act.forward.is_empty() && !q_act.reply_to_client.is_empty(),
+            "non-UTF-8 MySQL COM_QUERY must fail closed"
+        );
+
+        // 3. COM_CHANGE_USER switching charset to GBK (28) is blocked.
+        let mut cu = vec![0x11];
+        cu.extend_from_slice(b"app\0");
+        cu.push(0);
+        cu.extend_from_slice(b"app\0");
+        cu.extend_from_slice(&28u16.to_le_bytes());
+        let cu_act = insp.on_client(&mysql_packet(0, &cu));
+        assert!(
+            cu_act.close && cu_act.forward.is_empty(),
+            "COM_CHANGE_USER with unsafe charset must be blocked"
+        );
+
+        // 4. `SET NAMES gbk` / `SET sql_mode='ANSI_QUOTES'` blocked even when read_only=false,
+        // while `SET NAMES utf8mb4` remains allowed.
+        assert!(mysql_set_changes_charset_unsafely("SET NAMES gbk"));
+        assert!(mysql_set_changes_charset_unsafely("SET CHARACTER SET sjis"));
+        assert!(mysql_set_changes_charset_unsafely(
+            "SET @@character_set_client = 'gbk'"
+        ));
+        assert!(mysql_set_changes_charset_unsafely(
+            "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'"
+        ));
+        assert!(!mysql_set_changes_charset_unsafely("SET NAMES utf8mb4"));
+        assert!(!mysql_set_changes_charset_unsafely(
+            "SET NAMES 'utf8mb4' COLLATE utf8mb4_unicode_ci"
+        ));
     }
 }

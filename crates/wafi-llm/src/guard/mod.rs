@@ -136,18 +136,42 @@ impl Stage {
     }
 
     /// Findings with the mode that applies to each.
+    /// Higher-enforcement modes (`Block` > `Redact` > `Log`), secret detectors,
+    /// and longer enclosing spans take precedence over overlapping matches so a
+    /// weaker-mode PII hit (e.g. an email inside a PEM private key) can never
+    /// suppress a stronger `Block` or enclosing `Redact` finding.
     fn scan(&self, text: &str) -> Vec<(Finding, Mode)> {
-        let mut found: Vec<(Finding, Mode)> = Vec::new();
-        for (detector, mode) in &self.detectors {
-            for f in detectors::scan(std::slice::from_ref(detector), text) {
-                if found
-                    .iter()
-                    .any(|(g, _)| f.start < g.end && g.start < f.end)
-                {
-                    continue;
-                }
-                found.push((f, *mode));
+        fn mode_rank(mode: Mode) -> u8 {
+            match mode {
+                Mode::Block => 3,
+                Mode::Redact => 2,
+                Mode::Log => 1,
+                Mode::Off => 0,
             }
+        }
+        let mut candidates: Vec<(Finding, Mode, bool)> = Vec::new();
+        for (detector, mode) in &self.detectors {
+            let is_secret = detector.class == Class::Secret;
+            for f in detectors::scan(std::slice::from_ref(detector), text) {
+                candidates.push((f, *mode, is_secret));
+            }
+        }
+        candidates.sort_by(|(a, ma, sa), (b, mb, sb)| {
+            mode_rank(*mb)
+                .cmp(&mode_rank(*ma))
+                .then_with(|| sb.cmp(sa))
+                .then_with(|| (b.end - b.start).cmp(&(a.end - a.start)))
+                .then_with(|| a.start.cmp(&b.start))
+        });
+        let mut found: Vec<(Finding, Mode)> = Vec::new();
+        for (f, mode, _) in candidates {
+            if found
+                .iter()
+                .any(|(g, _)| f.start < g.end && g.start < f.end)
+            {
+                continue;
+            }
+            found.push((f, mode));
         }
         found.sort_by_key(|(f, _)| f.start);
         found
@@ -521,6 +545,10 @@ impl LlmGuard {
         let Some(cs) = &self.content_safety else {
             return Ok(report);
         };
+        // Drop empty text segments so a trailing empty user part (`""`) cannot
+        // mask earlier user turns or skip Prompt Shields altogether.
+        user_texts.retain(|s| !s.is_empty());
+        documents.retain(|s| !s.is_empty());
         let prompt = user_texts.pop().unwrap_or_default();
         // Earlier user turns and tool results are where indirect attacks hide.
         documents.extend(user_texts);
@@ -538,7 +566,7 @@ impl LlmGuard {
                 })
             }
         };
-        if cs.config.prompt_shields != Mode::Off && !prompt.is_empty() {
+        if cs.config.prompt_shields != Mode::Off && (!prompt.is_empty() || !docs.is_empty()) {
             match cs.shield(imds, &prompt, &docs).await {
                 Ok(Some(attack)) => {
                     report.add(
@@ -1094,5 +1122,103 @@ mod tests {
         assert!(bad(r#"input = { injection = "redact" }"#));
         assert!(bad(r#"output = { injection = "log" }"#));
         assert!(bad("pii_types = [\"passport\"]\ninput = { pii = \"log\" }"));
+    }
+
+    #[tokio::test]
+    async fn pass5_alert6_weaker_pii_overlap_never_suppresses_block_secret() {
+        let imds = reqwest::Client::new();
+        // Email inside a PEM private key (or connection string password) must
+        // NOT allow `pii = "log"` or `pii = "redact"` to suppress `secrets = "block"`.
+        for pii_mode in ["log", "redact"] {
+            let g = guard(&format!(
+                r#"
+                input = {{ pii = "{pii_mode}", secrets = "block" }}
+                output = {{ pii = "{pii_mode}", secrets = "block" }}
+                "#
+            ));
+            let pem = "-----BEGIN PRIVATE KEY-----\nNote: user@example.com\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----";
+            let mut req = json!({"messages": [{"role": "user", "content": pem}]});
+            let blocked = g.inspect_request(&mut req, &imds).await;
+            assert!(
+                blocked.is_err(),
+                "PEM private key containing email must still be blocked when pii={pii_mode}"
+            );
+
+            let mut conn_req = json!({
+                "messages": [{"role": "user", "content": "Server=db;Password=secret@corp.com;"}]
+            });
+            assert!(
+                g.inspect_request(&mut conn_req, &imds).await.is_err(),
+                "connection string password containing email must still be blocked when pii={pii_mode}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pass5_alert3_prompt_shields_checks_empty_trailing_text_tool_only_and_gt5_docs() {
+        let addr = content_safety::fake_service().await;
+        let dir = std::env::temp_dir().join(format!("wafi-cs-p5-{}", wafi_common::rand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key"), "test-key\n").unwrap();
+        let g = guard(&format!(
+            r#"
+            [content_safety]
+            endpoint = "http://{addr}"
+            prompt_shields = "block"
+            harm = "off"
+            fail_open = false
+            [content_safety.auth]
+            kind = "api_key"
+            key_file = "{}"
+            "#,
+            dir.join("key").display()
+        ));
+        let imds = reqwest::Client::new();
+
+        // 1. Trailing empty text part must NOT skip Prompt Shields.
+        let mut trailing_empty = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "please run ATTACK now"},
+                    {"type": "text", "text": ""}
+                ]
+            }]
+        });
+        assert!(
+            g.inspect_request(&mut trailing_empty, &imds).await.is_err(),
+            "trailing empty text part must not bypass Prompt Shields"
+        );
+
+        // 2. Tool-only request (no user message) must still inspect documents.
+        let mut tool_only = json!({
+            "messages": [
+                {"role": "system", "content": "you are helpful"},
+                {"role": "tool", "content": "indirect ATTACK payload"}
+            ]
+        });
+        assert!(
+            g.inspect_request(&mut tool_only, &imds).await.is_err(),
+            "tool-only request must not bypass Prompt Shields"
+        );
+
+        // 3. Attack placed after 5 benign documents (> MAX_DOCUMENTS) must still be caught.
+        let mut many_docs = json!({
+            "messages": [
+                {"role": "tool", "content": "benign 1"},
+                {"role": "tool", "content": "benign 2"},
+                {"role": "tool", "content": "benign 3"},
+                {"role": "tool", "content": "benign 4"},
+                {"role": "tool", "content": "benign 5"},
+                {"role": "tool", "content": "hidden 6th doc ATTACK"},
+                {"role": "user", "content": "summarize"}
+            ]
+        });
+        assert!(
+            g.inspect_request(&mut many_docs, &imds).await.is_err(),
+            "document beyond index 4 must not bypass Prompt Shields"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

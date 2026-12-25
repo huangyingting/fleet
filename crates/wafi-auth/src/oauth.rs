@@ -566,14 +566,35 @@ impl Validator {
     /// Validate a bearer token: JWTs with the provider of their issuer,
     /// opaque tokens by introspection.
     pub async fn validate(&self, token: &str) -> Result<Principal, TokenError> {
+        self.validate_for(token, None).await
+    }
+
+    /// Validate a bearer token restricting verification and outbound
+    /// introspection strictly to `allowed_providers` (when `Some`).
+    pub async fn validate_for(
+        &self,
+        token: &str,
+        allowed_providers: Option<&[String]>,
+    ) -> Result<Principal, TokenError> {
         if looks_like_jwt(token) {
-            self.validate_jwt(token).await
+            self.validate_jwt(token, allowed_providers).await
         } else {
-            self.introspect(token).await
+            self.introspect(token, allowed_providers).await
         }
     }
 
-    async fn validate_jwt(&self, token: &str) -> Result<Principal, TokenError> {
+    fn entry_allowed(entry: &Entry, allowed: Option<&[String]>) -> bool {
+        match allowed {
+            Some(list) => list.iter().any(|name| name == &entry.provider.name),
+            None => true,
+        }
+    }
+
+    async fn validate_jwt(
+        &self,
+        token: &str,
+        allowed_providers: Option<&[String]>,
+    ) -> Result<Principal, TokenError> {
         let mut parts = token.split('.');
         let (Some(h), Some(p), Some(s), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -599,11 +620,10 @@ impl Validator {
         let signature = b64(s)?;
         let input = &token.as_bytes()[..h.len() + 1 + p.len()];
         let mut result = Err(TokenError::Issuer);
-        for entry in self
-            .entries
-            .iter()
-            .filter(|e| e.provider.issuers.iter().any(|i| i == iss))
-        {
+        for entry in self.entries.iter().filter(|e| {
+            Self::entry_allowed(e, allowed_providers)
+                && e.provider.issuers.iter().any(|i| i == iss)
+        }) {
             let Some(set) = &entry.keys else { continue };
             let verified = match Self::verify_signature(set, kid, alg, input, &signature) {
                 Err(TokenError::UnknownKey) => {
@@ -622,10 +642,18 @@ impl Validator {
         result
     }
 
-    async fn introspect(&self, token: &str) -> Result<Principal, TokenError> {
+    async fn introspect(
+        &self,
+        token: &str,
+        allowed_providers: Option<&[String]>,
+    ) -> Result<Principal, TokenError> {
         let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut result = Err(TokenError::Malformed);
-        for entry in &self.entries {
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| Self::entry_allowed(e, allowed_providers))
+        {
             let Some(introspector) = &entry.introspector else {
                 continue;
             };
@@ -1151,6 +1179,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.validate("good").await, Err(TokenError::Unavailable));
+
+        // Pass 5 Alert 7: validate_for restricts introspection strictly to the
+        // site's allowed providers so opaque tokens never leak to earlier ones.
+        let srv_a = idp(&[], None).await;
+        let srv_b = idp(&[], None).await;
+        let make = |name: &str, url: &str| -> Provider {
+            Provider::from_config(
+                &toml::from_str::<OAuth>(&format!(
+                    "name = \"{name}\"\naudiences = [\"{AUD}\"]\n\
+                     introspection = {{ url = \"{url}\", client_id = \"client\", client_secret_file = \"{}\" }}\n",
+                    dir.join("secret").display()
+                ))
+                .unwrap(),
+            )
+        };
+        let multi = Validator::new(
+            vec![
+                make("provider_a", &format!("{}/introspect", srv_a.base)),
+                make("provider_b", &format!("{}/introspect", srv_b.base)),
+            ],
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let allowed = vec!["provider_b".to_string()];
+        let principal = multi.validate_for("good", Some(&allowed)).await.unwrap();
+        assert_eq!(principal.provider, "provider_b");
+        assert_eq!(
+            srv_a.introspections.load(Ordering::SeqCst),
+            0,
+            "disallowed provider_a must NEVER receive provider_b's opaque token"
+        );
+        assert_eq!(srv_b.introspections.load(Ordering::SeqCst), 1);
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
