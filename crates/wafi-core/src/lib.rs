@@ -215,21 +215,27 @@ impl App {
                 ));
             }
         }
-        let app = self.clone();
+        let sweep_app = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
                 tick.tick().await;
+                let Some(app) = sweep_app.upgrade() else {
+                    break;
+                };
                 app.ip_limiter.sweep();
             }
         });
-        let rss_app = self.clone();
+        let rss_app = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let _ = rss_app.check_rss_pressure();
+                let Some(app) = rss_app.upgrade() else {
+                    break;
+                };
+                let _ = app.check_rss_pressure();
             }
         });
     }

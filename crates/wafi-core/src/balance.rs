@@ -254,7 +254,7 @@ impl Balancer {
     ) -> usize {
         match (self.policy, pick) {
             (LbPolicy::First, _) => candidates[0],
-            (LbPolicy::Random, _) => self.random(candidates),
+            (LbPolicy::Random, _) => self.random(upstreams, candidates),
             (LbPolicy::LeastConn, _) => self.least_conn(upstreams, candidates),
             (LbPolicy::IpHash, Some(pick)) => {
                 let key = ip_key(pick.ip);
@@ -279,7 +279,7 @@ impl Balancer {
     fn select_all(&self, upstreams: &[Arc<Upstream>], pick: Option<&Pick>) -> usize {
         match (self.policy, pick) {
             (LbPolicy::First, _) => 0,
-            (LbPolicy::Random, _) => self.random_all(upstreams.len()),
+            (LbPolicy::Random, _) => self.random_all(upstreams),
             (LbPolicy::LeastConn, _) => self.least_conn_all(upstreams),
             (LbPolicy::IpHash, Some(pick)) => {
                 let key = ip_key(pick.ip);
@@ -365,14 +365,21 @@ impl Balancer {
         best
     }
 
-    fn random(&self, candidates: &[usize]) -> usize {
-        if self.equal_weights && self.weights[candidates[0]] > 0 {
+    fn random(&self, upstreams: &[Arc<Upstream>], candidates: &[usize]) -> usize {
+        let slow_active = self.slow_start_ms > 0
+            && candidates
+                .iter()
+                .any(|&i| upstreams[i].slow_start_factor(self.slow_start_ms) < 100);
+        if !slow_active && self.equal_weights && self.weights[candidates[0]] > 0 {
             return candidates[wafi_common::rand::u64(0..candidates.len() as u64) as usize];
         }
-        let total: u64 = candidates.iter().map(|&i| u64::from(self.weights[i])).sum();
+        let total: u64 = candidates
+            .iter()
+            .map(|&i| self.effective_weight(upstreams, i) as u64)
+            .sum();
         let mut point = wafi_common::rand::u64(0..total.max(1));
         for &i in candidates {
-            let w = u64::from(self.weights[i]);
+            let w = self.effective_weight(upstreams, i) as u64;
             if point < w {
                 return i;
             }
@@ -381,14 +388,21 @@ impl Balancer {
         candidates[0]
     }
 
-    fn random_all(&self, n: usize) -> usize {
-        if self.equal_weights && self.weights[0] > 0 {
+    fn random_all(&self, upstreams: &[Arc<Upstream>]) -> usize {
+        let n = upstreams.len();
+        let slow_active = self.slow_start_ms > 0
+            && upstreams
+                .iter()
+                .any(|u| u.slow_start_factor(self.slow_start_ms) < 100);
+        if !slow_active && self.equal_weights && self.weights[0] > 0 {
             return wafi_common::rand::u64(0..n as u64) as usize;
         }
-        let total: u64 = self.weights[..n].iter().map(|&w| u64::from(w)).sum();
+        let total: u64 = (0..n)
+            .map(|i| self.effective_weight(upstreams, i) as u64)
+            .sum();
         let mut point = wafi_common::rand::u64(0..total.max(1));
-        for (i, &w) in self.weights[..n].iter().enumerate() {
-            let w = u64::from(w);
+        for i in 0..n {
+            let w = self.effective_weight(upstreams, i) as u64;
             if point < w {
                 return i;
             }
@@ -397,23 +411,35 @@ impl Balancer {
         0
     }
 
-    /// The fewest requests in flight per unit of weight; ties in turn.
+    #[inline]
+    fn least_conn_load(&self, upstreams: &[Arc<Upstream>], i: usize) -> u64 {
+        let w = self.effective_weight(upstreams, i).max(1) as u64;
+        let active = upstreams[i].in_flight() as u64;
+        let eff_active = if self.slow_start_ms > 0
+            && upstreams[i].slow_start_factor(self.slow_start_ms) < 100
+        {
+            active + 1
+        } else {
+            active
+        };
+        eff_active * 100_000 / w
+    }
+
+    /// The fewest requests in flight per unit of effective weight; ties in turn.
     fn least_conn(&self, upstreams: &[Arc<Upstream>], candidates: &[usize]) -> usize {
         let start = self.next.fetch_add(1, Ordering::Relaxed);
-        let load = |i: usize| upstreams[i].in_flight() as u64 * 1000 / u64::from(self.weights[i]);
         (0..candidates.len())
             .map(|k| candidates[(start + k) % candidates.len()])
-            .min_by_key(|&i| load(i))
+            .min_by_key(|&i| self.least_conn_load(upstreams, i))
             .expect("candidates")
     }
 
     fn least_conn_all(&self, upstreams: &[Arc<Upstream>]) -> usize {
         let n = upstreams.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed);
-        let load = |i: usize| upstreams[i].in_flight() as u64 * 1000 / u64::from(self.weights[i]);
         (0..n)
             .map(|k| (start + k) % n)
-            .min_by_key(|&i| load(i))
+            .min_by_key(|&i| self.least_conn_load(upstreams, i))
             .expect("upstreams")
     }
 

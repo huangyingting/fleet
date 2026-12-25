@@ -1,11 +1,11 @@
 //! Strict, zero-over-read PROXY Protocol v1 & v2 inbound header parser.
 //!
-//! Uses `TcpStream::peek` to determine the exact wire header length and then
-//! consumes *only* those bytes via `read_exact`. Any subsequent application
-//! bytes (e.g. a TLS `ClientHello` for SNI passthrough, PostgreSQL
-//! `SSLRequest`, or SSH banner) remain untouched in the kernel socket buffer
-//! so downstream peekers and TLS acceptors work seamlessly without needing an
-//! extra buffering wrapper.
+//! Reads the exact wire header bytes via `read_exact` (never over-reading a
+//! single byte past the end of the header and never busy-spinning on partial
+//! fragments). Any subsequent application bytes (e.g. a TLS `ClientHello` for
+//! SNI passthrough, PostgreSQL `SSLRequest`, or SSH banner) remain untouched
+//! in the kernel socket buffer so downstream peekers and TLS acceptors work
+//! seamlessly without needing an extra buffering wrapper.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -20,8 +20,9 @@ const V2_SIG: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
 const V1_MAX_LEN: usize = 107;
 
 /// Maximum PROXY v2 total header length we accept (16-byte fixed header +
-/// addresses + optional TLVs). Bounded to defeat header-flood memory abuse.
-const V2_MAX_LEN: usize = 512;
+/// addresses + optional TLVs such as AWS PrivateLink / TLS metadata). Bounded
+/// to defeat header-flood memory abuse.
+const V2_MAX_LEN: usize = 4096;
 
 /// Parsed result of an inbound PROXY protocol header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,66 +38,71 @@ pub enum ProxyHeader {
 }
 
 /// Read and validate one PROXY protocol v1 or v2 header from `stream` without
-/// consuming a single byte past the end of the header.
+/// consuming a single byte past the end of the header or spinning on partial
+/// TCP fragments.
 pub async fn read_header(stream: &mut TcpStream) -> anyhow::Result<ProxyHeader> {
-    let mut peek_buf = [0u8; V2_MAX_LEN];
-    // Wait until enough bytes arrive in the kernel buffer to distinguish v1/v2
-    // and determine the full header length.
-    loop {
-        let n = stream
-            .peek(&mut peek_buf)
-            .await
-            .context("peeking PROXY protocol header")?;
-        if n == 0 {
+    let mut first = [0u8; 1];
+    match stream.read_exact(&mut first).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
             bail!("connection closed before PROXY protocol header");
         }
-        let buf = &peek_buf[..n];
+        Err(e) => return Err(e).context("reading PROXY protocol header"),
+    }
 
-        // Candidate PROXY v2?
-        if buf.starts_with(&V2_SIG[..n.min(V2_SIG.len())]) {
-            if n < 16 {
-                // Need at least the 16-byte fixed v2 header; yield briefly so
-                // the remaining bytes arrive without busy-spinning.
-                stream.readable().await?;
-                continue;
+    match first[0] {
+        // PROXY protocol v2 starts with `\r` (first byte of 12-byte signature).
+        b'\r' => {
+            let mut hdr = [0u8; 16];
+            hdr[0] = first[0];
+            stream
+                .read_exact(&mut hdr[1..])
+                .await
+                .context("reading PROXY v2 fixed header")?;
+            if hdr[..12] != V2_SIG {
+                bail!("invalid PROXY v2 signature");
             }
-            let payload_len = u16::from_be_bytes([buf[14], buf[15]]) as usize;
+            let payload_len = u16::from_be_bytes([hdr[14], hdr[15]]) as usize;
             let total_len = 16 + payload_len;
             if total_len > V2_MAX_LEN {
                 bail!("PROXY v2 header exceeds {V2_MAX_LEN} bytes ({total_len})");
             }
-            // Consume exact `total_len` bytes cleanly (read_exact waits if any
-            // tail bytes of the v2 header are still in flight).
             let mut exact = vec![0u8; total_len];
-            stream
-                .read_exact(&mut exact)
-                .await
-                .context("reading PROXY v2 header")?;
-            return parse_v2(&exact);
-        }
-
-        // Candidate PROXY v1?
-        const V1_PREFIX: &[u8] = b"PROXY ";
-        if buf.starts_with(&V1_PREFIX[..n.min(V1_PREFIX.len())]) {
-            let search_len = n.min(V1_MAX_LEN);
-            if let Some(crlf) = buf[..search_len].windows(2).position(|w| w == b"\r\n") {
-                let total_len = crlf + 2;
-                let mut exact = [0u8; V1_MAX_LEN];
+            exact[..16].copy_from_slice(&hdr);
+            if payload_len > 0 {
                 stream
-                    .read_exact(&mut exact[..total_len])
+                    .read_exact(&mut exact[16..])
                     .await
-                    .context("reading PROXY v1 header")?;
-                return parse_v1(&exact[..total_len]);
+                    .context("reading PROXY v2 payload")?;
             }
-            if n >= V1_MAX_LEN {
-                bail!("PROXY v1 header exceeds {V1_MAX_LEN} bytes or missing CRLF");
-            }
-            // Wait for more bytes to arrive.
-            stream.readable().await?;
-            continue;
+            parse_v2(&exact)
         }
-
-        bail!("invalid PROXY protocol signature");
+        // PROXY protocol v1 starts with `"PROXY "`.
+        b'P' => {
+            let mut line = [0u8; V1_MAX_LEN];
+            line[0] = first[0];
+            stream
+                .read_exact(&mut line[1..6])
+                .await
+                .context("reading PROXY v1 prefix")?;
+            if &line[..6] != b"PROXY " {
+                bail!("invalid PROXY v1 signature");
+            }
+            let mut len = 6usize;
+            while len < V1_MAX_LEN {
+                let b = stream
+                    .read_u8()
+                    .await
+                    .context("reading PROXY v1 header line")?;
+                line[len] = b;
+                len += 1;
+                if len >= 2 && line[len - 2] == b'\r' && line[len - 1] == b'\n' {
+                    return parse_v1(&line[..len]);
+                }
+            }
+            bail!("PROXY v1 header exceeds {V1_MAX_LEN} bytes or missing CRLF");
+        }
+        _ => bail!("invalid PROXY protocol signature"),
     }
 }
 
@@ -325,6 +331,55 @@ mod tests {
             let mut read = [0u8; 21];
             server.read_exact(&mut read).await.unwrap();
             assert_eq!(&read, b"SSH-2.0-OpenSSH_9.6\r\n");
+            client_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn read_header_handles_byte_by_byte_trickle_and_large_v2_tlvs() {
+        let mut large_v2 = crate::tcp::proxy_v2(
+            "198.51.100.77:55555".parse().unwrap(),
+            "10.0.0.2:443".parse().unwrap(),
+        );
+        // Append 1000 bytes of TLV padding (total v2 payload > old 512 B cap).
+        let tlv_payload = vec![b'x'; 1000];
+        large_v2.push(0x20);
+        large_v2.extend_from_slice(&(tlv_payload.len() as u16).to_be_bytes());
+        large_v2.extend_from_slice(&tlv_payload);
+        let new_len = (large_v2.len() - 16) as u16;
+        large_v2[14..16].copy_from_slice(&new_len.to_be_bytes());
+
+        for header in [
+            b"PROXY TCP4 198.51.100.77 10.0.0.2 55555 443\r\n".to_vec(),
+            large_v2,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hdr_clone = header.clone();
+            let client_task = tokio::spawn(async move {
+                let mut c = TcpStream::connect(addr).await.unwrap();
+                // Trickle first few bytes individually, then the remainder + payload.
+                for &b in &hdr_clone[..hdr_clone.len().min(8)] {
+                    c.write_all(&[b]).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                c.write_all(&hdr_clone[hdr_clone.len().min(8)..])
+                    .await
+                    .unwrap();
+                c.write_all(b"OK").await.unwrap();
+            });
+            let (mut server, _) = listener.accept().await.unwrap();
+            let parsed = read_header(&mut server).await.unwrap();
+            assert_eq!(
+                parsed,
+                ProxyHeader::Proxied {
+                    client: "198.51.100.77:55555".parse().unwrap(),
+                    destination: "10.0.0.2:443".parse().unwrap(),
+                }
+            );
+            let mut tail = [0u8; 2];
+            server.read_exact(&mut tail).await.unwrap();
+            assert_eq!(&tail, b"OK");
             client_task.await.unwrap();
         }
     }

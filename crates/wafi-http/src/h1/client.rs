@@ -245,17 +245,20 @@ pub enum UpstreamStream {
 }
 
 impl UpstreamStream {
-    /// Non-blocking liveness probe for idle plain-TCP connections:
-    /// returns `false` if the peer has already sent FIN/RST or unsolicited
-    /// bytes (which must never be reused!).
-    fn is_cleanly_idle(&self) -> bool {
+    /// Non-blocking liveness probe for idle upstream connections:
+    /// returns `false` if the peer has already sent FIN/RST, TLS close_notify,
+    /// or unsolicited plaintext bytes (including bytes already buffered inside
+    /// `rustls`), which must never be reused.
+    fn is_cleanly_idle(&mut self) -> bool {
         let mut probe = [0u8; 1];
         match self {
             Self::Tcp(tcp) => {
                 matches!(tcp.try_read(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
             }
             Self::Tls(tls) => {
-                matches!(tls.get_ref().0.try_read(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                let mut read_buf = ReadBuf::new(&mut probe);
+                matches!(Pin::new(tls.as_mut()).poll_read(&mut cx, &mut read_buf), Poll::Pending)
             }
         }
     }
@@ -398,10 +401,12 @@ impl PoolKey {
 struct IdleEntry {
     conn: UpstreamConn,
     since: Instant,
+    expires_at: Instant,
 }
 
 thread_local! {
     static IDLE: RefCell<Vec<(PoolKey, VecDeque<IdleEntry>)>> = const { RefCell::new(Vec::new()) };
+    static CHECKIN_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn checkout(key: &PoolKey, policy: PoolPolicy) -> Option<UpstreamConn> {
@@ -412,14 +417,15 @@ fn checkout(key: &PoolKey, policy: PoolPolicy) -> Option<UpstreamConn> {
         let mut lists = lists.borrow_mut();
         let list = &mut lists.iter_mut().find(|(k, _)| k == key)?.1;
         let now = Instant::now();
-        while let Some(idle) = list.pop_back() {
+        while let Some(mut idle) = list.pop_back() {
             if now.duration_since(idle.since) >= policy.idle_timeout {
                 list.clear();
                 return None;
             }
-            if policy
-                .max_conn_lifetime
-                .is_some_and(|max| now.duration_since(idle.conn.created_at) >= max)
+            if now >= idle.expires_at
+                || policy
+                    .max_conn_lifetime
+                    .is_some_and(|max| now.duration_since(idle.conn.created_at) >= max)
             {
                 continue;
             }
@@ -445,8 +451,26 @@ fn checkin(key: PoolKey, conn: UpstreamConn, policy: PoolPolicy) {
     {
         return;
     }
+    let idle_deadline = now + policy.idle_timeout;
+    let expires_at = match policy.max_conn_lifetime {
+        Some(max) => idle_deadline.min(conn.created_at + max),
+        None => idle_deadline,
+    };
+    let should_sweep = CHECKIN_COUNT
+        .try_with(|c| {
+            let n = c.get().wrapping_add(1);
+            c.set(n);
+            n % 32 == 0
+        })
+        .unwrap_or(false);
     let _ = IDLE.try_with(|lists| {
         let mut lists = lists.borrow_mut();
+        if should_sweep && lists.len() > 1 {
+            lists.retain_mut(|(k, list)| {
+                list.retain(|idle| now < idle.expires_at);
+                !list.is_empty() || *k == key
+            });
+        }
         let idx = match lists.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
@@ -462,7 +486,11 @@ fn checkin(key: PoolKey, conn: UpstreamConn, policy: PoolPolicy) {
             list.pop_front();
         }
         if list.len() < policy.max_idle_per_origin {
-            list.push_back(IdleEntry { conn, since: now });
+            list.push_back(IdleEntry {
+                conn,
+                since: now,
+                expires_at,
+            });
         }
     });
 }

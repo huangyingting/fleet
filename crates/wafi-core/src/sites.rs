@@ -4,8 +4,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http::{Request, StatusCode, header};
@@ -14,6 +14,22 @@ use wafi_http::router::{IntoResponse, Response};
 use crate::config::{Config, SiteKind};
 use crate::ext::Gateway;
 use crate::waf::WafMode;
+
+/// Serializes rare circuit-breaker ejection checks (`max_ejection_percent`)
+/// across concurrent requests so two peers cannot simultaneously read
+/// `already_ejected < max_ejected` and both trip past the configured cap.
+static EJECTION_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII guard for a single half-open recovery probe on an [`Upstream`].
+pub struct HalfOpenPermit<'a> {
+    upstream: &'a Upstream,
+}
+
+impl Drop for HalfOpenPermit<'_> {
+    fn drop(&mut self) {
+        self.upstream.half_open_probe.store(false, Ordering::Release);
+    }
+}
 
 /// One upstream server of a proxy route, with passive health (failed
 /// requests), active health (probes), optional per-upstream concurrency
@@ -25,6 +41,12 @@ pub struct Upstream {
     /// Names it in sticky-session cookies without revealing its address.
     pub id: String,
     circuit_open_until: AtomicU64,
+    /// Monotonic generation incremented on every `trip()`; prevents stale
+    /// in-flight responses from clearing a newer circuit trip.
+    circuit_gen: AtomicU64,
+    /// True while a single half-open probe is in flight after `circuit_open_until`
+    /// expires, preventing thundering-herd retries against a recovering peer.
+    half_open_probe: AtomicBool,
     /// Timestamp (ms since `epoch`) at which the circuit exited open state for
     /// slow-start weight ramping (`0` = not in slow start).
     recovered_at_ms: AtomicU64,
@@ -34,7 +56,7 @@ pub struct Upstream {
     ewma_latency_us: AtomicU64,
     epoch: Instant,
     /// Failed its health checks.
-    down: std::sync::atomic::AtomicBool,
+    down: AtomicBool,
     /// Requests in flight (`least_conn`).
     pub(crate) active: AtomicUsize,
     /// Optional per-upstream concurrency bulkhead (`max_upstream_in_flight`).
@@ -59,12 +81,14 @@ impl Upstream {
             base,
             id,
             circuit_open_until: AtomicU64::new(0),
+            circuit_gen: AtomicU64::new(0),
+            half_open_probe: AtomicBool::new(false),
             recovered_at_ms: AtomicU64::new(0),
             consecutive_failures: AtomicU32::new(0),
             consecutive_5xx: AtomicU32::new(0),
             ewma_latency_us: AtomicU64::new(0),
             epoch: Instant::now(),
-            down: std::sync::atomic::AtomicBool::new(false),
+            down: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             bulkhead,
         })
@@ -79,7 +103,7 @@ impl Upstream {
     }
 
     pub fn is_circuit_open(&self) -> bool {
-        let until = self.circuit_open_until.load(Ordering::Relaxed);
+        let until = self.circuit_open_until.load(Ordering::Acquire);
         until != 0 && (self.epoch.elapsed().as_millis() as u64) < until
     }
 
@@ -92,12 +116,45 @@ impl Upstream {
     }
 
     #[inline]
+    pub fn circuit_generation(&self) -> u64 {
+        self.circuit_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn healthy(&self) -> bool {
         if self.down.load(Ordering::Relaxed) {
             return false;
         }
-        let until = self.circuit_open_until.load(Ordering::Relaxed);
-        until == 0 || (self.epoch.elapsed().as_millis() as u64) >= until
+        let until = self.circuit_open_until.load(Ordering::Acquire);
+        if until == 0 {
+            return true;
+        }
+        if (self.epoch.elapsed().as_millis() as u64) < until {
+            return false;
+        }
+        !self.half_open_probe.load(Ordering::Acquire)
+    }
+
+    /// Begin a request attempt to this upstream, returning its current circuit
+    /// generation and (if the circuit was half-open) a guard limiting recovery
+    /// probes to one concurrent request. Returns `None` when another request
+    /// is already running the single half-open probe.
+    pub fn try_begin_attempt(&self) -> Option<(u64, Option<HalfOpenPermit<'_>>)> {
+        let until = self.circuit_open_until.load(Ordering::Acquire);
+        if until == 0 {
+            return Some((self.circuit_gen.load(Ordering::Acquire), None));
+        }
+        let now = self.epoch.elapsed().as_millis() as u64;
+        if now < until {
+            return Some((self.circuit_gen.load(Ordering::Acquire), None));
+        }
+        self.half_open_probe
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some((
+            self.circuit_gen.load(Ordering::Acquire),
+            Some(HalfOpenPermit { upstream: self }),
+        ))
     }
 
     /// True when the upstream is healthy AND its per-upstream bulkhead (if
@@ -119,16 +176,44 @@ impl Upstream {
     pub fn trip(&self, duration: Duration) {
         let now = self.epoch.elapsed().as_millis() as u64;
         let until = now.saturating_add(duration.as_millis() as u64).max(1);
-        self.circuit_open_until.store(until, Ordering::Relaxed);
+        self.circuit_gen.fetch_add(1, Ordering::AcqRel);
+        self.circuit_open_until.store(until, Ordering::Release);
+        self.half_open_probe.store(false, Ordering::Release);
         if self.recovered_at_ms.load(Ordering::Relaxed) != 0 {
             self.recovered_at_ms.store(0, Ordering::Relaxed);
         }
     }
 
+    /// Trip the circuit breaker only if `max_ejection_percent` permits ejecting
+    /// another peer in `siblings` (serialized atomically across threads).
+    pub fn trip_within_ejection_cap(
+        &self,
+        cfg: &crate::config::Circuit,
+        siblings: &[Arc<Upstream>],
+    ) -> bool {
+        if cfg.max_ejection_percent < 100 && !siblings.is_empty() {
+            let _guard = EJECTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let max_ejected = (siblings.len() * usize::from(cfg.max_ejection_percent)) / 100;
+            let already_ejected = siblings
+                .iter()
+                .filter(|u| {
+                    !std::ptr::eq(u.as_ref(), self) && (u.is_down() || u.is_circuit_open())
+                })
+                .count();
+            if already_ejected >= max_ejected {
+                return false;
+            }
+            self.trip(Duration::from_millis(cfg.open_ms));
+            return true;
+        }
+        self.trip(Duration::from_millis(cfg.open_ms));
+        true
+    }
+
     #[inline]
     pub fn reset(&self) {
-        if self.circuit_open_until.load(Ordering::Relaxed) != 0 {
-            self.circuit_open_until.store(0, Ordering::Relaxed);
+        if self.circuit_open_until.load(Ordering::Acquire) != 0 {
+            self.circuit_open_until.store(0, Ordering::Release);
         }
         if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
             self.consecutive_failures.store(0, Ordering::Relaxed);
@@ -139,22 +224,31 @@ impl Upstream {
     }
 
     /// Record a successful upstream response, updating EWMA latency and
-    /// preserving any active slow-start recovery window.
+    /// preserving any active slow-start recovery window. Only clears failure
+    /// counters / open circuit when `observed_gen` matches the current circuit
+    /// generation so stale in-flight completions never clear a newer trip.
     #[inline]
-    pub fn record_success(&self, latency_us: Option<u64>, slow_start_ms: u64) {
-        if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
-            self.consecutive_failures.store(0, Ordering::Relaxed);
-        }
-        if self.consecutive_5xx.load(Ordering::Relaxed) != 0 {
-            self.consecutive_5xx.store(0, Ordering::Relaxed);
-        }
-        let prev_until = self.circuit_open_until.load(Ordering::Relaxed);
-        if prev_until != 0 {
-            let swapped = self.circuit_open_until.swap(0, Ordering::Relaxed);
-            if swapped != 0 && slow_start_ms > 0 {
-                let now = self.epoch.elapsed().as_millis() as u64;
-                if now.saturating_sub(swapped) < slow_start_ms {
-                    self.recovered_at_ms.store(swapped.max(1), Ordering::Relaxed);
+    pub fn record_success(
+        &self,
+        observed_gen: u64,
+        latency_us: Option<u64>,
+        slow_start_ms: u64,
+    ) {
+        if self.circuit_gen.load(Ordering::Acquire) == observed_gen {
+            if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
+                self.consecutive_failures.store(0, Ordering::Relaxed);
+            }
+            if self.consecutive_5xx.load(Ordering::Relaxed) != 0 {
+                self.consecutive_5xx.store(0, Ordering::Relaxed);
+            }
+            let prev_until = self.circuit_open_until.load(Ordering::Acquire);
+            if prev_until != 0 {
+                let swapped = self.circuit_open_until.swap(0, Ordering::AcqRel);
+                if swapped != 0 && slow_start_ms > 0 {
+                    let now = self.epoch.elapsed().as_millis() as u64;
+                    if now.saturating_sub(swapped) < slow_start_ms {
+                        self.recovered_at_ms.store(swapped.max(1), Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -181,6 +275,9 @@ impl Upstream {
         is_5xx: bool,
     ) -> bool {
         if is_5xx {
+            if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
+                self.consecutive_failures.store(0, Ordering::Relaxed);
+            }
             if cfg.consecutive_5xx == 0 {
                 return false;
             }
@@ -190,6 +287,9 @@ impl Upstream {
             }
             self.consecutive_5xx.store(0, Ordering::Relaxed);
         } else {
+            if self.consecutive_5xx.load(Ordering::Relaxed) != 0 {
+                self.consecutive_5xx.store(0, Ordering::Relaxed);
+            }
             let threshold = cfg.consecutive_failures.max(1);
             let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
             if count < threshold {
@@ -198,19 +298,7 @@ impl Upstream {
             self.consecutive_failures.store(0, Ordering::Relaxed);
         }
 
-        if cfg.max_ejection_percent < 100 && !siblings.is_empty() {
-            let max_ejected = (siblings.len() * usize::from(cfg.max_ejection_percent)) / 100;
-            let already_ejected = siblings
-                .iter()
-                .filter(|u| !std::ptr::eq(u.as_ref(), self) && !u.healthy())
-                .count();
-            if already_ejected >= max_ejected {
-                return false;
-            }
-        }
-
-        self.trip(Duration::from_millis(cfg.open_ms));
-        true
+        self.trip_within_ejection_cap(cfg, siblings)
     }
 
     /// Slow-start traffic weight multiplier in `10..=100` percent. Returns
@@ -494,17 +582,16 @@ impl Sites {
                 }
             };
             // Clients for `upstream_tls`, or for a connect/write timeout of the
-            // site's or route's own.
+            // site's or route's own (merging route & site timeout fields
+            // independently so overriding only `write_ms` preserves site
+            // `connect_ms` and vice versa).
             let clients =
                 |tls: Option<&crate::config::UpstreamTls>,
-                 timeouts: Option<&crate::config::RouteTimeouts>|
+                 connect_ms: Option<u64>,
+                 write_ms: Option<u64>|
                  -> anyhow::Result<Option<Arc<crate::upstream_tls::TlsClients>>> {
-                    let connect = timeouts
-                        .and_then(|t| t.connect_ms)
-                        .map(Duration::from_millis);
-                    let write = timeouts.and_then(|t| t.write_ms).map(|ms| {
-                        (ms > 0).then(|| Duration::from_millis(ms))
-                    });
+                    let connect = connect_ms.map(Duration::from_millis);
+                    let write = write_ms.map(|ms| (ms > 0).then(|| Duration::from_millis(ms)));
                     if tls.is_none() && connect.is_none() && write.is_none() {
                         return Ok(None);
                     }
@@ -518,7 +605,9 @@ impl Sites {
                         )?,
                     )))
                 };
-            let site_tls = clients(site.upstream_tls.as_ref(), site.timeouts.as_ref())?;
+            let site_connect_ms = site.timeouts.as_ref().and_then(|t| t.connect_ms);
+            let site_write_ms = site.timeouts.as_ref().and_then(|t| t.write_ms);
+            let site_tls = clients(site.upstream_tls.as_ref(), site_connect_ms, site_write_ms)?;
             let build_route_bulkhead = |cfg: Option<&crate::config::BulkheadConfig>| {
                 cfg.filter(|b| b.max_in_flight > 0).map(|b| {
                     crate::bulkhead::Bulkhead::new(
@@ -544,13 +633,16 @@ impl Sites {
                 };
                 let own_tls = route.and_then(|r| r.upstream_tls.as_ref());
                 let own_timeouts = route.and_then(|r| r.timeouts.as_ref());
+                let route_connect_ms = own_timeouts.and_then(|t| t.connect_ms);
+                let route_write_ms = own_timeouts.and_then(|t| t.write_ms);
                 let tls = if own_tls.is_some()
-                    || own_timeouts
-                        .is_some_and(|t| t.connect_ms.is_some() || t.write_ms.is_some())
+                    || route_connect_ms.is_some()
+                    || route_write_ms.is_some()
                 {
                     clients(
                         own_tls.or(site.upstream_tls.as_ref()),
-                        own_timeouts.or(site.timeouts.as_ref()),
+                        route_connect_ms.or(site_connect_ms),
+                        route_write_ms.or(site_write_ms),
                     )?
                 } else {
                     site_tls.clone().filter(|_| has_upstreams)
@@ -839,6 +931,9 @@ pub async fn dispatch(
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     };
     let host = host.unwrap_or_default();
+    if let Some(resp) = crate::site_proxy::check_rss_shed(&app, &site, &req) {
+        return resp;
+    }
     let web = site.kind.is_web();
     if web
         && site.forward_auth.is_some()
@@ -894,6 +989,9 @@ pub(crate) async fn dispatch_fast(
     policy: Arc<crate::security::policy::Policy>,
     req: wafi_http::router::Request,
 ) -> Response {
+    if let Some(resp) = crate::site_proxy::check_rss_shed(&gw.app, &site, &req) {
+        return resp;
+    }
     let web = site.kind.is_web();
     if (web && site.forward_auth.is_some())
         || site.cache.is_some()
@@ -940,6 +1038,9 @@ pub(crate) async fn dispatch_direct(
         }
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     };
+    if let Some(resp) = crate::site_proxy::check_rss_shed(app, &site, &req) {
+        return resp;
+    }
     let web = site.kind.is_web();
     if web && site.forward_auth.is_some() {
         crate::guard::ensure_request_id(&mut ctx);
@@ -1155,5 +1256,50 @@ mod tests {
         // catch-all site; the bare core has none.
         let sites = Sites::from_config(&Config::default()).unwrap();
         assert!(sites.find(Some("anything")).is_none());
+    }
+
+    #[test]
+    fn circuit_generation_prevents_stale_success_clearing_trip_and_limits_half_open() {
+        let u = Upstream::new("http://u1");
+        let stale_gen = u.circuit_generation();
+        u.trip(Duration::from_millis(60));
+        assert!(u.is_circuit_open());
+
+        // Stale in-flight success from before the trip must NOT clear the open circuit.
+        u.record_success(stale_gen, Some(100), 0);
+        assert!(u.is_circuit_open());
+
+        // Wait for open window to expire -> only 1 concurrent half-open probe allowed.
+        std::thread::sleep(Duration::from_millis(75));
+        let (probe_gen, guard) = u.try_begin_attempt().expect("first half-open probe");
+        assert!(guard.is_some());
+        assert!(!u.healthy(), "peer with active half-open probe stays out of general pool");
+        assert!(u.try_begin_attempt().is_none(), "second concurrent probe rejected");
+
+        u.record_success(probe_gen, Some(50), 0);
+        drop(guard);
+        assert!(u.healthy());
+    }
+
+    #[test]
+    fn record_failure_resets_opposite_counter_on_interleaved_errors() {
+        let u = Upstream::new("http://u1");
+        let cfg = crate::config::Circuit {
+            open_ms: 10_000,
+            consecutive_failures: 2,
+            consecutive_5xx: 2,
+            max_ejection_percent: 100,
+            slow_start_ms: 0,
+        };
+        let siblings = vec![u.clone()];
+        assert!(!u.record_failure(&cfg, &siblings, false));
+        assert_eq!(u.consecutive_failures(), 1);
+        assert!(!u.record_failure(&cfg, &siblings, true));
+        assert_eq!(u.consecutive_failures(), 0);
+        assert_eq!(u.consecutive_5xx(), 1);
+        assert!(!u.record_failure(&cfg, &siblings, false));
+        assert_eq!(u.consecutive_5xx(), 0);
+        assert_eq!(u.consecutive_failures(), 1);
+        assert!(!u.is_circuit_open());
     }
 }

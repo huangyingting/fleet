@@ -168,13 +168,16 @@ upstreams = ["{tcp_up}"]
     assert_eq!(b3, "hit-2");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-    // 3. Hard RSS watermark sheds regular HTTP + TCP requests, but exempts /healthz!
+    // 3. Hard RSS watermark sheds regular HTTP (including cached paths AND
+    // POST /healthz!) + TCP requests, but still exempts GET /healthz!
     app.rss_guard.set_test_override_rss_bytes(2500);
     assert_eq!(app.check_rss_pressure(), RssPressure::Hard);
     let (st_shed, _) = http_request(public_addr, "app.test", "/api", None).await;
     assert_eq!(st_shed, 503);
+    let (st_cached_shed, _) = http_request(public_addr, "app.test", "/data", None).await;
+    assert_eq!(st_cached_shed, 503, "cached routes must also shed under hard RSS pressure");
     let (st_health, _) = http_request(public_addr, "app.test", "/healthz", None).await;
-    assert_eq!(st_health, 200, "/healthz must remain exempt under RSS pressure");
+    assert_eq!(st_health, 200, "GET /healthz must remain exempt under RSS pressure");
 
     let mut tcp_shed = TcpStream::connect(tcp_addr).await.unwrap();
     let mut tcp_buf = Vec::new();

@@ -284,7 +284,20 @@ impl Bulkhead {
                 };
                 match tokio::time::timeout(self.queue_timeout, sem.clone().acquire_owned()).await {
                     Ok(Ok(sem_permit)) => {
-                        self.in_flight.fetch_add(1, Ordering::AcqRel);
+                        if let Some(adaptive) = &self.adaptive {
+                            let cur_limit = adaptive.current_limit();
+                            if self
+                                .in_flight
+                                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                    (cur < cur_limit).then_some(cur + 1)
+                                })
+                                .is_err()
+                            {
+                                return Err(RejectReason::Adaptive);
+                            }
+                        } else {
+                            self.in_flight.fetch_add(1, Ordering::AcqRel);
+                        }
                         Ok(BulkheadPermit {
                             bulkhead: self.clone(),
                             _sem_permit: Some(sem_permit),
@@ -328,6 +341,30 @@ impl MemoryPermit {
 
     pub fn reserved(&self) -> usize {
         self.reserved
+    }
+
+    /// Incrementally reserve `extra` additional bytes against the same budget.
+    /// Returns `false` (leaving `self.reserved` unchanged) if the budget would
+    /// be exceeded.
+    pub fn try_grow(&mut self, extra: usize) -> bool {
+        if extra == 0 || self.budget.max_bytes == 0 {
+            return true;
+        }
+        let max = self.budget.max_bytes;
+        let Ok(prev) = self
+            .budget
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(extra).filter(|&next| next <= max)
+            })
+        else {
+            return false;
+        };
+        self.reserved += extra;
+        if let Some(g) = &self.budget.gauge {
+            g.set((prev + extra) as i64);
+        }
+        true
     }
 }
 

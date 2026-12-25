@@ -107,17 +107,37 @@ impl RssGuard {
         self.rss_bytes.load(Ordering::Relaxed)
     }
 
-    /// Sample current RSS, compute pressure level, and update gauges.
+    /// Sample current RSS, compute pressure level with 10% downward hysteresis,
+    /// and update gauges. On transient `/proc` read failure (e.g. `EMFILE`),
+    /// retains the last observed RSS and pressure level instead of clearing
+    /// overload protection.
     pub fn sample(&self) -> (u64, RssPressure) {
         let override_val = self.override_rss_bytes.load(Ordering::Relaxed);
         let rss = if override_val > 0 {
             override_val
         } else {
-            read_process_rss_bytes().unwrap_or(0)
+            match read_process_rss_bytes() {
+                Some(bytes) => bytes,
+                None => {
+                    return (
+                        self.rss_bytes.load(Ordering::Relaxed),
+                        self.pressure(),
+                    );
+                }
+            }
         };
-        let level = if self.hard_limit_bytes > 0 && rss >= self.hard_limit_bytes {
+        let prev = self.pressure();
+        let hard_recover = self.hard_limit_bytes.saturating_mul(9) / 10;
+        let soft_recover = self.soft_limit_bytes.saturating_mul(9) / 10;
+        let level = if self.hard_limit_bytes > 0
+            && (rss >= self.hard_limit_bytes
+                || (prev == RssPressure::Hard && rss >= hard_recover))
+        {
             RssPressure::Hard
-        } else if self.soft_limit_bytes > 0 && rss >= self.soft_limit_bytes {
+        } else if self.soft_limit_bytes > 0
+            && (rss >= self.soft_limit_bytes
+                || (prev >= RssPressure::Soft && rss >= soft_recover))
+        {
             RssPressure::Soft
         } else {
             RssPressure::Normal
@@ -224,9 +244,23 @@ mod tests {
         guard.record_shed();
         assert_eq!(guard.snapshot().shed, 1);
 
-        // Recovery clears overload immediately.
+        // Recovery clears overload immediately once below hysteresis band.
         assert_eq!(guard.set_test_override_rss_bytes(40), RssPressure::Normal);
         assert!(!guard.is_overloaded());
+    }
+
+    #[test]
+    fn rss_pressure_hysteresis_prevents_oscillation() {
+        let guard = RssGuard::new(1000, 2000, None, None, None, None);
+        assert_eq!(guard.set_test_override_rss_bytes(2000), RssPressure::Hard);
+        // 1900 is within the 10% downward hysteresis band (1800..2000) -> stays Hard.
+        assert_eq!(guard.set_test_override_rss_bytes(1900), RssPressure::Hard);
+        // Dropping below 90% of hard (1800) steps down to Soft.
+        assert_eq!(guard.set_test_override_rss_bytes(1750), RssPressure::Soft);
+        // 950 is within the 10% downward hysteresis band of soft (900..1000) -> stays Soft.
+        assert_eq!(guard.set_test_override_rss_bytes(950), RssPressure::Soft);
+        // Dropping below 90% of soft (900) recovers to Normal.
+        assert_eq!(guard.set_test_override_rss_bytes(850), RssPressure::Normal);
     }
 
     #[cfg(target_os = "linux")]

@@ -15,9 +15,9 @@
 //!   and hard `max_session_secs` deadlines.
 //! * Reloads hand the listener over; open connections drain for `drain_secs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::bulkhead::{Bulkhead, BulkheadPermit};
+use crate::bulkhead::{Bulkhead, BulkheadPermit, FdPermit};
 use crate::config::{TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, host_port};
 use crate::edge::ConnectionLimiter;
 use crate::ext::{Gateway, StreamContext, StreamSession};
@@ -50,7 +50,23 @@ struct TcpUpstream {
     active: AtomicUsize,
     consecutive_failures: AtomicU32,
     circuit_open_until: AtomicU64,
+    half_open_in_flight: AtomicBool,
     bulkhead: Option<Arc<Bulkhead>>,
+}
+
+struct HalfOpenProbeGuard<'a> {
+    upstream: &'a TcpUpstream,
+    active: bool,
+}
+
+impl Drop for HalfOpenProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.upstream
+                .half_open_in_flight
+                .store(false, Ordering::Release);
+        }
+    }
 }
 
 impl TcpUpstream {
@@ -62,6 +78,7 @@ impl TcpUpstream {
             active: AtomicUsize::new(0),
             consecutive_failures: AtomicU32::new(0),
             circuit_open_until: AtomicU64::new(0),
+            half_open_in_flight: AtomicBool::new(false),
             bulkhead,
         })
     }
@@ -74,7 +91,29 @@ impl TcpUpstream {
     #[inline]
     fn is_healthy(&self) -> bool {
         let until = self.circuit_open_until.load(Ordering::Acquire);
-        until == 0 || now_ms() >= until
+        until == 0 || (now_ms() >= until && !self.half_open_in_flight.load(Ordering::Acquire))
+    }
+
+    /// Enforce the circuit breaker's open window and limit half-open recovery
+    /// to a single concurrent probe once the window expires.
+    fn try_claim_attempt(&self) -> Option<HalfOpenProbeGuard<'_>> {
+        let until = self.circuit_open_until.load(Ordering::Acquire);
+        if until == 0 {
+            return Some(HalfOpenProbeGuard {
+                upstream: self,
+                active: false,
+            });
+        }
+        if now_ms() < until {
+            return None;
+        }
+        self.half_open_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| HalfOpenProbeGuard {
+                upstream: self,
+                active: true,
+            })
     }
 
     #[inline]
@@ -97,9 +136,10 @@ impl TcpUpstream {
             return false;
         }
         self.consecutive_failures.store(0, Ordering::Relaxed);
-        let until = now_ms().saturating_add(open_ms);
+        let now = now_ms();
+        let until = now.saturating_add(open_ms);
         let prev = self.circuit_open_until.swap(until, Ordering::AcqRel);
-        prev == 0 || now_ms() >= prev
+        prev == 0 || now >= prev
     }
 }
 
@@ -131,12 +171,23 @@ struct UpstreamPool {
 }
 
 impl UpstreamPool {
-    fn new(specs: &[String], lb: TcpLbPolicy, max_upstream_connections: usize) -> Self {
+    fn new(
+        specs: &[String],
+        lb: TcpLbPolicy,
+        max_upstream_connections: usize,
+        shared: &mut HashMap<String, Arc<TcpUpstream>>,
+    ) -> Self {
+        let upstreams = specs
+            .iter()
+            .map(|s| {
+                shared
+                    .entry(s.clone())
+                    .or_insert_with(|| TcpUpstream::new(s.clone(), max_upstream_connections))
+                    .clone()
+            })
+            .collect();
         Self {
-            upstreams: specs
-                .iter()
-                .map(|s| TcpUpstream::new(s.clone(), max_upstream_connections))
-                .collect(),
+            upstreams,
             next: AtomicUsize::new(0),
             lb,
         }
@@ -146,18 +197,17 @@ impl UpstreamPool {
         self.upstreams.is_empty()
     }
 
-    /// Ordered candidate list honoring health, per-upstream bulkhead capacity,
-    /// and the configured LB policy. Tripped upstreams are skipped whenever at
-    /// least one healthy upstream exists; if every upstream is tripped, all
-    /// are returned in rotation order so recovery probes can still connect.
+    /// Ordered candidate list honoring health, circuit-breaker open windows,
+    /// per-upstream bulkhead capacity, and the configured LB policy. Actively
+    /// open circuits (`now < circuit_open_until`) are strictly excluded until
+    /// their open window expires for a bounded half-open probe.
     fn ordered(&self, client_ip: IpAddr) -> Vec<Arc<TcpUpstream>> {
         let n = self.upstreams.len();
-        if n <= 1 {
-            return self.upstreams.clone();
+        if n == 0 {
+            return Vec::new();
         }
         let mut ready: Vec<usize> = Vec::with_capacity(n);
         let mut busy_healthy: Vec<usize> = Vec::new();
-        let mut tripped: Vec<usize> = Vec::new();
         for (i, u) in self.upstreams.iter().enumerate() {
             if u.is_healthy() {
                 if u.has_capacity() {
@@ -165,21 +215,15 @@ impl UpstreamPool {
                 } else {
                     busy_healthy.push(i);
                 }
-            } else {
-                tripped.push(i);
             }
         }
 
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(ready.len() + busy_healthy.len());
         if !ready.is_empty() {
             self.append_ordered(&ready, client_ip, &mut out);
         }
         if !busy_healthy.is_empty() {
             self.append_ordered(&busy_healthy, client_ip, &mut out);
-        }
-        // Only fall back to tripped upstreams when zero healthy peers remain.
-        if out.is_empty() && !tripped.is_empty() {
-            self.append_ordered(&tripped, client_ip, &mut out);
         }
         out
     }
@@ -220,16 +264,23 @@ impl UpstreamPool {
                 }
             }
             TcpLbPolicy::IpHash => {
-                let start = ip_hash_index(client_ip, len);
-                for k in 0..len {
-                    out.push(self.upstreams[indices[(start + k) % len]].clone());
+                // Rendezvous (Highest Random Weight) hashing against stable
+                // upstream identities so an unrelated busy/tripped peer does
+                // not remap clients belonging to other backends.
+                let mut ranked: Vec<(u64, usize)> = indices
+                    .iter()
+                    .map(|&idx| (rendezvous_score(client_ip, &self.upstreams[idx].spec), idx))
+                    .collect();
+                ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, idx) in ranked {
+                    out.push(self.upstreams[idx].clone());
                 }
             }
         }
     }
 }
 
-fn ip_hash_index(ip: IpAddr, len: usize) -> usize {
+fn rendezvous_score(ip: IpAddr, spec: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -241,12 +292,20 @@ fn ip_hash_index(ip: IpAddr, len: usize) -> usize {
         IpAddr::V4(v4) => mix(&mut h, &v4.octets()),
         IpAddr::V6(v6) => mix(&mut h, &v6.octets()),
     }
-    (h as usize) % len.max(1)
+    mix(&mut h, b"|");
+    mix(&mut h, spec.as_bytes());
+    // Final avalanching mix (SplitMix64) for uniform ordering.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^ (h >> 31)
 }
 
 struct Listener {
     gw: Arc<Gateway>,
     proxy: TcpProxy,
+    bound_addr: SocketAddr,
     allow: IpSet,
     trusted_proxies: IpSet,
     limiter: Arc<ConnectionLimiter>,
@@ -326,6 +385,14 @@ impl TcpRegistry {
         guard.push(Arc::downgrade(listener));
     }
 
+    fn unregister(&self, listener: &Arc<Listener>) {
+        let mut guard = self.listeners.write().expect("tcp registry lock");
+        guard.retain(|w| {
+            w.upgrade()
+                .is_some_and(|existing| !Arc::ptr_eq(&existing, listener))
+        });
+    }
+
     pub fn snapshot(&self) -> Vec<TcpListenerSnapshot> {
         let guard = self.listeners.read().expect("tcp registry lock");
         let mut out = Vec::new();
@@ -348,7 +415,7 @@ impl TcpRegistry {
             }
             out.push(TcpListenerSnapshot {
                 name: l.proxy.name.clone(),
-                listen: l.proxy.listen.to_string(),
+                listen: l.bound_addr.to_string(),
                 protocol: l.proxy.protocol.as_str().into(),
                 lb: format!("{:?}", l.proxy.lb).to_ascii_lowercase(),
                 pools,
@@ -418,10 +485,12 @@ pub async fn serve(
         })
         .transpose()
         .with_context(|| format!("tcp {}", proxy.name))?;
+    let mut shared_upstreams: HashMap<String, Arc<TcpUpstream>> = HashMap::new();
     let default_pool = UpstreamPool::new(
         &proxy.upstreams,
         proxy.lb,
         proxy.max_upstream_connections,
+        &mut shared_upstreams,
     );
     let route_pools = proxy
         .routes
@@ -429,7 +498,12 @@ pub async fn serve(
         .map(|(k, v)| {
             (
                 k.clone(),
-                UpstreamPool::new(v, proxy.lb, proxy.max_upstream_connections),
+                UpstreamPool::new(
+                    v,
+                    proxy.lb,
+                    proxy.max_upstream_connections,
+                    &mut shared_upstreams,
+                ),
             )
         })
         .collect();
@@ -438,14 +512,25 @@ pub async fn serve(
     let protocol_policy = (proxy.protocol != TcpProtocol::Raw).then(|| {
         CompiledProtocolPolicy::compile(&proxy.name, proxy.protocol, &proxy.protocol_policy)
     });
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let bound_addr = listener.local_addr()?;
+    // When `accept_proxy_protocol` is enabled, `connection()` recovers the real
+    // client IP before checking connection limits, so clients that happen to
+    // fall inside a broad `trusted_proxies` range must not be exempted.
+    let limiter_exempt = if proxy.accept_proxy_protocol {
+        IpSet::default()
+    } else {
+        trusted.clone()
+    };
     let state = Arc::new(Listener {
         upstream_tls,
+        bound_addr,
         allow: IpSet::parse(proxy.allow.iter().map(String::as_str))?,
-        trusted_proxies: trusted.clone(),
+        trusted_proxies: trusted,
         limiter: ConnectionLimiter::new(
             proxy.max_connections,
             proxy.max_connections_per_ip,
-            trusted,
+            limiter_exempt,
             refused,
         ),
         ip_limiter,
@@ -457,10 +542,9 @@ pub async fn serve(
         protocol_policy,
         proxy,
     });
-    let listener = tokio::net::TcpListener::from_std(listener)?;
     app.tcp_registry.register(&state);
     let name = state.proxy.name.clone();
-    tracing::info!(tcp = %name, listen = %listener.local_addr()?, "serving TCP");
+    tracing::info!(tcp = %name, listen = %bound_addr, "serving TCP");
     let mut connections = tokio::task::JoinSet::new();
     let stopped = crate::edge::until_set(stop);
     tokio::pin!(stopped);
@@ -484,9 +568,30 @@ pub async fn serve(
                         continue;
                     }
                 };
+                if app.rss_guard.is_overloaded() {
+                    app.rss_guard.record_shed();
+                    app.metrics
+                        .tcp_connections
+                        .with_label_values(&[name.as_str(), "rss_shed"])
+                        .inc();
+                    drop(tcp);
+                    continue;
+                }
+                let Some(fd_permit) = app.fd_budget.try_acquire(2) else {
+                    app.metrics
+                        .fd_rejected
+                        .with_label_values(&[name.as_str()])
+                        .inc();
+                    app.metrics
+                        .tcp_connections
+                        .with_label_values(&[name.as_str(), "fd_limit"])
+                        .inc();
+                    drop(tcp);
+                    continue;
+                };
                 let state = state.clone();
                 connections.spawn(async move {
-                    let outcome = connection(&state, tcp, peer).await;
+                    let outcome = connection(&state, tcp, peer, fd_permit).await;
                     let label = match &outcome {
                         Ok(label) => *label,
                         Err(e) => {
@@ -505,6 +610,7 @@ pub async fn serve(
             }
         }
     }
+    app.tcp_registry.unregister(&state);
     drop(listener);
     let drain = Duration::from_secs(state.proxy.drain_secs);
     tracing::info!(tcp = %name, open = connections.len(), "TCP listener stopped; draining");
@@ -525,26 +631,17 @@ async fn connection(
     state: &Arc<Listener>,
     mut tcp: TcpStream,
     peer: SocketAddr,
+    _fd_permit: FdPermit,
 ) -> anyhow::Result<&'static str> {
     let app = &state.gw.app;
     let proxy = &state.proxy;
-    if app.rss_guard.is_overloaded() {
-        app.rss_guard.record_shed();
-        return Ok("rss_shed");
-    }
-    let Some(_fd_permit) = app.fd_budget.try_acquire(2) else {
-        app.metrics
-            .fd_rejected
-            .with_label_values(&[proxy.name.as_str()])
-            .inc();
-        return Ok("fd_limit");
-    };
     crate::upstream_pool::configure_tcp_socket(&tcp, state.socket_policy);
 
     let handshake = Duration::from_millis(app.config.edge.tls_handshake_timeout_ms);
     let mut local = tcp.local_addr()?;
     let peer_ip = peer.ip().to_canonical();
     let mut client_addr = SocketAddr::new(peer_ip, peer.port());
+    let mut proxied = false;
 
     // Inbound PROXY protocol v1/v2 (only accepted from configured trusted proxies).
     if proxy.accept_proxy_protocol {
@@ -558,6 +655,7 @@ async fn connection(
             })) => {
                 client_addr = SocketAddr::new(client.ip().to_canonical(), client.port());
                 local = destination;
+                proxied = true;
             }
             Ok(Ok(ProxyHeader::Local)) => {}
             Ok(Err(e)) => {
@@ -575,8 +673,12 @@ async fn connection(
     if !proxy.allow.is_empty() && !state.allow.contains(ip) {
         return Ok("not_allowed");
     }
+    // Only exempt non-proxied direct peers matching `trusted_proxies`; once
+    // PROXY protocol recovers a real client IP, enforce rate limits on it even
+    // if it falls inside a broad proxy CIDR.
+    let exempt_rate_limit = !proxied && state.trusted_proxies.contains(ip);
     if let Some(ip_limiter) = &state.ip_limiter
-        && !state.trusted_proxies.contains(ip)
+        && !exempt_rate_limit
         && ip_limiter.check(client_key(ip)).is_err()
     {
         return Ok("rate_limited");
@@ -736,7 +838,8 @@ enum ConnectResult {
 }
 
 /// Connect to the ordered upstreams from `pool`, honoring per-upstream
-/// bulkheads and recording passive circuit-breaker failures.
+/// bulkheads, half-open probe bounds, pending-dial `least_conn` accounting,
+/// and passive circuit-breaker failures.
 async fn connect_pool(
     state: &Listener,
     pool: &UpstreamPool,
@@ -748,6 +851,9 @@ async fn connect_pool(
     let mut saw_saturated = false;
     let mut attempted_any = false;
     for up in candidates {
+        let Some(_probe_guard) = up.try_claim_attempt() else {
+            continue;
+        };
         let permit = match &up.bulkhead {
             Some(bh) => match bh.try_acquire() {
                 Ok(p) => Some(p),
@@ -759,14 +865,17 @@ async fn connect_pool(
             None => None,
         };
         attempted_any = true;
+        // Reserve the active slot before dialing so `least_conn` accounts for
+        // slow in-flight connects immediately (automatically decremented on
+        // error or cancellation via `Drop`).
+        let guard = UpstreamSessionGuard::acquire(up.clone(), permit);
         match connect_one(state, &up.spec, client, local).await {
             Ok(stream) => {
                 up.record_success();
-                let guard = UpstreamSessionGuard::acquire(up, permit);
                 return ConnectResult::Connected(stream, guard);
             }
             Err(e) => {
-                drop(permit);
+                drop(guard);
                 if up.record_failure(proxy.circuit_open_ms, proxy.circuit_consecutive_failures) {
                     state
                         .gw
@@ -1117,117 +1226,127 @@ async fn relay_protocol(
     let (mut client_open, mut upstream_open) = (true, true);
     let start = Instant::now();
     let last_activity_ms = AtomicU64::new(0);
-    let watchdog = idle_watchdog(start, &last_activity_ms, idle);
-    tokio::pin!(watchdog);
-    let max_deadline = max_session_deadline(max_session);
-    tokio::pin!(max_deadline);
+    let mut promote = false;
 
-    while client_open || upstream_open {
-        if sessions.is_empty() && inspector.is_passthrough() && client_open && upstream_open {
-            let last = last_activity_ms.load(Ordering::Relaxed);
-            return relay_split_direct(
-                state,
-                client_read,
-                client_write,
-                upstream_read,
-                upstream_write,
-                start,
-                AtomicU64::new(last),
-            )
-            .await;
-        }
-        tokio::select! {
-            read = client_read.read(&mut from_client), if client_open => {
-                let n = read?;
-                let end = n == 0;
-                client_open = !end;
-                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                let action = if n > 0 {
-                    inspector.on_client(&from_client[..n])
-                } else {
-                    Default::default()
-                };
-                if !action.reply_to_client.is_empty() {
-                    match write_with_timeout(&mut client_write, &action.reply_to_client, write_to).await {
-                        Ok(()) => {
-                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            sent_down.inc_by(action.reply_to_client.len() as u64);
-                        }
-                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
-                        Err(RelayError::Io(e)) => return Err(e),
-                    }
-                }
-                let mut data = action.forward;
-                for session in sessions.iter_mut() {
-                    let out = session.downstream(data, end).await?;
-                    if out.close {
-                        return Ok("completed");
-                    }
-                    data = out.data;
-                }
-                if !data.is_empty() {
-                    match write_with_timeout(&mut upstream_write, &data, write_to).await {
-                        Ok(()) => {
-                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            sent_up.inc_by(data.len() as u64);
-                        }
-                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
-                        Err(RelayError::Io(e)) => return Err(e),
-                    }
-                }
-                if action.close {
-                    return Ok(action.close_outcome.unwrap_or("completed"));
-                }
-                if end {
-                    let _ = upstream_write.shutdown().await;
-                }
+    let inner = async {
+        while client_open || upstream_open {
+            if sessions.is_empty() && inspector.is_passthrough() && client_open && upstream_open {
+                promote = true;
+                return Ok("promote");
             }
-            read = upstream_read.read(&mut from_upstream), if upstream_open => {
-                let n = read?;
-                let end = n == 0;
-                upstream_open = !end;
-                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                let action = if n > 0 {
-                    inspector.on_upstream(&from_upstream[..n])
-                } else {
-                    Default::default()
-                };
-                let mut data = action.forward;
-                for session in sessions.iter_mut().rev() {
-                    let out = session.upstream(data, end).await?;
-                    if out.close {
-                        return Ok("completed");
-                    }
-                    data = out.data;
-                }
-                if !data.is_empty() {
-                    match write_with_timeout(&mut client_write, &data, write_to).await {
-                        Ok(()) => {
-                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            sent_down.inc_by(data.len() as u64);
+            tokio::select! {
+                read = client_read.read(&mut from_client), if client_open => {
+                    let n = read?;
+                    let end = n == 0;
+                    client_open = !end;
+                    last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    let action = if n > 0 {
+                        inspector.on_client(&from_client[..n])
+                    } else {
+                        Default::default()
+                    };
+                    if !action.reply_to_client.is_empty() {
+                        match write_with_timeout(&mut client_write, &action.reply_to_client, write_to).await {
+                            Ok(()) => {
+                                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                sent_down.inc_by(action.reply_to_client.len() as u64);
+                            }
+                            Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                            Err(RelayError::Io(e)) => return Err(e),
                         }
-                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
-                        Err(RelayError::Io(e)) => return Err(e),
+                    }
+                    let mut data = action.forward;
+                    for session in sessions.iter_mut() {
+                        let out = session.downstream(data, end).await?;
+                        if out.close {
+                            return Ok("completed");
+                        }
+                        data = out.data;
+                    }
+                    if !data.is_empty() {
+                        match write_with_timeout(&mut upstream_write, &data, write_to).await {
+                            Ok(()) => {
+                                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                sent_up.inc_by(data.len() as u64);
+                            }
+                            Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                            Err(RelayError::Io(e)) => return Err(e),
+                        }
+                    }
+                    if action.close {
+                        return Ok(action.close_outcome.unwrap_or("completed"));
+                    }
+                    if end {
+                        let _ = upstream_write.shutdown().await;
                     }
                 }
-                if action.close {
-                    return Ok(action.close_outcome.unwrap_or("completed"));
+                read = upstream_read.read(&mut from_upstream), if upstream_open => {
+                    let n = read?;
+                    let end = n == 0;
+                    upstream_open = !end;
+                    last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    let action = if n > 0 {
+                        inspector.on_upstream(&from_upstream[..n])
+                    } else {
+                        Default::default()
+                    };
+                    let mut data = action.forward;
+                    for session in sessions.iter_mut().rev() {
+                        let out = session.upstream(data, end).await?;
+                        if out.close {
+                            return Ok("completed");
+                        }
+                        data = out.data;
+                    }
+                    if !data.is_empty() {
+                        match write_with_timeout(&mut client_write, &data, write_to).await {
+                            Ok(()) => {
+                                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                sent_down.inc_by(data.len() as u64);
+                            }
+                            Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                            Err(RelayError::Io(e)) => return Err(e),
+                        }
+                    }
+                    if action.close {
+                        return Ok(action.close_outcome.unwrap_or("completed"));
+                    }
+                    if end {
+                        let _ = client_write.shutdown().await;
+                    }
                 }
-                if end {
-                    let _ = client_write.shutdown().await;
-                }
-            }
-            _ = &mut watchdog => {
-                tracing::debug!(tcp = %name, "idle connection closed");
-                return Ok("idle_timeout");
-            }
-            _ = &mut max_deadline => {
-                tracing::debug!(tcp = %name, "max session duration reached");
-                return Ok("max_session");
             }
         }
+        Ok("completed")
+    };
+
+    // Enforce idle & max-session deadlines *around* the entire relay future so
+    // a blocked write, filter, or shutdown can never outlive configured limits.
+    let res = tokio::select! {
+        r = inner => r,
+        _ = idle_watchdog(start, &last_activity_ms, idle) => {
+            tracing::debug!(tcp = %name, "idle connection closed");
+            Ok("idle_timeout")
+        }
+        _ = max_session_deadline(max_session) => {
+            tracing::debug!(tcp = %name, "max session duration reached");
+            Ok("max_session")
+        }
+    };
+    if promote {
+        let last = last_activity_ms.load(Ordering::Relaxed);
+        return relay_split_direct(
+            state,
+            client_read,
+            client_write,
+            upstream_read,
+            upstream_write,
+            start,
+            AtomicU64::new(last),
+        )
+        .await;
     }
-    Ok("completed")
+    res
 }
 
 /// Copy both ways through stream filters until both sides are done, a filter
@@ -1256,80 +1375,82 @@ async fn relay_filtered(
     let (mut client_open, mut upstream_open) = (true, true);
     let start = Instant::now();
     let last_activity_ms = AtomicU64::new(0);
-    let watchdog = idle_watchdog(start, &last_activity_ms, idle);
-    tokio::pin!(watchdog);
-    let max_deadline = max_session_deadline(max_session);
-    tokio::pin!(max_deadline);
 
-    while client_open || upstream_open {
-        tokio::select! {
-            read = client_read.read(&mut from_client), if client_open => {
-                let n = read?;
-                let end = n == 0;
-                client_open = !end;
-                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                let mut data = Bytes::copy_from_slice(&from_client[..n]);
-                for session in sessions.iter_mut() {
-                    let out = session.downstream(data, end).await?;
-                    if out.close {
-                        return Ok("completed");
-                    }
-                    data = out.data;
-                }
-                if !data.is_empty() {
-                    match write_with_timeout(&mut upstream_write, &data, write_to).await {
-                        Ok(()) => {
-                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            sent_up.inc_by(data.len() as u64);
+    let inner = async {
+        while client_open || upstream_open {
+            tokio::select! {
+                read = client_read.read(&mut from_client), if client_open => {
+                    let n = read?;
+                    let end = n == 0;
+                    client_open = !end;
+                    last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    let mut data = Bytes::copy_from_slice(&from_client[..n]);
+                    for session in sessions.iter_mut() {
+                        let out = session.downstream(data, end).await?;
+                        if out.close {
+                            return Ok("completed");
                         }
-                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
-                        Err(RelayError::Io(e)) => return Err(e),
+                        data = out.data;
                     }
-                }
-                if end {
-                    tracing::debug!(tcp = %name, "client closed its side");
-                    let _ = upstream_write.shutdown().await;
-                }
-            }
-            read = upstream_read.read(&mut from_upstream), if upstream_open => {
-                let n = read?;
-                let end = n == 0;
-                upstream_open = !end;
-                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                let mut data = Bytes::copy_from_slice(&from_upstream[..n]);
-                for session in sessions.iter_mut().rev() {
-                    let out = session.upstream(data, end).await?;
-                    if out.close {
-                        return Ok("completed");
-                    }
-                    data = out.data;
-                }
-                if !data.is_empty() {
-                    match write_with_timeout(&mut client_write, &data, write_to).await {
-                        Ok(()) => {
-                            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            sent_down.inc_by(data.len() as u64);
+                    if !data.is_empty() {
+                        match write_with_timeout(&mut upstream_write, &data, write_to).await {
+                            Ok(()) => {
+                                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                sent_up.inc_by(data.len() as u64);
+                            }
+                            Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                            Err(RelayError::Io(e)) => return Err(e),
                         }
-                        Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
-                        Err(RelayError::Io(e)) => return Err(e),
+                    }
+                    if end {
+                        tracing::debug!(tcp = %name, "client closed its side");
+                        let _ = upstream_write.shutdown().await;
                     }
                 }
-                if end {
-                    tracing::debug!(tcp = %name, "upstream closed its side");
-                    let _ = client_write.shutdown().await;
+                read = upstream_read.read(&mut from_upstream), if upstream_open => {
+                    let n = read?;
+                    let end = n == 0;
+                    upstream_open = !end;
+                    last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    let mut data = Bytes::copy_from_slice(&from_upstream[..n]);
+                    for session in sessions.iter_mut().rev() {
+                        let out = session.upstream(data, end).await?;
+                        if out.close {
+                            return Ok("completed");
+                        }
+                        data = out.data;
+                    }
+                    if !data.is_empty() {
+                        match write_with_timeout(&mut client_write, &data, write_to).await {
+                            Ok(()) => {
+                                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                sent_down.inc_by(data.len() as u64);
+                            }
+                            Err(RelayError::WriteTimeout) => return Ok("write_timeout"),
+                            Err(RelayError::Io(e)) => return Err(e),
+                        }
+                    }
+                    if end {
+                        tracing::debug!(tcp = %name, "upstream closed its side");
+                        let _ = client_write.shutdown().await;
+                    }
                 }
-            }
-            _ = &mut watchdog => {
-                tracing::debug!(tcp = %name, "idle connection closed");
-                return Ok("idle_timeout");
-            }
-            _ = &mut max_deadline => {
-                tracing::debug!(tcp = %name, "max session duration reached");
-                return Ok("max_session");
             }
         }
+        Ok("completed")
+    };
+
+    tokio::select! {
+        r = inner => r,
+        _ = idle_watchdog(start, &last_activity_ms, idle) => {
+            tracing::debug!(tcp = %name, "idle connection closed");
+            Ok("idle_timeout")
+        }
+        _ = max_session_deadline(max_session) => {
+            tracing::debug!(tcp = %name, "max session duration reached");
+            Ok("max_session")
+        }
     }
-    Ok("completed")
 }
 
 #[cfg(test)]
@@ -1369,10 +1490,12 @@ mod tests {
 
     #[test]
     fn least_conn_and_circuit_breaker_ordering() {
+        let mut shared = HashMap::new();
         let pool = UpstreamPool::new(
             &["a:1".into(), "b:2".into(), "c:3".into()],
             TcpLbPolicy::LeastConn,
             0,
+            &mut shared,
         );
         let ip: IpAddr = "192.0.2.10".parse().unwrap();
         pool.upstreams[0].active.store(5, Ordering::Relaxed);
@@ -1386,5 +1509,48 @@ mod tests {
         assert!(pool.upstreams[1].record_failure(60_000, 2));
         let order: Vec<String> = pool.ordered(ip).into_iter().map(|u| u.spec.clone()).collect();
         assert_eq!(order, ["c:3", "a:1"]);
+    }
+
+    #[test]
+    fn single_upstream_enforces_circuit_open_and_single_half_open_probe() {
+        let mut shared = HashMap::new();
+        let pool = UpstreamPool::new(&["only:1".into()], TcpLbPolicy::RoundRobin, 0, &mut shared);
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(pool.ordered(ip).len(), 1);
+        assert!(pool.upstreams[0].record_failure(50, 1));
+        // While circuit_open_until is active, even a single-upstream pool returns empty.
+        assert!(pool.ordered(ip).is_empty());
+
+        std::thread::sleep(Duration::from_millis(60));
+        // Once expired, at most ONE half-open probe is permitted concurrently.
+        let probe1 = pool.upstreams[0].try_claim_attempt();
+        assert!(probe1.is_some());
+        assert!(pool.upstreams[0].try_claim_attempt().is_none());
+        assert!(pool.ordered(ip).is_empty());
+        drop(probe1);
+        assert_eq!(pool.ordered(ip).len(), 1);
+    }
+
+    #[test]
+    fn ip_hash_uses_rendezvous_hashing_for_minimal_disruption() {
+        let mut shared = HashMap::new();
+        let pool = UpstreamPool::new(
+            &["a:1".into(), "b:2".into(), "c:3".into(), "d:4".into()],
+            TcpLbPolicy::IpHash,
+            0,
+            &mut shared,
+        );
+        let before: Vec<String> = (0u8..100)
+            .map(|i| pool.ordered(IpAddr::from([10, 0, 0, i]))[0].spec.clone())
+            .collect();
+        pool.upstreams[1].record_failure(60_000, 1); // trip b:2
+        for (i, prev) in before.iter().enumerate() {
+            let now = pool.ordered(IpAddr::from([10, 0, 0, i as u8]))[0].spec.clone();
+            if prev != "b:2" {
+                assert_eq!(&now, prev, "unaffected client {i} must stay pinned");
+            } else {
+                assert_ne!(now, "b:2");
+            }
+        }
     }
 }

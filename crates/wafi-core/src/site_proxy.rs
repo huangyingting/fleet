@@ -90,12 +90,39 @@ fn shed_503(retry_after_secs: u64, text: &'static str) -> Response {
 }
 
 #[inline]
-fn is_rss_shed_exempt(site: &Site, path: &str) -> bool {
+fn is_rss_shed_exempt(method: &http::Method, site: &Site, path: &str) -> bool {
+    if !matches!(*method, http::Method::GET | http::Method::HEAD) {
+        return false;
+    }
     matches!(path, "/health" | "/healthz" | "/livez" | "/ready" | "/readyz")
         || site
             .health_check
             .as_ref()
-            .is_some_and(|hc| hc.path == path)
+            .is_some_and(|hc| hc.path != "/" && hc.path == path)
+}
+
+/// Centralized RSS hard-pressure admission guard invoked before `forward_auth`,
+/// custom handlers, caching, filters, or upstream proxying.
+#[inline]
+pub(crate) fn check_rss_shed(app: &App, site: &Site, req: &Request) -> Option<Response> {
+    if !app.rss_guard.is_overloaded() {
+        return None;
+    }
+    if is_rss_shed_exempt(req.method(), site, req.uri().path()) {
+        return None;
+    }
+    app.rss_guard.record_shed();
+    app.metrics
+        .bulkhead_rejected
+        .with_label_values(&[site.name.as_str(), "rss_hard"])
+        .inc();
+    if crate::grpc::is_grpc(req.headers()) {
+        return Some(crate::grpc::error(
+            crate::grpc::code::RESOURCE_EXHAUSTED,
+            "gateway under memory pressure",
+        ));
+    }
+    Some(shed_503(5, "gateway under memory pressure"))
 }
 
 /// Whether `name` (lowercase ASCII from `HeaderName::as_str()`) is nominated
@@ -652,6 +679,24 @@ async fn grpc(
     log: Logged,
 ) -> Response {
     use crate::grpc::{code, error, forward};
+    let mut route_permit = match &route.bulkhead {
+        Some(bh) => match bh.acquire().await {
+            Ok(permit) => Some(permit),
+            Err(reason) => {
+                let scope = match reason {
+                    crate::bulkhead::RejectReason::Saturated => "route",
+                    crate::bulkhead::RejectReason::Adaptive => "adaptive",
+                };
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), scope])
+                    .inc();
+                log.finish(app, site, 200, None, "rejected:bulkhead");
+                return error(code::RESOURCE_EXHAUSTED, "upstream concurrency limit reached");
+            }
+        },
+        None => None,
+    };
     let pick = crate::balance::Pick {
         ip,
         headers: req.headers(),
@@ -659,6 +704,13 @@ async fn grpc(
     let Some(upstream) = route.first_for(&pick) else {
         log.finish(app, site, 200, None, "rejected:no_upstream");
         return error(code::UNAVAILABLE, "no upstream");
+    };
+    let (observed_gen, _half_open) = match upstream.try_begin_attempt() {
+        Some(pair) => pair,
+        None => {
+            log.finish(app, site, 200, Some(&upstream.base), "rejected:half_open");
+            return error(code::UNAVAILABLE, "upstream circuit half-open");
+        }
     };
     let path_and_query = req
         .uri()
@@ -710,7 +762,10 @@ async fn grpc(
     }
     match sent {
         Ok(response) => {
-            upstream.reset();
+            upstream.record_success(observed_gen, None, app.config.circuit.slow_start_ms);
+            if let Some(p) = route_permit.as_mut() {
+                p.record_completion();
+            }
             if let Some(credentials) = &route.auth {
                 // A refusal in gRPC's form counts as a 401. A call cannot
                 // be sent again (its messages stream); a nonce asked for
@@ -738,13 +793,13 @@ async fn grpc(
                 parts,
                 Body::new(Held {
                     inner: body,
-                    _held: in_flight,
+                    _held: (in_flight, route_permit),
                 }),
             )
         }
         Err((status, message)) => {
             if status == code::UNAVAILABLE {
-                upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+                upstream.record_failure(&app.config.circuit, &route.upstreams, false);
             }
             tracing::warn!(site = %site.name, upstream = %upstream.base, %message, "gRPC call failed");
             log.finish(app, site, 200, Some(&upstream.base), "upstream_error");
@@ -876,7 +931,7 @@ pub(crate) async fn handle_fast(
 
     let prepared = {
         let path = req.uri().path();
-        if app.rss_guard.is_overloaded() && !is_rss_shed_exempt(&site, path) {
+        if app.rss_guard.is_overloaded() && !is_rss_shed_exempt(req.method(), &site, path) {
             app.rss_guard.record_shed();
             app.metrics
                 .bulkhead_rejected
@@ -1035,6 +1090,7 @@ pub(crate) async fn handle_fast(
         site.inc_request_status(502, &app.metrics.site_requests);
         return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
     };
+    let observed_gen = upstream.circuit_generation();
     let req_start = total_timeout.map(|_| tokio::time::Instant::now());
     match timeout(
         first_byte,
@@ -1043,7 +1099,7 @@ pub(crate) async fn handle_fast(
     .await
     {
         Ok(Ok(resp)) => {
-            upstream.reset();
+            upstream.record_success(observed_gen, None, 0);
             let code = resp.status();
             let (response_parts, response_body) = resp.into_parts();
             let out_body = match response_body {
@@ -1154,7 +1210,7 @@ async fn handle_inner(
         log.finish(&app, &site, 404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
-    if app.rss_guard.is_overloaded() && !is_rss_shed_exempt(&site, path) {
+    if app.rss_guard.is_overloaded() && !is_rss_shed_exempt(req.method(), &site, path) {
         app.rss_guard.record_shed();
         app.metrics
             .bulkhead_rejected
@@ -1291,6 +1347,9 @@ async fn handle_inner(
         return status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     }
 
+    // Start the total request deadline before route bulkhead queuing so queue
+    // wait time counts against `total_ms` too.
+    let req_start = tokio::time::Instant::now();
     // Acquire route/site concurrency bulkhead BEFORE buffering bodies so floods
     // against a slow site never consume memory or upstream connections.
     let mut route_permit = match &route.bulkhead {
@@ -1311,7 +1370,6 @@ async fn handle_inner(
         },
         None => None,
     };
-    let req_start = tokio::time::Instant::now();
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::guard::declares_body(req.headers(), req.body());
@@ -1355,7 +1413,6 @@ async fn handle_inner(
     // retried); otherwise they stream straight through, size-limited.
     let mut buffered: Option<Bytes> = (!has_body).then(Bytes::new);
     let mut _mem_permit: Option<crate::bulkhead::MemoryPermit> = None;
-    let mut _mem_extra: Option<crate::bulkhead::MemoryPermit> = None;
     let mut api_violation = None;
     if has_body
         && (mode != WafMode::Off
@@ -1363,15 +1420,9 @@ async fn handle_inner(
             || antivirus.is_some()
             || api_operation.is_some())
     {
+        use futures_util::StreamExt;
         crate::guard::ensure_request_id(&mut ctx);
-        let initial_reserve = declared.unwrap_or_else(|| {
-            let cap = app.body_budget.max_bytes();
-            if cap > 0 {
-                site.max_body_bytes.min(cap)
-            } else {
-                site.max_body_bytes
-            }
-        });
+        let initial_reserve = declared.unwrap_or(0);
         let Some(mut mem_permit) = app.body_budget.try_reserve(initial_reserve) else {
             app.metrics
                 .bulkhead_rejected
@@ -1380,18 +1431,61 @@ async fn handle_inner(
             log.finish(&app, &site, 503, None, "rejected:memory_budget");
             return shed_503(1, "gateway body buffer capacity reached");
         };
-        let limited =
-            http_body_util::Limited::new(body.take().expect("unread"), site.max_body_bytes);
-        let read = timeout(
-            Duration::from_millis(app.config.edge.body_read_timeout_ms),
-            limited.collect(),
-        )
+        let body_timeout = {
+            let base = Duration::from_millis(app.config.edge.body_read_timeout_ms);
+            match route.total_timeout {
+                Some(tot) => {
+                    let rem = tot.saturating_sub(req_start.elapsed());
+                    if rem.is_zero() {
+                        log.finish(&app, &site, 504, None, "upstream_timeout");
+                        return status(StatusCode::GATEWAY_TIMEOUT, "request timed out");
+                    }
+                    base.min(rem)
+                }
+                None => base,
+            }
+        };
+        let mut data_stream = body.take().expect("unread").into_data_stream();
+        let mut buf = bytes::BytesMut::with_capacity(declared.unwrap_or(0).min(64 * 1024));
+        enum ReadErr {
+            TooLarge,
+            MemoryBudget,
+            Io,
+        }
+        let read_res = timeout(body_timeout, async {
+            while let Some(item) = data_stream.next().await {
+                let chunk = item.map_err(|_| ReadErr::Io)?;
+                let next_len = buf.len().saturating_add(chunk.len());
+                if next_len > site.max_body_bytes {
+                    return Err(ReadErr::TooLarge);
+                }
+                if next_len > mem_permit.reserved()
+                    && !mem_permit.try_grow(next_len - mem_permit.reserved())
+                {
+                    return Err(ReadErr::MemoryBudget);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok::<_, ReadErr>(())
+        })
         .await;
-        let bytes = match read {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(_)) => {
+        match read_res {
+            Ok(Ok(())) => {}
+            Ok(Err(ReadErr::TooLarge)) => {
                 log.finish(&app, &site, 413, None, "rejected:body_too_large");
                 return status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            Ok(Err(ReadErr::MemoryBudget)) => {
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), "memory"])
+                    .inc();
+                log.finish(&app, &site, 503, None, "rejected:memory_budget");
+                return shed_503(1, "gateway body buffer capacity reached");
+            }
+            Ok(Err(ReadErr::Io)) => {
+                log.finish(&app, &site, 400, None, "rejected:body_read_error");
+                return status(StatusCode::BAD_REQUEST, "failed to read request body");
             }
             Err(_) => {
                 log.finish(&app, &site, 408, None, "rejected:body_timeout");
@@ -1400,26 +1494,26 @@ async fn handle_inner(
                     "request body was not received in time",
                 );
             }
-        };
-        if bytes.len() > mem_permit.reserved() {
-            let delta = bytes.len() - mem_permit.reserved();
-            let Some(extra) = app.body_budget.try_reserve(delta) else {
-                app.metrics
-                    .bulkhead_rejected
-                    .with_label_values(&[site.name.as_str(), "memory"])
-                    .inc();
-                log.finish(&app, &site, 503, None, "rejected:memory_budget");
-                return shed_503(1, "gateway body buffer capacity reached");
-            };
-            _mem_extra = Some(extra);
-        } else {
-            mem_permit.shrink_to(bytes.len());
         }
+        let bytes = buf.freeze();
+        mem_permit.shrink_to(bytes.len());
         _mem_permit = Some(mem_permit);
         // Everything below inspects the body as the upstream will read it.
+        let mut _decoded_permit: Option<crate::bulkhead::MemoryPermit> = None;
         let inspected = match crate::coding::decoded(&parts.headers, &bytes, site.max_body_bytes) {
             Ok(std::borrow::Cow::Borrowed(_)) => bytes.clone(),
-            Ok(std::borrow::Cow::Owned(decoded)) => Bytes::from(decoded),
+            Ok(std::borrow::Cow::Owned(decoded)) => {
+                let Some(dp) = app.body_budget.try_reserve(decoded.len()) else {
+                    app.metrics
+                        .bulkhead_rejected
+                        .with_label_values(&[site.name.as_str(), "memory"])
+                        .inc();
+                    log.finish(&app, &site, 503, None, "rejected:memory_budget");
+                    return shed_503(1, "gateway body buffer capacity reached");
+                };
+                _decoded_permit = Some(dp);
+                Bytes::from(decoded)
+            }
             Err(e) => {
                 let event = SecurityEvent::new(
                     &ctx,
@@ -1528,6 +1622,7 @@ async fn handle_inner(
             api_violation = Some(violation);
         }
         drop(inspected);
+        drop(_decoded_permit);
         buffered = Some(bytes);
     } else if let (Some(waf), true) = (&waf, mode != WafMode::Off)
         && parts
@@ -1586,7 +1681,6 @@ async fn handle_inner(
     // Pick upstream(s) BEFORE mutating `parts.headers` in place so LB policies
     // (cookie, header, ip_hash) always see the client's original headers.
     let tls = route.tls.as_ref().map(|t| t.current());
-    let open = Duration::from_millis(app.config.circuit.open_ms);
     let retries = &route.retries;
     let tries = retries.tries.unwrap_or(route.upstreams.len()).max(1);
     // Sent again after reaching an upstream: idempotent requests only,
@@ -1685,9 +1779,17 @@ async fn handle_inner(
     let mut upstream_cursor = 0usize;
     'attempts: while attempt < tries {
         // Select an upstream (acquiring its per-upstream bulkhead if configured;
-        // spilling over to a peer with spare capacity BEFORE sending anything).
-        let (upstream, upstream_permit) = match &upstreams {
+        // spilling over only to healthy peers with spare capacity BEFORE sending
+        // anything, and limiting half-open recovery probes to one concurrent request).
+        let (upstream, upstream_permit, observed_gen, _half_open_permit) = match &upstreams {
             Upstreams::One(u) => {
+                let (observed_gen, half_open) = match u.try_begin_attempt() {
+                    Some(pair) => pair,
+                    None => {
+                        log.finish(&app, &site, 503, Some(&u.base), "rejected:half_open");
+                        return shed_503(1, "upstream circuit recovering");
+                    }
+                };
                 let perm = match &u.bulkhead {
                     Some(ubh) => match ubh.acquire().await {
                         Ok(p) => Some(p),
@@ -1705,55 +1807,73 @@ async fn handle_inner(
                     },
                     None => None,
                 };
-                (u, perm)
+                (u, perm, observed_gen, half_open)
             }
             Upstreams::Many(list) => {
-                let mut chosen: Option<(&Arc<crate::sites::Upstream>, Option<crate::bulkhead::BulkheadPermit>)> = None;
+                let any_healthy = list.iter().any(|u| u.healthy());
+                let mut chosen = None;
                 for offset in 0..list.len() {
                     let idx = (upstream_cursor + offset) % list.len();
                     let cand = &list[idx];
+                    if any_healthy && !cand.healthy() {
+                        continue;
+                    }
+                    let Some((observed_gen, half_open)) = cand.try_begin_attempt() else {
+                        continue;
+                    };
                     match &cand.bulkhead {
                         Some(ubh) => {
                             if let Ok(p) = ubh.try_acquire() {
                                 upstream_cursor = idx + 1;
-                                chosen = Some((cand, Some(p)));
+                                chosen = Some((cand, Some(p), observed_gen, half_open));
                                 break;
                             }
                         }
                         None => {
                             upstream_cursor = idx + 1;
-                            chosen = Some((cand, None));
+                            chosen = Some((cand, None, observed_gen, half_open));
                             break;
                         }
                     }
                 }
                 match chosen {
-                    Some(pair) => pair,
+                    Some(tuple) => tuple,
                     None => {
-                        // Every peer's bulkhead is immediately full: wait on the
-                        // primary peer (honoring `queue_timeout_ms`) or shed 503.
-                        let cand = &list[upstream_cursor % list.len()];
-                        upstream_cursor += 1;
-                        let ubh = cand.bulkhead.as_ref().expect("all peers have bulkheads");
-                        match ubh.acquire().await {
-                            Ok(p) => (cand, Some(p)),
-                            Err(_) => {
-                                app.metrics
-                                    .bulkhead_rejected
-                                    .with_label_values(&[site.name.as_str(), "upstream"])
-                                    .inc();
-                                log.finish(
-                                    &app,
-                                    &site,
-                                    503,
-                                    Some(&cand.base),
-                                    "rejected:upstream_bulkhead",
-                                );
-                                return shed_503(
-                                    ubh.retry_after_secs(),
-                                    "upstream concurrency limit reached",
-                                );
-                            }
+                        // Every eligible peer's bulkhead is immediately full (or
+                        // all peers are currently running their half-open probe):
+                        // wait on the primary eligible peer or shed 503.
+                        let cand_idx = (0..list.len())
+                            .map(|off| (upstream_cursor + off) % list.len())
+                            .find(|&idx| !any_healthy || list[idx].healthy())
+                            .unwrap_or(upstream_cursor % list.len());
+                        let cand = &list[cand_idx];
+                        upstream_cursor = cand_idx + 1;
+                        let Some((observed_gen, half_open)) = cand.try_begin_attempt() else {
+                            log.finish(&app, &site, 503, Some(&cand.base), "rejected:half_open");
+                            return shed_503(1, "upstream circuit recovering");
+                        };
+                        match &cand.bulkhead {
+                            Some(ubh) => match ubh.acquire().await {
+                                Ok(p) => (cand, Some(p), observed_gen, half_open),
+                                Err(_) => {
+                                    app.metrics
+                                        .bulkhead_rejected
+                                        .with_label_values(&[site.name.as_str(), "upstream"])
+                                        .inc();
+                                    log.finish(
+                                        &app,
+                                        &site,
+                                        503,
+                                        Some(&cand.base),
+                                        "rejected:upstream_bulkhead",
+                                    );
+                                    return shed_503(
+                                        ubh.retry_after_secs(),
+                                        "upstream concurrency limit reached",
+                                    );
+                                }
+                            },
+                            None => (cand, None, observed_gen, half_open),
                         }
                     }
                 }
@@ -1876,8 +1996,8 @@ async fn handle_inner(
                         let tripped = if app.config.circuit.consecutive_5xx > 0 {
                             upstream.record_failure(&app.config.circuit, &route.upstreams, true)
                         } else {
-                            upstream.trip(open);
-                            true
+                            upstream
+                                .trip_within_ejection_cap(&app.config.circuit, &route.upstreams)
                         };
                         if tripped {
                             app.metrics
@@ -1906,7 +2026,11 @@ async fn handle_inner(
                     }
                 } else {
                     let elapsed_us = attempt_start.elapsed().as_micros() as u64;
-                    upstream.record_success(Some(elapsed_us), app.config.circuit.slow_start_ms);
+                    upstream.record_success(
+                        observed_gen,
+                        Some(elapsed_us),
+                        app.config.circuit.slow_start_ms,
+                    );
                     if let Some(p) = route_permit.as_mut() {
                         p.record_completion();
                     }
@@ -2196,6 +2320,7 @@ async fn inspect_response(
     let mut stream = response.into_data_stream();
     let mut prefix = bytes::BytesMut::new();
     let mut complete = false;
+    let mut stream_err: Option<wafi_http::Error> = None;
     while prefix.len() < limit {
         match timeout(app.config.timeouts.idle(), stream.next()).await {
             Ok(Some(Ok(chunk))) => prefix.extend_from_slice(&chunk),
@@ -2203,8 +2328,17 @@ async fn inspect_response(
                 complete = true;
                 break;
             }
-            // Let the client see the upstream's failure as it happens.
-            Ok(Some(Err(_))) | Err(_) => break,
+            Ok(Some(Err(err))) => {
+                stream_err = Some(err);
+                break;
+            }
+            Err(_) => {
+                stream_err = Some(wafi_http::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream response body idle timeout during inspection",
+                )));
+                break;
+            }
         }
     }
     let prefix = prefix.freeze();
@@ -2224,6 +2358,14 @@ async fn inspect_response(
     }
     if complete {
         return Ok(Body::from(prefix));
+    }
+    if let Some(err) = stream_err {
+        let mut items: Vec<Result<Bytes, wafi_http::Error>> = Vec::with_capacity(2);
+        if !prefix.is_empty() {
+            items.push(Ok(prefix));
+        }
+        items.push(Err(err));
+        return Ok(Body::from_stream(futures_util::stream::iter(items)));
     }
     let first = futures_util::stream::once(async move { Ok::<_, wafi_http::Error>(prefix) });
     Ok(Body::from_stream(first.chain(stream)))
@@ -2246,6 +2388,24 @@ async fn websocket(
     log: Logged,
 ) -> Response {
     let ip = ctx.ip;
+    let route_permit = match &route.bulkhead {
+        Some(bh) => match bh.acquire().await {
+            Ok(permit) => Some(permit),
+            Err(reason) => {
+                let scope = match reason {
+                    crate::bulkhead::RejectReason::Saturated => "route",
+                    crate::bulkhead::RejectReason::Adaptive => "adaptive",
+                };
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), scope])
+                    .inc();
+                log.finish(&app, &site, 503, None, "rejected:bulkhead");
+                return shed_503(bh.retry_after_secs(), "upstream concurrency limit reached");
+            }
+        },
+        None => None,
+    };
     let pick = crate::balance::Pick {
         ip,
         headers: req.headers(),
@@ -2253,6 +2413,13 @@ async fn websocket(
     let Some(upstream) = route.first_for(&pick) else {
         log.finish(&app, &site, 502, None, "upstream_error");
         return status(StatusCode::BAD_GATEWAY, "no upstream");
+    };
+    let (observed_gen, _half_open) = match upstream.try_begin_attempt() {
+        Some(pair) => pair,
+        None => {
+            log.finish(&app, &site, 503, Some(&upstream.base), "rejected:half_open");
+            return shed_503(1, "upstream circuit recovering");
+        }
     };
     let Some(origin) = upstream.origin.as_ref() else {
         log.finish(
@@ -2357,10 +2524,13 @@ async fn websocket(
     )
     .await
     {
-        Ok(Ok(res)) => res,
+        Ok(Ok(res)) => {
+            upstream.record_success(observed_gen, None, app.config.circuit.slow_start_ms);
+            res
+        }
         Ok(Err(e)) => {
             if e.is_connect() {
-                upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+                upstream.record_failure(&app.config.circuit, &route.upstreams, false);
             }
             log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
             return status(
@@ -2369,7 +2539,7 @@ async fn websocket(
             );
         }
         Err(_) => {
-            upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
+            upstream.record_failure(&app.config.circuit, &route.upstreams, false);
             log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
             return status(
                 StatusCode::BAD_GATEWAY,
@@ -2497,6 +2667,7 @@ async fn websocket(
     let ctx = ctx.clone();
     let (uri, headers) = (req.uri().clone(), req.headers().clone());
     tokio::spawn(async move {
+        let _route_permit = route_permit;
         match client_upgrade.upgraded().await {
             Ok(mut client) => {
                 let outcome = match inspect {

@@ -12,7 +12,7 @@
 //!
 //! Format: RFC 1035, EDNS0 RFC 6891, DNS over TCP RFC 7766.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 use wafi_common::metrics::IntCounterVec;
 
 pub const A: u16 = 1;
@@ -173,13 +174,44 @@ impl Resolver {
         Ok(self.ips_with_ttl(name).await?.0)
     }
 
-    /// The addresses of `name` along with the minimum positive wire TTL
-    /// across returned A/AAAA records (defaults to 60 s when absent).
+    /// The addresses of `name` along with the minimum wire TTL across returned
+    /// A/AAAA (and followed CNAME) records.
+    ///
+    /// Queries A and AAAA concurrently; once either family succeeds with
+    /// usable addresses, waits at most 250 ms for the sibling family so a
+    /// broken/blackholed AAAA path cannot stall an otherwise usable A result.
     pub async fn ips_with_ttl(&self, name: &str) -> anyhow::Result<(Vec<IpAddr>, u32)> {
-        let (v4, v6) = tokio::join!(
-            self.lookup_with_ttl(name, A),
-            self.lookup_with_ttl(name, AAAA)
-        );
+        const SIBLING_GRACE: Duration = Duration::from_millis(250);
+        let fut_v4 = self.lookup_with_ttl(name, A);
+        let fut_v6 = self.lookup_with_ttl(name, AAAA);
+        tokio::pin!(fut_v4);
+        tokio::pin!(fut_v6);
+
+        let (v4, v6) = tokio::select! {
+            r4 = &mut fut_v4 => {
+                let has_v4 = r4.as_ref().is_ok_and(|recs| !recs.is_empty());
+                let r6 = if has_v4 {
+                    tokio::time::timeout(SIBLING_GRACE, &mut fut_v6)
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("AAAA sibling grace elapsed")))
+                } else {
+                    fut_v6.await
+                };
+                (r4, r6)
+            }
+            r6 = &mut fut_v6 => {
+                let has_v6 = r6.as_ref().is_ok_and(|recs| !recs.is_empty());
+                let r4 = if has_v6 {
+                    tokio::time::timeout(SIBLING_GRACE, &mut fut_v4)
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("A sibling grace elapsed")))
+                } else {
+                    fut_v4.await
+                };
+                (r4, r6)
+            }
+        };
+
         if let (Err(e), Err(_)) = (&v4, &v6) {
             bail!("{e:#}");
         }
@@ -192,11 +224,9 @@ impl Resolver {
                 _ => continue,
             };
             ips.push(ip);
-            if ttl > 0 {
-                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-            }
+            min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
         }
-        Ok((ips, min_ttl.unwrap_or(60)))
+        Ok((ips, min_ttl.unwrap_or(0)))
     }
 
     /// The TXT records of `name`, each's strings joined.
@@ -300,23 +330,30 @@ fn follow(records: Vec<Record>, name: &str, kind: u16) -> Vec<Data> {
 
 fn follow_with_ttl(records: Vec<Record>, name: &str, kind: u16) -> Vec<(Data, u32)> {
     let mut names = vec![name.to_ascii_lowercase()];
+    let mut cname_min_ttl: Option<u32> = None;
     for _ in 0..MAX_CNAMES {
         let current = names.last().expect("a name");
         let next = records.iter().find_map(|r| match &r.data {
             Data::Name(target) if r.kind == CNAME && r.name.eq_ignore_ascii_case(current) => {
-                Some(target.trim_end_matches('.').to_ascii_lowercase())
+                Some((target.trim_end_matches('.').to_ascii_lowercase(), r.ttl))
             }
             _ => None,
         });
         match next {
-            Some(target) if !names.contains(&target) => names.push(target),
+            Some((target, ttl)) if !names.contains(&target) => {
+                cname_min_ttl = Some(cname_min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+                names.push(target);
+            }
             _ => break,
         }
     }
     records
         .into_iter()
         .filter(|r| r.kind == kind && names.iter().any(|n| r.name.eq_ignore_ascii_case(n)))
-        .map(|r| (r.data, r.ttl))
+        .map(|r| {
+            let eff_ttl = cname_min_ttl.map_or(r.ttl, |c| r.ttl.min(c));
+            (r.data, eff_ttl)
+        })
         .collect()
 }
 
@@ -553,16 +590,54 @@ impl CacheEntry {
     }
 }
 
-/// Async TTL-respecting DNS cache with stale-while-revalidate and outage
-/// resilience.
+enum UpstreamQuery {
+    Records(Vec<IpAddr>, u32),
+    /// Authoritative empty answer (NXDOMAIN / NODATA) — must invalidate stale records.
+    Empty,
+}
+
+type CoalescedResult = Result<Arc<CacheEntry>, String>;
+type InFlightMap = Mutex<HashMap<String, watch::Receiver<Option<CoalescedResult>>>>;
+
+struct InFlightGuard<'a> {
+    map: &'a InFlightMap,
+    key: String,
+    tx: Option<watch::Sender<Option<CoalescedResult>>>,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn finish(mut self, res: CoalescedResult) {
+        self.map.lock().expect("dns in_flight lock").remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(res));
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.map.lock().expect("dns in_flight lock").remove(&self.key);
+            let _ = tx.send(Some(Err("DNS lookup cancelled".into())));
+        }
+    }
+}
+
+/// Async TTL-respecting DNS cache with stale-while-revalidate, cold-miss
+/// singleflight coalescing, authoritative NXDOMAIN eviction, and bounded
+/// outage resilience.
 ///
 /// - Literal IP addresses bypass the cache completely (zero locks/allocs).
 /// - Fresh hits serve cached addresses immediately with round-robin rotation.
 /// - Stale hits (past fresh TTL, within `stale_grace`) return cached addresses
 ///   immediately while spawning at most one deduplicated background refresh per
-///   hostname.
-/// - During a DNS outage, stale entries continue to be served until
-///   `stale_grace` expires instead of failing closed.
+///   hostname (with backoff on repeated errors).
+/// - Concurrent cold misses for the same hostname coalesce onto a single
+///   upstream query.
+/// - Authoritative NXDOMAIN / NODATA answers invalidate stale entries so
+///   deleted records do not stay routable.
+/// - During a transient DNS outage, stale entries continue to be served only
+///   until `stale_grace` expires.
 pub struct CachingResolver {
     resolver: Option<Resolver>,
     allow_system_fallback: bool,
@@ -570,7 +645,8 @@ pub struct CachingResolver {
     max_ttl: Duration,
     stale_grace: Duration,
     entries: RwLock<HashMap<String, Arc<CacheEntry>>>,
-    in_flight: Mutex<HashSet<String>>,
+    in_flight: InFlightMap,
+    refresh_backoff: Mutex<HashMap<String, Instant>>,
     hits: AtomicU64,
     stale_hits: AtomicU64,
     misses: AtomicU64,
@@ -580,7 +656,7 @@ pub struct CachingResolver {
 
 impl CachingResolver {
     /// Production resolver backed by `/etc/resolv.conf` (when available) with
-    /// `/etc/hosts` + OS fallback for local names such as `localhost`.
+    /// `/etc/hosts` precedence + OS fallback for local names such as `localhost`.
     pub fn system(metrics: Option<IntCounterVec>) -> Arc<Self> {
         Arc::new(Self {
             resolver: Resolver::system().ok(),
@@ -589,7 +665,8 @@ impl CachingResolver {
             max_ttl: Duration::from_secs(300),
             stale_grace: Duration::from_secs(3600),
             entries: RwLock::new(HashMap::new()),
-            in_flight: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            refresh_backoff: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             stale_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -613,7 +690,8 @@ impl CachingResolver {
             max_ttl,
             stale_grace,
             entries: RwLock::new(HashMap::new()),
-            in_flight: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            refresh_backoff: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             stale_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -658,21 +736,61 @@ impl CachingResolver {
 
         self.misses.fetch_add(1, Ordering::Relaxed);
         self.record_metric("miss");
+
+        // Coalesce concurrent cold misses for the same hostname onto one query.
+        let mut follower = None;
+        let leader = {
+            let mut map = self.in_flight.lock().expect("dns in_flight lock");
+            if let Some(rx) = map.get(&key) {
+                follower = Some(rx.clone());
+                None
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), rx);
+                Some(InFlightGuard {
+                    map: &self.in_flight,
+                    key: key.clone(),
+                    tx: Some(tx),
+                })
+            }
+        };
+
+        if let Some(mut rx) = follower {
+            let _ = rx.wait_for(|v| v.is_some()).await;
+            return match rx.borrow().as_ref() {
+                Some(Ok(entry)) => Ok(entry.rotated()),
+                Some(Err(msg)) => Err(anyhow::anyhow!("{msg}")),
+                None => Err(anyhow::anyhow!("DNS coalesced lookup aborted for {key}")),
+            };
+        }
+
+        let guard = leader.expect("leader present when not following");
         match self.query_upstream(&key).await {
-            Ok((ips, ttl_secs)) => {
+            Ok(UpstreamQuery::Records(ips, ttl_secs)) => {
                 let entry = self.insert(&key, ips, ttl_secs);
-                Ok(entry.rotated())
+                let out = entry.rotated();
+                guard.finish(Ok(entry));
+                Ok(out)
+            }
+            Ok(UpstreamQuery::Empty) => {
+                self.entries.write().expect("dns cache lock").remove(&key);
+                let msg = format!("DNS returned no address records for {key}");
+                guard.finish(Err(msg.clone()));
+                bail!("{msg}");
             }
             Err(e) => {
                 self.errors.fetch_add(1, Ordering::Relaxed);
                 self.record_metric("error");
-                if let Some(entry) = cached {
-                    // Survive transient DNS outages by serving the last known
-                    // good records instead of failing closed.
+                if let Some(entry) = cached
+                    && Instant::now() < entry.stale_until
+                {
                     self.stale_hits.fetch_add(1, Ordering::Relaxed);
                     self.record_metric("stale_hit");
-                    return Ok(entry.rotated());
+                    let out = entry.rotated();
+                    guard.finish(Ok(entry));
+                    return Ok(out);
                 }
+                guard.finish(Err(format!("{e:#}")));
                 Err(e)
             }
         }
@@ -689,25 +807,58 @@ impl CachingResolver {
     }
 
     fn spawn_refresh(self: &Arc<Self>, key: String) {
+        let now = Instant::now();
         {
-            let mut in_flight = self.in_flight.lock().expect("dns in_flight lock");
-            if !in_flight.insert(key.clone()) {
+            let mut bo = self.refresh_backoff.lock().expect("dns backoff lock");
+            if bo.get(&key).is_some_and(|&until| now < until) {
                 return;
             }
+            if bo.len() > 4096 {
+                bo.retain(|_, until| now < *until);
+            }
         }
+        let tx = {
+            let mut map = self.in_flight.lock().expect("dns in_flight lock");
+            if map.contains_key(&key) {
+                return;
+            }
+            let (tx, rx) = watch::channel(None);
+            map.insert(key.clone(), rx);
+            tx
+        };
         let this = self.clone();
         tokio::spawn(async move {
+            let guard = InFlightGuard {
+                map: &this.in_flight,
+                key: key.clone(),
+                tx: Some(tx),
+            };
             match this.query_upstream(&key).await {
-                Ok((ips, ttl_secs)) => {
-                    this.insert(&key, ips, ttl_secs);
+                Ok(UpstreamQuery::Records(ips, ttl_secs)) => {
+                    this.refresh_backoff
+                        .lock()
+                        .expect("dns backoff lock")
+                        .remove(&key);
+                    let entry = this.insert(&key, ips, ttl_secs);
+                    guard.finish(Ok(entry));
+                }
+                Ok(UpstreamQuery::Empty) => {
+                    // Authoritative NXDOMAIN/NODATA: evict stale entry so
+                    // deleted records do not stay routable.
+                    this.entries.write().expect("dns cache lock").remove(&key);
+                    guard.finish(Err(format!("DNS returned no address records for {key}")));
                 }
                 Err(e) => {
                     this.errors.fetch_add(1, Ordering::Relaxed);
                     this.record_metric("error");
+                    this.refresh_backoff
+                        .lock()
+                        .expect("dns backoff lock")
+                        .insert(key.clone(), Instant::now() + Duration::from_secs(5));
                     tracing::debug!(host = %key, error = %format!("{e:#}"), "background DNS revalidation failed; keeping stale entry");
+                    guard.finish(Err(format!("{e:#}")));
                 }
             }
-            this.in_flight.lock().expect("dns in_flight lock").remove(&key);
         });
     }
 
@@ -737,22 +888,33 @@ impl CachingResolver {
         entry
     }
 
-    async fn query_upstream(&self, host: &str) -> anyhow::Result<(Vec<IpAddr>, u32)> {
-        if self.allow_system_fallback && host.eq_ignore_ascii_case("localhost") {
-            return lookup_system_hosts(host).await;
+    async fn query_upstream(&self, host: &str) -> anyhow::Result<UpstreamQuery> {
+        if self.allow_system_fallback {
+            // Honor `/etc/hosts` overrides before DNS (standard NSS `files dns`).
+            if let Some(ips) = lookup_etc_hosts(host) {
+                return Ok(UpstreamQuery::Records(ips, 30));
+            }
+            if host.eq_ignore_ascii_case("localhost") {
+                let (ips, ttl) = lookup_system_hosts(host).await?;
+                return Ok(UpstreamQuery::Records(ips, ttl));
+            }
         }
         if let Some(resolver) = &self.resolver {
             match resolver.ips_with_ttl(host).await {
-                Ok((ips, ttl)) if !ips.is_empty() => return Ok((ips, ttl)),
-                Ok(_) if !self.allow_system_fallback => {
-                    bail!("DNS returned no address records for {host}");
+                Ok((ips, ttl)) if !ips.is_empty() => return Ok(UpstreamQuery::Records(ips, ttl)),
+                Ok(_) => {
+                    if !self.allow_system_fallback {
+                        return Ok(UpstreamQuery::Empty);
+                    }
+                    // Fall through to OS resolver for search-domain / mDNS names.
                 }
                 Err(e) if !self.allow_system_fallback => return Err(e),
-                _ => {}
+                Err(_) => {}
             }
         }
         if self.allow_system_fallback {
-            return lookup_system_hosts(host).await;
+            let (ips, ttl) = lookup_system_hosts(host).await?;
+            return Ok(UpstreamQuery::Records(ips, ttl));
         }
         bail!("no DNS resolver available for {host}")
     }
@@ -778,6 +940,28 @@ impl CachingResolver {
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
+}
+
+fn lookup_etc_hosts(host: &str) -> Option<Vec<IpAddr>> {
+    let text = std::fs::read_to_string("/etc/hosts").ok()?;
+    let mut ips = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(addr_str) = parts.next() else {
+            continue;
+        };
+        let Ok(ip) = addr_str.parse::<IpAddr>() else {
+            continue;
+        };
+        if parts.any(|alias| alias.eq_ignore_ascii_case(host)) && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    (!ips.is_empty()).then_some(ips)
 }
 
 async fn lookup_system_hosts(host: &str) -> anyhow::Result<(Vec<IpAddr>, u32)> {
