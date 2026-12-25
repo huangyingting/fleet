@@ -402,22 +402,10 @@ fn needs_route_normalization(path: &str) -> bool {
 #[inline]
 fn has_path_ambiguity(path: &str) -> bool {
     let b = path.as_bytes();
-    if b.contains(&b'\\')
+    b.contains(&b'%')
+        || b.contains(&b'\\')
         || b.contains(&b';')
         || b.windows(2).any(|w| w == b".." || w == b"//" || w == b"/.")
-    {
-        return true;
-    }
-    for w in b.windows(3) {
-        if w[0] == b'%' {
-            let hi = w[1].to_ascii_lowercase();
-            let lo = w[2].to_ascii_lowercase();
-            if matches!((hi, lo), (b'2', b'e' | b'f') | (b'5', b'c') | (b'3', b'b')) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 #[inline]
@@ -436,14 +424,16 @@ fn route_matches_prefix(norm_path: &str, prefix: &str) -> bool {
 }
 
 /// Re-encode any byte that is not valid raw inside an HTTP request-target path
-/// (e.g., spaces decoded from `%20` during normalization).
+/// (e.g., spaces decoded from `%20`, `?` from `%3F`, or `%` from `%25` during
+/// normalization) so downstream origins never double-decode or confuse path
+/// delimiters with query strings.
 pub(crate) fn encode_uri_path_bytes(path: &str) -> String {
     let needs_encode = path.bytes().any(|b| {
         b <= 0x20
             || b >= 0x7f
             || matches!(
                 b,
-                b'<' | b'>' | b'"' | b'#' | b'?' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
+                b'%' | b'<' | b'>' | b'"' | b'#' | b'?' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
             )
     });
     if !needs_encode {
@@ -455,7 +445,7 @@ pub(crate) fn encode_uri_path_bytes(path: &str) -> String {
             || b >= 0x7f
             || matches!(
                 b,
-                b'<' | b'>' | b'"' | b'#' | b'?' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
+                b'%' | b'<' | b'>' | b'"' | b'#' | b'?' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
             )
         {
             const HEX: &[u8; 16] = b"0123456789ABCDEF";

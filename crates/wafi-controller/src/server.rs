@@ -47,6 +47,20 @@ async fn heartbeat(
         tracing::warn!(%peer, claimed = %hb.node_id, expected = node_id, "heartbeat node mismatch");
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !crate::config::is_valid_boot_id(&hb.boot_id) {
+        tracing::warn!(%peer, node = node_id, "heartbeat has invalid boot_id");
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(eviction) = &hb.eviction
+        && (!crate::config::is_allowed_eviction_type(
+            &eviction.event_type,
+            shared.config.allow_simulated_evictions,
+        ) || eviction.event_id.len() > 128
+            || eviction.not_before.len() > 64)
+    {
+        tracing::warn!(%peer, node = node_id, "heartbeat has invalid eviction notice");
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let wake = {
         let mut heartbeats = shared.heartbeats.lock().unwrap();
         let previous = heartbeats

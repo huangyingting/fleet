@@ -162,7 +162,9 @@ impl Gateway {
         };
         customize(&mut config);
         let (entry, secret) = new_key("security", 1_000_000, 1_000_000_000, 64, None);
-        let gw = build(Settings::new(config, KeyStore::from_entries(vec![entry]))).unwrap();
+        let mut settings = Settings::new(config, KeyStore::from_entries(vec![entry]));
+        settings.admin_token = "admin".into();
+        let gw = build(settings).unwrap();
         gw.spawn_tasks();
         let app = gw.app.clone();
         let url = format!("http://{}", serve(public_router(gw.clone())).await);

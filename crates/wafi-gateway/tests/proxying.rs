@@ -101,8 +101,9 @@ async fn gateway(sites: &str) -> Gw {
     let config = Config::parse(&text).unwrap();
     config.validate().unwrap();
     let (entry, secret) = new_key("caller", 1_000, 1_000_000, 64, None);
-    let gw =
-        build(Settings::from_config(config, KeyStore::from_entries(vec![entry])).unwrap()).unwrap();
+    let mut settings = Settings::from_config(config, KeyStore::from_entries(vec![entry])).unwrap();
+    settings.admin_token = "admin".into();
+    let gw = build(settings).unwrap();
     gw.app.spawn_maintenance();
     let admin = serve(admin_router(gw.clone())).await;
     let addr = serve(public_router(gw)).await;

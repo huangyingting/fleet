@@ -60,14 +60,29 @@ impl Patch {
         self.until.is_none_or(|u| u > now)
     }
 
-    /// The ModSecurity rule's id.
-    fn seclang_id(text: &str) -> Option<&str> {
-        let rest = &text[text.find("id:")? + 3..];
-        let rest = rest.trim_start_matches(['\'', '"']);
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        (end > 0).then(|| &rest[..end])
+    fn validate_seclang(&self, text: &str) -> anyhow::Result<u64> {
+        // One directive, one line: reject ASCII/Unicode line terminators,
+        // control characters, and line continuations so nothing else
+        // (`SecRuleEngine Off`, `Include`) rides along.
+        let trimmed = text.trim();
+        let has_forbidden_char = trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '\n' | '\r' | '\0' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}'
+                    | '\u{2029}'
+            ) || (c.is_control() && c != '\t')
+        });
+        ensure!(
+            trimmed.starts_with("SecRule ") && !has_forbidden_char && !trimmed.ends_with('\\'),
+            "patch {}: seclang must be one SecRule, on one line",
+            self.id
+        );
+        // Parse and validate via wafi-modsec with filesystem access disabled so
+        // `@ipMatchFromFile`, `@pmFromFile`, `Include`, chained rules, unknown
+        // transformations, or missing/duplicate action-level `id:` are rejected
+        // and the authoritative rule ID comes from the parsed AST.
+        wafi_modsec::validate_inline_secrule(trimmed)
+            .map_err(|e| anyhow::anyhow!("patch {}: invalid or forbidden SecRule: {e}", self.id))
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -100,36 +115,7 @@ impl Patch {
                 );
             }
             (None, Some(text)) => {
-                // One directive, one line: reject ASCII/Unicode line
-                // terminators, control characters, and line continuations so
-                // nothing else (`SecRuleEngine Off`, `Include`) rides along.
-                let trimmed = text.trim();
-                let has_forbidden_char = trimmed.chars().any(|c| {
-                    matches!(
-                        c,
-                        '\n' | '\r' | '\0' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}'
-                            | '\u{2029}'
-                    ) || (c.is_control() && c != '\t')
-                });
-                ensure!(
-                    trimmed.starts_with("SecRule ")
-                        && !has_forbidden_char
-                        && !trimmed.ends_with('\\'),
-                    "patch {}: seclang must be one SecRule, on one line",
-                    self.id
-                );
-                ensure!(
-                    Self::seclang_id(trimmed).is_some(),
-                    "patch {}: the rule needs an id:",
-                    self.id
-                );
-                // Parse and validate via wafi-modsec with filesystem access
-                // disabled so `@ipMatchFromFile`, `@pmFromFile`, `Include`,
-                // chained rules, or injected directives are rejected before
-                // touching the host filesystem.
-                wafi_modsec::validate_inline_secrule(trimmed).map_err(|e| {
-                    anyhow::anyhow!("patch {}: invalid or forbidden SecRule: {e}", self.id)
-                })?;
+                self.validate_seclang(text)?;
             }
             _ => bail!("patch {}: one of when or seclang", self.id),
         }
@@ -172,11 +158,10 @@ impl PatchSet {
                 });
             }
             if let Some(text) = &patch.seclang {
+                let rule_id = patch.validate_seclang(text)?;
                 seclang.push_str(&format!("# virtual patch {}\n{}\n", patch.id, text.trim()));
-                if patch.mode == PatchMode::Detect
-                    && let Some(id) = Patch::seclang_id(text)
-                {
-                    seclang.push_str(&format!("SecRuleUpdateActionById {id} \"pass\"\n"));
+                if patch.mode == PatchMode::Detect {
+                    seclang.push_str(&format!("SecRuleUpdateActionById {rule_id} \"pass\"\n"));
                 }
             }
         }
@@ -323,7 +308,23 @@ mod tests {
         let rule = "SecRule ARGS \"@rx evil\" \"id:9000001,phase:2,deny,status:403,log,msg:'x'\"";
         let s = patch(serde_json::json!({"id": "y", "seclang": rule}));
         assert!(s.validate().is_ok());
-        assert_eq!(Patch::seclang_id(rule), Some("9000001"));
+        assert_eq!(
+            wafi_modsec::parser::validate_inline_secrule(rule).unwrap(),
+            9000001
+        );
+        // Fake `id:` inside a message string or duplicate/unknown transformation must fail.
+        for bad_rule in [
+            "SecRule ARGS \"@rx evil\" \"phase:2,deny,msg:'id:9000001'\"",
+            "SecRule ARGS \"@rx evil\" \"id:9000001,id:9000002,phase:2,deny\"",
+            "SecRule ARGS \"@rx evil\" \"id:9000003,phase:2,deny,t:nonexistentTransform\"",
+        ] {
+            assert!(
+                patch(serde_json::json!({"id": "bad", "seclang": bad_rule}))
+                    .validate()
+                    .is_err(),
+                "must reject malformed patch seclang: {bad_rule}"
+            );
+        }
         let smuggled = format!("{rule}\nSecRuleEngine Off");
         assert!(
             patch(serde_json::json!({"id": "z", "seclang": smuggled}))

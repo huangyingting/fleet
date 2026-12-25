@@ -4,6 +4,8 @@
 //! back references to groups that exist, group names, class ranges,
 //! `\p{...}` names, modifier groups). Syntax only: nothing is matched.
 
+use std::collections::HashMap;
+
 use crate::unicode;
 
 /// Whether `pattern` is a valid pattern.
@@ -18,8 +20,9 @@ pub fn check(pattern: &str) -> Result<(), String> {
         groups: capturing_groups(&chars),
         chars,
         at: 0,
-        names: Vec::new(),
+        names: HashMap::new(),
         named_references: Vec::new(),
+        steps: Vec::new(),
         path: Vec::new(),
         disjunctions: 0,
     };
@@ -28,7 +31,7 @@ pub fn check(pattern: &str) -> Result<(), String> {
         return Err(format!("unexpected {:?} at {}", p.chars[p.at], p.at));
     }
     for name in &p.named_references {
-        if !p.names.iter().any(|(n, _)| n == name) {
+        if !p.names.contains_key(name) {
             return Err(format!("\\k<{name}> names no group"));
         }
     }
@@ -59,15 +62,26 @@ fn capturing_groups(chars: &[char]) -> usize {
     count
 }
 
+#[derive(Clone, Copy)]
+struct Step {
+    parent: usize,
+    depth: usize,
+    disj: usize,
+    alt: usize,
+}
+
 struct Parser {
     chars: Vec<char>,
     at: usize,
     groups: usize,
-    /// Group names, each with where it is: the (disjunction, alternative)
-    /// pairs from the outermost in.
-    names: Vec<(String, Vec<(usize, usize)>)>,
+    /// Each declared group name mapped to the `steps` index of its most recent
+    /// declaration.
+    names: HashMap<String, usize>,
     named_references: Vec<String>,
-    path: Vec<(usize, usize)>,
+    /// Parent-indexed arena of `(disjunction, alternative)` tree nodes.
+    steps: Vec<Step>,
+    /// Stack of active `steps` indices from the outermost disjunction in.
+    path: Vec<usize>,
     disjunctions: usize,
 }
 
@@ -113,9 +127,18 @@ impl Parser {
         }
         let id = self.disjunctions;
         self.disjunctions += 1;
+        let parent = self.path.last().copied().unwrap_or(usize::MAX);
+        let depth = self.path.len();
         let mut alternative = 0;
         loop {
-            self.path.push((id, alternative));
+            let step_id = self.steps.len();
+            self.steps.push(Step {
+                parent,
+                depth,
+                disj: id,
+                alt: alternative,
+            });
+            self.path.push(step_id);
             let result = self.alternative();
             self.path.pop();
             result?;
@@ -347,22 +370,42 @@ impl Parser {
     }
 
     /// A group name may repeat only in another alternative of a common
-    /// disjunction (ES2025).
+    /// disjunction (ES2025). Because declarations are visited in DFS pre-order
+    /// and every prior pair of the same name is already separated by a common
+    /// disjunction, comparing against only the most recent declaration is both
+    /// necessary and sufficient.
     fn declare(&mut self, name: String) -> Result<(), String> {
-        for (other, path) in &self.names {
-            if *other != name {
-                continue;
-            }
-            let apart = path
-                .iter()
-                .zip(&self.path)
-                .find(|(a, b)| a != b)
-                .is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1);
+        let current = *self
+            .path
+            .last()
+            .expect("declare is always called inside a disjunction");
+        if let Some(&prev) = self.names.get(&name) {
+            let mut cur = prev;
+            let mut child: Option<usize> = None;
+            let apart = loop {
+                let s = self.steps[cur];
+                if self.path.get(s.depth) == Some(&cur) {
+                    break match (child, self.path.get(s.depth + 1).copied()) {
+                        (Some(a_child), Some(b_child)) => {
+                            let a = self.steps[a_child];
+                            let b = self.steps[b_child];
+                            a.disj == b.disj && a.alt != b.alt
+                        }
+                        _ => false,
+                    };
+                }
+                if s.parent == usize::MAX {
+                    let b = self.steps[self.path[0]];
+                    break s.disj == b.disj && s.alt != b.alt;
+                }
+                child = Some(cur);
+                cur = s.parent;
+            };
             if !apart {
                 return self.error("a group name repeated");
             }
         }
-        self.names.push((name, self.path.clone()));
+        self.names.insert(name, current);
         Ok(())
     }
 
@@ -757,5 +800,27 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn pass7_wave7b1_named_group_scoping_and_linear_complexity() {
+        // ES2025 sibling disjunction alternatives may reuse a group name.
+        assert!(is_valid("(?<a>x)|(?<a>y)"));
+        assert!(is_valid("(?:(?<a>x)|(?<a>y))|(?<a>z)"));
+        assert!(is_valid("(?:(?<a>x)|(?<a>y))\\k<a>"));
+        // Same alternative (even with nested disjunctions) must be rejected.
+        assert!(!is_valid("(?<a>x)(?<a>y)"));
+        assert!(!is_valid("(?<a>x)(?:(?<a>y)|z)"));
+        assert!(!is_valid("(?:(?<a>x)|z)(?<a>y)"));
+        // Deeply nested repeated named groups in sibling alternatives must stay linear.
+        let mut pat = "(?:".repeat(120);
+        for i in 0..2_000 {
+            if i > 0 {
+                pat.push('|');
+            }
+            pat.push_str("(?<a>x)");
+        }
+        pat.push_str(&")".repeat(120));
+        assert!(is_valid(&pat));
     }
 }

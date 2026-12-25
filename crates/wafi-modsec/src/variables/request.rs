@@ -333,14 +333,21 @@ impl RequestData {
     /// Parse form body into args_post.
     pub fn parse_form_body(&mut self) {
         // The transaction also reads bodies of no known type this way; v3
-        // applies the limit to urlencoded ones only
+        // applies the limit to urlencoded ones only.
         let urlencoded = self.headers.get("content-type").is_some_and(|v| {
             v.first().is_some_and(|ct| {
-                ct.get(..33)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
             })
         });
-        if urlencoded && self.over_no_files_limit() {
+        self.parse_form_body_with_limit(urlencoded);
+    }
+
+    pub(crate) fn parse_form_body_with_limit(&mut self, enforce_no_files_limit: bool) {
+        if enforce_no_files_limit && self.over_no_files_limit() {
             return;
         }
         let body_str = self.body_str();

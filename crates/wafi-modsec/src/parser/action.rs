@@ -269,6 +269,17 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
         actions.extend(parse_single_action(current.trim())?);
     }
 
+    let id_count = actions
+        .iter()
+        .filter(|a| matches!(a, Action::Metadata(MetadataAction::Id(_))))
+        .count();
+    if id_count > 1 {
+        return Err(Error::InvalidActionArgument {
+            action: "id".to_string(),
+            message: "duplicate id action in rule".to_string(),
+        });
+    }
+
     Ok(actions)
 }
 

@@ -58,6 +58,15 @@ pub struct NodeMemory {
     pub backoff_until: f64,
     /// Timestamp of the last failed action already acted upon.
     pub seen_failure_at: f64,
+    /// Timestamp when the last eviction notice was accepted for this node.
+    #[serde(default)]
+    pub last_eviction_at: f64,
+    /// Guards against a compromised node fabricating repeated eviction notices
+    /// (or rotating `boot_id`) to stay out of deallocation or repeatedly
+    /// escalate regional backoff: cleared only when the actuator confirms the
+    /// VM actually powered down after `last_eviction_at`.
+    #[serde(default)]
+    pub eviction_requires_power_cycle: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -220,18 +229,29 @@ pub fn plan(
         let mut region_events: Vec<String> = Vec::new();
         let mem = state.nodes.entry(node.id.clone()).or_default();
 
+        if mem.eviction_requires_power_cycle
+            && obs.power.is_some_and(PowerState::is_down)
+            && obs.power_observed_at > mem.last_eviction_at
+        {
+            mem.eviction_requires_power_cycle = false;
+        }
+
         if let Some(hb) = hb
             && let Some(notice) = &hb.eviction
-            && mem
-                .draining
-                .as_ref()
-                .is_none_or(|d| d.boot_id != hb.boot_id)
+            && mem.draining.is_none()
+            && !mem.eviction_requires_power_cycle
+            && crate::config::is_allowed_eviction_type(
+                &notice.event_type,
+                config.allow_simulated_evictions,
+            )
         {
             mem.draining = Some(Draining {
                 since: now,
                 boot_id: hb.boot_id.clone(),
                 event_type: notice.event_type.clone(),
             });
+            mem.last_eviction_at = now;
+            mem.eviction_requires_power_cycle = true;
             mem.retiring_since = None;
             deselect(mem);
             events.push(Event::Eviction {
@@ -240,7 +260,9 @@ pub fn plan(
                 event_type: notice.event_type.clone(),
             });
             // Spot reclaim signals a capacity shortage in the region.
-            if matches!(notice.event_type.as_str(), "Preempt" | "Simulated") {
+            if notice.event_type == "Preempt"
+                || (config.allow_simulated_evictions && notice.event_type == "Simulated")
+            {
                 region_events.push(region_key(&node.region));
             }
         }
@@ -253,6 +275,9 @@ pub fn plan(
             let stale = now - draining.since > timing.boot_timeout_secs as f64;
             if powered_down || rebooted || stale {
                 mem.draining = None;
+                if stale && !powered_down && !rebooted {
+                    mem.backoff_until = mem.backoff_until.max(now + timing.node_backoff_secs as f64);
+                }
             }
         }
 
@@ -280,7 +305,8 @@ pub fn plan(
             });
         }
 
-        let is_ready = mem.draining.is_none() && hb.is_some_and(|h| h.ready);
+        let is_ready = mem.draining.is_none()
+            && hb.is_some_and(|h| h.ready && h.eviction.is_none());
         ready.insert(&node.id, is_ready);
 
         if mem.selected_since.is_some() {
@@ -521,6 +547,7 @@ mod tests {
             artifacts_dir: None,
             gateway_admin_url: String::new(),
             gateway_admin_token_file: "unused".into(),
+            allow_simulated_evictions: false,
             timing: Timing::default(),
             actuators: actuators
                 .into_iter()
@@ -860,5 +887,107 @@ mod tests {
         let p = plan(&cfg, &obs, &mut state, 1100.0, &mut no_jitter());
         assert!(state.nodes["a1"].draining.is_none());
         assert_eq!(p.models["m"].ready, 1);
+    }
+
+    #[test]
+    fn pass7_wave7d2_compromised_node_cannot_loop_evictions_or_escalate_backoff() {
+        let nodes = vec![node("a1", "jpe", 0, 1), node("b1", "sea", 0, 2)];
+        let cfg = config(nodes.clone(), 1);
+        let mut state = PlannerState::default();
+
+        // Initial genuine Preempt notice enters draining and bumps region:jpe once.
+        let mut obs: HashMap<String, Observation> = HashMap::new();
+        obs.insert(
+            "a1".into(),
+            Observation {
+                power: Some(PowerState::Running),
+                power_observed_at: 999.0,
+                heartbeat: Some(heartbeat("a1", false, "boot-1", Some("Preempt"), 1000.0)),
+                ..Default::default()
+            },
+        );
+        let p1 = plan(&cfg, &obs, &mut state, 1000.0, &mut no_jitter());
+        assert!(p1.events.iter().any(|e| matches!(e, Event::Eviction { .. })));
+        assert_eq!(state.backoffs["region:jpe"].level, 0);
+        let initial_since = state.nodes["a1"].draining.as_ref().unwrap().since;
+
+        // Rotating boot_id while draining must NOT reset draining.since, emit another
+        // eviction event, or escalate region:jpe backoff.
+        for i in 2..=5 {
+            let t = 1000.0 + (i as f64) * 10.0;
+            obs.insert(
+                "a1".into(),
+                Observation {
+                    power: Some(PowerState::Running),
+                    power_observed_at: t,
+                    heartbeat: Some(heartbeat(
+                        "a1",
+                        false,
+                        &format!("boot-{i}"),
+                        Some("Preempt"),
+                        t,
+                    )),
+                    ..Default::default()
+                },
+            );
+            let p = plan(&cfg, &obs, &mut state, t, &mut no_jitter());
+            assert!(
+                !p.events.iter().any(|e| matches!(e, Event::Eviction { .. })),
+                "rotated boot_id must not re-trigger eviction"
+            );
+            assert_eq!(state.nodes["a1"].draining.as_ref().unwrap().since, initial_since);
+            assert_eq!(state.backoffs["region:jpe"].level, 0);
+        }
+
+        // Once boot_timeout_secs elapses without actuator observing PowerState::is_down,
+        // draining clears, a1 is forced to Deallocated, and a new Preempt notice is ignored.
+        let after_stale = 1000.0 + cfg.timing.boot_timeout_secs as f64 + 5.0;
+        obs.insert(
+            "a1".into(),
+            Observation {
+                power: Some(PowerState::Running),
+                power_observed_at: after_stale,
+                heartbeat: Some(heartbeat("a1", false, "boot-99", Some("Preempt"), after_stale)),
+                ..Default::default()
+            },
+        );
+        let p_stale = plan(&cfg, &obs, &mut state, after_stale, &mut no_jitter());
+        assert!(state.nodes["a1"].draining.is_none());
+        assert_eq!(running(&p_stale, &nodes[0]), Some(DesiredPower::Deallocated));
+
+        // Next tick with another rotated boot_id STILL cannot re-enter draining.
+        obs.insert(
+            "a1".into(),
+            Observation {
+                power: Some(PowerState::Running),
+                power_observed_at: after_stale + 2.0,
+                heartbeat: Some(heartbeat(
+                    "a1",
+                    false,
+                    "boot-100",
+                    Some("Preempt"),
+                    after_stale + 2.0,
+                )),
+                ..Default::default()
+            },
+        );
+        let p_next = plan(&cfg, &obs, &mut state, after_stale + 2.0, &mut no_jitter());
+        assert!(state.nodes["a1"].draining.is_none());
+        assert_eq!(running(&p_next, &nodes[0]), Some(DesiredPower::Deallocated));
+        assert_eq!(state.backoffs["region:jpe"].level, 0);
+
+        // Simulated eviction notices are ignored when allow_simulated_evictions = false.
+        let mut sim_state = PlannerState::default();
+        let mut sim_obs: HashMap<String, Observation> = HashMap::new();
+        sim_obs.insert(
+            "a1".into(),
+            Observation {
+                heartbeat: Some(heartbeat("a1", false, "b1", Some("Simulated"), 1000.0)),
+                ..Default::default()
+            },
+        );
+        let p_sim = plan(&cfg, &sim_obs, &mut sim_state, 1000.0, &mut no_jitter());
+        assert!(sim_state.nodes["a1"].draining.is_none());
+        assert!(!p_sim.events.iter().any(|e| matches!(e, Event::Eviction { .. })));
     }
 }

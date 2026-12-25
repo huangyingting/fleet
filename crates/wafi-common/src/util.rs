@@ -23,7 +23,11 @@ pub fn read_secret(path: &Path) -> anyhow::Result<String> {
 }
 
 /// Constant-time check of an `Authorization: Bearer <token>` header value.
+/// An empty expected token always fails closed so unset secrets never match.
 pub fn bearer_matches(header: Option<&str>, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
     let Some(token) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
         return false;
     };
@@ -106,6 +110,8 @@ mod tests {
         assert!(!bearer_matches(Some("Bearer abcd"), "abc"));
         assert!(!bearer_matches(Some("abc"), "abc"));
         assert!(!bearer_matches(None, "abc"));
+        assert!(!bearer_matches(Some("Bearer "), ""));
+        assert!(!bearer_matches(Some("Bearer admin"), ""));
     }
 
     #[test]

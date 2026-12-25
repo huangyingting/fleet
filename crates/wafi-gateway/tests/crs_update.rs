@@ -146,7 +146,8 @@ async fn install() -> Install {
     .unwrap();
     wafi_gateway::install();
     let parsed = wafi_core::config::Config::load(&config).unwrap();
-    let app = build(Settings::new(parsed, KeyStore::from_entries(vec![]))).unwrap();
+    let app =
+        build(Settings::from_config(parsed, KeyStore::from_entries(vec![])).unwrap()).unwrap();
     let reloads = Arc::new(Mutex::new(0));
     let counter = reloads.clone();
     let router = admin_router(app).layer(wafi_http::router::middleware::from_fn(

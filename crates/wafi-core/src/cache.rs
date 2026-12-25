@@ -199,9 +199,12 @@ impl Cache {
         match prefix {
             None => self.entries.clear(),
             Some(prefix) => {
-                let norm = crate::security::policy::normalize_path(prefix);
+                let norm = crate::sites::encode_uri_path_bytes(
+                    &crate::security::policy::normalize_path(prefix),
+                );
                 self.entries.retain(|key, _| {
-                    !key.find('/').is_some_and(|i| key[i..].starts_with(&norm))
+                    let path = key.split('\0').nth(1).unwrap_or("");
+                    !path.starts_with(&norm)
                 });
             }
         }
@@ -209,10 +212,16 @@ impl Cache {
     }
 
     fn cache_key(host: &str, uri: &http::Uri) -> String {
-        let norm_path = crate::security::policy::normalize_path(uri.path());
+        // Re-encode URI-reserved delimiters (`?`, `#`, `%`, spaces, etc.) after
+        // path normalization and separate host/path/query with `\0` so `%3F` in
+        // a path can never collide with a real `?` query string and cache keys
+        // match `ProxyRoute::upstream_target`.
+        let norm_path = crate::sites::encode_uri_path_bytes(
+            &crate::security::policy::normalize_path(uri.path()),
+        );
         match uri.query() {
-            Some(q) => format!("{host}{norm_path}?{q}"),
-            None => format!("{host}{norm_path}"),
+            Some(q) => format!("{host}\0{norm_path}\0{q}"),
+            None => format!("{host}\0{norm_path}"),
         }
     }
 
@@ -256,7 +265,8 @@ impl Cache {
     {
         let method = req.method().clone();
         let cacheable_request = (method == Method::GET || method == Method::HEAD)
-            && !req.headers().contains_key(header::RANGE);
+            && !req.headers().contains_key(header::RANGE)
+            && !req.headers().contains_key(header::UPGRADE);
         if !cacheable_request {
             return inner(req).await;
         }
@@ -1029,5 +1039,131 @@ mod tests {
                 .unwrap()
                 .contains("fwd=miss")
         );
+    }
+
+    #[tokio::test]
+    async fn pass7_wave7a2_7a3_cache_key_encoding_purge_and_upgrade_bypass() {
+        let k_encoded_q = Cache::cache_key("example.test", &"/a%3Fb".parse::<http::Uri>().unwrap());
+        let k_real_q = Cache::cache_key("example.test", &"/a?b".parse::<http::Uri>().unwrap());
+        assert_ne!(
+            k_encoded_q, k_real_q,
+            "percent-encoded '?' in path must not collide with real query string"
+        );
+        let k_pct = Cache::cache_key("example.test", &"/a%252Fb".parse::<http::Uri>().unwrap());
+        let k_slash = Cache::cache_key("example.test", &"/a%2Fb".parse::<http::Uri>().unwrap());
+        assert_ne!(k_pct, k_slash, "double-encoded percent must stay distinct");
+
+        let cache = test_cache();
+
+        // Populate /a and /b; drain bodies so tee stream commits entries.
+        for path in ["/a", "/b"] {
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(header::HOST, "site.test")
+                .body(Body::empty())
+                .unwrap();
+            let resp = cache
+                .serve(req, false, |_| async {
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "public, max-age=60")
+                        .body(Body::from(path))
+                        .unwrap()
+                })
+                .await;
+            let _ = wafi_http::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        }
+        cache.purge(Some("/a"));
+        let check_a = cache
+            .serve(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/a")
+                    .header(header::HOST, "site.test")
+                    .body(Body::empty())
+                    .unwrap(),
+                false,
+                |_| async {
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("fresh-a"))
+                        .unwrap()
+                },
+            )
+            .await;
+        assert!(check_a.headers()["cache-status"].to_str().unwrap().contains("fwd=miss"));
+        let check_b = cache
+            .serve(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/b")
+                    .header(header::HOST, "site.test")
+                    .body(Body::empty())
+                    .unwrap(),
+                false,
+                |_| async {
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("should-not-be-called"))
+                        .unwrap()
+                },
+            )
+            .await;
+        assert!(check_b.headers()["cache-status"].to_str().unwrap().contains("hit"));
+
+        // Upgrade requests must never hit or populate the cache.
+        let ws_req = || {
+            http::Request::builder()
+                .method(Method::GET)
+                .uri("/ws")
+                .header(header::HOST, "site.test")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let r1 = cache
+            .serve(ws_req(), false, |_| async {
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "public, max-age=60")
+                    .body(Body::from("v1"))
+                    .unwrap()
+            })
+            .await;
+        assert!(r1.headers().get("cache-status").is_none());
+        assert_eq!(wafi_http::body::to_bytes(r1.into_body(), 1024).await.unwrap().as_ref(), b"v1");
+        let r2 = cache
+            .serve(ws_req(), false, |_| async {
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "public, max-age=60")
+                    .body(Body::from("v2"))
+                    .unwrap()
+            })
+            .await;
+        assert!(r2.headers().get("cache-status").is_none());
+        assert_eq!(wafi_http::body::to_bytes(r2.into_body(), 1024).await.unwrap().as_ref(), b"v2");
+        let normal_ws = cache
+            .serve(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/ws")
+                    .header(header::HOST, "site.test")
+                    .body(Body::empty())
+                    .unwrap(),
+                false,
+                |_| async {
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("v3"))
+                        .unwrap()
+                },
+            )
+            .await;
+        assert!(normal_ws.headers()["cache-status"].to_str().unwrap().contains("fwd=miss"));
     }
 }

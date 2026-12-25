@@ -82,7 +82,9 @@ async fn instance_on(
         },
         ..Config::default()
     };
-    let gw = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+    let mut settings = Settings::new(config, KeyStore::from_entries(vec![]));
+    settings.admin_token = "admin".into();
+    let gw = build(settings).unwrap();
     gw.spawn_tasks();
     Instance {
         url: format!("http://{}", serve(public_router(gw.clone())).await),

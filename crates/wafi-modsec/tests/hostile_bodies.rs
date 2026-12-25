@@ -316,3 +316,104 @@ fn bodies_grow_linearly() {
         slow.join("\n")
     );
 }
+
+#[test]
+fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
+    // 1. Leading whitespace in Content-Type still selects URLENCODED and enforces NoFilesLimit.
+    let engine = ModSecurity::from_string(
+        r#"
+        SecRuleEngine On
+        SecRequestBodyAccess On
+        SecRequestBodyLimit 1048576
+        SecRequestBodyNoFilesLimit 32
+        SecRule REQBODY_PROCESSOR "^URLENCODED$" "id:1001,phase:1,pass,log"
+        SecRule REQBODY_ERROR "!@eq 0" "id:200002,phase:2,deny,status:413"
+        "#,
+    )
+    .unwrap();
+    let mut tx = engine.new_transaction();
+    tx.process_uri("/submit", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header(
+        "Content-Type",
+        "  application/x-www-form-urlencoded ; charset=utf-8",
+    )
+    .unwrap();
+    tx.process_request_headers().unwrap();
+    assert!(
+        tx.matched_rules().iter().any(|r| r == "1001"),
+        "leading-whitespace form Content-Type must set REQBODY_PROCESSOR=URLENCODED"
+    );
+    tx.append_request_body(&[b'a'; 64]).unwrap();
+    tx.process_request_body().unwrap();
+    let blocked = tx
+        .intervention()
+        .expect("must reject oversized form body via REQBODY_ERROR");
+    assert_eq!(blocked.status, 413);
+
+    // 2. Spoofed parameter values must not trigger wrong body processor (JSON or MULTIPART).
+    let engine2 = ModSecurity::from_string(
+        r#"
+        SecRuleEngine On
+        SecRequestBodyAccess On
+        SecRule REQBODY_PROCESSOR "^JSON$" "id:1002,phase:1,pass,log"
+        SecRule REQBODY_ERROR "!@eq 0" "id:1003,phase:2,deny,status:400"
+        SecRule ARGS_POST:json.q "^evil$" "id:1005,phase:2,deny,status:403"
+        "#,
+    )
+    .unwrap();
+    let mut tx2 = engine2.new_transaction();
+    tx2.process_uri("/text", "POST", "HTTP/1.1").unwrap();
+    tx2.add_request_header("Content-Type", "text/plain; note=application/json")
+        .unwrap();
+    tx2.process_request_headers().unwrap();
+    assert!(
+        !tx2.matched_rules().iter().any(|r| r == "1002"),
+        "parameter value containing application/json must not set REQBODY_PROCESSOR=JSON"
+    );
+    tx2.append_request_body(b"plain text not json {{{")
+        .unwrap();
+    tx2.process_request_body().unwrap();
+    assert!(
+        !tx2.has_intervention(),
+        "parameter value containing application/json must not invoke JSON parser"
+    );
+
+    let mut tx2b = engine2.new_transaction();
+    tx2b.process_uri("/json", "POST", "HTTP/1.1").unwrap();
+    tx2b.add_request_header(
+        "Content-Type",
+        "application/json; note=multipart/form-data",
+    )
+    .unwrap();
+    tx2b.process_request_headers().unwrap();
+    tx2b.append_request_body(br#"{"q":"evil"}"#).unwrap();
+    tx2b.process_request_body().unwrap();
+    assert_eq!(
+        tx2b.intervention().map(|i| i.status),
+        Some(403),
+        "application/json with spoofed multipart parameter must still parse JSON and inspect ARGS_POST"
+    );
+
+    // 3. Phase-1 ctl:requestBodyProcessor=URLENCODED on text/plain enforces NoFilesLimit.
+    let engine3 = ModSecurity::from_string(
+        r#"
+        SecRuleEngine On
+        SecRequestBodyAccess On
+        SecRequestBodyLimit 1048576
+        SecRequestBodyNoFilesLimit 32
+        SecRule REQUEST_HEADERS:Content-Type "^text/plain" "id:1004,phase:1,pass,nolog,ctl:requestBodyProcessor=URLENCODED"
+        SecRule REQBODY_ERROR "!@eq 0" "id:200003,phase:2,deny,status:413"
+        "#,
+    )
+    .unwrap();
+    let mut tx3 = engine3.new_transaction();
+    tx3.process_uri("/ctl", "POST", "HTTP/1.1").unwrap();
+    tx3.add_request_header("Content-Type", "text/plain").unwrap();
+    tx3.process_request_headers().unwrap();
+    tx3.append_request_body(&[b'x'; 64]).unwrap();
+    tx3.process_request_body().unwrap();
+    let blocked3 = tx3
+        .intervention()
+        .expect("ctl URLENCODED must enforce SecRequestBodyNoFilesLimit");
+    assert_eq!(blocked3.status, 413);
+}

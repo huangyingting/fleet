@@ -95,13 +95,14 @@ pub trait ParserHost: Send + Sync {
 }
 
 /// Validate an untrusted inline SecLang virtual patch without touching the
-/// host filesystem. Enforces that `rule` parses into exactly one standalone
-/// `SecRule` directive (no `Include`, `SecRuleEngine`, `SecAction`, chained
-/// continuation, or extra directives) and uses no filesystem-reading or
-/// external-lookup operators (`@pmFromFile`, `@pmf`, `@ipMatchFromFile`,
-/// `@ipMatchF`, `@inspectFile`, `@geoLookup`, `@rbl`, `@gsbLookup`,
-/// `@validateDtd`, `@validateSchema`, `@fuzzyHash`).
-pub fn validate_inline_secrule(rule: &str) -> Result<()> {
+/// host filesystem and return its parsed action-level rule ID. Enforces that
+/// `rule` parses into exactly one standalone `SecRule` directive with exactly
+/// one numeric `id:` action and valid transformations (no `Include`,
+/// `SecRuleEngine`, `SecAction`, chained continuation, or extra directives) and
+/// uses no filesystem-reading or external-lookup operators (`@pmFromFile`,
+/// `@pmf`, `@ipMatchFromFile`, `@ipMatchF`, `@inspectFile`, `@geoLookup`,
+/// `@rbl`, `@gsbLookup`, `@validateDtd`, `@validateSchema`, `@fuzzyHash`).
+pub fn validate_inline_secrule(rule: &str) -> Result<u64> {
     struct NoFsHost;
 
     impl ParserHost for NoFsHost {
@@ -196,8 +197,32 @@ pub fn validate_inline_secrule(rule: &str) -> Result<()> {
             source_text: None,
         });
     }
+    let mut rule_id: Option<u64> = None;
+    let mut transforms = Vec::new();
+    for action in &sec_rule.actions {
+        match action {
+            Action::Metadata(MetadataAction::Id(id)) => {
+                if rule_id.is_some() {
+                    return Err(Error::Parse {
+                        message: "inline SecRule must declare only one id: action".to_string(),
+                        location: sec_rule.location.to_string(),
+                        source_text: None,
+                    });
+                }
+                rule_id = Some(*id);
+            }
+            Action::Transformation(name) => transforms.push(name.clone()),
+            _ => {}
+        }
+    }
+    let rule_id = rule_id.ok_or_else(|| Error::Parse {
+        message: "inline SecRule must declare an id: action".to_string(),
+        location: sec_rule.location.to_string(),
+        source_text: None,
+    })?;
+    crate::transformations::TransformationPipeline::from_names(&transforms)?;
     crate::operators::compile_operator(&sec_rule.operator)?;
-    Ok(())
+    Ok(rule_id)
 }
 
 /// Parser for ModSecurity configuration files.

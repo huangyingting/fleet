@@ -33,6 +33,31 @@ use crate::variables::{
     TxCollection, VariableResolver, CAPTURE_KEYS,
 };
 
+/// Extract the trimmed, lowercased RFC 9110 media-type essence (`type/subtype`
+/// before any `;` parameters) from a `Content-Type` header value.
+fn media_type_essence(ct: &str) -> String {
+    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// Whether `Content-Type` starts with `multipart/form-data` as its media type.
+///
+/// Accepts whitespace after `multipart/form-data` in addition to `;` or EOF so
+/// malformed headers like `multipart/form-data boundary=XyZ` still reach the
+/// multipart parser and raise `MULTIPART_MISSING_SEMICOLON` /
+/// `MULTIPART_STRICT_ERROR`, while parameter spoofing such as
+/// `application/json; note=multipart/form-data` does not.
+fn is_multipart_content_type(ct: &str) -> bool {
+    const MIME: &str = "multipart/form-data";
+    let trimmed = ct.trim_start();
+    if trimmed.len() < MIME.len() || !trimmed[..MIME.len()].eq_ignore_ascii_case(MIME) {
+        return false;
+    }
+    match trimmed.as_bytes().get(MIME.len()) {
+        None => true,
+        Some(&b) => b == b';' || b.is_ascii_whitespace(),
+    }
+}
+
 /// Whether a lowercased Content-Type denotes a JSON body.
 ///
 /// Covers the `+json` structured suffix (RFC 6839) as well as `application/json`,
@@ -443,15 +468,15 @@ impl Transaction {
             .controls
             .request_body_access_with_default(self.ruleset.body_config().request_access)
         {
-            let content_type = self
+            let raw_ct = self
                 .request
                 .headers
                 .get("content-type")
-                .and_then(|v| v.first().map(|ct| ct.to_ascii_lowercase()))
+                .and_then(|v| v.first().copied())
                 .unwrap_or_default();
-            if content_type.contains("multipart/form-data") {
+            if is_multipart_content_type(raw_ct) {
                 self.request.body_processor = "MULTIPART".to_string();
-            } else if content_type.contains("application/x-www-form-urlencoded") {
+            } else if media_type_essence(raw_ct) == "application/x-www-form-urlencoded" {
                 self.request.body_processor = "URLENCODED".to_string();
             }
         }
@@ -474,9 +499,9 @@ impl Transaction {
             .headers
             .get("content-type")
             .and_then(|v| v.first().map(|s| s.to_string()));
-        let ct_lower = content_type
+        let media_type = content_type
             .as_deref()
-            .map(|ct| ct.trim_start().to_ascii_lowercase())
+            .map(media_type_essence)
             .unwrap_or_default();
 
         // ctl:requestBodyAccess=Off, typically set in phase 1, suppresses body
@@ -497,7 +522,7 @@ impl Transaction {
             match forced {
                 "MULTIPART" => self.process_multipart_body(content_type.as_deref()),
                 "URLENCODED" => {
-                    self.request.parse_form_body();
+                    self.request.parse_form_body_with_limit(true);
                     self.request.body_processor = "URLENCODED".to_string();
                 }
                 "JSON" => self.process_json_body(),
@@ -510,26 +535,30 @@ impl Transaction {
             return Ok(());
         }
 
-        if ct_lower.starts_with("multipart/form-data") {
+        if content_type
+            .as_deref()
+            .is_some_and(is_multipart_content_type)
+        {
             // Multipart body processor: populates ARGS_POST, FILES,
             // MULTIPART_PART_HEADERS and the MULTIPART_* flags. Never fall
             // back to the urlencoded parser for multipart payloads — that
             // would produce bogus ARGS.
             self.process_multipart_body(content_type.as_deref());
-        } else if is_xml_content_type(&ct_lower) {
+        } else if is_xml_content_type(&media_type) {
             self.process_xml_body();
-        } else if is_json_content_type(&ct_lower) {
+        } else if is_json_content_type(&media_type) {
             // JSON bodies previously fell through to the urlencoded parser,
             // which extracts nothing usable from them -- so ARGS was empty and
             // rules like CRS 942100 (`SecRule ARGS "@detectSQLi"`) had nothing
             // to inspect. An injection payload was blocked in a form body and
             // passed unexamined in a JSON body.
             self.process_json_body();
+        } else if media_type == "application/x-www-form-urlencoded" {
+            self.request.parse_form_body_with_limit(true);
+            self.request.body_processor = "URLENCODED".to_string();
         } else {
-            self.request.parse_form_body();
-            if ct_lower.starts_with("application/x-www-form-urlencoded") {
-                self.request.body_processor = "URLENCODED".to_string();
-            }
+            self.request.body_processor.clear();
+            self.request.parse_form_body_with_limit(false);
         }
 
         self.decide_body_variable();

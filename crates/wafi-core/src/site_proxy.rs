@@ -2606,13 +2606,10 @@ async fn websocket(
             let (rejected_parts, rejected_body) = rejected.into_parts();
             let mut resp_headers = rejected_parts.headers;
             strip_hop_by_hop(&mut resp_headers);
-            let response_type = resp_headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok());
             let stream_body = crate::upstream_pool::into_axum_body(rejected_body);
             let out_body = match (&waf, &site_inspection) {
                 (Some(waf), Some(insp))
-                    if inspect_responses && insp.inspects(response_type) =>
+                    if inspect_responses && insp.inspects_headers(&resp_headers) =>
                 {
                     let head = RequestHead {
                         method: req.method().as_str(),

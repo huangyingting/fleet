@@ -341,6 +341,49 @@ impl Number {
         }
     }
 
+    /// Hash the number's exact canonical decimal value (consistent with
+    /// [`PartialEq`] / [`Self::cmp_value`]) so distinct numbers that round to
+    /// the same `f64` cannot cause deterministic hash collisions in
+    /// `uniqueItems`.
+    pub(crate) fn hash_exact<H: std::hash::Hasher>(&self, h: &mut H) {
+        match &self.0 {
+            Repr::Small { mantissa, scale } => {
+                if *mantissa == 0 {
+                    h.write_u8(0);
+                    return;
+                }
+                let mut m = mantissa.unsigned_abs();
+                let mut exponent = -i64::from(*scale);
+                while m % 10 == 0 {
+                    m /= 10;
+                    exponent += 1;
+                }
+                let mut buf = [0u8; 20];
+                let mut start = buf.len();
+                while m > 0 {
+                    start -= 1;
+                    buf[start] = (m % 10) as u8;
+                    m /= 10;
+                }
+                let digits = &buf[start..];
+                h.write_u8(if *mantissa < 0 { 1 } else { 2 });
+                h.write_i64(exponent);
+                h.write_usize(digits.len());
+                h.write(digits);
+            }
+            Repr::Big(n) => {
+                if n.digits.is_empty() {
+                    h.write_u8(0);
+                    return;
+                }
+                h.write_u8(if n.negative { 1 } else { 2 });
+                h.write_i64(n.exponent);
+                h.write_usize(n.digits.len());
+                h.write(&n.digits);
+            }
+        }
+    }
+
     pub fn is_positive(&self) -> bool {
         match &self.0 {
             Repr::Small { mantissa, .. } => *mantissa > 0,

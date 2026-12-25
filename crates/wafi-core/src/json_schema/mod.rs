@@ -2507,9 +2507,7 @@ fn all_distinct(items: &[Value]) -> bool {
             Value::Bool(b) => h.write_u8(1 + u8::from(*b)),
             Value::Number(n) => {
                 h.write_u8(3);
-                // Equal numbers round to the same double; 0 and -0 are one.
-                let f = n.as_f64().unwrap_or(f64::NAN);
-                h.write_u64(if f == 0.0 { 0 } else { f.to_bits() });
+                n.hash_exact(h);
             }
             Value::String(s) => {
                 h.write_u8(4);
@@ -4965,5 +4963,39 @@ mod tests {
             failures.len()
         );
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn pass7_wave7b2_unique_items_exact_numeric_hashing() {
+        let schema =
+            Validator::compile(&Value::parse(r#"{"uniqueItems": true}"#).unwrap(), "", None)
+                .unwrap();
+        // Distinct 100-bit integers that collide when converted to f64.
+        let distinct = Value::parse(
+            "[1000000000000000000001, 1000000000000000000002, 1000000000000000000003]",
+        )
+        .unwrap();
+        assert!(schema.is_valid(&distinct));
+        // Equivalent representations across Small and Big / exponents / -0.0.
+        for dup in [
+            "[1, 1.0]",
+            "[100, 1e2]",
+            "[0, -0.0]",
+            "[1000000000000000000000, 1e21]",
+        ] {
+            let v = Value::parse(dup).unwrap();
+            assert!(!schema.is_valid(&v), "must detect duplicate numbers in {dup}");
+        }
+        // Large array of f64-colliding big integers must finish without quadratic blowup.
+        let mut raw = String::from("[");
+        for i in 0..2_000u64 {
+            if i > 0 {
+                raw.push(',');
+            }
+            raw.push_str(&format!("1000000000000000000000000000000{i:04}"));
+        }
+        raw.push(']');
+        let big_arr = Value::parse(&raw).unwrap();
+        assert!(schema.is_valid(&big_arr));
     }
 }

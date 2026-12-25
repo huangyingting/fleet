@@ -43,6 +43,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Build gateway settings with bearer admin authentication disabled by
+    /// default (empty `admin_token` always fails closed). Callers that need
+    /// static bearer admin auth must set `admin_token` explicitly or load it
+    /// from a file via [`Settings::from_config`].
     pub fn new(core: Config, keys: Arc<KeyStore>) -> Self {
         Self {
             core,
@@ -51,18 +55,28 @@ impl Settings {
             llm: LlmConfig::default(),
             wasm: wafi_wasm::WasmConfig::default(),
             backend_key: None,
-            admin_token: "admin".into(),
+            admin_token: String::new(),
         }
     }
 }
 
 impl Settings {
     /// The settings in a parsed configuration (module sections included).
+    /// Loads `admin_token` from `core.admin_token_file` when that file exists;
+    /// otherwise leaves `admin_token` empty so bearer admin auth fails closed.
     pub fn from_config(core: Config, keys: Arc<KeyStore>) -> anyhow::Result<Self> {
+        let admin_token = if !core.admin_token_file.as_os_str().is_empty()
+            && core.admin_token_file.exists()
+        {
+            wafi_common::util::read_secret(&core.admin_token_file)?
+        } else {
+            String::new()
+        };
         Ok(Self {
             auth: core.section(wafi_auth::config::CONFIG_KEYS)?,
             llm: core.section(wafi_llm::config::CONFIG_KEYS)?,
             wasm: core.section(wafi_wasm::CONFIG_KEYS)?,
+            admin_token,
             ..Self::new(core, keys)
         })
     }
@@ -117,4 +131,23 @@ pub fn build_parts(settings: Settings) -> anyhow::Result<Running> {
     let wasm = wafi_wasm::Wasm::new(&app, settings.wasm, plugins)?;
     let gateway = Gateway::new(app, vec![auth.clone(), llm.clone(), wasm])?;
     Ok(Running { gateway, auth, llm })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass7_wave7d3_settings_new_has_no_default_admin_token() {
+        let settings = Settings::new(Config::default(), KeyStore::from_entries(vec![]));
+        assert!(settings.admin_token.is_empty());
+        assert!(!wafi_common::util::bearer_matches(
+            Some("Bearer admin"),
+            &settings.admin_token
+        ));
+        assert!(!wafi_common::util::bearer_matches(
+            Some("Bearer "),
+            &settings.admin_token
+        ));
+    }
 }

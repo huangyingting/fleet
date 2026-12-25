@@ -20,6 +20,10 @@ pub struct Config {
     pub artifacts_dir: Option<PathBuf>,
     pub gateway_admin_url: String,
     pub gateway_admin_token_file: PathBuf,
+    /// Allow node-reported `"Simulated"` eviction notices (for staging drills
+    /// only; disabled by default in production).
+    #[serde(default)]
+    pub allow_simulated_evictions: bool,
     #[serde(default)]
     pub timing: Timing,
     pub actuators: Vec<ActuatorConfig>,
@@ -121,6 +125,50 @@ fn default_backend_port() -> u16 {
     8000
 }
 
+/// Allowed Azure Scheduled Events eviction notice types. `"Simulated"` is
+/// permitted only when explicitly enabled in controller configuration.
+pub fn is_allowed_eviction_type(event_type: &str, allow_simulated: bool) -> bool {
+    matches!(
+        event_type,
+        "Preempt" | "Terminate" | "Reboot" | "Redeploy" | "Freeze"
+    ) || (allow_simulated && event_type == "Simulated")
+}
+
+/// Bounded ASCII identifier check for node `boot_id` values.
+pub fn is_valid_boot_id(boot_id: &str) -> bool {
+    !boot_id.is_empty()
+        && boot_id.len() <= 64
+        && boot_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Validate an outbound actuator or gateway admin base URL.
+/// Rejects embedded credentials and requires `https://` for any non-loopback
+/// host. Returns `Ok(is_loopback)` so callers can enforce `.https_only(!is_loopback)`.
+pub fn validate_service_url(label: &str, raw: &str) -> anyhow::Result<bool> {
+    let url = reqwest::Url::parse(raw).with_context(|| format!("invalid {label} url"))?;
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "{label} url must not embed credentials"
+    );
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("{label} url must include a host"))?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match url.scheme() {
+        "https" => Ok(is_loopback),
+        "http" if is_loopback => Ok(true),
+        "http" => anyhow::bail!("{label} url must use https for non-loopback host {host}"),
+        other => anyhow::bail!("{label} url has unsupported scheme {other}"),
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let raw =
@@ -132,6 +180,10 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        validate_service_url("gateway_admin_url", &self.gateway_admin_url)?;
+        for actuator in &self.actuators {
+            validate_service_url(&format!("actuator {}", actuator.name), &actuator.url)?;
+        }
         let actuators: HashSet<&str> = self.actuators.iter().map(|a| a.name.as_str()).collect();
         ensure!(
             actuators.len() == self.actuators.len(),
@@ -176,5 +228,37 @@ impl Config {
 
     pub fn node_by_ip(&self) -> HashMap<IpAddr, &NodeConfig> {
         self.nodes.iter().map(|n| (n.tunnel_ip, n)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass7_wave7d1_service_url_validation() {
+        assert!(!validate_service_url("act", "https://fn.example.com/api").unwrap());
+        assert!(validate_service_url("gw", "http://127.0.0.1:9001").unwrap());
+        assert!(validate_service_url("gw", "http://[::1]:9001").unwrap());
+        assert!(validate_service_url("gw", "http://localhost:9001").unwrap());
+
+        assert!(validate_service_url("act", "http://fn.example.com/api").is_err());
+        assert!(validate_service_url("act", "https://user:pass@fn.example.com/api").is_err());
+        assert!(validate_service_url("act", "ftp://fn.example.com/api").is_err());
+        assert!(validate_service_url("act", "not a url").is_err());
+    }
+
+    #[test]
+    fn pass7_wave7d2_boot_id_and_eviction_allowlist() {
+        assert!(is_valid_boot_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_valid_boot_id(""));
+        assert!(!is_valid_boot_id(&"a".repeat(65)));
+        assert!(!is_valid_boot_id("bad boot\nid"));
+
+        assert!(is_allowed_eviction_type("Preempt", false));
+        assert!(is_allowed_eviction_type("Reboot", false));
+        assert!(!is_allowed_eviction_type("Simulated", false));
+        assert!(is_allowed_eviction_type("Simulated", true));
+        assert!(!is_allowed_eviction_type("ArbitraryMetricLabel", true));
     }
 }
