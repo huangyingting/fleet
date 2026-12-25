@@ -22,7 +22,8 @@
 
 use std::fmt;
 
-/// Nesting deeper than this is refused (as `serde_json` does).
+/// Arrays and objects nested this deep are refused (as `serde_json`
+/// refuses them: 127 deep is read).
 const MAX_DEPTH: usize = 128;
 /// Numbers with more digits than this compare exactly but are multiples
 /// (`multipleOf`) in binary floating point: exact division of very long
@@ -1602,7 +1603,8 @@ impl Reader<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, ParseError> {
-        if depth > MAX_DEPTH {
+        // An array or object at depth 127 is the 128th: one too many.
+        if depth + 1 >= MAX_DEPTH && matches!(self.bytes.get(self.at), Some(b'[' | b'{')) {
             return Err(self.error("nested too deep"));
         }
         match self.bytes.get(self.at) {
@@ -2075,6 +2077,9 @@ mod tests {
         ] {
             assert!(Value::parse(bad).is_err(), "{bad:?}");
         }
+        // As deep as serde_json reads, and one deeper.
+        let nested = |n: usize| "[".repeat(n) + &"]".repeat(n);
+        assert!(Value::parse(&nested(127)).is_ok() && Value::parse(&nested(128)).is_err());
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert!(Value::parse(&deep).is_err());
         assert_eq!(

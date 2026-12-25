@@ -8,7 +8,9 @@
 //! - `unevaluatedProperties`/`unevaluatedItems` from the annotations of
 //!   the subschemas that passed (tracked only where a schema has them).
 //! - `format` is an assertion in drafts 4 to 7 and an annotation after,
-//!   as the specification has it; unknown formats pass. Host names follow
+//!   as the specification has it; unknown formats pass, and a format a
+//!   later draft brought (`uuid` in draft 7, `date` in draft 6) is unknown
+//!   to the drafts before it. Host names follow
 //!   IDNA2008 and UTS #46 (`wafi_common::idna`), `regex` is ECMA-262's
 //!   syntax (`wafi_common::ecma_regex`).
 //! - `pattern` and `patternProperties` use the `regex` crate: matching
@@ -2193,31 +2195,39 @@ fn ecma(pattern: &str) -> String {
     out
 }
 
+/// The format `name` names, if the schema's draft defines it: any other
+/// is unknown, and passes (as the specification has it, and the
+/// `jsonschema` crate did).
 fn format(name: &str, draft: Draft) -> Option<Format> {
-    Some(match name {
-        "date-time" => Format::DateTime,
-        "date" => Format::Date,
-        "time" => Format::Time,
-        "email" => Format::Email,
-        "hostname" => Format::Hostname {
-            idna: draft >= Draft::D7,
-        },
-        "idn-hostname" => Format::IdnHostname,
-        "ipv4" => Format::Ipv4,
-        "ipv6" => Format::Ipv6,
-        "uri" => Format::Uri,
-        "uri-reference" => Format::UriReference,
-        "iri" => Format::Iri,
-        "iri-reference" => Format::IriReference,
-        "idn-email" => Format::IdnEmail,
-        "uri-template" => Format::UriTemplate,
-        "uuid" => Format::Uuid,
-        "regex" => Format::Regex,
-        "json-pointer" => Format::JsonPointer,
-        "relative-json-pointer" => Format::RelativeJsonPointer,
-        "duration" => Format::Duration,
+    // The draft that brought each in.
+    let (format, since) = match name {
+        "date-time" => (Format::DateTime, Draft::D4),
+        "email" => (Format::Email, Draft::D4),
+        "hostname" => (
+            Format::Hostname {
+                idna: draft >= Draft::D7,
+            },
+            Draft::D4,
+        ),
+        "ipv4" => (Format::Ipv4, Draft::D4),
+        "ipv6" => (Format::Ipv6, Draft::D4),
+        "uri" => (Format::Uri, Draft::D4),
+        "uri-reference" => (Format::UriReference, Draft::D6),
+        "uri-template" => (Format::UriTemplate, Draft::D6),
+        "json-pointer" => (Format::JsonPointer, Draft::D6),
+        "date" => (Format::Date, Draft::D7),
+        "time" => (Format::Time, Draft::D7),
+        "idn-hostname" => (Format::IdnHostname, Draft::D7),
+        "idn-email" => (Format::IdnEmail, Draft::D7),
+        "iri" => (Format::Iri, Draft::D7),
+        "iri-reference" => (Format::IriReference, Draft::D7),
+        "regex" => (Format::Regex, Draft::D7),
+        "relative-json-pointer" => (Format::RelativeJsonPointer, Draft::D7),
+        "uuid" => (Format::Uuid, Draft::D2019),
+        "duration" => (Format::Duration, Draft::D2019),
         _ => return None,
-    })
+    };
+    (draft >= since).then_some(format)
 }
 
 // ---- URIs (RFC 3986, section 5) ----
@@ -4559,6 +4569,27 @@ mod tests {
         assert!(Validator::from_value(&json!({"$ref": "other.json"})).is_err());
         assert!(Validator::from_value(&json!({"pattern": "(?=x)"})).is_err());
         assert!(Validator::from_value(&json!({"anyOf": []})).is_err());
+    }
+
+    #[test]
+    fn formats_are_asserted_where_their_draft_defines_them() {
+        let check = |draft: &str, format: &str, value: &str| {
+            Validator::from_value(&json!({"$schema": draft, "format": format}))
+                .unwrap()
+                .is_valid(&Value::String(value.into()))
+        };
+        let (d4, d6, d7) = (
+            "http://json-schema.org/draft-04/schema#",
+            "http://json-schema.org/draft-06/schema#",
+            "http://json-schema.org/draft-07/schema#",
+        );
+        // Unknown to the draft: passes.
+        assert!(check(d7, "uuid", "nope") && check(d7, "duration", "nope"));
+        assert!(check(d4, "uri-reference", "\\\\") && check(d4, "json-pointer", "nope"));
+        assert!(check(d6, "date", "nope") && check(d6, "regex", "("));
+        // Defined: asserted.
+        assert!(!check(d6, "json-pointer", "nope") && !check(d7, "date", "nope"));
+        assert!(!check(d4, "ipv4", "1.2.3"));
     }
 
     #[test]
