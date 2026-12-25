@@ -120,6 +120,7 @@ impl App {
             .pool_max_idle_per_host(256)
             .tcp_nodelay(true)
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Arc::new(Self {
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
@@ -136,7 +137,10 @@ impl App {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
-            imds: reqwest::Client::builder().no_proxy().build()?,
+            imds: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
             upstream: upstream_tls::default_connector_with_policy(
                 config.timeouts.connect(),
                 config.upstream_pool.policy(),

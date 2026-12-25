@@ -23,6 +23,8 @@ pub enum TokenKind {
     Word(String),
     /// A quoted string (single or double quotes).
     QuotedString(String),
+    /// An unterminated quoted string (reached EOF before matching quote).
+    UnterminatedString(char),
     /// A comment (starting with #).
     Comment,
     /// A newline.
@@ -229,12 +231,11 @@ impl<'a> Lexer<'a> {
             }
             '"' | '\'' => {
                 let quote = self.advance().unwrap();
-                let s = self.read_quoted_string(quote);
-                Some(Token {
-                    kind: TokenKind::QuotedString(s),
-                    line,
-                    column,
-                })
+                let kind = match self.read_quoted_string(quote) {
+                    Some(s) => TokenKind::QuotedString(s),
+                    None => TokenKind::UnterminatedString(quote),
+                };
+                Some(Token { kind, line, column })
             }
             '\\' if !self.backslash_starts_word() => {
                 // skip_whitespace has consumed every line continuation, so
@@ -287,10 +288,12 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Read a quoted string, handling line continuation.
-    fn read_quoted_string(&mut self, quote: char) -> String {
+    /// Read a quoted string, handling line continuation. Returns `None` if EOF
+    /// is reached before the matching closing quote.
+    fn read_quoted_string(&mut self, quote: char) -> Option<String> {
         let mut s = String::new();
         let mut escaped = false;
+        let mut closed = false;
 
         while let Some(c) = self.advance() {
             if escaped {
@@ -326,13 +329,14 @@ impl<'a> Lexer<'a> {
             } else if c == '\\' {
                 escaped = true;
             } else if c == quote {
+                closed = true;
                 break;
             } else {
                 s.push(c);
             }
         }
 
-        s
+        closed.then_some(s)
     }
 
     /// Read an unquoted word, handling backslash-newline continuation.

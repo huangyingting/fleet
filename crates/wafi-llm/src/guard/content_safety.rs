@@ -1,14 +1,17 @@
 //! Azure AI Content Safety: Prompt Shields (direct and indirect prompt
 //! attacks) and harm-category analysis (hate, sexual, violence, self-harm).
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Mode;
+use crate::nodes::{is_forbidden_backend_ip, is_forbidden_metadata_host};
 
 /// Text per analyze call (service limit 10k characters).
 const ANALYZE_CHARS: usize = 10_000;
@@ -137,11 +140,70 @@ fn clip(text: &str, size: usize) -> &str {
     pieces(text, size).first().copied().unwrap_or("")
 }
 
-impl ContentSafety {
-    pub fn new(config: ContentSafetyConfig) -> anyhow::Result<Self> {
+fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    unbracketed
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("localhost")
+}
+
+fn validate_endpoint(raw: &str) -> anyhow::Result<String> {
+    let url = reqwest::Url::parse(raw).context("content_safety.endpoint must be a valid URL")?;
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "content_safety.endpoint must not contain userinfo"
+    );
+    anyhow::ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "content_safety.endpoint must not contain query or fragment"
+    );
+    let host_str = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("content_safety.endpoint must include a host"))?;
+    let unbracketed = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         anyhow::ensure!(
-            config.endpoint.starts_with("https://") || config.endpoint.starts_with("http://"),
-            "content_safety.endpoint must be a URL"
+            !is_forbidden_backend_ip(ip),
+            "content_safety.endpoint targets a forbidden IP range"
+        );
+    } else {
+        anyhow::ensure!(
+            !is_forbidden_metadata_host(unbracketed),
+            "content_safety.endpoint targets a forbidden metadata host"
+        );
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(host_str) => {}
+        "http" => {
+            anyhow::bail!("content_safety.endpoint must use https:// for non-loopback hosts");
+        }
+        _ => anyhow::bail!("content_safety.endpoint must use https://"),
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+impl ContentSafety {
+    pub fn new(mut config: ContentSafetyConfig) -> anyhow::Result<Self> {
+        config.endpoint = validate_endpoint(&config.endpoint)?;
+        anyhow::ensure!(
+            !config.api_version.is_empty()
+                && config.api_version.len() <= 64
+                && config
+                    .api_version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+            "content_safety.api_version contains invalid characters"
         );
         anyhow::ensure!(
             matches!(config.harm_threshold, 0..=7),
@@ -160,6 +222,8 @@ impl ContentSafety {
         Ok(Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_millis(config.timeout_ms))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             config,
             key,
@@ -180,7 +244,12 @@ impl ContentSafety {
         );
         let mut request = self.client.post(url).json(&body);
         request = match (&self.key, &self.config.auth) {
-            (Some(key), _) => request.header("Ocp-Apim-Subscription-Key", key),
+            (Some(key), _) => {
+                let mut hv = HeaderValue::from_str(key)
+                    .context("invalid Content Safety API key header value")?;
+                hv.set_sensitive(true);
+                request.header(HeaderName::from_static("ocp-apim-subscription-key"), hv)
+            }
             (None, auth) => {
                 let client_id = match auth {
                     ContentSafetyAuth::ManagedIdentity { client_id } => client_id.as_deref(),
@@ -193,7 +262,10 @@ impl ContentSafety {
                     &self.token,
                 )
                 .await?;
-                request.bearer_auth(token)
+                let mut hv = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .context("invalid Content Safety bearer token header value")?;
+                hv.set_sensitive(true);
+                request.header(AUTHORIZATION, hv)
             }
         };
         let response = request.send().await.context("calling Content Safety")?;
@@ -413,5 +485,51 @@ mod tests {
         );
         assert_eq!(cs.harm(&imds, "a kind text").await.unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pass8_wave8c_validates_content_safety_endpoint_and_api_version() {
+        let mk = |endpoint: &str, api_version: &str| ContentSafetyConfig {
+            endpoint: endpoint.into(),
+            auth: ContentSafetyAuth::ManagedIdentity { client_id: None },
+            prompt_shields: Mode::Block,
+            harm: Mode::Block,
+            harm_threshold: 4,
+            categories: default_categories(),
+            check_output: false,
+            output_window_chars: default_window(),
+            fail_open: false,
+            timeout_ms: 2000,
+            api_version: api_version.into(),
+        };
+        assert!(
+            ContentSafety::new(mk(
+                "https://my-res.cognitiveservices.azure.com",
+                "2024-09-01"
+            ))
+            .is_ok()
+        );
+        assert!(ContentSafety::new(mk("http://127.0.0.1:9999", "2024-09-01")).is_ok());
+        for bad_ep in [
+            "http://my-res.cognitiveservices.azure.com",
+            "https://169.254.169.254",
+            "https://metadata.google.internal",
+            "https://user:pass@my-res.cognitiveservices.azure.com",
+            "https://my-res.cognitiveservices.azure.com?foo=bar",
+            "https://my-res.cognitiveservices.azure.com#frag",
+            "ftp://my-res.cognitiveservices.azure.com",
+        ] {
+            assert!(
+                ContentSafety::new(mk(bad_ep, "2024-09-01")).is_err(),
+                "expected endpoint to be rejected: {bad_ep}"
+            );
+        }
+        assert!(
+            ContentSafety::new(mk(
+                "https://my-res.cognitiveservices.azure.com",
+                "2024-09-01&injected=1"
+            ))
+            .is_err()
+        );
     }
 }

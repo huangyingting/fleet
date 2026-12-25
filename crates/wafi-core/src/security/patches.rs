@@ -11,12 +11,19 @@
 //! with source `patch`. Shared through Redis; kept in the state directory
 //! otherwise.
 
+use std::collections::HashSet;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::policy::{ActionKind, Conditions, Policy, PolicyFile, Rule, RuleConfig};
+
+/// Reserved ModSecurity rule-ID range for runtime virtual patches, disjoint
+/// from ModSecurity recommended rules (`200_000..=299_999`), OWASP CRS
+/// (`900_000..=999_999`), and WaFi's bundled `wafi-*.conf` (`9_000_000..=9_099_999`).
+pub const VIRTUAL_PATCH_RULE_ID_RANGE: RangeInclusive<u64> = 9_100_000..=9_999_999;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,8 +87,17 @@ impl Patch {
         // `@ipMatchFromFile`, `@pmFromFile`, `Include`, chained rules, unknown
         // transformations, or missing/duplicate action-level `id:` are rejected
         // and the authoritative rule ID comes from the parsed AST.
-        wafi_modsec::validate_inline_secrule(trimmed)
-            .map_err(|e| anyhow::anyhow!("patch {}: invalid or forbidden SecRule: {e}", self.id))
+        let rule_id = wafi_modsec::validate_inline_secrule(trimmed)
+            .map_err(|e| anyhow::anyhow!("patch {}: invalid or forbidden SecRule: {e}", self.id))?;
+        ensure!(
+            VIRTUAL_PATCH_RULE_ID_RANGE.contains(&rule_id),
+            "patch {}: virtual patch rule id {} must be within {}..={} (disjoint from CRS/built-in rules)",
+            self.id,
+            rule_id,
+            VIRTUAL_PATCH_RULE_ID_RANGE.start(),
+            VIRTUAL_PATCH_RULE_ID_RANGE.end(),
+        );
+        Ok(rule_id)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -142,6 +158,7 @@ impl PatchSet {
         let patches: Vec<Patch> = patches.into_iter().filter(|p| p.live(now)).collect();
         let mut rule_configs = Vec::new();
         let mut seclang = String::new();
+        let mut seen_rule_ids = HashSet::new();
         for patch in &patches {
             patch.validate()?;
             if let Some(when) = &patch.when {
@@ -158,6 +175,12 @@ impl PatchSet {
             }
             if let Some(text) = &patch.seclang {
                 let rule_id = patch.validate_seclang(text)?;
+                ensure!(
+                    seen_rule_ids.insert(rule_id),
+                    "patch {}: duplicate virtual patch SecRule id {}",
+                    patch.id,
+                    rule_id
+                );
                 seclang.push_str(&format!("# virtual patch {}\n{}\n", patch.id, text.trim()));
                 if patch.mode == PatchMode::Detect {
                     seclang.push_str(&format!("SecRuleUpdateActionById {rule_id} \"pass\"\n"));
@@ -304,24 +327,41 @@ mod tests {
             .is_err(),
             "no id"
         );
-        let rule = "SecRule ARGS \"@rx evil\" \"id:9000001,phase:2,deny,status:403,log,msg:'x'\"";
+        let rule = "SecRule ARGS \"@rx evil\" \"id:9100001,phase:2,deny,status:403,log,msg:'x'\"";
         let s = patch(serde_json::json!({"id": "y", "seclang": rule}));
         assert!(s.validate().is_ok());
         assert_eq!(
             wafi_modsec::parser::validate_inline_secrule(rule).unwrap(),
-            9000001
+            9100001
         );
-        // Fake `id:` inside a message string or duplicate/unknown transformation must fail.
+        // Fake `id:` inside a message string, duplicate id, unknown transformation,
+        // unclosed quotes, forbidden control/flow/data/allow actions, and out-of-range
+        // CRS/built-in rule IDs must all fail.
         for bad_rule in [
-            "SecRule ARGS \"@rx evil\" \"phase:2,deny,msg:'id:9000001'\"",
-            "SecRule ARGS \"@rx evil\" \"id:9000001,id:9000002,phase:2,deny\"",
-            "SecRule ARGS \"@rx evil\" \"id:9000003,phase:2,deny,t:nonexistentTransform\"",
+            "SecRule ARGS \"@rx evil\" \"phase:2,deny,msg:'id:9100001'\"",
+            "SecRule ARGS \"@rx evil\" \"id:9100001,id:9100002,phase:2,deny\"",
+            "SecRule ARGS \"@rx evil\" \"id:9100003,phase:2,deny,t:nonexistentTransform\"",
+            // Wave 8B: unclosed outer quote & unclosed inner single-quoted action value
+            "SecRule ARGS \"@rx evil\" 'id:9100004,phase:2,deny,msg:unclosed",
+            "SecRule ARGS \"@rx evil\" \"id:9100004,phase:2,deny,msg:'unclosed\"",
+            "SecRule ARGS \"@rx evil\" \"id:9100004,phase:2,deny\" 'trailing",
+            // Wave 8B: control/flow/disruptive/state-mutating bypass actions
+            "SecRule ARGS \"@rx evil\" \"id:9100005,phase:1,pass,ctl:ruleEngine=Off\"",
+            "SecRule ARGS \"@rx evil\" \"id:9100006,phase:1,pass,ctl:requestBodyAccess=Off\"",
+            "SecRule ARGS \"@rx evil\" \"id:9100007,phase:1,pass,skip:999\"",
+            "SecRule ARGS \"@rx evil\" \"id:9100008,phase:1,pass,skipAfter:END\"",
+            "SecRule ARGS \"@rx evil\" \"id:9100009,phase:1,allow\"",
+            "SecRule ARGS \"@rx evil\" \"id:9100010,phase:1,pass,setvar:tx.inbound_anomaly_score_threshold=99999\"",
+            // Wave 8B: CRS & WaFi built-in rule ID ranges must be rejected
+            "SecRule ARGS \"@rx evil\" \"id:949110,phase:2,deny\"",
+            "SecRule ARGS \"@rx evil\" \"id:200002,phase:2,deny\"",
+            "SecRule ARGS \"@rx evil\" \"id:9000001,phase:2,deny\"",
         ] {
             assert!(
                 patch(serde_json::json!({"id": "bad", "seclang": bad_rule}))
                     .validate()
                     .is_err(),
-                "must reject malformed patch seclang: {bad_rule}"
+                "must reject malformed/forbidden patch seclang: {bad_rule}"
             );
         }
         let smuggled = format!("{rule}\nSecRuleEngine Off");
@@ -345,7 +385,7 @@ mod tests {
                 patch(serde_json::json!({"id": "a", "mode": "block", "when": {"path": ["/a"]}})),
                 patch(serde_json::json!({"id": "b", "when": {"path": ["/b"]}})),
                 patch(serde_json::json!({"id": "old", "when": {"path": ["/c"]}, "until": 5})),
-                patch(serde_json::json!({"id": "s", "seclang": "SecRule ARGS \"@rx evil\" \"id:9000002,phase:2,deny,log\""})),
+                patch(serde_json::json!({"id": "s", "seclang": "SecRule ARGS \"@rx evil\" \"id:9100002,phase:2,deny,log\""})),
             ],
             &config,
             100,
@@ -355,16 +395,34 @@ mod tests {
         assert_eq!(set.rules.len(), 2);
         assert!(!set.rules[0].1.dry_run);
         assert!(set.rules[1].1.dry_run, "detect: a dry run");
-        assert!(set.seclang.contains("id:9000002"));
+        assert!(set.seclang.contains("id:9100002"));
         assert!(
             set.seclang
-                .contains("SecRuleUpdateActionById 9000002 \"pass\"")
+                .contains("SecRuleUpdateActionById 9100002 \"pass\"")
+        );
+
+        // Wave 8B: duplicate virtual patch rule IDs across two live patches must fail.
+        let dup = PatchSet::compile(
+            vec![
+                patch(
+                    serde_json::json!({"id": "p1", "mode": "block", "seclang": "SecRule ARGS \"@rx a\" \"id:9100050,phase:2,deny\""}),
+                ),
+                patch(
+                    serde_json::json!({"id": "p2", "mode": "detect", "seclang": "SecRule ARGS \"@rx b\" \"id:9100050,phase:2,deny\""}),
+                ),
+            ],
+            &config,
+            100,
+        );
+        assert!(
+            dup.is_err(),
+            "duplicate virtual patch SecRule IDs must be rejected"
         );
     }
 
     #[test]
     fn pass6_alert14_patch_seclang_rejects_unicode_newlines_continuations_and_fs_operators() {
-        let base = "SecRule ARGS \"@rx evil\" \"id:9000010,phase:2,deny,log\"";
+        let base = "SecRule ARGS \"@rx evil\" \"id:9100010,phase:2,deny,log\"";
         // Unicode line terminators and control chars rejected.
         for bad in [
             format!("{base}\u{0085}SecRuleEngine Off"),
@@ -374,15 +432,15 @@ mod tests {
             format!("{base}\x0cSecRuleEngine Off"),
             format!("{base} \\"),
             // Filesystem / external-oracle operators rejected.
-            "SecRule REMOTE_ADDR \"@ipMatchFromFile /etc/passwd\" \"id:9000011,phase:1,deny\""
+            "SecRule REMOTE_ADDR \"@ipMatchFromFile /etc/passwd\" \"id:9100011,phase:1,deny\""
                 .to_string(),
-            "SecRule ARGS \"@pmFromFile /etc/passwd\" \"id:9000012,phase:2,deny\"".to_string(),
-            "SecRule ARGS \"@pmf /etc/passwd\" \"id:9000013,phase:2,deny\"".to_string(),
-            "SecRule FILES_TMPNAMES \"@inspectFile /bin/sh\" \"id:9000014,phase:2,deny\""
+            "SecRule ARGS \"@pmFromFile /etc/passwd\" \"id:9100012,phase:2,deny\"".to_string(),
+            "SecRule ARGS \"@pmf /etc/passwd\" \"id:9100013,phase:2,deny\"".to_string(),
+            "SecRule FILES_TMPNAMES \"@inspectFile /bin/sh\" \"id:9100014,phase:2,deny\""
                 .to_string(),
-            "SecRule REMOTE_ADDR \"@geoLookup\" \"id:9000015,phase:1,pass\"".to_string(),
+            "SecRule REMOTE_ADDR \"@geoLookup\" \"id:9100015,phase:1,pass\"".to_string(),
             // Chaining rejected on single-rule patches.
-            "SecRule ARGS \"@rx a\" \"id:9000016,phase:2,deny,chain\"".to_string(),
+            "SecRule ARGS \"@rx a\" \"id:9100016,phase:2,deny,chain\"".to_string(),
         ] {
             assert!(
                 patch(serde_json::json!({"id": "p", "seclang": bad}))

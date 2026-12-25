@@ -264,6 +264,13 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
         }
     }
 
+    if in_quotes {
+        return Err(Error::InvalidActionArgument {
+            action: "actions".to_string(),
+            message: format!("unterminated quoted string ({quote_char}) in action list"),
+        });
+    }
+
     // Don't forget the last action
     if !current.trim().is_empty() {
         actions.extend(parse_single_action(current.trim())?);

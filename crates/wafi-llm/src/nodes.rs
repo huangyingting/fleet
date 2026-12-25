@@ -1,12 +1,105 @@
 //! Routable nodes and backend selection.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
+
+/// Returns `true` for link-local / cloud-metadata / unspecified / multicast /
+/// broadcast addresses that an outbound backend or guardrail client must never
+/// target.
+pub(crate) fn is_forbidden_backend_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_unspecified()
+        || o[0] == 0
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        // Alibaba Cloud metadata endpoint
+        || o == [100, 100, 100, 200]
+}
+
+pub(crate) fn is_forbidden_backend_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_backend_v4(v4);
+    }
+    let segs = ip.segments();
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        return is_forbidden_backend_v4(v4);
+    }
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    ip.is_unspecified() || ip.is_multicast() || is_link_local || is_site_local
+}
+
+pub(crate) fn is_forbidden_backend_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_backend_v4(v4),
+        IpAddr::V6(v6) => is_forbidden_backend_v6(v6),
+    }
+}
+
+pub(crate) fn is_forbidden_metadata_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+            | "metadata.azure.internal"
+            | "metadata.azure.com"
+    )
+}
+
+/// Validate a node backend `base_url` as a strict `http://` or `https://`
+/// origin-only URL (no userinfo, path, query, or fragment) and reject
+/// unspecified, multicast, broadcast, link-local, or cloud-metadata targets.
+/// Returns the canonical origin (`scheme://host[:port]`).
+pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid base_url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("base_url scheme must be http or https".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("base_url must not contain userinfo".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("base_url must not contain query or fragment".into());
+    }
+    if !matches!(url.path(), "" | "/") {
+        return Err("base_url must be origin-only with no path".into());
+    }
+    let Some(host_str) = url.host_str() else {
+        return Err("base_url must include a host".into());
+    };
+    if host_str.is_empty() {
+        return Err("base_url must include a host".into());
+    }
+    let unbracketed = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_forbidden_backend_ip(ip) {
+            return Err("base_url targets a forbidden IP range".into());
+        }
+    } else if is_forbidden_metadata_host(unbracketed) {
+        return Err("base_url targets a forbidden metadata host".into());
+    }
+    Ok(url.origin().ascii_serialization())
+}
 
 pub struct NodeRuntime {
     pub id: String,
@@ -91,6 +184,7 @@ struct Table {
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateError {
     Stale { current: u64 },
+    InvalidNode { id: String, reason: String },
 }
 
 pub struct NodeRegistry {
@@ -160,26 +254,41 @@ impl NodeRegistry {
                 current: current.version,
             });
         }
+        let mut validated: Vec<(&GatewayNode, String)> = Vec::with_capacity(incoming.nodes.len());
+        for node in incoming
+            .nodes
+            .iter()
+            .filter(|n| !n.id.starts_with("static:"))
+        {
+            if node.id.is_empty() || node.model.is_empty() {
+                return Err(UpdateError::InvalidNode {
+                    id: node.id.clone(),
+                    reason: "node id and model must be non-empty".into(),
+                });
+            }
+            let canonical_url = validate_node_base_url(&node.base_url).map_err(|reason| {
+                UpdateError::InvalidNode {
+                    id: node.id.clone(),
+                    reason,
+                }
+            })?;
+            validated.push((node, canonical_url));
+        }
         let existing: HashMap<&str, &Arc<NodeRuntime>> = current
             .nodes
             .iter()
             .filter(|n| !n.id.starts_with("static:"))
             .map(|n| (n.id.as_str(), n))
             .collect();
-        let mut nodes = Vec::with_capacity(incoming.nodes.len());
-        for node in incoming
-            .nodes
-            .iter()
-            .filter(|n| !n.id.starts_with("static:"))
-        {
+        let mut nodes = Vec::with_capacity(validated.len() + self.static_nodes.len());
+        for (node, canonical_url) in validated {
             let runtime = match existing.get(node.id.as_str()) {
-                Some(rt)
-                    if rt.base_url == node.base_url.trim_end_matches('/')
-                        && rt.model == node.model =>
-                {
-                    (*rt).clone()
+                Some(rt) if rt.base_url == canonical_url && rt.model == node.model => (*rt).clone(),
+                _ => {
+                    let mut normalized = node.clone();
+                    normalized.base_url = canonical_url;
+                    Arc::new(NodeRuntime::new(&normalized))
                 }
-                _ => Arc::new(NodeRuntime::new(node)),
             };
             runtime
                 .ready
@@ -366,5 +475,56 @@ mod tests {
         assert!(Arc::ptr_eq(&before, &after));
         assert_eq!(after.inflight(), 1);
         assert!(!after.is_ready());
+    }
+
+    #[test]
+    fn pass8_wave8c_validates_node_base_urls_against_ssrf_and_smuggling() {
+        for ok in [
+            ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+            ("https://10.0.0.5:8443/", "https://10.0.0.5:8443"),
+            (
+                "http://vllm-0.internal:8000/",
+                "http://vllm-0.internal:8000",
+            ),
+            ("http://[::1]:8000", "http://[::1]:8000"),
+        ] {
+            assert_eq!(validate_node_base_url(ok.0).unwrap(), ok.1);
+        }
+        for bad in [
+            "http://169.254.169.254",
+            "http://[::ffff:169.254.169.254]",
+            "http://[::169.254.169.254]",
+            "http://100.100.100.200",
+            "http://metadata.google.internal",
+            "http://metadata.goog.",
+            "http://0.0.0.0:8000",
+            "http://[fe80::1]:8000",
+            "file:///etc/passwd",
+            "ftp://10.0.0.5:21",
+            "http://user:pass@10.0.0.5:8000",
+            "http://10.0.0.5:8000/v1/extra",
+            "http://10.0.0.5:8000/?foo=bar",
+            "http://10.0.0.5:8000/#frag",
+        ] {
+            assert!(
+                validate_node_base_url(bad).is_err(),
+                "expected invalid node URL to be rejected: {bad}"
+            );
+        }
+
+        let reg = NodeRegistry::default();
+        let err = reg
+            .update(NodeTable {
+                version: 1,
+                nodes: vec![GatewayNode {
+                    id: "bad".into(),
+                    region: "r".into(),
+                    model: "m".into(),
+                    base_url: "http://169.254.169.254".into(),
+                    state: RouteState::Ready,
+                }],
+            })
+            .unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidNode { id, .. } if id == "bad"));
     }
 }

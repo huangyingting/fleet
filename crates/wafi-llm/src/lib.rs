@@ -380,6 +380,11 @@ async fn put_nodes(State(llm): State<Arc<Llm>>, Json(table): Json<NodeTable>) ->
             Json(json!({"error": "stale_version", "current": current})),
         )
             .into_response(),
+        Err(UpdateError::InvalidNode { id, reason }) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_node", "node_id": id, "message": reason})),
+        )
+            .into_response(),
     }
 }
 

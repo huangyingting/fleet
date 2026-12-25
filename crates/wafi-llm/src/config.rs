@@ -73,6 +73,13 @@ impl LlmConfig {
         );
         let pools: HashSet<&str> = self.pools.iter().map(|p| p.name.as_str()).collect();
         ensure!(pools.len() == self.pools.len(), "duplicate pool names");
+        for pool in &self.pools {
+            for url in &pool.backends {
+                crate::nodes::validate_node_base_url(url).map_err(|reason| {
+                    anyhow::anyhow!("pool {} invalid backend url: {reason}", pool.name)
+                })?;
+            }
+        }
         let mut names = HashSet::new();
         for route in &self.models {
             ensure!(

@@ -17,7 +17,7 @@
 //! * **Low-cardinality Prometheus metrics & structured audit events** for
 //!   commands, blocks, upstream errors, and slow queries/commands.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ use crate::metrics::Metrics;
 /// through in skip-mode without accumulating RAM.
 const MAX_INSPECT_FRAME: usize = 1024 * 1024;
 const MAX_PENDING_TIMESTAMPS: usize = 1024;
+const MAX_TRACKED_PG_OBJECTS: usize = 1024;
 
 /// Compiled, case-normalized protocol policy shared across connections on one
 /// `[[tcp]]` listener.
@@ -528,9 +529,42 @@ fn collect_mysql_cond_configs(sql: &str) -> Result<Vec<MysqlCondConfig>, &'stati
     Ok(configs)
 }
 
+#[derive(Clone, Copy)]
+struct QuoteEscapeMode {
+    single_bs: bool,
+    double_bs: bool,
+}
+
+/// Check if `bytes[pos..]` matches PostgreSQL's `<xqs>{quotecontinue}` rule:
+/// horizontal whitespace and `--` line comments containing at least one
+/// newline (`\n` or `\r`), immediately followed by `'`.
+fn pg_quote_continuation_at(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut saw_newline = false;
+    while pos < len {
+        match bytes[pos] {
+            b' ' | b'\t' | 0x0b | 0x0c => pos += 1,
+            b'\n' | b'\r' => {
+                saw_newline = true;
+                pos += 1;
+            }
+            b'-' if pos + 1 < len && bytes[pos + 1] == b'-' => {
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                    pos += 1;
+                }
+            }
+            b'\'' if saw_newline => return Some(pos),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Run SQL lexing across every ambiguous server-mode interpretation:
 /// - Both backslash-escape modes when `\` appears (MySQL `NO_BACKSLASH_ESCAPES`
-///   and PostgreSQL `standard_conforming_strings=off`).
+///   and PostgreSQL `standard_conforming_strings=off`), plus MySQL `ANSI_QUOTES`
+///   asymmetric quoting (`'` escapes on, `"` escapes off) when `\` and `"` appear.
 /// - Every monotonic `(mysql_version, mariadb_version)` conditional-comment
 ///   threshold combination so mixed-version payloads like
 ///   `/*!99999 ' */ /*!50000 DROP TABLE users */ /*!99999 ' */` are caught.
@@ -538,8 +572,19 @@ fn sql_lex_verbs_multi(
     sql: &str,
     dialect: SqlDialect,
 ) -> Result<(Vec<String>, bool), &'static str> {
-    let primary_bs = dialect == SqlDialect::Mysql;
+    let primary_mode = if dialect == SqlDialect::Mysql {
+        QuoteEscapeMode {
+            single_bs: true,
+            double_bs: true,
+        }
+    } else {
+        QuoteEscapeMode {
+            single_bs: false,
+            double_bs: false,
+        }
+    };
     let has_bs = sql.as_bytes().contains(&b'\\');
+    let has_dq = sql.as_bytes().contains(&b'"');
     let cond_configs = if dialect == SqlDialect::Mysql {
         collect_mysql_cond_configs(sql)?
     } else {
@@ -553,7 +598,7 @@ fn sql_lex_verbs_multi(
     let mut primary_unterminated = false;
 
     for &cfg in &cond_configs {
-        let (v, unterm) = sql_lex_verbs(sql, dialect, primary_bs, cfg);
+        let (v, unterm) = sql_lex_verbs(sql, dialect, primary_mode, cfg);
         if unterm {
             primary_unterminated = true;
         }
@@ -563,13 +608,38 @@ fn sql_lex_verbs_multi(
             }
         }
         if has_bs {
-            // Do not propagate `unterminated` from the alternate backslash mode so
+            // Do not propagate `unterminated` from alternate server modes so
             // legitimate escaped literals (e.g., MySQL `'O\'Brien'` or Postgres
             // `'C:\'`) stay accepted while any breakout verb is still captured.
-            let (alt_v, _) = sql_lex_verbs(sql, dialect, !primary_bs, cfg);
+            let alt_mode = if dialect == SqlDialect::Mysql {
+                QuoteEscapeMode {
+                    single_bs: false,
+                    double_bs: false,
+                }
+            } else {
+                QuoteEscapeMode {
+                    single_bs: true,
+                    double_bs: false,
+                }
+            };
+            let (alt_v, _) = sql_lex_verbs(sql, dialect, alt_mode, cfg);
             for verb in alt_v {
                 if !verbs.contains(&verb) {
                     verbs.push(verb);
+                }
+            }
+            if dialect == SqlDialect::Mysql && has_dq {
+                // MySQL `ANSI_QUOTES`: `'` interprets `\`, `"` is an identifier
+                // without backslash escaping.
+                let ansi_mode = QuoteEscapeMode {
+                    single_bs: true,
+                    double_bs: false,
+                };
+                let (ansi_v, _) = sql_lex_verbs(sql, dialect, ansi_mode, cfg);
+                for verb in ansi_v {
+                    if !verbs.contains(&verb) {
+                        verbs.push(verb);
+                    }
                 }
             }
         }
@@ -635,7 +705,7 @@ fn mysql_conditional_comment_skip(bytes: &[u8], i: usize, cfg: MysqlCondConfig) 
 fn sql_lex_verbs(
     sql: &str,
     dialect: SqlDialect,
-    backslash_escapes_default: bool,
+    quote_mode: QuoteEscapeMode,
     cond_cfg: MysqlCondConfig,
 ) -> (Vec<String>, bool) {
     let bytes = sql.as_bytes();
@@ -741,12 +811,12 @@ fn sql_lex_verbs(
         // Single-quoted string literal.
         if bytes[i] == b'\'' {
             let backslash_escapes = match dialect {
-                SqlDialect::Mysql => backslash_escapes_default,
+                SqlDialect::Mysql => quote_mode.single_bs,
                 SqlDialect::Postgres => {
                     // PostgreSQL `E'...'` / `e'...'` always interprets backslash
-                    // escapes; `backslash_escapes_default = true` additionally
-                    // checks `standard_conforming_strings=off` mode.
-                    backslash_escapes_default
+                    // escapes; `quote_mode.single_bs = true` additionally checks
+                    // `standard_conforming_strings=off` mode.
+                    quote_mode.single_bs
                         || (i > 0
                             && matches!(bytes[i - 1], b'E' | b'e')
                             && (i == 1
@@ -759,26 +829,40 @@ fn sql_lex_verbs(
             want_verb = false;
             nested_clause_ready = false;
             check_start_target = false;
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if backslash_escapes && bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < len && bytes[i] == b'\'' {
-                        i += 1;
+            loop {
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if backslash_escapes && bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
                         continue;
                     }
-                    closed = true;
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < len && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    unterminated = true;
                     break;
                 }
-                i += 1;
-            }
-            if !closed {
-                unterminated = true;
+                // PostgreSQL `<xqs>{quotecontinue}` keeps `<xe>` backslash
+                // escaping active across newline-separated literal segments
+                // continuing an `E'...'` string.
+                if dialect == SqlDialect::Postgres
+                    && backslash_escapes
+                    && let Some(next_q) = pg_quote_continuation_at(bytes, i)
+                {
+                    i = next_q;
+                    continue;
+                }
+                break;
             }
             continue;
         }
@@ -791,7 +875,7 @@ fn sql_lex_verbs(
             let mut closed = false;
             while i < len {
                 if dialect == SqlDialect::Mysql
-                    && backslash_escapes_default
+                    && quote_mode.double_bs
                     && bytes[i] == b'\\'
                     && i + 1 < len
                 {
@@ -1001,16 +1085,28 @@ fn sql_lex_verbs(
 /// failing closed on malformed or excessive conditional comments.
 fn extract_mysql_use_databases_checked(sql: &str) -> Result<Vec<String>, &'static str> {
     let has_bs = sql.as_bytes().contains(&b'\\');
+    let has_dq = sql.as_bytes().contains(&b'"');
     let cond_configs = collect_mysql_cond_configs(sql)?;
     let mut dbs = Vec::new();
+    let mut modes = vec![QuoteEscapeMode {
+        single_bs: true,
+        double_bs: true,
+    }];
+    if has_bs {
+        modes.push(QuoteEscapeMode {
+            single_bs: false,
+            double_bs: false,
+        });
+    }
+    if has_dq {
+        modes.push(QuoteEscapeMode {
+            single_bs: true,
+            double_bs: false,
+        });
+    }
     for &cfg in &cond_configs {
-        for db in extract_mysql_use_databases_inner(sql, true, cfg) {
-            if !dbs.contains(&db) {
-                dbs.push(db);
-            }
-        }
-        if has_bs {
-            for db in extract_mysql_use_databases_inner(sql, false, cfg) {
+        for &mode in &modes {
+            for db in extract_mysql_use_databases_inner(sql, mode, cfg) {
                 if !dbs.contains(&db) {
                     dbs.push(db);
                 }
@@ -1027,7 +1123,7 @@ fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
 
 fn extract_mysql_use_databases_inner(
     sql: &str,
-    backslash_escapes: bool,
+    quote_mode: QuoteEscapeMode,
     cond_cfg: MysqlCondConfig,
 ) -> Vec<String> {
     let bytes = sql.as_bytes();
@@ -1074,17 +1170,24 @@ fn extract_mysql_use_databases_inner(
             continue;
         }
         if expect_db {
-            let db = if bytes[i] == b'`' {
+            let db = if bytes[i] == b'`' || (bytes[i] == b'"' && !quote_mode.double_bs) {
+                let delim = bytes[i];
                 i += 1;
-                let start = i;
-                while i < len && bytes[i] != b'`' {
+                let mut raw = Vec::new();
+                while i < len {
+                    if bytes[i] == delim {
+                        i += 1;
+                        if i < len && bytes[i] == delim {
+                            raw.push(delim);
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    raw.push(bytes[i]);
                     i += 1;
                 }
-                let s = sql[start..i].to_string();
-                if i < len {
-                    i += 1;
-                }
-                s
+                String::from_utf8_lossy(&raw).into_owned()
             } else {
                 let start = i;
                 while i < len
@@ -1105,10 +1208,15 @@ fn extract_mysql_use_databases_inner(
         }
         if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
             let q = bytes[i];
+            let q_bs = match q {
+                b'\'' => quote_mode.single_bs,
+                b'"' => quote_mode.double_bs,
+                _ => false,
+            };
             at_stmt_start = false;
             i += 1;
             while i < len {
-                if q != b'`' && backslash_escapes && bytes[i] == b'\\' && i + 1 < len {
+                if q_bs && bytes[i] == b'\\' && i + 1 < len {
                     i += 2;
                     continue;
                 }
@@ -1591,11 +1699,24 @@ struct PostgresInspector {
     upstream_buf: BytesMut,
     upstream_skip: usize,
     pending_queries: VecDeque<Instant>,
-    /// Set when a forwarded query may alter session parameters (`SET`, `RESET`,
-    /// `DISCARD`, `CALL`, `DO`, `EXECUTE`, or encoding/quoting GUCs) until the
-    /// server completes the cycle with `ReadyForQuery` (`'Z'`), preventing
-    /// pipelined follow-up queries from racing ahead of `ParameterStatus` checks.
-    awaiting_param_ready: bool,
+    /// Exact count of forwarded `Simple Query` (`'Q'`) and `Sync` (`'S'`)
+    /// frames awaiting a server `ReadyForQuery` (`'Z'`).
+    in_flight_ready: usize,
+    /// Number of upstream `'Z'` frames that must arrive before the most recent
+    /// forwarded state-changing query/Sync has completed (including any prior
+    /// in-flight queries ahead of it in the pipeline).
+    param_barrier_syncs: usize,
+    /// Set when an extended-query `Execute` (`'E'`) runs a portal bound to a
+    /// potentially state-changing prepared statement until its trailing `Sync`
+    /// (`'S'`) transfers the barrier into `param_barrier_syncs`.
+    awaiting_sync_for_param: bool,
+    /// Prepared statement names (wire bytes) whose `Parse` SQL may mutate
+    /// session parameters (`SET`, `RESET`, `DISCARD`, `CALL`, `DO`, `EXECUTE`,
+    /// or encoding/quoting GUCs).
+    state_changing_stmts: HashSet<Vec<u8>>,
+    /// Portal names (wire bytes) currently bound to a statement in
+    /// `state_changing_stmts`.
+    state_changing_portals: HashSet<Vec<u8>>,
 }
 
 impl PostgresInspector {
@@ -1617,13 +1738,22 @@ impl PostgresInspector {
             upstream_buf: BytesMut::new(),
             upstream_skip: 0,
             pending_queries: VecDeque::new(),
-            awaiting_param_ready: false,
+            in_flight_ready: 0,
+            param_barrier_syncs: 0,
+            awaiting_sync_for_param: false,
+            state_changing_stmts: HashSet::new(),
+            state_changing_portals: HashSet::new(),
         }
     }
 
-    fn inspect_sql(&mut self, sql: &str, track_ready: bool) -> Result<(), String> {
+    #[inline]
+    fn param_barrier_active(&self) -> bool {
+        self.param_barrier_syncs > 0 || self.awaiting_sync_for_param
+    }
+
+    fn inspect_sql(&mut self, sql: &str, track_ready: bool) -> Result<bool, String> {
         let enforce = self.policy.has_sql_policy();
-        if enforce && self.awaiting_param_ready {
+        if enforce && self.param_barrier_active() {
             return Err("PIPELINED_DURING_STATE_CHANGE".to_string());
         }
         let verbs = inspect_sql_verbs(sql, SqlDialect::Postgres, enforce)
@@ -1636,9 +1766,7 @@ impl PostgresInspector {
         if enforce && postgres_changes_encoding_unsafely(sql) {
             return Err("UNSAFE_ENCODING_CHANGE".to_string());
         }
-        if enforce && pg_query_may_change_session_params(&verbs, sql) {
-            self.awaiting_param_ready = true;
-        }
+        let may_change_params = enforce && pg_query_may_change_session_params(&verbs, sql);
         let bucket = verbs.first().map(|v| sql_verb_bucket(v)).unwrap_or("other");
         self.metrics
             .commands
@@ -1647,7 +1775,20 @@ impl PostgresInspector {
         if track_ready && self.pending_queries.len() < MAX_PENDING_TIMESTAMPS {
             self.pending_queries.push_back(Instant::now());
         }
-        Ok(())
+        Ok(may_change_params)
+    }
+
+    fn close_blocked(&self, category: &str, msg: &str) -> InspectAction {
+        self.metrics
+            .blocked
+            .with_label_values(&[self.policy.listener.as_str(), "postgres", category])
+            .inc();
+        InspectAction {
+            forward: Bytes::new(),
+            reply_to_client: pg_error_response("FATAL", "42501", msg),
+            close: true,
+            close_outcome: Some("protocol_blocked"),
+        }
     }
 }
 
@@ -1691,28 +1832,20 @@ impl ProtocolInspector for PostgresInspector {
             }
             let total = 1 + msg_len;
             if total > MAX_INSPECT_FRAME {
-                // Never fail open on oversized SQL query or fast-path frames
-                // when a SQL policy is active (blocks padding-based bypasses).
-                if matches!(msg_type, b'Q' | b'P' | b'F') && self.policy.has_sql_policy() {
-                    self.metrics
-                        .blocked
-                        .with_label_values(&[
-                            self.policy.listener.as_str(),
-                            "postgres",
-                            "oversized_query",
-                        ])
-                        .inc();
-                    reply.put_slice(&pg_error_response(
-                        "FATAL",
-                        "42501",
+                // Never fail open on oversized SQL query, fast-path, or active
+                // state-change extended-protocol frames when a SQL policy is
+                // active (blocks padding-based bypasses).
+                let block_oversized = self.policy.has_sql_policy()
+                    && (matches!(msg_type, b'Q' | b'P' | b'F')
+                        || (matches!(msg_type, b'B' | b'E')
+                            && (self.param_barrier_active()
+                                || !self.state_changing_stmts.is_empty()
+                                || !self.state_changing_portals.is_empty())));
+                if block_oversized {
+                    return self.close_blocked(
+                        "oversized_query",
                         "SQL query exceeds gateway inspection size limit",
-                    ));
-                    return InspectAction {
-                        forward: Bytes::new(),
-                        reply_to_client: reply.freeze(),
-                        close: true,
-                        close_outcome: Some("protocol_blocked"),
-                    };
+                    );
                 }
                 // Non-query frames (e.g., COPY data 'd') stream through in skip-mode.
                 let avail = self.client_buf.len();
@@ -1736,10 +1869,16 @@ impl ProtocolInspector for PostgresInspector {
                             Err(_) => Err("NON_UTF8_QUERY".to_string()),
                         }
                     } else {
-                        Ok(())
+                        Ok(false)
                     };
                     match inspected {
-                        Ok(()) => forward.put_slice(&frame),
+                        Ok(may_change_params) => {
+                            self.in_flight_ready = self.in_flight_ready.saturating_add(1);
+                            if may_change_params {
+                                self.param_barrier_syncs = self.in_flight_ready;
+                            }
+                            forward.put_slice(&frame);
+                        }
                         Err(verb) => {
                             self.metrics
                                 .blocked
@@ -1763,7 +1902,10 @@ impl ProtocolInspector for PostgresInspector {
                             // interleave a synthetic ReadyForQuery ahead of
                             // upstream's response — fail closed without
                             // forwarding earlier frames from this batch.
-                            if !self.pending_queries.is_empty() || !forward.is_empty() {
+                            if self.in_flight_ready > 0
+                                || !self.pending_queries.is_empty()
+                                || !forward.is_empty()
+                            {
                                 reply.put_slice(&pg_error_response("FATAL", "42501", &msg));
                                 return InspectAction {
                                     forward: Bytes::new(),
@@ -1781,7 +1923,7 @@ impl ProtocolInspector for PostgresInspector {
                     // Do not push to `pending_queries` here — PostgreSQL sends
                     // `ReadyForQuery` ('Z') on `Sync` ('S'), not per `Parse`.
                     let mut parts = payload.split(|&b| b == 0);
-                    let _stmt = parts.next();
+                    let stmt_name = parts.next().unwrap_or(&[]);
                     let sql_bytes = parts.next().unwrap_or(&[]);
                     let inspected = if self.policy.has_sql_policy() {
                         match std::str::from_utf8(sql_bytes) {
@@ -1789,10 +1931,27 @@ impl ProtocolInspector for PostgresInspector {
                             Err(_) => Err("NON_UTF8_QUERY".to_string()),
                         }
                     } else {
-                        Ok(())
+                        Ok(false)
                     };
                     match inspected {
-                        Ok(()) => forward.put_slice(&frame),
+                        Ok(may_change_params) => {
+                            if self.policy.has_sql_policy() {
+                                if may_change_params {
+                                    if !self.state_changing_stmts.contains(stmt_name)
+                                        && self.state_changing_stmts.len() >= MAX_TRACKED_PG_OBJECTS
+                                    {
+                                        return self.close_blocked(
+                                            "command",
+                                            "too many tracked PostgreSQL prepared statements",
+                                        );
+                                    }
+                                    self.state_changing_stmts.insert(stmt_name.to_vec());
+                                } else {
+                                    self.state_changing_stmts.remove(stmt_name);
+                                }
+                            }
+                            forward.put_slice(&frame);
+                        }
                         Err(verb) => {
                             self.metrics
                                 .blocked
@@ -1822,19 +1981,72 @@ impl ProtocolInspector for PostgresInspector {
                         }
                     }
                 }
+                b'B' => {
+                    // Extended Bind: portal_name\0 stmt_name\0 ...
+                    if self.policy.has_sql_policy() {
+                        if self.param_barrier_active() {
+                            return self.close_blocked(
+                                "command",
+                                "SQL command 'PIPELINED_DURING_STATE_CHANGE' blocked by gateway policy",
+                            );
+                        }
+                        let mut parts = payload.split(|&b| b == 0);
+                        let portal_name = parts.next().unwrap_or(&[]);
+                        let stmt_name = parts.next().unwrap_or(&[]);
+                        if self.state_changing_stmts.contains(stmt_name) {
+                            if !self.state_changing_portals.contains(portal_name)
+                                && self.state_changing_portals.len() >= MAX_TRACKED_PG_OBJECTS
+                            {
+                                return self.close_blocked(
+                                    "command",
+                                    "too many tracked PostgreSQL portals",
+                                );
+                            }
+                            self.state_changing_portals.insert(portal_name.to_vec());
+                        } else {
+                            self.state_changing_portals.remove(portal_name);
+                        }
+                    }
+                    forward.put_slice(&frame);
+                }
+                b'E' => {
+                    // Extended Execute: portal_name\0 max_rows:u32
+                    if self.policy.has_sql_policy() {
+                        if self.param_barrier_active() {
+                            return self.close_blocked(
+                                "command",
+                                "SQL command 'PIPELINED_DURING_STATE_CHANGE' blocked by gateway policy",
+                            );
+                        }
+                        let portal_name = payload.split(|&b| b == 0).next().unwrap_or(&[]);
+                        if self.state_changing_portals.contains(portal_name) {
+                            self.awaiting_sync_for_param = true;
+                        }
+                    }
+                    forward.put_slice(&frame);
+                }
+                b'C' => {
+                    // Extended Close: target_type ('S' | 'P') name\0
+                    if self.policy.has_sql_policy() && payload.len() >= 2 {
+                        let target = payload[0];
+                        let name = payload[1..].split(|&b| b == 0).next().unwrap_or(&[]);
+                        match target {
+                            b'S' => {
+                                self.state_changing_stmts.remove(name);
+                            }
+                            b'P' => {
+                                self.state_changing_portals.remove(name);
+                            }
+                            _ => {}
+                        }
+                    }
+                    forward.put_slice(&frame);
+                }
                 b'F' => {
                     // Fast-Path FunctionCall invokes arbitrary server functions
                     // directly by OID (e.g., set_config, lo_write, lo_export)
                     // without SQL text; block whenever a SQL policy is active.
                     if self.policy.has_sql_policy() {
-                        self.metrics
-                            .blocked
-                            .with_label_values(&[
-                                self.policy.listener.as_str(),
-                                "postgres",
-                                "function_call",
-                            ])
-                            .inc();
                         tracing::warn!(
                             listener = %self.policy.listener,
                             protocol = "postgres",
@@ -1843,22 +2055,20 @@ impl ProtocolInspector for PostgresInspector {
                             database = %self.database,
                             "blocked PostgreSQL fast-path FunctionCall by gateway policy"
                         );
-                        reply.put_slice(&pg_error_response(
-                            "FATAL",
-                            "42501",
+                        return self.close_blocked(
+                            "function_call",
                             "PostgreSQL fast-path FunctionCall is blocked by gateway policy",
-                        ));
-                        return InspectAction {
-                            forward: forward.freeze(),
-                            reply_to_client: reply.freeze(),
-                            close: true,
-                            close_outcome: Some("protocol_blocked"),
-                        };
+                        );
                     }
                     forward.put_slice(&frame);
                 }
                 b'S' => {
                     // Extended query Sync: triggers one ReadyForQuery ('Z') from server.
+                    self.in_flight_ready = self.in_flight_ready.saturating_add(1);
+                    if self.awaiting_sync_for_param {
+                        self.awaiting_sync_for_param = false;
+                        self.param_barrier_syncs = self.in_flight_ready;
+                    }
                     if self.pending_queries.len() < MAX_PENDING_TIMESTAMPS {
                         self.pending_queries.push_back(Instant::now());
                     }
@@ -1973,7 +2183,8 @@ impl ProtocolInspector for PostgresInspector {
                         .inc();
                 }
                 b'Z' => {
-                    self.awaiting_param_ready = false;
+                    self.in_flight_ready = self.in_flight_ready.saturating_sub(1);
+                    self.param_barrier_syncs = self.param_barrier_syncs.saturating_sub(1);
                     if let Some(started) = self.pending_queries.pop_front() {
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         if self.policy.slow_command_ms > 0
@@ -2189,8 +2400,19 @@ fn postgres_changes_encoding_unsafely(sql: &str) -> bool {
 /// primary lexical pass encounters unterminated quotes, dollar-quotes, or
 /// comments so callers fail closed.
 fn extract_sql_identifiers(sql: &str, dialect: SqlDialect) -> Result<Vec<String>, ()> {
-    let primary_bs = dialect == SqlDialect::Mysql;
+    let primary_mode = if dialect == SqlDialect::Mysql {
+        QuoteEscapeMode {
+            single_bs: true,
+            double_bs: true,
+        }
+    } else {
+        QuoteEscapeMode {
+            single_bs: false,
+            double_bs: false,
+        }
+    };
     let has_bs = sql.as_bytes().contains(&b'\\');
+    let has_dq = sql.as_bytes().contains(&b'"');
     let cond_configs = if dialect == SqlDialect::Mysql {
         collect_mysql_cond_configs(sql).map_err(|_| ())?
     } else {
@@ -2201,7 +2423,7 @@ fn extract_sql_identifiers(sql: &str, dialect: SqlDialect) -> Result<Vec<String>
     };
     let mut out = Vec::new();
     for &cfg in &cond_configs {
-        let primary = extract_sql_identifiers_pass(sql, dialect, primary_bs, cfg)?;
+        let primary = extract_sql_identifiers_pass(sql, dialect, primary_mode, cfg)?;
         for id in primary {
             if !out.contains(&id) {
                 out.push(id);
@@ -2212,8 +2434,35 @@ fn extract_sql_identifiers(sql: &str, dialect: SqlDialect) -> Result<Vec<String>
             // `standard_conforming_strings=off` or MySQL `NO_BACKSLASH_ESCAPES`)
             // without failing closed on valid literals whose escapes only balance
             // in the primary mode.
-            if let Ok(alt) = extract_sql_identifiers_pass(sql, dialect, !primary_bs, cfg) {
+            let alt_mode = if dialect == SqlDialect::Mysql {
+                QuoteEscapeMode {
+                    single_bs: false,
+                    double_bs: false,
+                }
+            } else {
+                QuoteEscapeMode {
+                    single_bs: true,
+                    double_bs: false,
+                }
+            };
+            if let Ok(alt) = extract_sql_identifiers_pass(sql, dialect, alt_mode, cfg) {
                 for id in alt {
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        if dialect == SqlDialect::Mysql && has_dq {
+            // MySQL `ANSI_QUOTES`: `"` is an identifier delimiter without
+            // backslash escapes, so capture double-quoted system variable names
+            // (e.g. `SET "character_set_client" = 'gbk'`).
+            let ansi_mode = QuoteEscapeMode {
+                single_bs: true,
+                double_bs: false,
+            };
+            if let Ok(ansi) = extract_sql_identifiers_pass(sql, dialect, ansi_mode, cfg) {
+                for id in ansi {
                     if !out.contains(&id) {
                         out.push(id);
                     }
@@ -2227,7 +2476,7 @@ fn extract_sql_identifiers(sql: &str, dialect: SqlDialect) -> Result<Vec<String>
 fn extract_sql_identifiers_pass(
     sql: &str,
     dialect: SqlDialect,
-    backslash_escapes_default: bool,
+    quote_mode: QuoteEscapeMode,
     cond_cfg: MysqlCondConfig,
 ) -> Result<Vec<String>, ()> {
     let bytes = sql.as_bytes();
@@ -2293,12 +2542,18 @@ fn extract_sql_identifiers_pass(
             i += 2;
             continue;
         }
-        if b == b'\'' || (dialect == SqlDialect::Mysql && b == b'"') {
+        if b == b'\'' || (dialect == SqlDialect::Mysql && b == b'"' && quote_mode.double_bs) {
             let quote = b;
             let backslash_escapes = match dialect {
-                SqlDialect::Mysql => backslash_escapes_default,
+                SqlDialect::Mysql => {
+                    if quote == b'\'' {
+                        quote_mode.single_bs
+                    } else {
+                        quote_mode.double_bs
+                    }
+                }
                 SqlDialect::Postgres => {
-                    backslash_escapes_default
+                    quote_mode.single_bs
                         || (i > 0
                             && matches!(bytes[i - 1], b'E' | b'e')
                             && (i == 1
@@ -2308,26 +2563,37 @@ fn extract_sql_identifiers_pass(
                                     || bytes[i - 2] >= 0x80)))
                 }
             };
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if backslash_escapes && bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    if i < len && bytes[i] == quote {
-                        i += 1;
+            loop {
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if backslash_escapes && bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
                         continue;
                     }
-                    closed = true;
-                    break;
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < len && bytes[i] == quote {
+                            i += 1;
+                            continue;
+                        }
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
                 }
-                i += 1;
-            }
-            if !closed {
-                return Err(());
+                if !closed {
+                    return Err(());
+                }
+                if dialect == SqlDialect::Postgres
+                    && quote == b'\''
+                    && backslash_escapes
+                    && let Some(next_q) = pg_quote_continuation_at(bytes, i)
+                {
+                    i = next_q;
+                    continue;
+                }
+                break;
             }
             continue;
         }
@@ -2351,30 +2617,31 @@ fn extract_sql_identifiers_pass(
             }
             continue;
         }
-        if (dialect == SqlDialect::Mysql && b == b'`')
+        if (dialect == SqlDialect::Mysql && (b == b'`' || (b == b'"' && !quote_mode.double_bs)))
             || (dialect == SqlDialect::Postgres && b == b'"')
         {
             let delim = b;
             i += 1;
-            let mut ident = String::new();
+            let mut raw = Vec::new();
             let mut closed = false;
             while i < len {
                 if bytes[i] == delim {
                     i += 1;
                     if i < len && bytes[i] == delim {
-                        ident.push(delim as char);
+                        raw.push(delim);
                         i += 1;
                         continue;
                     }
                     closed = true;
                     break;
                 }
-                ident.push((bytes[i] as char).to_ascii_lowercase());
+                raw.push(bytes[i]);
                 i += 1;
             }
             if !closed {
                 return Err(());
             }
+            let ident = String::from_utf8_lossy(&raw).to_ascii_lowercase();
             if !ident.is_empty() {
                 out.push(ident);
             }
@@ -6394,5 +6661,145 @@ mod tests {
                 "MySQL must close on encoding bypass: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn pass8_wave8a_pg_quotecontinue_pipelined_barriers_and_mysql_ansi_quotes() {
+        let peer: SocketAddr = "127.0.0.1:4445".parse().unwrap();
+        let metrics = Metrics::new();
+
+        // 1. PG multiline escape-string continuation (`quotecontinue`) inherits `<xe>`
+        //    backslash escaping across newline + comment while subsequent ordinary literals do not.
+        let pg_cont_sql = "SELECT E'a' -- c\n 'b\\'\"' , 'c\\' ; DROP TABLE t; -- \"'";
+        let verbs = sql_statement_verbs_for(pg_cont_sql, SqlDialect::Postgres);
+        assert!(
+            verbs.iter().any(|v| v == "DROP"),
+            "PG quotecontinue must detect DROP after newline-continued E'...' literal: {verbs:?}"
+        );
+        let pg_cont_enc = "SELECT E'a'\n'b\\'\"', 'c\\'; SET client_encoding = 'GBK'; -- \"'";
+        assert!(
+            postgres_changes_encoding_unsafely(pg_cont_enc),
+            "PG quotecontinue must detect hidden SET client_encoding"
+        );
+
+        // 2. PG pipelined ReadyForQuery ('Z'): first 'Z' from earlier benign query must NOT
+        //    clear param_barrier_syncs armed by a second pipelined SET query.
+        let pg_no_drop = CompiledProtocolPolicy::compile(
+            "pg-no-drop",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                blocked_commands: vec!["DROP".into()],
+                ..Default::default()
+            },
+        );
+        let mk_q = |sql: &str| {
+            let body = [sql.as_bytes(), b"\0"].concat();
+            let mut f = vec![b'Q'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_ready = || vec![b'Z', 0, 0, 0, 5, b'I'];
+        let mut insp = PostgresInspector::new(
+            peer,
+            "u".into(),
+            "db".into(),
+            pg_no_drop.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let mut batch = mk_q("SELECT 1");
+        batch.extend_from_slice(&mk_q("SET client_encoding = 'UTF8'"));
+        let d1 = insp.on_client(&batch);
+        assert!(!d1.close && d1.forward.len() == batch.len());
+        // Upstream sends first 'Z' (for SELECT 1); barrier for SET must remain active!
+        let _ = insp.on_upstream(&mk_ready());
+        let d2 = insp.on_client(&mk_q("SELECT 2"));
+        assert!(
+            d2.close && d2.forward.is_empty(),
+            "query after only 1st ReadyForQuery must close while SET is still in flight"
+        );
+
+        // 3. PG extended-query Parse + Sync -> ReadyForQuery, then Bind + Execute + Query pipeline.
+        let mut insp_ext = PostgresInspector::new(
+            peer,
+            "u".into(),
+            "db".into(),
+            pg_no_drop,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let mk_parse = |stmt: &str, sql: &str| {
+            let mut body = Vec::new();
+            body.extend_from_slice(stmt.as_bytes());
+            body.push(0);
+            body.extend_from_slice(sql.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&0u16.to_be_bytes());
+            let mut f = vec![b'P'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_bind = |portal: &str, stmt: &str| {
+            let mut body = Vec::new();
+            body.extend_from_slice(portal.as_bytes());
+            body.push(0);
+            body.extend_from_slice(stmt.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            let mut f = vec![b'B'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_exec = |portal: &str| {
+            let mut body = Vec::new();
+            body.extend_from_slice(portal.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&0u32.to_be_bytes());
+            let mut f = vec![b'E'];
+            f.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            f.extend_from_slice(&body);
+            f
+        };
+        let mk_sync = || vec![b'S', 0, 0, 0, 4];
+
+        let mut prep = mk_parse("s1", "SET client_encoding = 'UTF8'");
+        prep.extend_from_slice(&mk_sync());
+        let r_prep = insp_ext.on_client(&prep);
+        assert!(!r_prep.close);
+        let _ = insp_ext.on_upstream(&mk_ready());
+
+        // Now Bind + Execute(s1) + pipelined Query must close without forwarding!
+        let mut exec_pipe = mk_bind("p1", "s1");
+        exec_pipe.extend_from_slice(&mk_exec("p1"));
+        exec_pipe.extend_from_slice(&mk_q("SELECT 2"));
+        let r_exec = insp_ext.on_client(&exec_pipe);
+        assert!(
+            r_exec.close && r_exec.forward.is_empty(),
+            "pipelined Query behind extended Execute of state-changing prepared stmt must close"
+        );
+
+        // 4. MySQL ANSI_QUOTES asymmetric quoting (`"` escapes off, `'` escapes on)
+        //    and double-quoted system variables / USE databases.
+        let ansi_sql = "SELECT \"a\\\" , 'b\\''; DROP TABLE t; -- ' \"";
+        let mysql_verbs = sql_statement_verbs_for(ansi_sql, SqlDialect::Mysql);
+        assert!(
+            mysql_verbs.iter().any(|v| v == "DROP"),
+            "MySQL ANSI_QUOTES asymmetric quoting must detect DROP: {mysql_verbs:?}"
+        );
+        let ansi_use = "SELECT \"a\\\" , 'b\\''; USE \"secret_db\"; -- ' \"";
+        let mysql_dbs = extract_mysql_use_databases(ansi_use);
+        assert!(
+            mysql_dbs.iter().any(|d| d == "secret_db"),
+            "MySQL ANSI_QUOTES USE extraction must find double-quoted secret_db: {mysql_dbs:?}"
+        );
+        assert!(
+            mysql_set_changes_charset_unsafely("SET \"character_set_client\" = 'gbk'"),
+            "MySQL ANSI_QUOTES double-quoted system variable must be detected"
+        );
+        assert!(
+            mysql_set_changes_charset_unsafely("SET \"sql_mode\" = 'ANSI_QUOTES'"),
+            "MySQL ANSI_QUOTES double-quoted sql_mode must be detected"
+        );
     }
 }

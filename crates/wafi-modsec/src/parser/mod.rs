@@ -186,21 +186,45 @@ pub fn validate_inline_secrule(rule: &str) -> Result<u64> {
             source_text: None,
         });
     }
-    if sec_rule
-        .actions
-        .iter()
-        .any(|a| matches!(a, Action::Flow(FlowAction::Chain)))
-    {
-        return Err(Error::Parse {
-            message: "chained SecRule actions are forbidden in inline rules".to_string(),
-            location: sec_rule.location.to_string(),
-            source_text: None,
-        });
-    }
     let mut rule_id: Option<u64> = None;
     let mut transforms = Vec::new();
     for action in &sec_rule.actions {
         match action {
+            Action::Flow(FlowAction::Chain | FlowAction::Skip(_) | FlowAction::SkipAfter(_)) => {
+                return Err(Error::Parse {
+                    message:
+                        "flow-altering actions (chain/skip/skipAfter) are forbidden in inline rules"
+                            .to_string(),
+                    location: sec_rule.location.to_string(),
+                    source_text: None,
+                });
+            }
+            Action::Control(_) => {
+                return Err(Error::Parse {
+                    message: "ctl: actions are forbidden in inline rules".to_string(),
+                    location: sec_rule.location.to_string(),
+                    source_text: None,
+                });
+            }
+            Action::Disruptive(
+                DisruptiveAction::Allow
+                | DisruptiveAction::AllowPhase
+                | DisruptiveAction::AllowRequest,
+            ) => {
+                return Err(Error::Parse {
+                    message: "allow actions are forbidden in inline rules".to_string(),
+                    location: sec_rule.location.to_string(),
+                    source_text: None,
+                });
+            }
+            Action::Data(DataAction::Capture) => {}
+            Action::Data(_) => {
+                return Err(Error::Parse {
+                    message: "state-mutating data actions (setvar/initcol/exec/...) are forbidden in inline rules".to_string(),
+                    location: sec_rule.location.to_string(),
+                    source_text: None,
+                });
+            }
             Action::Metadata(MetadataAction::Id(id)) => {
                 if rule_id.is_some() {
                     return Err(Error::Parse {

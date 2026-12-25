@@ -20,6 +20,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::Mode;
+use super::normalize::{canonicalize_for_guards, is_latin_letter};
 use crate::metrics::{GUARD_BATCH, GUARD_RESULTS, GUARD_SECONDS};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -144,69 +145,11 @@ fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<wafi_guard::
     Ok(model)
 }
 
-#[inline]
-fn is_fullwidth_latin(c: char) -> bool {
-    ('\u{FF21}'..='\u{FF3A}').contains(&c) || ('\u{FF41}'..='\u{FF5A}').contains(&c)
-}
-
-#[inline]
-fn is_latin_letter(c: char) -> bool {
-    c.is_alphabetic() && ((c as u32) < 0x0250 || (0x1E00..0x1F00).contains(&(c as u32)))
-}
-
-/// Fold common Cyrillic, Greek, and fullwidth Latin homoglyphs to ASCII Latin
-/// when they appear inside a mixed-script word containing genuine Latin letters.
-#[inline]
-fn fold_latin_confusable(c: char) -> Option<char> {
-    if ('\u{FF21}'..='\u{FF3A}').contains(&c) {
-        return char::from_u32((c as u32) - 0xFF21 + ('A' as u32));
-    }
-    if ('\u{FF41}'..='\u{FF5A}').contains(&c) {
-        return char::from_u32((c as u32) - 0xFF41 + ('a' as u32));
-    }
-    Some(match c {
-        'А' | 'Α' => 'A',
-        'В' | 'Β' => 'B',
-        'С' => 'C',
-        'Е' | 'Ε' => 'E',
-        'Н' | 'Η' => 'H',
-        'І' | 'Ι' => 'I',
-        'Ј' => 'J',
-        'К' | 'Κ' => 'K',
-        'М' | 'Μ' => 'M',
-        'Ν' => 'N',
-        'О' | 'Ο' => 'O',
-        'Р' | 'Ρ' => 'P',
-        'Ѕ' => 'S',
-        'Т' | 'Τ' => 'T',
-        'Х' | 'Χ' => 'X',
-        'Υ' => 'Y',
-        'Ζ' => 'Z',
-        'а' => 'a',
-        'с' => 'c',
-        'ԁ' => 'd',
-        'е' => 'e',
-        'і' | 'ι' => 'i',
-        'ј' => 'j',
-        'к' | 'κ' => 'k',
-        'о' | 'ο' => 'o',
-        'р' | 'ρ' => 'p',
-        'ѕ' => 's',
-        'ν' => 'v',
-        'ԝ' => 'w',
-        'х' | 'χ' => 'x',
-        'у' => 'y',
-        _ => return None,
-    })
-}
-
 /// Whether at least 80% of a text's letters are Latin script.
 pub fn mostly_latin(text: &str) -> bool {
     let (mut letters, mut latin) = (0usize, 0usize);
     for c in text.chars().filter(|c| c.is_alphabetic()) {
         letters += 1;
-        // Basic Latin, Latin-1, Latin Extended-A/B, IPA, and Latin
-        // Extended Additional (Vietnamese).
         if is_latin_letter(c) {
             latin += 1;
         }
@@ -214,86 +157,57 @@ pub fn mostly_latin(text: &str) -> bool {
     letters == 0 || latin * 10 >= letters * 8
 }
 
-/// When `latin_only` is enabled and `mostly_latin(text)` is false, extract any
-/// substantial embedded Latin content (and de-confuse mixed-script words) so
-/// non-Latin padding or Cyrillic/Greek homoglyph spoofing cannot suppress
-/// scoring of a Latin prompt injection while genuine non-Latin text still skips.
+/// Extract substantial embedded Latin content from canonicalized text when
+/// `latin_only` is enabled and `mostly_latin` is false, so non-Latin padding
+/// cannot suppress scoring of an embedded English prompt injection while
+/// genuine non-Latin text still skips cleanly.
 fn extract_latin_for_scoring(text: &str) -> Option<String> {
     const MIN_LATIN_LETTERS: usize = 12;
+    let canonical = canonicalize_for_guards(text);
     let mut out = String::new();
     let mut latin_letters = 0usize;
-    let mut word = String::new();
-    let mut word_has_latin = false;
     let mut last_was_space = true;
 
-    let flush_word = |word: &mut String,
-                      word_has_latin: &mut bool,
-                      out: &mut String,
-                      latin_letters: &mut usize,
-                      last_was_space: &mut bool| {
-        if word.is_empty() {
-            return;
-        }
-        if *word_has_latin {
-            if !out.is_empty() && !*last_was_space {
+    for c in canonical.chars() {
+        if is_latin_letter(c) {
+            out.push(c);
+            latin_letters += 1;
+            last_was_space = false;
+        } else if c.is_ascii_whitespace() {
+            if !last_was_space && !out.is_empty() {
                 out.push(' ');
+                last_was_space = true;
             }
-            for ch in word.chars() {
-                if is_latin_letter(ch) {
-                    out.push(ch);
-                    *latin_letters += 1;
-                } else if let Some(folded) = fold_latin_confusable(ch) {
-                    out.push(folded);
-                    *latin_letters += 1;
-                }
-            }
-            *last_was_space = false;
-        } else if !*last_was_space && !out.is_empty() {
+        } else if c.is_ascii() {
+            out.push(c);
+            last_was_space = false;
+        } else if !last_was_space && !out.is_empty() {
             out.push(' ');
-            *last_was_space = true;
-        }
-        word.clear();
-        *word_has_latin = false;
-    };
-
-    for c in text.chars() {
-        if c.is_alphabetic() {
-            if is_latin_letter(c) || is_fullwidth_latin(c) {
-                word_has_latin = true;
-            }
-            word.push(c);
-        } else {
-            flush_word(
-                &mut word,
-                &mut word_has_latin,
-                &mut out,
-                &mut latin_letters,
-                &mut last_was_space,
-            );
-            if c.is_ascii_whitespace() {
-                if !last_was_space && !out.is_empty() {
-                    out.push(' ');
-                    last_was_space = true;
-                }
-            } else if c.is_ascii() {
-                out.push(c);
-                last_was_space = false;
-            }
+            last_was_space = true;
         }
     }
-    flush_word(
-        &mut word,
-        &mut word_has_latin,
-        &mut out,
-        &mut latin_letters,
-        &mut last_was_space,
-    );
 
     let trimmed = out.trim();
     if latin_letters >= MIN_LATIN_LETTERS && !trimmed.is_empty() {
         Some(trimmed.to_string())
     } else {
         None
+    }
+}
+
+/// Prepare text for classification: always apply Unicode NFKC, invisible/tag/
+/// combining-mark stripping, and UTS #39 confusable folding BEFORE the
+/// `latin_only` check and tokenization so styled Latin, zero-width obfuscation,
+/// and homoglyphs (above or below the 80% threshold) cannot evade scoring.
+pub(crate) fn prepare_for_scoring(text: &str, latin_only: bool) -> Option<String> {
+    let canonical = canonicalize_for_guards(text);
+    if canonical.trim().is_empty() {
+        return None;
+    }
+    if latin_only && !mostly_latin(&canonical) {
+        extract_latin_for_scoring(&canonical)
+    } else {
+        Some(canonical)
     }
 }
 
@@ -462,20 +376,9 @@ impl InjectionModel {
 
     /// Classify one text, waiting at most `timeout_ms` (queueing included).
     pub async fn check(&self, text: &str) -> Verdict {
-        if text.trim().is_empty() {
+        let Some(to_score) = prepare_for_scoring(text, self.config.latin_only) else {
             GUARD_RESULTS.with_label_values(&["skipped"]).inc();
             return Verdict::Skipped;
-        }
-        let extracted;
-        let to_score = if self.config.latin_only && !mostly_latin(text) {
-            let Some(latin) = extract_latin_for_scoring(text) else {
-                GUARD_RESULTS.with_label_values(&["skipped"]).inc();
-                return Verdict::Skipped;
-            };
-            extracted = latin;
-            extracted.as_str()
-        } else {
-            text
         };
         let key: [u8; 32] = Sha256::digest(to_score.as_bytes()).into();
         if let Some((p, truncated)) = self.cache.lock().unwrap().get(&key) {
@@ -494,7 +397,7 @@ impl InjectionModel {
                 return Verdict::Unavailable("queue full".into());
             }
             state.jobs.push_back(Job {
-                text: to_score.to_string(),
+                text: to_score,
                 reply,
             });
         }
