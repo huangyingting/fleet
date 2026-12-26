@@ -445,7 +445,9 @@ fn run(engine: &ModSecurity, case: &Case, rules_text: &str) -> Run {
     let version = match &case.request.http_version {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(v) => v.to_string(),
-        None => "1.1".to_string(),
+        // As v3's runner (regression.cc): no version given, none passed,
+        // so the protocol is "HTTP/" (FULL_REQUEST_LENGTH's test counts it).
+        None => String::new(),
     };
     let method = if case.request.method.is_empty() {
         "GET"

@@ -15,7 +15,8 @@ pub struct ResponseData {
     pub body: Vec<u8>,
     /// Whether acquisition exceeded the configured body limit.
     pub outbound_data_error: bool,
-    /// Content type.
+    /// The Content-Type's media type, without parameters or surrounding
+    /// blanks (`RESPONSE_CONTENT_TYPE`).
     pub content_type: String,
     /// All observed `Content-Type` header values (preserving duplicates).
     pub content_types: Vec<String>,
@@ -48,10 +49,13 @@ impl ResponseData {
     pub fn add_header_raw(&mut self, name: &str, value: &str, invalid_utf8: bool) {
         self.headers.add(name.to_lowercase(), value.to_string());
 
-        // Track content-type (retain every value so duplicate or non-UTF-8
-        // Content-Type headers cannot mask an inspectable MIME type).
+        // RESPONSE_CONTENT_TYPE is the media type alone, without its
+        // parameters or the spaces and tabs around it, as v3.0.19 sets it.
+        // Every raw value is kept too, so duplicate or non-UTF-8
+        // Content-Type headers cannot mask an inspectable MIME type.
         if name.eq_ignore_ascii_case("content-type") {
-            self.content_type = value.to_string();
+            let media = value.split(';').next().unwrap_or("");
+            self.content_type = media.trim_matches([' ', '\t']).to_string();
             self.content_types.push(value.to_string());
             if invalid_utf8 {
                 self.has_invalid_content_type = true;

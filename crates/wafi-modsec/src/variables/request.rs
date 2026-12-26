@@ -87,6 +87,9 @@ pub struct RequestData {
     pub body_error: Option<String>,
     /// Request body.
     pub body: Vec<u8>,
+    /// Phase 2 has begun: `Some(whether the body is part of FULL_REQUEST)`
+    /// (it is when body access is on, as v3 keeps no body otherwise).
+    pub(crate) full_request: Option<bool>,
     /// Whether acquisition exceeded the configured body limit.
     pub inbound_data_error: bool,
     /// Client IP address.
@@ -99,12 +102,14 @@ pub struct RequestData {
     pub server_addr: String,
     /// Server port.
     pub server_port: u16,
-    /// `SecArgumentsLimit` and `SecRequestBodyNoFilesLimit`, set by the
-    /// transaction before the request is read.
+    /// `SecArgumentsLimit`, `SecRequestBodyNoFilesLimit` and
+    /// `SecArgumentSeparator`, set by the transaction before the request is
+    /// read.
     pub limits: BodyLimits,
 }
 
-/// `SecArgumentsLimit` and `SecRequestBodyNoFilesLimit`, when set.
+/// `SecArgumentsLimit`, `SecRequestBodyNoFilesLimit`,
+/// `SecRequestBodyJsonDepthLimit` and `SecArgumentSeparator`, when set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BodyLimits {
     /// Most arguments, query and body together (v3 counts `ARGS`); the ones
@@ -115,6 +120,9 @@ pub struct BodyLimits {
     pub no_files: Option<usize>,
     /// `SecRequestBodyJsonDepthLimit`: most nested JSON arrays and objects.
     pub json_depth: Option<usize>,
+    /// `SecArgumentSeparator`: what separates the arguments of a query
+    /// string and of a urlencoded body (an ASCII byte; `&` when unset).
+    pub argument_separator: Option<u8>,
 }
 
 impl RequestData {
@@ -161,8 +169,56 @@ impl RequestData {
         self.protocol = protocol.to_string();
     }
 
-    /// Add a request header.
+    /// The request line as it arrived (`REQUEST_LINE`).
+    pub fn request_line(&self) -> String {
+        let uri = if self.uri_raw.is_empty() {
+            &self.uri
+        } else {
+            &self.uri_raw
+        };
+        format!("{} {} {}", self.method, uri, self.protocol)
+    }
+
+    /// `FULL_REQUEST`, from phase 2 on, as v3.0.19 builds it: the request
+    /// line, a blank line, a `name: value` line per header, a blank line,
+    /// and the body (when body access is on). Built when a rule asks, not
+    /// for every request.
+    pub fn full_request(&self) -> Option<String> {
+        let with_body = self.full_request?;
+        let mut out = self.request_line();
+        out.push_str("\n\n");
+        for (name, value) in self.headers.all() {
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push('\n');
+        }
+        out.push('\n');
+        if with_body {
+            out.push_str(&self.body_str());
+        }
+        Some(out)
+    }
+
+    /// `FULL_REQUEST_LENGTH`: its length in bytes, the body counted as it
+    /// arrived.
+    pub fn full_request_length(&self) -> Option<usize> {
+        let with_body = self.full_request?;
+        let headers: usize = self
+            .headers
+            .all()
+            .into_iter()
+            .map(|(name, value)| name.len() + 2 + value.len() + 1)
+            .sum();
+        let body = if with_body { self.body.len() } else { 0 };
+        Some(self.request_line().len() + 2 + headers + 1 + body)
+    }
+
+    /// Add a request header. Spaces and tabs around the value are not part
+    /// of it (RFC 9110 §5.5) and are dropped before it is stored or used,
+    /// as v3.0.19 does.
     pub fn add_header(&mut self, name: &str, value: &str) {
+        let value = value.trim_matches([' ', '\t']);
         let lower = name.to_lowercase();
         if lower == "cookie" {
             self.parse_cookie_header(value);
@@ -203,7 +259,8 @@ impl RequestData {
     /// Parse query string into args_get.
     fn parse_query_string(&mut self, qs: &str) {
         let mut room = self.argument_room();
-        for pair in qs.split('&') {
+        let separator = self.argument_separator();
+        for pair in qs.split(separator) {
             if pair.is_empty() {
                 continue;
             }
@@ -229,6 +286,10 @@ impl RequestData {
 
     /// How many more arguments SecArgumentsLimit allows (v3 counts `ARGS`,
     /// the query's and the body's together).
+    fn argument_separator(&self) -> char {
+        char::from(self.limits.argument_separator.unwrap_or(b'&'))
+    }
+
     fn argument_room(&self) -> usize {
         self.limits.arguments.map_or(usize::MAX, |limit| {
             limit.saturating_sub(self.args_get.count() + self.args_post.count())
@@ -347,7 +408,8 @@ impl RequestData {
         }
         let body_str = self.body_str();
         let mut room = self.argument_room();
-        for pair in body_str.split('&') {
+        let separator = self.argument_separator();
+        for pair in body_str.split(separator) {
             if pair.is_empty() {
                 continue;
             }
@@ -1246,7 +1308,7 @@ mod tests {
         req.limits = BodyLimits {
             arguments,
             no_files,
-            json_depth: None,
+            ..BodyLimits::default()
         };
         req.append_body(body);
         req

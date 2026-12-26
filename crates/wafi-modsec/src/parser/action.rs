@@ -339,6 +339,13 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
     Ok(action)
 }
 
+/// `s` without one pair of single quotes around it.
+fn single_quoted(s: &str) -> &str {
+    s.strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .unwrap_or(s)
+}
+
 fn parse_action(input: &str) -> Result<Action> {
     let input = input.trim();
 
@@ -485,9 +492,10 @@ fn parse_action(input: &str) -> Result<Action> {
             Ok(Action::Metadata(MetadataAction::Ver(ver.to_string())))
         }
         "maturity" => {
+            // v3 takes `maturity:'9'` (CRS 3 wrote it so), as `accuracy`.
             let mat: u8 = argument
                 .as_ref()
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| single_quoted(s).parse().ok())
                 .ok_or_else(|| Error::InvalidActionArgument {
                     action: "maturity".to_string(),
                     message: "invalid maturity".to_string(),
@@ -497,7 +505,7 @@ fn parse_action(input: &str) -> Result<Action> {
         "accuracy" => {
             let acc: u8 = argument
                 .as_ref()
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| single_quoted(s).parse().ok())
                 .ok_or_else(|| Error::InvalidActionArgument {
                     action: "accuracy".to_string(),
                     message: "invalid accuracy".to_string(),

@@ -476,6 +476,19 @@ impl Parser {
                 self.parse_body_limit(lexer, Directive::SecRequestBodyNoFilesLimit)
             }
             "secargumentslimit" => self.parse_body_limit(lexer, Directive::SecArgumentsLimit),
+            "secargumentseparator" => {
+                // As v3.0.19 reads it: the rest of the line, blanks and a CR
+                // after it dropped, and quotes around it; one character
+                // left, or the load fails (so `; # comment` is refused
+                // rather than read as `;`).
+                match lexer.remaining_argument().as_bytes() {
+                    [separator] => Ok(Directive::SecArgumentSeparator(*separator)),
+                    _ => Err(Error::parse(
+                        "Argument separator should be set to a single character.",
+                        self.location.to_string(),
+                    )),
+                }
+            }
             "secrequestbodyjsondepthlimit" => {
                 self.parse_body_limit(lexer, Directive::SecRequestBodyJsonDepthLimit)
             }

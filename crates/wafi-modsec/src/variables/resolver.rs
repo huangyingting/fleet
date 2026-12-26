@@ -350,16 +350,17 @@ impl<'a> VariableResolver<'a> {
                 // The request line as it arrived. CRS 920100 tests this with a
                 // negated regex, so leaving it unresolved made that rule match
                 // every request rather than none.
-                let uri = if request.uri_raw.is_empty() {
-                    &request.uri
-                } else {
-                    &request.uri_raw
-                };
-                scalar(
-                    visit,
-                    "REQUEST_LINE",
-                    format!("{} {} {}", request.method, uri, request.protocol),
-                )
+                scalar(visit, "REQUEST_LINE", request.request_line())
+            }
+            VariableName::FullRequest => {
+                if let Some(full) = request.full_request() {
+                    scalar(visit, "FULL_REQUEST", full)
+                }
+            }
+            VariableName::FullRequestLength => {
+                if let Some(length) = request.full_request_length() {
+                    scalar(visit, "FULL_REQUEST_LENGTH", length.to_string())
+                }
             }
             VariableName::RequestBasename => {
                 // Final path segment. ModSecurity splits on both separators, so

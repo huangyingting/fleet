@@ -49,6 +49,9 @@ pub enum Directive {
     SecRequestBodyNoFilesLimit(usize),
     /// SecArgumentsLimit: most arguments, query and body together.
     SecArgumentsLimit(usize),
+    /// SecArgumentSeparator: the byte between arguments of a query string
+    /// or a urlencoded body (`&` unless set).
+    SecArgumentSeparator(u8),
     /// SecRequestBodyJsonDepthLimit: most nested JSON arrays and objects.
     SecRequestBodyJsonDepthLimit(usize),
     /// SecResponseBodyLimit directive.

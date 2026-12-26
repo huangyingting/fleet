@@ -220,6 +220,16 @@ const CONNECTION_HEADERS: [&str; 5] = [
 /// Returns the validated `Content-Length` if present.
 fn validate_h3_request_headers(req: &http::Request<()>) -> Result<Option<u64>, &'static str> {
     let headers = req.headers();
+    // Field values follow RFC 9110 §5.5 in HTTP/3 too: no spaces or tabs
+    // around them (HTTP/2 refuses those, and HTTP/1.1 trims them). Refused
+    // here, a value like "\tapplication/json" reaches no check that reads
+    // it untrimmed.
+    if headers
+        .values()
+        .any(|v| !wafi_http::h2::is_valid_header_value(v.as_bytes()))
+    {
+        return Err("invalid HTTP/3 header value");
+    }
     for name in CONNECTION_HEADERS {
         if headers.contains_key(name) {
             return Err("forbidden HTTP/3 connection header");
@@ -489,4 +499,41 @@ where
         .await
         .map_err(|_| anyhow::anyhow!("HTTP/3 response finish timed out"))??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_h3_request_headers;
+
+    fn request(name: &str, value: &str) -> http::Request<()> {
+        http::Request::builder()
+            .uri("https://example.com/")
+            .header(name, value)
+            .body(())
+            .unwrap()
+    }
+
+    #[test]
+    fn header_values_with_surrounding_blanks_are_refused() {
+        for value in [
+            "\tapplication/json",
+            " application/json",
+            "application/json ",
+            "a\t",
+        ] {
+            assert_eq!(
+                validate_h3_request_headers(&request("content-type", value)),
+                Err("invalid HTTP/3 header value"),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            validate_h3_request_headers(&request("content-type", "application/json")),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_h3_request_headers(&request("x-test", "a \t b")),
+            Ok(None)
+        );
+    }
 }

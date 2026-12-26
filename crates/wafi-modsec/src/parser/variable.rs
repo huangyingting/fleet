@@ -415,6 +415,8 @@ impl VariableName {
             | VariableName::RequestBasename
             | VariableName::PathInfo
             | VariableName::RequestLine
+            | VariableName::FullRequest
+            | VariableName::FullRequestLength
             | VariableName::RequestMethod
             | VariableName::RequestProtocol
             | VariableName::RequestHeaders
@@ -500,9 +502,7 @@ impl VariableName {
             | VariableName::OutboundAnomalyScore
             | VariableName::WebserverErrorLog
             | VariableName::HighestSeverity
-            | VariableName::StatusLine
-            | VariableName::FullRequest
-            | VariableName::FullRequestLength => false,
+            | VariableName::StatusLine => false,
         }
     }
 }

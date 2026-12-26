@@ -537,10 +537,11 @@ impl Transaction {
         // ctl:requestBodyAccess=Off, typically set in phase 1, suppresses body
         // parsing entirely. Phase 2 rules still run; they just find no ARGS_POST
         // or FILES, which is what disabling body access means.
-        if !self
+        let body_access = self
             .controls
-            .request_body_access_with_default(self.ruleset.body_config().request_access)
-        {
+            .request_body_access_with_default(self.ruleset.body_config().request_access);
+        self.request.full_request = Some(body_access);
+        if !body_access {
             self.decide_body_variable();
             self.run_phase(Phase::RequestBody)?;
             return Ok(());
