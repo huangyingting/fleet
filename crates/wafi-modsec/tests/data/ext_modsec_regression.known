@@ -92,3 +92,6 @@ modsecurity-v3.0.14	issue-1844.json	6	deviation	`block` with no SecDefaultAction
 modsecurity-v3.0.14	variable-SESSIONID.json	1	deviation	a lone `%` in an action's text is kept; v3's scanner drops it (`setsid:%{...}%`)
 modsecurity-v3.0.14	variable-USERID.json	1	deviation	a lone `%` in an action's text is kept; v3's scanner drops it (`setsid:%{...}%`)
 modsecurity	variable-RESPONSE_CONTENT_TYPE-whitespace.json	1	deviation	a malformed response Content-Type (a media type of only blanks) has its body inspected (fails closed); v3 leaves it uninspected
+modsecurity	request-body-parser-multipart-unquoted-boundary.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING
+modsecurity	variable-MULTIPART_STRICT_ERROR.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING
+modsecurity-v3.0.14	variable-MULTIPART_STRICT_ERROR.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING
