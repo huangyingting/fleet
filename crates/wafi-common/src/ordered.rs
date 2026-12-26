@@ -2,7 +2,7 @@
 //! foldhash) for the WAF's collections: the entries in a `Vec`, in
 //! insertion order (which rules observe), each with its key's hash, keyed
 //! by [`FastState`] so request keys cannot be chosen to collide. Up to
-//! [`SMALL`] entries (most collections) a lookup scans those hashes; past
+//! eight entries (most collections) a lookup scans those hashes; past
 //! that, an open-addressed table of positions finds them. Removal keeps the
 //! order of the rest (indexmap's `shift_remove`) and rebuilds the table,
 //! rare as it is (`setvar:!`).

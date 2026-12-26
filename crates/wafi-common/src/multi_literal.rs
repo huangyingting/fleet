@@ -19,12 +19,10 @@
 //!
 //! A search reports each output it passes ([`MultiLiteral::scan`]); the
 //! caller maps an output to what it needs (the WAF: the rules its strings
-//! serve, OR'd into a bitmask) with the table [`MultiLiteral::outputs`]
-//! describes. Sets whose DFA would exceed a budget are kept as an NFA: its
+//! serve, OR'd into a bitmask) by the strings [`MultiLiteral::output`]
+//! lists. Sets whose DFA would exceed a budget are kept as an NFA: its
 //! shallow states (as many as the budget takes) with DFA rows, the deeper
 //! ones with their trie edges and failure links. Slower, much smaller.
-
-use std::collections::VecDeque;
 
 /// The default most bytes a DFA's transitions take before an NFA is used.
 pub const DEFAULT_DFA_BUDGET: usize = 8 << 20;
@@ -34,8 +32,10 @@ pub const DEFAULT_DFA_BUDGET: usize = 8 << 20;
 pub struct MultiLiteral {
     /// Byte to class, after case folding.
     classes: [u8; 256],
-    /// The strings' ids ending at each output, by output id.
-    outputs: Vec<Vec<u32>>,
+    /// The strings' ids of each output, output `o`'s in
+    /// `output_ids[output_starts[o]..output_starts[o + 1]]`.
+    output_ids: Vec<u32>,
+    output_starts: Vec<u32>,
     /// The ids of the empty strings among the strings (found everywhere).
     empty: Vec<u32>,
     engine: Engine,
@@ -82,20 +82,35 @@ struct Nfa {
 
 const NONE: u32 = u32::MAX;
 
-/// The trie the automata are made from.
+/// The trie the automata are made from, breadth first, in flat arrays.
 struct Trie {
-    /// Children, `(class, node)`, unsorted.
-    children: Vec<Vec<(u8, u32)>>,
-    /// Strings ending at each node.
-    ends: Vec<Vec<u32>>,
+    /// Each node's first child and next sibling (`NONE` for none), and the
+    /// class of the edge into it.
+    first_child: Vec<u32>,
+    next_sibling: Vec<u32>,
+    class: Vec<u8>,
+    /// Each node's failure link: the node of its longest proper suffix.
+    fail: Vec<u32>,
+    /// The nodes breadth first, the root first; a node's failure link comes
+    /// before it.
+    order: Vec<u32>,
 }
 
 impl Trie {
     fn child(&self, node: u32, class: u8) -> Option<u32> {
-        self.children[node as usize]
-            .iter()
-            .find(|&&(c, _)| c == class)
-            .map(|&(_, n)| n)
+        self.children(node)
+            .find(|&child| self.class[child as usize] == class)
+    }
+
+    fn children(&self, node: u32) -> impl Iterator<Item = u32> + '_ {
+        let mut child = self.first_child[node as usize];
+        std::iter::from_fn(move || {
+            let this = child;
+            (this != NONE).then(|| {
+                child = self.next_sibling[this as usize];
+                this
+            })
+        })
     }
 }
 
@@ -123,17 +138,14 @@ impl MultiLiteral {
                 b
             }
         };
-        let patterns: Vec<Vec<u8>> = patterns
-            .into_iter()
-            .map(|p| p.as_ref().iter().map(|&b| fold(b)).collect())
-            .collect();
+        let patterns: Vec<P> = patterns.into_iter().collect();
 
         // A class for each byte the strings use (folded), class 0 for the
         // rest.
         let mut used = [false; 256];
         for p in &patterns {
-            for &b in p {
-                used[b as usize] = true;
+            for &b in p.as_ref() {
+                used[fold(b) as usize] = true;
             }
         }
         let mut class_of_byte = [0u8; 256];
@@ -153,103 +165,112 @@ impl MultiLiteral {
         }
         let class_count = count.min(256);
 
-        // The trie.
+        // The trie; the strings ending at a node, a list through
+        // `next_end` (the last given first).
         let mut trie = Trie {
-            children: vec![Vec::new()],
-            ends: vec![Vec::new()],
+            first_child: vec![NONE],
+            next_sibling: vec![NONE],
+            class: vec![0],
+            fail: Vec::new(),
+            order: Vec::new(),
         };
+        let mut first_end = vec![NONE];
+        let mut next_end = vec![NONE; patterns.len()];
         let mut empty = Vec::new();
         for (id, p) in patterns.iter().enumerate() {
+            let p = p.as_ref();
             if p.is_empty() {
                 empty.push(id as u32);
                 continue;
             }
             let mut node = 0u32;
             for &b in p {
-                let class = class_of_byte[b as usize];
+                let class = classes[b as usize];
                 node = match trie.child(node, class) {
                     Some(next) => next,
                     None => {
-                        let next = trie.children.len() as u32;
-                        trie.children.push(Vec::new());
-                        trie.ends.push(Vec::new());
-                        trie.children[node as usize].push((class, next));
+                        let next = trie.first_child.len() as u32;
+                        trie.first_child.push(NONE);
+                        trie.next_sibling.push(trie.first_child[node as usize]);
+                        trie.class.push(class);
+                        first_end.push(NONE);
+                        trie.first_child[node as usize] = next;
                         next
                     }
                 };
             }
-            trie.ends[node as usize].push(id as u32);
+            next_end[id] = first_end[node as usize];
+            first_end[node as usize] = id as u32;
         }
 
-        // Failure links, breadth first; each node's output closed over its
-        // failure chain.
-        let n = trie.children.len();
-        let mut fail = vec![0u32; n];
-        let mut order = Vec::with_capacity(n);
-        let mut queue: VecDeque<u32> = VecDeque::new();
-        for &(_, child) in &trie.children[0] {
-            queue.push_back(child);
-        }
-        while let Some(node) = queue.pop_front() {
-            order.push(node);
-            for &(class, child) in &trie.children[node as usize] {
-                let mut f = fail[node as usize];
-                let target = loop {
-                    if let Some(next) = trie.child(f, class) {
-                        break next;
-                    }
-                    if f == 0 {
-                        break 0;
-                    }
-                    f = fail[f as usize];
-                };
-                fail[child as usize] = if target == child { 0 } else { target };
-                queue.push_back(child);
+        // Failure links, breadth first.
+        let n = trie.first_child.len();
+        trie.fail = vec![0u32; n];
+        trie.order = Vec::with_capacity(n);
+        trie.order.push(0);
+        let mut at = 0;
+        while at < trie.order.len() {
+            let node = trie.order[at];
+            at += 1;
+            let mut child = trie.first_child[node as usize];
+            while child != NONE {
+                if node != 0 {
+                    let class = trie.class[child as usize];
+                    let mut f = trie.fail[node as usize];
+                    trie.fail[child as usize] = loop {
+                        if let Some(next) = trie.child(f, class) {
+                            break next;
+                        }
+                        if f == 0 {
+                            break 0;
+                        }
+                        f = trie.fail[f as usize];
+                    };
+                }
+                trie.order.push(child);
+                child = trie.next_sibling[child as usize];
             }
         }
-        // Longest first, then in the order given: the string `find` reports.
-        let order_strings = |set: &mut Vec<u32>| {
-            set.sort_unstable_by_key(|&id| (std::cmp::Reverse(patterns[id as usize].len()), id));
-            set.dedup();
-        };
-        let mut closed: Vec<Vec<u32>> = trie.ends.clone();
-        for &node in &order {
-            let f = fail[node as usize] as usize;
-            if !closed[f].is_empty() {
-                let inherited = closed[f].clone();
-                closed[node as usize].extend(inherited);
-            }
-            order_strings(&mut closed[node as usize]);
-        }
-        // Output ids, one per distinct set.
-        let mut outputs: Vec<Vec<u32>> = Vec::new();
-        let mut output_index: std::collections::HashMap<Vec<u32>, u32> = Default::default();
+
+        // Outputs. A node ending no string has its failure node's; one
+        // ending strings has its own: those strings (all alike, in the
+        // order given), then its failure node's, all shorter. So each
+        // output lists its strings longest first, then in the order given
+        // (what `find` reports first), and no two are alike.
+        let mut output_ids = Vec::new();
+        let mut output_starts = vec![0u32];
         let mut output_of_node = vec![NONE; n];
-        for (node, set) in closed.into_iter().enumerate() {
-            if set.is_empty() {
+        for &node in &trie.order[1..] {
+            let inherited = output_of_node[trie.fail[node as usize] as usize];
+            if first_end[node as usize] == NONE {
+                output_of_node[node as usize] = inherited;
                 continue;
             }
-            let id = *output_index.entry(set.clone()).or_insert_with(|| {
-                outputs.push(set);
-                outputs.len() as u32 - 1
-            });
-            output_of_node[node] = id;
+            let from = output_ids.len();
+            let mut id = first_end[node as usize];
+            while id != NONE {
+                output_ids.push(id);
+                id = next_end[id as usize];
+            }
+            output_ids[from..].reverse();
+            if inherited != NONE {
+                let (start, end) = (
+                    output_starts[inherited as usize] as usize,
+                    output_starts[inherited as usize + 1] as usize,
+                );
+                output_ids.extend_from_within(start..end);
+            }
+            output_of_node[node as usize] = output_starts.len() as u32 - 1;
+            output_starts.push(output_ids.len() as u32);
         }
 
         let stride = class_count.next_power_of_two();
         let engine = if n.saturating_mul(stride).saturating_mul(4) <= dfa_budget {
-            Engine::Dfa(Dfa::build(
-                &trie,
-                &fail,
-                &output_of_node,
-                class_count,
-                stride,
-            ))
+            Engine::Dfa(Dfa::build(&trie, &output_of_node, class_count, stride))
         } else {
             let dense = (dfa_budget / (stride * 4)).clamp(1, n);
             Engine::Nfa(Nfa::build(
                 &trie,
-                &fail,
                 &output_of_node,
                 class_count,
                 stride,
@@ -258,16 +279,25 @@ impl MultiLiteral {
         };
         Self {
             classes,
-            outputs,
+            output_ids,
+            output_starts,
             empty,
             engine,
         }
     }
 
-    /// The strings (by their position in the list given) each output
+    /// How many outputs there are (their ids are `0..output_count()`).
+    pub fn output_count(&self) -> usize {
+        self.output_starts.len() - 1
+    }
+
+    /// The strings (by their position in the list given) output `output`
     /// stands for, the longest first, then in the order given.
-    pub fn outputs(&self) -> &[Vec<u32>] {
-        &self.outputs
+    #[inline]
+    pub fn output(&self, output: u32) -> &[u32] {
+        let output = output as usize;
+        &self.output_ids
+            [self.output_starts[output] as usize..self.output_starts[output + 1] as usize]
     }
 
     /// Whether the automaton is a DFA (else an NFA, over budget).
@@ -277,7 +307,7 @@ impl MultiLiteral {
 
     /// Bytes the automaton takes, about.
     pub fn memory_usage(&self) -> usize {
-        let outputs: usize = self.outputs.iter().map(|o| o.len() * 4 + 24).sum();
+        let outputs = self.output_ids.len() * 4 + self.output_starts.len() * 4;
         outputs
             + match &self.engine {
                 Engine::Dfa(d) => d.transitions.len() * 4 + d.output_of.len() * 4,
@@ -316,7 +346,7 @@ impl MultiLiteral {
             first = Some(out);
             true
         });
-        first.map(|out| self.outputs[out as usize][0])
+        first.map(|out| self.output(out)[0])
     }
 
     /// Whether `haystack` holds any of the strings.
@@ -366,13 +396,13 @@ impl MultiLiteral {
 
     /// The ids of the strings `haystack` holds, sorted, each once.
     pub fn find_all(&self, haystack: &[u8]) -> Vec<u32> {
-        let mut seen = vec![false; self.outputs.len()];
+        let mut seen = vec![false; self.output_count()];
         self.scan(haystack, |out| seen[out as usize] = true);
         let mut ids: Vec<u32> = seen
             .iter()
             .enumerate()
             .filter(|(_, s)| **s)
-            .flat_map(|(out, _)| self.outputs[out].iter().copied())
+            .flat_map(|(out, _)| self.output(out as u32).iter().copied())
             .chain(self.empty.iter().copied())
             .collect();
         ids.sort_unstable();
@@ -382,15 +412,9 @@ impl MultiLiteral {
 }
 
 impl Dfa {
-    fn build(
-        trie: &Trie,
-        fail: &[u32],
-        output_of_node: &[u32],
-        class_count: usize,
-        stride: usize,
-    ) -> Self {
-        let n = trie.children.len();
-        // Matching states last: the new number of each node.
+    fn build(trie: &Trie, output_of_node: &[u32], class_count: usize, stride: usize) -> Self {
+        let n = trie.first_child.len();
+        // Matching states last: the row of each node.
         let mut renumber = vec![0u32; n];
         let mut next = 0u32;
         for (node, out) in output_of_node.iter().enumerate() {
@@ -411,29 +435,17 @@ impl Dfa {
         debug_assert_eq!(renumber[0], 0);
         let shift = stride.trailing_zeros();
         let mut transitions = vec![0u32; n * stride];
-        // Rows in breadth-first order of the nodes, so a node's failure row
-        // is complete when it is read.
-        let mut queue: VecDeque<u32> = VecDeque::from([0u32]);
-        let mut seen = vec![false; n];
-        seen[0] = true;
-        while let Some(node) = queue.pop_front() {
+        // Rows breadth first, so a node's failure row is complete when it
+        // is read.
+        for &node in &trie.order {
             let row = renumber[node as usize] as usize * stride;
-            for class in 0..class_count {
-                let target = match trie.child(node, class as u8) {
-                    Some(child) => {
-                        if !seen[child as usize] {
-                            seen[child as usize] = true;
-                            queue.push_back(child);
-                        }
-                        renumber[child as usize] << shift
-                    }
-                    None if node == 0 => 0,
-                    None => {
-                        let f = fail[node as usize];
-                        transitions[renumber[f as usize] as usize * stride + class]
-                    }
-                };
-                transitions[row + class] = target;
+            if node != 0 {
+                let fail = renumber[trie.fail[node as usize] as usize] as usize * stride;
+                transitions.copy_within(fail..fail + class_count, row);
+            }
+            for child in trie.children(node) {
+                transitions[row + trie.class[child as usize] as usize] =
+                    renumber[child as usize] << shift;
             }
         }
         let mut output_of = vec![NONE; n - first_match_row as usize];
@@ -454,51 +466,38 @@ impl Dfa {
 impl Nfa {
     fn build(
         trie: &Trie,
-        fail: &[u32],
         output_of_node: &[u32],
         class_count: usize,
         stride: usize,
         dense_count: usize,
     ) -> Self {
-        let n = trie.children.len();
-        // Breadth first: the node of each state, the state of each node.
-        let mut node_of = Vec::with_capacity(n);
-        node_of.push(0u32);
-        let mut at = 0;
-        while at < node_of.len() {
-            let node = node_of[at] as usize;
-            let mut children = trie.children[node].clone();
-            children.sort_unstable();
-            node_of.extend(children.iter().map(|&(_, child)| child));
-            at += 1;
-        }
+        let n = trie.first_child.len();
+        // States breadth first.
         let mut state_of = vec![0u32; n];
-        for (state, &node) in node_of.iter().enumerate() {
+        for (state, &node) in trie.order.iter().enumerate() {
             state_of[node as usize] = state as u32;
         }
         let shift = stride.trailing_zeros();
         // Dense rows in order, so a failure row (a shallower state's) is
         // complete when it is read.
         let mut dense = vec![0u32; dense_count * stride];
-        for (state, &node) in node_of.iter().take(dense_count).enumerate() {
-            for class in 0..class_count {
-                dense[state * stride + class] = match trie.child(node, class as u8) {
-                    Some(child) => state_of[child as usize],
-                    None if node == 0 => 0,
-                    None => {
-                        let f = state_of[fail[node as usize] as usize] as usize;
-                        dense[f * stride + class]
-                    }
-                };
+        for (state, &node) in trie.order.iter().take(dense_count).enumerate() {
+            let row = state * stride;
+            if node != 0 {
+                let fail = state_of[trie.fail[node as usize] as usize] as usize * stride;
+                dense.copy_within(fail..fail + class_count, row);
+            }
+            for child in trie.children(node) {
+                dense[row + trie.class[child as usize] as usize] = state_of[child as usize];
             }
         }
         let mut starts = Vec::with_capacity(n - dense_count + 1);
         let mut classes = Vec::new();
         let mut targets = Vec::new();
-        for &node in &node_of[dense_count..] {
+        for &node in &trie.order[dense_count..] {
             starts.push(classes.len() as u32);
-            for &(class, child) in &trie.children[node as usize] {
-                classes.push(class);
+            for child in trie.children(node) {
+                classes.push(trie.class[child as usize]);
                 targets.push(state_of[child as usize]);
             }
         }
@@ -510,11 +509,13 @@ impl Nfa {
             starts,
             classes,
             targets,
-            fail: node_of
+            fail: trie
+                .order
                 .iter()
-                .map(|&node| state_of[fail[node as usize] as usize])
+                .map(|&node| state_of[trie.fail[node as usize] as usize])
                 .collect(),
-            output_of: node_of
+            output_of: trie
+                .order
                 .iter()
                 .map(|&node| output_of_node[node as usize])
                 .collect(),

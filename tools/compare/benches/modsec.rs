@@ -218,9 +218,9 @@ fn multi_literal(c: &mut Criterion) {
                 }
             }
             let ours = MultiLiteral::new(list.iter().map(|(s, _)| s), true);
-            let mut output_serves = vec![0u64; ours.outputs().len() * words];
-            for (out, ids) in ours.outputs().iter().enumerate() {
-                for &id in ids {
+            let mut output_serves = vec![0u64; ours.output_count() * words];
+            for out in 0..ours.output_count() {
+                for &id in ours.output(out as u32) {
                     for w in 0..words {
                         output_serves[out * words + w] |= serves[id as usize * words + w];
                     }

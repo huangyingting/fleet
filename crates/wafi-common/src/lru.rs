@@ -295,7 +295,7 @@ impl Default for FastState {
 }
 
 impl FastState {
-    /// The hash of `bytes` by themselves ([`Hash`](std::hash::Hash) for a
+    /// The hash of `bytes` by themselves ([`std::hash::Hash`] for a
     /// string adds a terminator, another fold). As foldhash does: the
     /// length rotates a key (so data cannot cancel it, whatever the keys),
     /// then one fold up to 16 bytes.

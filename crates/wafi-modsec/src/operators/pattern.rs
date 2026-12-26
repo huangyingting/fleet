@@ -141,6 +141,9 @@ fn parse(pattern: &str) -> std::result::Result<(regex_syntax::hir::Hir, Syntax),
 const MIN_LITERAL: usize = 2;
 /// The most strings [`required_literals`] offers.
 const MAX_LITERALS: usize = 1024;
+/// Up to how many strings [`required_literals`] compares in pairs, finding
+/// those that hold another; more are searched with an automaton.
+const PAIRWISE_LITERALS: usize = 32;
 /// How deep [`required_literals`] looks into nested groups.
 const LITERAL_DEPTH: usize = 6;
 
@@ -279,19 +282,45 @@ fn literal_set(hir: &Hir, depth: usize) -> Option<(usize, Vec<Box<[u8]>>)> {
             if shortest < MIN_LITERAL {
                 return None;
             }
-            let mut kept: Vec<Box<[u8]>> = Vec::with_capacity(set.len().min(MAX_LITERALS));
-            for literal in set {
-                if !kept
-                    .iter()
-                    .any(|shorter| memchr::memmem::find(&literal, shorter).is_some())
-                {
-                    // Too many: given up on before comparing the rest.
-                    if kept.len() == MAX_LITERALS {
+            // A string holding a kept one is left out (one holding a dropped
+            // one holds what that one held). Few strings are compared in
+            // pairs; for many, one pass of an automaton of the set over each
+            // finds the others it holds, all shorter (the set has no
+            // duplicates), so already decided.
+            let search =
+                (set.len() > PAIRWISE_LITERALS).then(|| MultiLiteral::with_budget(&set, false, 0));
+            let mut kept = vec![false; set.len()];
+            let mut count = 0;
+            for (i, literal) in set.iter().enumerate() {
+                let redundant = match &search {
+                    Some(search) => {
+                        let mut redundant = false;
+                        search.scan(literal, |output| {
+                            redundant |= search
+                                .output(output)
+                                .iter()
+                                .any(|&other| kept[other as usize]);
+                        });
+                        redundant
+                    }
+                    None => set[..i].iter().zip(&kept).any(|(shorter, &kept)| {
+                        kept && memchr::memmem::find(literal, shorter).is_some()
+                    }),
+                };
+                if !redundant {
+                    // Too many: given up on before looking at the rest.
+                    if count == MAX_LITERALS {
                         return None;
                     }
-                    kept.push(literal);
+                    kept[i] = true;
+                    count += 1;
                 }
             }
+            let kept: Vec<Box<[u8]>> = set
+                .into_iter()
+                .zip(kept)
+                .filter_map(|(literal, kept)| kept.then_some(literal))
+                .collect();
             Some((shortest, kept))
         })
         .max_by_key(|(shortest, set)| (*shortest, std::cmp::Reverse(set.len())))

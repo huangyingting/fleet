@@ -143,9 +143,9 @@ pub(super) fn prepare<'a>(
             // A DFA: a pass over a value costs a table lookup a byte. One
             // larger than MAX_DFA is an NFA, slower and much smaller.
             let searcher = MultiLiteral::with_budget(strings.iter().map(|(s, _)| s), true, MAX_DFA);
-            let mut serves = vec![0u64; searcher.outputs().len() * words];
-            for (output, ids) in searcher.outputs().iter().enumerate() {
-                for &id in ids {
+            let mut serves = vec![0u64; searcher.output_count() * words];
+            for output in 0..searcher.output_count() {
+                for &id in searcher.output(output as u32) {
                     for &slot in &strings[id as usize].1 {
                         serves[output * words + slot as usize / 64] |= 1 << (slot % 64);
                     }
