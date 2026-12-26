@@ -52,6 +52,15 @@ pub enum Directive {
     /// SecWebAppId: the application name persistent collections are kept
     /// under (`WEBAPPID`).
     SecWebAppId(String),
+    /// SecDataset (Coraza): a named list of entries in the configuration,
+    /// for `@pmFromDataset` and `@ipMatchFromDataset`. The parser resolves
+    /// the operators; the directive itself does nothing.
+    SecDataset {
+        /// The list's name.
+        name: String,
+        /// Its entries, trimmed, blanks and comments left out.
+        entries: Vec<String>,
+    },
     /// SecCollectionTimeout: seconds a persistent collection's record lives
     /// after it was last written.
     SecCollectionTimeout(u64),

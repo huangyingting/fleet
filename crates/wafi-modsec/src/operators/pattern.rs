@@ -673,6 +673,50 @@ fn parse_pm_content(op_parm: &str) -> Vec<u8> {
     out
 }
 
+/// Coraza's `decodeHexPhrase` (`internal/operators/hex_content.go`): the
+/// `|hex|` runs of one phrase as their bytes, two digits a byte, blanks
+/// between bytes skipped; the phrase as written when a run is empty, has an
+/// odd digit, a blank inside a byte or a character that is not hex, or is
+/// left open.
+fn decode_hex_phrase(phrase: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    if !phrase.contains(&b'|') {
+        return Cow::Borrowed(phrase);
+    }
+    let mut out = Vec::with_capacity(phrase.len());
+    let (mut in_hex, mut high, mut start) = (false, None::<u8>, 0);
+    for &c in phrase {
+        match c {
+            b'|' => {
+                if in_hex && (high.is_some() || out.len() == start) {
+                    return Cow::Borrowed(phrase);
+                }
+                in_hex = !in_hex;
+                start = out.len();
+            }
+            b' ' if in_hex => {
+                if high.is_some() {
+                    return Cow::Borrowed(phrase);
+                }
+            }
+            _ if in_hex => {
+                let Some(digit) = (c as char).to_digit(16).map(|d| d as u8) else {
+                    return Cow::Borrowed(phrase);
+                };
+                match high.take() {
+                    Some(h) => out.push(h << 4 | digit),
+                    None => high = Some(digit),
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    if in_hex {
+        return Cow::Borrowed(phrase);
+    }
+    Cow::Owned(out)
+}
+
 /// Whether `c` separates phrases, as C's `isspace` (the `>>` of v3's
 /// `istringstream`): space, tab, LF, VT, FF, CR.
 fn is_space(c: u8) -> bool {
@@ -749,6 +793,30 @@ impl PmOperator {
             literals: phrase_literals(&deduped),
             patterns: deduped,
         })
+    }
+
+    /// Create a phrase match operator from a `SecDataset` list (Coraza's
+    /// `@pmFromDataset`): the entries, a line each, with their `|hex|` runs
+    /// decoded and ASCII white space trimmed; an entry that is not ASCII
+    /// also in lower case, as Coraza adds it (its matcher, as this one,
+    /// folds only ASCII letters).
+    pub fn from_dataset(entries: &str) -> Result<Self> {
+        let mut patterns: Vec<Box<[u8]>> = Vec::new();
+        for entry in entries.split('\n') {
+            let phrase = decode_hex_phrase(entry.as_bytes());
+            let phrase = phrase.trim_ascii();
+            if phrase.is_empty() {
+                continue;
+            }
+            patterns.push(Box::from(phrase));
+            if let Ok(text) = std::str::from_utf8(phrase) {
+                let lower = text.to_lowercase();
+                if !text.is_ascii() && lower != text {
+                    patterns.push(lower.into_bytes().into_boxed_slice());
+                }
+            }
+        }
+        Self::from_phrases(patterns)
     }
 
     /// Whether the operator holds no phrase, as a phrase file may.

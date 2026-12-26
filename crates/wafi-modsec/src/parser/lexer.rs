@@ -104,6 +104,55 @@ impl<'a> Lexer<'a> {
             .to_owned()
     }
 
+    /// Read a `SecDataset` argument as Coraza reads it (`internal/seclang`):
+    /// a name, then the entries. A line ending in a backtick opens a block
+    /// that the next line starting with one closes; the lines between, blank
+    /// ones and `#` comments left out, are the entries, each trimmed of ASCII
+    /// white space. Without a block the rest of the line is the one entry.
+    /// `None` for a block left open; an empty name when there is no entry
+    /// part at all.
+    pub(super) fn dataset_argument(&mut self) -> Option<(String, Vec<String>)> {
+        let mut line = String::new();
+        while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
+            line.push(self.advance().unwrap());
+        }
+        let mut text = line.trim().to_owned();
+        if text.ends_with('`') {
+            let mut closed = false;
+            while self.advance().is_some() {
+                let mut raw = String::new();
+                while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
+                    raw.push(self.advance().unwrap());
+                }
+                let inner = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+                if inner.starts_with('`') {
+                    text.push_str(raw.trim());
+                    closed = true;
+                    break;
+                }
+                if !inner.is_empty() && !inner.starts_with('#') {
+                    text.push_str(inner);
+                    text.push('\n');
+                }
+            }
+            if !closed {
+                return None;
+            }
+        }
+        let Some((name, data)) = text.split_once(' ') else {
+            return Some((String::new(), Vec::new()));
+        };
+        let entries = data
+            .trim_matches(|c: char| c.is_ascii_whitespace())
+            .trim_matches('`')
+            .split('\n')
+            .map(|entry| entry.trim_matches(|c: char| c.is_ascii_whitespace()))
+            .filter(|entry| !entry.is_empty() && !entry.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        Some((name.to_owned(), entries))
+    }
+
     /// Peek at the next character without consuming it.
     pub fn peek(&mut self) -> Option<char> {
         self.input.peek().copied()

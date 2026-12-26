@@ -310,6 +310,8 @@ pub struct Parser {
     /// (`Driver::addSecRule`, `src/parser/driver.cc`), so a link inherits
     /// that phase's defaults.
     open_chain_phase: Option<u8>,
+    /// The `SecDataset` lists defined so far, by name.
+    datasets: HashMap<String, Vec<String>>,
 }
 
 impl Parser {
@@ -322,6 +324,7 @@ impl Parser {
             location: SourceLocation::default(),
             default_actions: HashMap::new(),
             open_chain_phase: None,
+            datasets: HashMap::new(),
         }
     }
 
@@ -579,6 +582,25 @@ impl Parser {
                     })
             }
             "secwebappid" => Ok(Directive::SecWebAppId(lexer.remaining_argument())),
+            "secdataset" => {
+                let Some((name, entries)) = lexer.dataset_argument() else {
+                    return Err(Error::parse(
+                        "SecDataset: backticks left open",
+                        self.location.to_string(),
+                    ));
+                };
+                if name.is_empty() {
+                    return Err(Error::parse(
+                        "SecDataset expects a name and a list: SecDataset <name> `...`",
+                        self.location.to_string(),
+                    ));
+                }
+                if self.datasets.contains_key(&name) {
+                    tracing::warn!(dataset = %name, location = %self.location, "dataset redefined");
+                }
+                self.datasets.insert(name.clone(), entries.clone());
+                Ok(Directive::SecDataset { name, entries })
+            }
             _ => {
                 if let Some(host) = &self.host {
                     host.unknown_directive(name, &lexer.remaining_argument(), &self.location)?;
@@ -666,6 +688,25 @@ impl Parser {
     /// against the directory of the file currently being parsed, matching how
     /// ModSecurity/CRS reference their `.data` files.
     fn resolve_operator_file_path(&self, operator: &mut OperatorSpec) -> Result<()> {
+        // A dataset operator's operand names a `SecDataset` defined before
+        // it; it becomes the list's entries, a line each.
+        if matches!(
+            operator.name,
+            OperatorName::PmFromDataset | OperatorName::IpMatchFromDataset
+        ) {
+            let name = operator.argument.trim();
+            let entries = self.datasets.get(name).filter(|entries| {
+                operator.name == OperatorName::PmFromDataset || !entries.is_empty()
+            });
+            let Some(entries) = entries else {
+                return Err(Error::parse(
+                    format!("dataset \"{name}\" not found"),
+                    self.location.to_string(),
+                ));
+            };
+            operator.argument = entries.join("\n");
+            return Ok(());
+        }
         if !matches!(
             operator.name,
             OperatorName::PmFromFile

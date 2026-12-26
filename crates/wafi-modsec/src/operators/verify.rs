@@ -339,6 +339,121 @@ fn luhn_verify(number: &[u8]) -> bool {
     digits != 0 && sums[odd] == 0
 }
 
+/// A national identity number (`@validateNid`, Coraza): `cl` (Chile's RUT)
+/// or `us` (a social security number), then a pattern finding candidates.
+/// Every candidate the pattern finds, one after another, is checked: an
+/// invalid one does not hide a valid one after it; the first valid one is
+/// the match (TX:0 with `capture`). As Coraza's `internal/operators/
+/// validate_nid.go`.
+pub struct ValidateNidOperator {
+    regex: LineRegex,
+    valid: fn(&[u8]) -> bool,
+}
+
+impl ValidateNidOperator {
+    /// Create the operator from `<country> <pattern>`.
+    pub fn new(argument: &str) -> Result<Self> {
+        let invalid = || {
+            crate::error::Error::parse(
+                format!("@validateNid expects `cl <pattern>` or `us <pattern>`, not '{argument}'"),
+                "",
+            )
+        };
+        let (country, pattern) = argument.split_once(' ').ok_or_else(invalid)?;
+        let valid = match country {
+            "cl" => nid_cl as fn(&[u8]) -> bool,
+            "us" => nid_us,
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            regex: compile_multi_line(pattern)?,
+            valid,
+        })
+    }
+}
+
+impl Operator for ValidateNidOperator {
+    fn execute(&self, value: &str) -> OperatorResult {
+        let haystack = crate::bytes::request_bytes(value);
+        let haystack = &*haystack;
+        let regex = self.regex.for_haystack(haystack);
+        let mut offset = 0;
+        while offset <= haystack.len() {
+            let Some(candidate) = regex.find_at(haystack, offset) else {
+                break;
+            };
+            if (self.valid)(candidate.as_bytes()) {
+                return OperatorResult::matched(crate::bytes::text(candidate.as_bytes()));
+            }
+            // The next candidate starts after this one (one byte on, after
+            // an empty one).
+            offset = candidate.end().max(candidate.start() + 1);
+        }
+        OperatorResult::no_match()
+    }
+
+    fn name(&self) -> &'static str {
+        "validateNid"
+    }
+}
+
+/// Go's `strconv.Atoi` as Coraza's checks use it: the number, the largest
+/// one when it is too large, 0 when `digits` is not a number.
+fn atoi(digits: &[u8]) -> i64 {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return 0;
+    }
+    digits.iter().fold(0i64, |n, d| {
+        n.saturating_mul(10).saturating_add(i64::from(d - b'0'))
+    })
+}
+
+/// Whether `nid` is a Chilean RUT: its digits (and `k`) but the last, and
+/// that last one their modulo-11 check digit (`k` for 10).
+fn nid_cl(nid: &[u8]) -> bool {
+    if nid.len() < 8 {
+        return false;
+    }
+    let nid: Vec<u8> = nid
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .filter(|&b| b.is_ascii_digit() || b == b'k')
+        .collect();
+    let Some((&check, body)) = nid.split_last() else {
+        return false;
+    };
+    let (mut rut, mut sum, mut factor) = (atoi(body), 0i64, 2i64);
+    while rut != 0 {
+        sum += rut % 10 * factor;
+        factor = if factor == 7 { 2 } else { factor + 1 };
+        rut /= 10;
+    }
+    let expected = match sum % 11 {
+        0 => b'0',
+        1 => b'k',
+        // 11 - 2..=10: one digit, 1 to 9
+        v => b'0' + (11 - v) as u8,
+    };
+    expected == check
+}
+
+/// Whether `nid` is a US social security number as Coraza checks one: nine
+/// digits or more (others ignored), area 001-665 or 667-899, group and
+/// serial not zero, and not one repeated digit nor an ascending run.
+fn nid_us(nid: &[u8]) -> bool {
+    let digits: Vec<u8> = nid.iter().copied().filter(u8::is_ascii_digit).collect();
+    if digits.len() < 9 {
+        return false;
+    }
+    let (area, group, serial) = (atoi(&digits[..3]), atoi(&digits[3..5]), atoi(&digits[5..9]));
+    if area == 0 || group == 0 || serial == 0 || area >= 900 || area == 666 {
+        return false;
+    }
+    let equal = digits.windows(2).all(|w| w[0] == w[1]);
+    let ascending = digits.windows(2).all(|w| w[1] == w[0] + 1);
+    !equal && !ascending
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

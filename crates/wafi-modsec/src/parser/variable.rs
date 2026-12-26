@@ -129,6 +129,8 @@ pub enum VariableName {
     ArgsGet,
     /// `ARGS_POST`
     ArgsPost,
+    /// `ARGS_PATH` (Coraza): what `@restpath` took from the path.
+    ArgsPath,
     /// `ARGS_NAMES`
     ArgsNames,
     /// `ARGS_GET_NAMES`
@@ -431,6 +433,7 @@ impl VariableName {
             | VariableName::Args
             | VariableName::ArgsGet
             | VariableName::ArgsPost
+            | VariableName::ArgsPath
             | VariableName::ArgsNames
             | VariableName::ArgsGetNames
             | VariableName::ArgsPostNames
@@ -574,6 +577,7 @@ variable_names! {
     "ARGS" => VariableName::Args,
     "ARGS_GET" => VariableName::ArgsGet,
     "ARGS_POST" => VariableName::ArgsPost,
+    "ARGS_PATH" => VariableName::ArgsPath,
     "ARGS_NAMES" => VariableName::ArgsNames,
     "ARGS_GET_NAMES" => VariableName::ArgsGetNames,
     "ARGS_POST_NAMES" => VariableName::ArgsPostNames,
@@ -711,6 +715,7 @@ impl VariableName {
             Self::Args
                 | Self::ArgsGet
                 | Self::ArgsPost
+                | Self::ArgsPath
                 | Self::ArgsNames
                 | Self::RequestHeaders
                 | Self::RequestHeadersNames

@@ -401,6 +401,9 @@ pub struct Transaction {
     messages: Records<MessageRecord>,
     /// Regex captures from last match.
     captures: Vec<String>,
+    /// What `@restpath` found while a rule ran, for `ARGS_PATH` once it is
+    /// over (the rule reads the request, so it cannot store into it).
+    pending_path_args: std::cell::RefCell<Vec<(String, String)>>,
     /// ENV (what `setenv` set), HIGHEST_SEVERITY and the persistent
     /// collections named.
     vars: TransactionVars,
@@ -611,6 +614,7 @@ impl Transaction {
             matched_vars: Vec::new(),
             messages: Records::default(),
             captures: Vec::new(),
+            pending_path_args: Default::default(),
             vars: TransactionVars::default(),
             store: None,
             running_rule: None,
@@ -1434,6 +1438,9 @@ impl Transaction {
                     self.running_rule = Some(RuleAt { phase, index: idx });
                 }
                 self.evaluate_rule(rule, plan, &mut matches, values)?;
+                if rule.operator_spec.name == crate::parser::OperatorName::RestPath {
+                    self.store_path_args(values);
+                }
                 if rule.operand_has_macro && self.vars.regex_error.get() {
                     self.tx.set_str("MSC_PCRE_ERROR", "1".to_string());
                 }
@@ -1877,6 +1884,7 @@ impl Transaction {
         // match.
         let mut last_miss: Option<(usize, usize)> = None;
         let mut test = |name: TargetName<'_>,
+                        variable: crate::parser::VariableName,
                         value: Cow<'_, str>,
                         cacheable: bool,
                         values: &mut ValueCache| {
@@ -1958,6 +1966,31 @@ impl Transaction {
                 }
                 hit
             };
+
+            // `@restpath` reads the variable's value with the request's raw
+            // target and stores what its placeholders took (ARGS_PATH).
+            if let Some(rest_path) = (rule.operator_spec.name
+                == crate::parser::OperatorName::RestPath)
+                .then(|| operator.as_rest_path())
+                .flatten()
+            {
+                let transformed = rule.transformations.apply(&value);
+                let found = rest_path.evaluate(
+                    variable,
+                    &transformed,
+                    &self.request.uri_raw,
+                    &self.request.method,
+                );
+                let result = match found {
+                    Some(args) => {
+                        self.pending_path_args.borrow_mut().extend(args);
+                        crate::operators::OperatorResult::matched(transformed.to_string())
+                    }
+                    None => crate::operators::OperatorResult::no_match(),
+                };
+                record(&transformed, result);
+                return;
+            }
 
             // A value the request holds is transformed once per chain in a
             // phase, and the profile of what that made of it answers the
@@ -2142,7 +2175,7 @@ impl Transaction {
                 if spec.count_mode {
                     count += 1;
                 } else {
-                    test(TargetName::Value(name), value, cacheable, values);
+                    test(TargetName::Value(name), spec.name, value, cacheable, values);
                 }
             };
             // A target the plan prepared is read where the plan says; the
@@ -2169,6 +2202,7 @@ impl Transaction {
                 let mut digits = [0u8; 20];
                 test(
                     TargetName::Count(spec),
+                    spec.name,
                     Cow::Borrowed(decimal(count, &mut digits)),
                     false,
                     values,
@@ -2177,6 +2211,24 @@ impl Transaction {
         }
 
         Ok(())
+    }
+
+    /// Add to `ARGS_PATH` what `@restpath` found in the rule just run. The
+    /// request's arguments changed, so their widths are taken again and the
+    /// values transformed so far are forgotten: both describe `ARGS`.
+    fn store_path_args(&mut self, values: &mut ValueCache) {
+        let found = std::mem::take(&mut *self.pending_path_args.borrow_mut());
+        if found.is_empty() {
+            return;
+        }
+        let mut added = false;
+        for (name, value) in &found {
+            added |= self.request.add_path_argument(name, value);
+        }
+        if added {
+            self.widths = Widths::of(&self.request);
+            values.clear();
+        }
     }
 
     /// Expand `%{...}` macros in an operator argument, or a rule's message,

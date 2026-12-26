@@ -403,6 +403,10 @@ mod tests {
             );
         }
         assert!(store.len() <= 3);
+        // The bounds of one record, in a store with room for it: one at its
+        // capacity may evict a record just made, whose reads it has not
+        // counted yet.
+        let store = CollectionStore::default();
         for i in 0..MAX_VARIABLES + 10 {
             store.apply(
                 Persistent::User,

@@ -5,6 +5,7 @@ mod detection;
 mod network;
 mod pattern;
 pub(crate) mod requirements;
+pub(crate) mod restpath;
 pub(crate) use requirements::{is_dotted, is_token};
 mod traits;
 mod validation;
@@ -49,6 +50,11 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::PmFromFile | OperatorName::Pmf => {
             Ok(Arc::new(PmOperator::from_file(argument)?))
         }
+        // The parser made the operand the dataset's entries, a line each.
+        OperatorName::PmFromDataset => Ok(Arc::new(PmOperator::from_dataset(argument)?)),
+        OperatorName::IpMatchFromDataset => Ok(Arc::new(
+            IpMatchOperator::new(&argument.replace('\n', ","))?.negated(spec.negated),
+        )),
         OperatorName::Contains => Ok(Arc::new(ContainsOperator::new(argument))),
         OperatorName::BeginsWith => Ok(Arc::new(BeginsWithOperator::new(argument))),
         OperatorName::EndsWith => Ok(Arc::new(EndsWithOperator::new(argument))),
@@ -77,6 +83,8 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::VerifySsn => Ok(Arc::new(VerifySsnOperator::new(argument)?)),
         OperatorName::VerifyCpf => Ok(Arc::new(VerifyCpfOperator::new(argument)?)),
         OperatorName::VerifySvnr => Ok(Arc::new(verify::VerifySvnrOperator::new(argument)?)),
+        OperatorName::RestPath => Ok(Arc::new(restpath::RestPathOperator::new(argument)?)),
+        OperatorName::ValidateNid => Ok(Arc::new(verify::ValidateNidOperator::new(argument)?)),
         // Placeholder operators - acknowledge but don't match
         OperatorName::ValidateHash | OperatorName::ValidateDtd | OperatorName::ValidateSchema => {
             Ok(Arc::new(NoMatchOperator))

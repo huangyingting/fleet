@@ -441,7 +441,7 @@ impl<'a> VariableResolver<'a> {
                 scalar(visit, "REQUEST_BASENAME", basename)
             }
             VariableName::ArgsCombinedSize => {
-                let size: usize = [&request.args_get, &request.args_post]
+                let size: usize = [&request.args_get, &request.args_post, &request.args_path]
                     .iter()
                     .flat_map(|c| c.iter())
                     .map(|(name, value)| name.len() + value.len())
@@ -475,7 +475,7 @@ impl<'a> VariableResolver<'a> {
 
             // Collections
             VariableName::Args => {
-                for collection in [&request.args_get, &request.args_post] {
+                for collection in [&request.args_get, &request.args_post, &request.args_path] {
                     visit_collection(visit, collection, "ARGS", selection, false);
                 }
             }
@@ -485,9 +485,12 @@ impl<'a> VariableResolver<'a> {
             VariableName::ArgsPost => {
                 visit_collection(visit, &request.args_post, "ARGS_POST", selection, false)
             }
+            VariableName::ArgsPath => {
+                visit_collection(visit, &request.args_path, "ARGS_PATH", selection, false)
+            }
             VariableName::ArgsNames => visit_names(
                 visit,
-                &[&request.args_get, &request.args_post],
+                &[&request.args_get, &request.args_post, &request.args_path],
                 "ARGS_NAMES",
                 selection,
             ),

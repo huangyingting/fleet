@@ -40,6 +40,7 @@ Suites:
 | HIGHEST_SEVERITY, RULE and `%{rule.*}`, ENV + `setenv`, REMOTE_USER, URLENCODED_ERROR, STATUS(_LINE), RESPONSE_PROTOCOL, RESPONSE_CONTENT_LENGTH, MODSEC_BUILD, MSC_PCRE_ERROR | `be0bc3b` |
 | `@rxGlobal`, `@verifySVNR`, `%{COLLECTION:key}` macros | `be0bc3b` |
 | Persistent collections: IP, SESSION, USER, GLOBAL, RESOURCE; `initcol`, `setsid`, `setuid`, `setrsc`, `expirevar`; SESSIONID, USERID, WEBAPPID; SecWebAppId, SecCollectionTimeout | `a941ccc` |
+| Coraza's `SecDataset` with `@pmFromDataset` and `@ipMatchFromDataset`; `@validateNid`; `@restpath` with ARGS_PATH (also in ARGS, ARGS_NAMES, ARGS_COMBINED_SIZE); blanks around an action's value (`id: 2`) as Coraza reads them | this change |
 
 ## Missing
 
@@ -51,9 +52,6 @@ Coraza adds these to SecLang; v3 has none of them.
 
 | Feature | What it does |
 | --- | --- |
-| `SecDataset`, `@pmFromDataset`, `@ipMatchFromDataset` | named lists in the configuration, matched like `@pmFromFile` / `@ipMatchFromFile` |
-| `@restpath`, `ARGS_PATH` | path parameters from a route template (`/users/{id}`) as arguments |
-| `@validateNid` | national identity numbers (Chile, US) |
 | Response body processors: RESPONSE_ARGS, RESPONSE_XML, RES_BODY_PROCESSOR(_ERROR(_MSG)), RES_BODY_ERROR(_MSG); `ctl:responseBodyProcessor`; SecResponseBodyJsonDepthLimit | response JSON and XML parsed into variables, as request bodies are |
 | ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR, REQUEST_XML (alias of XML) | flags and an alias |
 | `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`, `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg` | per-transaction overrides. Accepted today with no effect |

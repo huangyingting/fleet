@@ -15,6 +15,18 @@ pub struct OperatorSpec {
     pub argument: String,
 }
 
+impl OperatorSpec {
+    /// Whether the operand has `%{...}` macros to expand per transaction. A
+    /// dataset operator's operand is the dataset's entries, taken as
+    /// written (Coraza expands nothing in them).
+    pub fn expands_macros(&self) -> bool {
+        !matches!(
+            self.name,
+            OperatorName::PmFromDataset | OperatorName::IpMatchFromDataset
+        ) && self.argument.contains("%{")
+    }
+}
+
 /// Operator names supported by ModSecurity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorName {
@@ -30,6 +42,10 @@ pub enum OperatorName {
     PmFromFile,
     /// Phrase match (alias).
     Pmf,
+    /// Phrase match against a `SecDataset` list (Coraza).
+    PmFromDataset,
+    /// A path template whose placeholders fill `ARGS_PATH` (Coraza).
+    RestPath,
 
     // String comparison
     /// String equals.
@@ -90,6 +106,9 @@ pub enum OperatorName {
     VerifyCpf,
     /// Austrian social insurance number (`@verifySVNR`, v3).
     VerifySvnr,
+    /// A national identity number, Chile's or the US's (`@validateNid`,
+    /// Coraza).
+    ValidateNid,
 
     // Network
     /// IP address match.
@@ -98,6 +117,8 @@ pub enum OperatorName {
     IpMatchFromFile,
     /// IP address match (alias).
     IpMatchF,
+    /// IP address match against a `SecDataset` list (Coraza).
+    IpMatchFromDataset,
     /// RBL lookup.
     Rbl,
     /// Geo lookup.
@@ -130,6 +151,8 @@ fn operator_named(name: &str) -> Option<OperatorName> {
         "pm" => Some(OperatorName::Pm),
         "pmfromfile" => Some(OperatorName::PmFromFile),
         "pmf" => Some(OperatorName::Pmf),
+        "pmfromdataset" => Some(OperatorName::PmFromDataset),
+        "restpath" => Some(OperatorName::RestPath),
         "streq" => Some(OperatorName::StreQ),
         "contains" => Some(OperatorName::Contains),
         "containsword" => Some(OperatorName::ContainsWord),
@@ -155,9 +178,11 @@ fn operator_named(name: &str) -> Option<OperatorName> {
         "verifyssn" => Some(OperatorName::VerifySsn),
         "verifycpf" => Some(OperatorName::VerifyCpf),
         "verifysvnr" => Some(OperatorName::VerifySvnr),
+        "validatenid" => Some(OperatorName::ValidateNid),
         "ipmatch" => Some(OperatorName::IpMatch),
         "ipmatchfromfile" => Some(OperatorName::IpMatchFromFile),
         "ipmatchf" => Some(OperatorName::IpMatchF),
+        "ipmatchfromdataset" => Some(OperatorName::IpMatchFromDataset),
         "rbl" => Some(OperatorName::Rbl),
         "geolookup" => Some(OperatorName::GeoLookup),
         "gsblookup" => Some(OperatorName::GsbLookup),

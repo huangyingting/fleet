@@ -507,6 +507,10 @@ impl Widths {
             };
         for (collection, bit) in [
             (&request.args_get, QUERY),
+            // Path arguments (`@restpath`) are counted with the query's:
+            // `ARGS` and `ARGS_NAMES` hold them, and a rule on `ARGS_GET`
+            // is then only kept that may have been passed over.
+            (&request.args_path, QUERY),
             (&request.args_post, BODY),
             (&request.cookies, COOKIE),
             (&request.files, FILE),
@@ -520,8 +524,20 @@ impl Widths {
         Self {
             present,
             collections: [
-                values(&request.args_get),
-                names(&request.args_get),
+                Width::of(
+                    request
+                        .args_get
+                        .iter()
+                        .chain(request.args_path.iter())
+                        .map(|(_, value)| value),
+                ),
+                Width::of(
+                    request
+                        .args_get
+                        .entries()
+                        .chain(request.args_path.entries())
+                        .map(|(name, _)| name),
+                ),
                 values(&request.args_post),
                 names(&request.args_post),
                 values(&request.cookies),

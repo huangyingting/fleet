@@ -99,4 +99,10 @@ pub trait Operator: Send + Sync {
     fn supports_capture(&self) -> bool {
         false
     }
+
+    /// The operator as `@restpath`, which the engine runs itself: it stores
+    /// into the transaction.
+    fn as_rest_path(&self) -> Option<&super::restpath::RestPathOperator> {
+        None
+    }
 }

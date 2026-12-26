@@ -26,6 +26,12 @@ pub struct RequestData {
     pub args_get: HashMapCollection,
     /// POST arguments.
     pub args_post: HashMapCollection,
+    /// Path arguments: the placeholders of a `@restpath` template the
+    /// request's path matched (Coraza's `ARGS_PATH`). Part of `ARGS`.
+    pub args_path: HashMapCollection,
+    /// Arguments were dropped because SecArgumentsLimit was reached
+    /// (Coraza's `ARGUMENTS_LIMIT_REACHED`).
+    pub arguments_limit_reached: bool,
     /// Cookies.
     pub cookies: HashMapCollection,
     /// The XML body flattened for `XML:` targets: element text as
@@ -308,6 +314,27 @@ impl RequestData {
                 self.args_get.add(key, String::new());
             }
         }
+    }
+
+    /// Add the path argument `key` with `value` (`@restpath`), unless it
+    /// holds that value already. Path arguments have SecArgumentsLimit to
+    /// themselves, as Coraza counts each source apart; one over it is
+    /// dropped and sets [`arguments_limit_reached`](Self::arguments_limit_reached).
+    /// Whether it was added.
+    pub(crate) fn add_path_argument(&mut self, key: &str, value: &str) -> bool {
+        if self.args_path.values(key).iter().any(|v| v == value) {
+            return false;
+        }
+        if self
+            .limits
+            .arguments
+            .is_some_and(|limit| self.args_path.count() >= limit)
+        {
+            self.arguments_limit_reached = true;
+            return false;
+        }
+        self.args_path.add(key.to_owned(), value.to_owned());
+        true
     }
 
     /// How many more arguments SecArgumentsLimit allows (v3 counts `ARGS`,

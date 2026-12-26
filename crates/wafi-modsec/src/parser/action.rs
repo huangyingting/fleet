@@ -355,13 +355,15 @@ fn parse_action(input: &str) -> Result<Action> {
 
     // Check for transformation (t:xxx)
     if let Some(name) = input.strip_prefix("t:") {
-        return Ok(Action::Transformation(name.to_string()));
+        return Ok(Action::Transformation(name.trim().to_string()));
     }
 
-    // Split on : for actions with arguments
+    // Split on : for actions with arguments. Blanks around the name and the
+    // value are dropped, as Coraza drops them (`appendRuleAction`): `id: 2`
+    // is `id:2` (v3's scanner refuses the blank; loading it costs nothing).
     let (name, argument) = if let Some(pos) = input.find(':') {
-        let name = &input[..pos];
-        let arg = &input[pos + 1..];
+        let name = input[..pos].trim();
+        let arg = input[pos + 1..].trim();
         (name.to_lowercase(), Some(arg.to_string()))
     } else {
         (input.to_lowercase(), None)

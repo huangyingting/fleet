@@ -43,6 +43,7 @@ pub(crate) fn holds_request_data(variable: VariableName) -> bool {
         variable,
         Args | ArgsGet
             | ArgsPost
+            | ArgsPath
             | ArgsNames
             | ArgsGetNames
             | ArgsPostNames
@@ -156,6 +157,17 @@ impl ValueCache {
             .unwrap_or_default()
     }
 
+    /// Forget every value, as when the request's data changed under it
+    /// (`@restpath` adding `ARGS_PATH`).
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.entries.clear();
+        self.text.clear();
+        self.marks.clear();
+        self.unions.clear();
+        self.union_index.clear();
+    }
+
     /// Empty this cache and keep it as this thread's spare, unless it grew
     /// large.
     pub(crate) fn give_back(mut self) {
@@ -165,12 +177,7 @@ impl ValueCache {
         {
             return;
         }
-        self.index.clear();
-        self.entries.clear();
-        self.text.clear();
-        self.marks.clear();
-        self.unions.clear();
-        self.union_index.clear();
+        self.clear();
         let _ = SPARE.try_with(|spare| *spare.borrow_mut() = Some(self));
     }
 
