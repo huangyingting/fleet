@@ -125,8 +125,12 @@ WAFI_SIMD=portable cargo test --release -p <crate>      # the portable path
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 
-# External conformance suites (pinned, SHA-256 checked)
+# External conformance suites (pinned, SHA-256 checked). The ext_* runners
+# SKIP when WAFI_TEST_DATA is unset: fetch the data on every machine, and
+# run the WAF suites before pushing any wafi-modsec change (CI gates on them:
+# job waf-modsecurity-suites; the CRS corpus: job waf-conformance).
 scripts/testdata/fetch.sh                                # into ~/wafi-work/testdata
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*'
 WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-common --test 'ext_*'
 WAFI_TEST_JSON_SCHEMA=~/wafi-work/testdata/jsts/JSON-Schema-Test-Suite-main/validation \
   cargo test --release -p wafi-core --lib json_schema -- --nocapture

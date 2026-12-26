@@ -115,7 +115,7 @@ Each is in the `.known` ratchets with its reason.
 | --- | --- | --- |
 | Linear-time regexes; no PCRE match limit | PCRE with limits (v3), RE2 (Coraza) | no regex denial of service |
 | ENV holds only what `setenv` set | v3 exposes the process environment | it holds the gateway's secrets |
-| `block` with no SecDefaultAction denies | both let it pass | a rule that says block should block. Open to change |
+| `block` with no SecDefaultAction denies | both let it pass | a rule that says block should block (the owner's decision, 2026-12-26) |
 | Reading a whole persistent collection reads this transaction's record | v3 lists every record in the store | one client must not read another's |
 | A setvar on a collection no rule named does nothing | v3 writes to one record every request shares | as ModSecurity v2 |
 | Collections are bounded: 100,000 records, timeout, 256 variables of 64 KiB | v3's in-memory store is unbounded | keys come from requests |

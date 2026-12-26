@@ -41,6 +41,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: scripts/crs-conformance.sh
 
+  # The WAF engine against ModSecurity v3.0.19's own regression and unit
+  # suites (v3.0.14's regression suite too), libinjection's and the digest
+  # vectors. Known failures are ratcheted in crates/wafi-modsec/tests/data/
+  # *.known: a new failure fails the job. The runners skip when
+  # WAFI_TEST_DATA is unset, so the job sets it and fetches the data
+  # (pinned, SHA-256 checked, cached by the fetch script's contents).
+  waf-modsecurity-suites:
+    runs-on: ubuntu-24.04
+    env:
+      WAFI_TEST_DATA: /home/runner/wafi-testdata
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: /home/runner/wafi-testdata
+          key: wafi-testdata-${{ hashFiles('scripts/testdata/fetch.sh') }}
+      - run: scripts/testdata/fetch.sh modsecurity libinjection rfc cavp
+      - run: >-
+          cargo test --release -p wafi-modsec
+          --test ext_modsec_regression --test ext_modsec_unit
+          --test ext_libinjection --test ext_digests -- --nocapture
+
   # The XDP filter end to end in a network namespace (needs root; clang
   # compiles the eBPF program).
   xdp:

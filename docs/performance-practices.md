@@ -114,6 +114,15 @@ timings lie.
 5. **Write hypotheses down first, and make them algorithmic.** Five of the
    WAF's seven were "do the same work once instead of hundreds of times"
    (#91).
+6. **A slowdown in code nobody changed is a lead, not noise.** With LTO
+   and one codegen unit, a change elsewhere can move inlining decisions:
+   libinjection's `parse_word`, untouched, cost 735 more instructions per
+   call after the WAF's variables batch. Diff instructions per function
+   (callgrind, symbols on, paths normalised) and check the call counts
+   match; if they do, the work is the same and the code generation moved.
+   There the cause was a `contains()` over a 33-byte set for every input
+   byte, whose speed depended on how it was inlined: a 256-entry table made
+   it one load a byte and faster than before.
 
 ## 4. Fix: algorithm and data layout first
 
@@ -151,6 +160,14 @@ timings lie.
 7. **Revisit earlier decisions when the surroundings change.** Packed A was
    right until partial tiles stopped being copied, then wrong at every
    level (#85).
+8. **A feature nobody uses must not cost the requests that do not use it.**
+   Persistent collections and `%{rule.*}`, which CRS never touches, first
+   added 1–3.5% per request: a larger transaction struct, a check on every
+   setvar, a per-transaction `Arc` clone, bookkeeping before every rule.
+   Moving the rare work into one `#[inline(never)]` function called only
+   on a match, a byte compare for the common case (`tx`), borrowing instead
+   of cloning, and recording state only where it is read brought the batch
+   back below where it started.
 
 ## 5. CPU instructions second
 
