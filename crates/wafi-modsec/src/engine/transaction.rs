@@ -130,37 +130,168 @@ fn is_media_type(text: &str) -> bool {
         .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty())
 }
 
+/// Printable non-delimiter bytes permitted in an unquoted parameter value by
+/// `split_unquoted_commas` without entering quoted-string mode or flagging a
+/// quoting/comment syntax error. Excludes `"`, `(`, `)`, `,`, `;`, `\`,
+/// whitespace, and non-ASCII/control bytes so stray quotes and RFC 2045
+/// comments can never hide a folded comma, while preserving ModSecurity v3's
+/// `MULTIPART_INVALID_QUOTING` (non-fatal) handling for unquoted RFC 2046
+/// multipart boundaries containing `=` / `:` / `/` (e.g. `boundary=----=_Part_1`)
+/// and keeping strict RFC 9110 `tchar` validation in JSON/XML body processors.
+fn is_unquoted_param_value_byte(b: u8) -> bool {
+    b.is_ascii_graphic() && !matches!(b, b'"' | b'(' | b')' | b',' | b';' | b'\\')
+}
+
 /// Split a `Content-Type` header value on unquoted commas (RFC 9110 §5.3 header
-/// folding) so reverse-order folded headers such as
-/// `text/plain, application/json` or `text/plain, application/xml; charset=utf-7`
-/// are still dispatched to their structured body processors.
+/// folding) while enforcing RFC 9110 §5.6.6 parameter-quoting boundaries so
+/// stray or comment-embedded `"` characters (such as
+/// `text/plain; ("a), application/json; ("b)` or `image/png; "a, text/html; "b`)
+/// can never toggle quote mode to hide a folded media type.
 ///
-/// Returns `(parts, malformed_quotes)`. If an unclosed `"` or trailing
-/// backslash escape remains at EOF (e.g. `text/plain; x="a, application/json`),
-/// `malformed_quotes` is `true` and the unclosed tail is ALSO split on raw
-/// commas so a broken quote can never hide a folded media type.
+/// Returns `(parts, malformed_params)`. A `"` only enters quoted-string mode
+/// immediately after `=` of a valid parameter name; any stray/unclosed quote,
+/// RFC 2045 comment `(`/`)`, backslash outside quotes, bare parameter without
+/// `=`, or trailing junk after a quoted value sets `malformed_params = true`.
+/// Unquoted commas inside token values (e.g. RFC 2046
+/// `multipart/form-data; boundary=ab,cd`) split without setting
+/// `malformed_params = true`, leaving the caller to distinguish folded media
+/// types (`is_media_type(p)`) from unquoted boundary commas.
 fn split_unquoted_commas(value: &str) -> (Vec<&str>, bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        MediaType,
+        ExpectParamName,
+        InParamName,
+        ExpectParamValue,
+        InTokenValue,
+        InQuotedValue,
+        AfterParamValue,
+        InvalidAfterParam,
+    }
+
     let mut parts = Vec::new();
-    let mut in_quotes = false;
+    let mut state = State::MediaType;
     let mut escaped = false;
+    let mut malformed = false;
     let mut start = 0usize;
+
     for (i, &b) in value.as_bytes().iter().enumerate() {
-        if escaped {
-            escaped = false;
+        if state == State::InQuotedValue {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' => escaped = true,
+                b'"' => state = State::AfterParamValue,
+                _ => {}
+            }
             continue;
         }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b',' if !in_quotes => {
-                parts.push(&value[start..i]);
-                start = i + 1;
-            }
-            _ => {}
+        match state {
+            State::MediaType => match b {
+                b';' => state = State::ExpectParamName,
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                }
+                b'"' | b'(' | b')' => malformed = true,
+                _ => {}
+            },
+            State::ExpectParamName => match b {
+                b' ' | b'\t' | b';' => {}
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                b if is_rfc9110_tchar(b) => state = State::InParamName,
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::InParamName => match b {
+                b if is_rfc9110_tchar(b) => {}
+                b'=' => state = State::ExpectParamValue,
+                b',' => {
+                    malformed = true;
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                b';' => {
+                    malformed = true;
+                    state = State::ExpectParamName;
+                }
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::ExpectParamValue => match b {
+                b'"' => state = State::InQuotedValue,
+                b if is_unquoted_param_value_byte(b) => state = State::InTokenValue,
+                b',' => {
+                    malformed = true;
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                b';' => {
+                    malformed = true;
+                    state = State::ExpectParamName;
+                }
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::InTokenValue => match b {
+                b if is_unquoted_param_value_byte(b) => {}
+                b';' => state = State::ExpectParamName,
+                b' ' | b'\t' => state = State::AfterParamValue,
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::AfterParamValue => match b {
+                b' ' | b'\t' => {}
+                b';' => state = State::ExpectParamName,
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::InvalidAfterParam => match b {
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                b';' => state = State::ExpectParamName,
+                _ => {}
+            },
+            State::InQuotedValue => unreachable!(),
         }
     }
-    let malformed = in_quotes || escaped;
-    if malformed {
+
+    let unclosed_quote = state == State::InQuotedValue || escaped;
+    if unclosed_quote || matches!(state, State::InParamName | State::ExpectParamValue) {
+        malformed = true;
+    }
+    if unclosed_quote {
         for piece in value[start..].split(',') {
             parts.push(piece);
         }
@@ -191,25 +322,13 @@ fn has_malformed_media_type_prefix(value: &str) -> bool {
 }
 
 /// Returns `true` if a response `Content-Type` header contains an unquoted
-/// comma, unclosed quote, trailing backslash escape, or a non-RFC-9110 leading
-/// media type (such as `(x)text/html` or `text / html`), so Phase 4 fails
-/// closed and inspects the response body.
+/// comma, malformed RFC 9110 parameters (stray/unclosed quotes, RFC 2045
+/// comments, missing `=`), or a non-RFC-9110 leading media type (such as
+/// `(x)text/html` or `text / html`), so Phase 4 fails closed and inspects the
+/// response body.
 fn has_ambiguous_or_malformed_response_content_type(value: &str) -> bool {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for b in value.bytes() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b',' if !in_quotes => return true,
-            _ => {}
-        }
-    }
-    in_quotes || escaped || has_malformed_media_type_prefix(value)
+    let (parts, malformed) = split_unquoted_commas(value);
+    parts.len() > 1 || malformed || has_malformed_media_type_prefix(value)
 }
 
 /// Whether `Content-Type` denotes `multipart/form-data`, matching both the v3
@@ -724,7 +843,19 @@ impl Transaction {
         // on this to force a processor when the header is absent or lying.
         if let Some(forced) = self.controls.request_body_processor() {
             match forced {
-                "MULTIPART" => self.process_multipart_body(content_type.as_deref()),
+                "MULTIPART" => {
+                    let mp_ct = if all_cts.len() == 1 && !has_ambiguous_ct {
+                        content_type.as_deref()
+                    } else {
+                        ct_parts
+                            .iter()
+                            .copied()
+                            .find(|p| is_multipart_content_type(p))
+                            .map(str::trim)
+                            .or(content_type.as_deref())
+                    };
+                    self.process_multipart_body(mp_ct);
+                }
                 "URLENCODED" => {
                     self.request.parse_form_body_with_limit(true);
                     self.request.body_processor = "URLENCODED".to_string();
@@ -733,6 +864,17 @@ impl Transaction {
                 "XML" => self.process_xml_body(),
                 // CtlDirective::parse admits no other value.
                 other => debug_assert!(false, "unsupported forced body processor: {other}"),
+            }
+            if !all_cts.is_empty()
+                && (has_ambiguous_ct || has_malformed_media_prefix)
+                && !self.request.body.is_empty()
+            {
+                self.request.body_error.get_or_insert_with(|| {
+                    "Request body error: ambiguous or malformed Content-Type header.".to_string()
+                });
+                if let Some(flags) = self.request.multipart.as_mut() {
+                    flags.fatal = true;
+                }
             }
             self.decide_body_variable();
             self.run_phase(Phase::RequestBody)?;
@@ -746,7 +888,8 @@ impl Transaction {
             // would produce bogus ARGS.
             // One header: the parser gets all of it, so a comma in an
             // unquoted boundary is its to flag (MULTIPART_INVALID_QUOTING,
-            // as v3); the comma still makes the body an error below.
+            // as v3); a folded media type or malformed header still raises
+            // REQBODY_ERROR below.
             let mp_ct = if all_cts.len() == 1 && !has_ambiguous_ct {
                 content_type.as_deref()
             } else {
@@ -780,19 +923,19 @@ impl Transaction {
         } else if ct_parts.iter().any(|p| is_urlencoded_content_type(p)) {
             self.request.parse_form_body_with_limit(true);
             self.request.body_processor = "URLENCODED".to_string();
-            if has_malformed_quotes && !self.request.body.is_empty() {
-                self.request.body_error.get_or_insert_with(|| {
-                    "Request body error: malformed Content-Type header.".to_string()
-                });
-            }
         } else {
             self.request.body_processor.clear();
             self.request.parse_form_body_with_limit(false);
-            if (has_ambiguous_ct || has_malformed_media_prefix) && !self.request.body.is_empty() {
-                self.request.body_error.get_or_insert_with(|| {
-                    "Request body error: ambiguous or malformed Content-Type header.".to_string()
-                });
-            }
+        }
+
+        // Enforce REQBODY_ERROR uniformly across all non-multipart branches
+        // (XML, JSON, URLENCODED, and fallback) when an ambiguous or malformed
+        // Content-Type header accompanies a non-empty body so comma-folding or
+        // CFWS/stray-quote parser differentials never pass with REQBODY_ERROR=0.
+        if (has_ambiguous_ct || has_malformed_media_prefix) && !self.request.body.is_empty() {
+            self.request.body_error.get_or_insert_with(|| {
+                "Request body error: ambiguous or malformed Content-Type header.".to_string()
+            });
         }
 
         self.decide_body_variable();

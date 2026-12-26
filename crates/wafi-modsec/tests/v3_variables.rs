@@ -58,8 +58,30 @@ SecRule ENV:probe "@streq GET-x" "id:2,phase:1,deny,status:403""#;
 fn remote_user_comes_from_basic_credentials() {
     let rules = r#"SecRule REMOTE_USER "@streq alice" "id:1,phase:1,deny,status:403""#;
     // alice:secret
-    let basic = [("Authorization", "Basic YWxpY2U6c2VjcmV0")];
-    assert_eq!(status(rules, "/", &basic), Some(403));
+    for header in [
+        "Basic YWxpY2U6c2VjcmV0",
+        "basic YWxpY2U6c2VjcmV0",
+        "BASIC YWxpY2U6c2VjcmV0",
+        "BaSiC\tYWxpY2U6c2VjcmV0",
+    ] {
+        assert_eq!(
+            status(rules, "/", &[("Authorization", header)]),
+            Some(403),
+            "REMOTE_USER must match RFC 9110 case-insensitive Basic scheme: {header}"
+        );
+    }
+    // Second Authorization header carrying Basic must still be extracted.
+    assert_eq!(
+        status(
+            rules,
+            "/",
+            &[
+                ("Authorization", "Bearer decoy"),
+                ("Authorization", "basic YWxpY2U6c2VjcmV0"),
+            ],
+        ),
+        Some(403)
+    );
     let bearer = [("Authorization", "Bearer YWxpY2U6c2VjcmV0")];
     assert_eq!(status(rules, "/", &bearer), None);
 }

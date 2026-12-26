@@ -218,13 +218,25 @@ impl RequestData {
     }
 
     /// `REMOTE_USER`: the user name of a `Basic` Authorization header, as v3
-    /// reads it (the decoded credentials up to the first `:`).
+    /// reads it (the decoded credentials up to the first `:`), matching the
+    /// auth scheme case-insensitively per RFC 9110 §11.1 / RFC 7617 §2.
     pub fn remote_user(&self) -> Option<String> {
-        let header = self.headers.get("authorization")?.first()?.to_string();
-        let encoded = header.strip_prefix("Basic ")?;
-        let decoded = wafi_common::base64::decode(encoded.trim().as_bytes()).ok()?;
-        let user = &decoded[..decoded.iter().position(|&b| b == b':')?];
-        Some(crate::bytes::text_from_vec(user.to_vec()))
+        for header in self.headers.get("authorization")? {
+            let trimmed = header.trim_start_matches([' ', '\t']);
+            let Some((scheme, rest)) = trimmed.split_once([' ', '\t']) else {
+                continue;
+            };
+            if !scheme.eq_ignore_ascii_case("basic") {
+                continue;
+            }
+            let encoded = rest.trim_matches([' ', '\t']);
+            if let Ok(decoded) = wafi_common::base64::decode(encoded.as_bytes()) {
+                if let Some(colon) = decoded.iter().position(|&b| b == b':') {
+                    return Some(crate::bytes::text_from_vec(decoded[..colon].to_vec()));
+                }
+            }
+        }
+        None
     }
 
     /// Add a request header. Spaces and tabs around the value are not part

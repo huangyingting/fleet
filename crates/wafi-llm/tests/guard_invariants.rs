@@ -2130,3 +2130,357 @@ async fn pass20_cross_segment_budget_tool_json_done_finalization_and_no_eviction
         );
     }
 }
+
+#[tokio::test]
+async fn pass21_numeric_segments_head_tail_long_secrets_and_triple_budget_invariants() {
+    let guard = compile_guard(
+        r#"
+        input = { secrets = "block", pii = "block" }
+        output = { pii = "redact", secrets = "block" }
+        "#,
+    );
+    let imds = wafi_http::client::Client::new();
+
+    // 1. Alert 1 (output + input sibling): short `Value::Number` (< 8 digits)
+    //    split across JSON fields/arrays must be included in cross-segment scans.
+    for (label, resp_in) in [
+        (
+            "output short number bridging AWS key",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "ok",
+                        "extra_parts": ["AKIAIOSFODNN", 7, "EXAMPLE"]
+                    },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "output short number bridging AWS key in parsed tool args",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "f",
+                                "arguments": r#"{"a":"AKIAIOSFODNN","b":7,"c":"EXAMPLE"}"#
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+        ),
+        (
+            "output short numbers bridging credit card",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "ok",
+                        "extra_parts": [4532, "0151", 1283, "0366"]
+                    },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+    ] {
+        let mut resp = resp_in;
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.starts_with("block:") || f.starts_with("redact:")),
+            "Alert 1 output missed ({label}): {report:?}"
+        );
+        assert!(
+            !resp.to_string().contains("EXAMPLE") && !resp.to_string().contains("0366"),
+            "Alert 1 output leaked ({label}): {resp}"
+        );
+    }
+
+    // Input siblings: short number bridging a secret in metadata, cross-turn
+    // message split, and plain-JSON tool_calls.function.arguments split.
+    for (label, mut req) in [
+        (
+            "input short number bridging secret in metadata",
+            json!({
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "metadata": {"a": "AKIAIOSFODNN", "b": 7, "c": "EXAMPLE"}
+            }),
+        ),
+        (
+            "input cross-turn secret split without whitespace",
+            json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "user", "content": "AKIAIOSFOD"},
+                    {"role": "user", "content": "NN7EXAMPLE"}
+                ]
+            }),
+        ),
+        (
+            "input plain JSON tool_calls.function.arguments split",
+            json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "f",
+                                "arguments": r#"{"a":"AKIAIOSFOD","b":"NN7EXAMPLE"}"#
+                            }
+                        }]
+                    },
+                    {"role": "user", "content": "continue"}
+                ]
+            }),
+        ),
+    ] {
+        let res = guard.inspect_request(&mut req, &imds).await;
+        assert!(
+            res.is_err(),
+            "Alert 1 input sibling missed ({label}): {res:?}"
+        );
+    }
+
+    // 2. Alert 2 (streaming `tool_json_pieces` + `extra_values_pieces` sibling):
+    //    reverse-order cross-chunk split on >128B strings must preserve both
+    //    head and tail edges.
+    let long_tail_pad = " ".repeat(700);
+    for (label, chunks) in [
+        (
+            "stream reverse-order >512B tool_json_pieces",
+            vec![
+                json!({
+                    "id": "1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": {
+                                    "name": "f",
+                                    "arguments": format!(r#"{{"v":"NN7EXAMPLE{long_tail_pad}"}}"#)
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "AKIAIOSFOD"},
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ],
+        ),
+        (
+            "stream reverse-order >512B extra_values_pieces",
+            vec![
+                json!({
+                    "id": "1",
+                    "extra_v": format!("NN7EXAMPLE{long_tail_pad}"),
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "ok "},
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "AKIAIOSFOD"},
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ],
+        ),
+        (
+            "stream delta.content followed by extra_v",
+            vec![
+                json!({
+                    "id": "1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "AKIAIOSFOD"},
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "1",
+                    "extra_v": format!("NN7EXAMPLE{long_tail_pad}"),
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": ""},
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ],
+        ),
+    ] {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut emitted = String::new();
+        for mut c in chunks {
+            if filter.chunk(&mut c) {
+                emitted.push_str(&c.to_string());
+            }
+        }
+        if let Some(f) = filter.flush() {
+            emitted.push_str(&f.to_string());
+        }
+        assert!(filter.stopped, "Alert 2 stream missed ({label})");
+        assert!(
+            !emitted.contains("AKIAIOSFOD"),
+            "Alert 2 stream leaked second piece ({label}): {emitted}"
+        );
+    }
+
+    // 3. Alert 3: Long (>96B) secrets (`azure_storage_key` = 99B, `jwt` = 128B)
+    //    split across segments must not lose their leading anchor.
+    let azure_prefix = format!("AccountKey={}", "A".repeat(75)); // 86B + 13B = 99B
+    let azure_suffix = format!("{}==", "B".repeat(11));
+    let azure_long_head = format!("AccountKey={}", "A".repeat(86)); // 97B > old 96B slice!
+    let azure_long_tail = "==";
+    let jwt_head = format!(
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6Ii{}",
+        "a".repeat(50)
+    ); // >120 bytes
+    let jwt_tail = ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    for (label, resp_in) in [
+        (
+            "non-stream azure_storage_key 86+13 split",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": azure_prefix,
+                        "reasoning": azure_suffix
+                    },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "non-stream azure_storage_key 97+2 split (>96B head)",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": azure_long_head,
+                        "reasoning": azure_long_tail
+                    },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "non-stream jwt >120B split",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": jwt_head,
+                        "reasoning": jwt_tail
+                    },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+    ] {
+        let mut resp = resp_in;
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "Alert 3 non-stream missed ({label}): {report:?}"
+        );
+        assert_eq!(resp["choices"][0]["finish_reason"], "content_filter");
+    }
+
+    // Streaming >128B JWT cross-chunk split across buckets.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c1 = json!({
+            "id": "1",
+            "choices": [{"index": 0, "delta": {"reasoning": jwt_head}, "finish_reason": null}]
+        });
+        let mut c2 = json!({
+            "id": "1",
+            "choices": [{"index": 0, "delta": {"content": jwt_tail}, "finish_reason": "stop"}]
+        });
+        let mut emitted = String::new();
+        if filter.chunk(&mut c1) {
+            emitted.push_str(&c1.to_string());
+        }
+        if filter.chunk(&mut c2) {
+            emitted.push_str(&c2.to_string());
+        }
+        assert!(filter.stopped, "Alert 3 stream >128B JWT split missed");
+        assert!(
+            !emitted.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+            "Alert 3 stream leaked JWT signature: {emitted}"
+        );
+    }
+
+    // 4. Alert 4: Benign padding segments must NOT cause `triple_scan` to fail
+    //    open on a trailing 3-way split secret (either detected directly or
+    //    fails closed on budget exhaustion).
+    {
+        let pad = "benign padding text ".repeat(15); // 300B each
+        let mut anns: Vec<Value> = (0..60)
+            .map(|i| json!({"type": "url_citation", "text": format!("{pad}{i}")}))
+            .collect();
+        anns.push(json!({"type": "url_citation", "text": "AKIA"}));
+        anns.push(json!({"type": "url_citation", "text": "IOSFOD"}));
+        let mut resp = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "annotations": anns,
+                    "content": "hello",
+                    "refusal": "NN7EXAMPLE"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "Alert 4 triple_scan padding must block or fail closed: {report:?}"
+        );
+        assert!(
+            !resp.to_string().contains("NN7EXAMPLE"),
+            "Alert 4 triple_scan leaked trailing secret: {resp}"
+        );
+    }
+}

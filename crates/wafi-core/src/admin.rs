@@ -46,7 +46,10 @@ pub async fn require_admin(
     let mut by_cookie = false;
     let operator = if wafi_common::util::bearer_matches(presented.as_deref(), &app.admin_token) {
         Some(Operator::token())
-    } else if let Some(token) = presented.as_deref().and_then(|p| p.strip_prefix("Bearer ")) {
+    } else if let Some(token) = presented
+        .as_deref()
+        .and_then(wafi_common::util::bearer_token)
+    {
         let mut found = None;
         for ext in &gw.extensions {
             if let Some(auth) = ext.admin_authenticator()

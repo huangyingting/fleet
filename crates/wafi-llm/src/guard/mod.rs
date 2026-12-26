@@ -1511,8 +1511,11 @@ impl LlmGuard {
                     let orig = num_str.clone();
                     self.scan_and_redact_text(&mut num_str, report, blocked);
                     if num_str != orig {
-                        *value = Value::String(num_str);
+                        *value = Value::String(num_str.clone());
                     }
+                }
+                if !num_str.is_empty() {
+                    collected.push(num_str);
                 }
             }
             Value::Array(items) => {
@@ -1543,7 +1546,9 @@ impl LlmGuard {
                     self.inspect_json_tree(v, report, blocked, collected, skip_structural);
                     if k == "arguments"
                         && let Value::String(s) = v
-                        && s.contains('\\')
+                        && (s.contains('\\')
+                            || s.trim_start().starts_with('{')
+                            || s.trim_start().starts_with('['))
                     {
                         self.inspect_escaped_tool_arguments_input(s, report, blocked, collected);
                     }
@@ -1596,6 +1601,35 @@ impl LlmGuard {
         }
         if !unescaped.is_empty() {
             collected.push(unescaped);
+        }
+    }
+
+    /// Run cross-segment secret/PII scanning across extracted input segments so
+    /// secrets or PII split without whitespace across JSON fields, short
+    /// numbers, parsed tool arguments, or messages cannot evade `self.input`.
+    fn scan_input_cross_segments(
+        &self,
+        segs: &[String],
+        report: &mut Report,
+        blocked: &mut Option<String>,
+    ) {
+        if segs.len() < 2 {
+            return;
+        }
+        let keys: Vec<usize> = (0..segs.len()).collect();
+        let seg_refs: Vec<(&usize, &str)> = keys
+            .iter()
+            .zip(segs.iter())
+            .map(|(k, s)| (k, s.as_str()))
+            .collect();
+        for (f, mode) in scan_cross_segment_spans(&self.input, &seg_refs) {
+            match mode {
+                Mode::Block | Mode::Redact => {
+                    report.add(Mode::Block, &f.kind);
+                    blocked.get_or_insert_with(|| format!("{} in the prompt", f.kind));
+                }
+                other => report.add(other, &f.kind),
+            }
         }
     }
 
@@ -1757,6 +1791,14 @@ impl LlmGuard {
                                 false,
                             );
                             let combined = collected.join("\n");
+                            if collected.len() > 1 {
+                                self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &collected,
+                                    &mut report,
+                                    &mut blocked,
+                                );
+                            }
                             if !combined.is_empty() {
                                 model_texts.push(combined.clone());
                                 all_transcript.push(combined.clone());
@@ -1777,6 +1819,11 @@ impl LlmGuard {
                             let combined = collected.join("\n");
                             if collected.len() > 1 {
                                 self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &collected,
+                                    &mut report,
+                                    &mut blocked,
+                                );
                             }
                             if !combined.is_empty() {
                                 model_texts.push(combined.clone());
@@ -1798,6 +1845,11 @@ impl LlmGuard {
                                 let combined = collected.join("\n");
                                 if collected.len() > 1 {
                                     self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
                                 }
                                 if !combined.is_empty() {
                                     model_texts.push(combined.clone());
@@ -1935,6 +1987,11 @@ impl LlmGuard {
                             let combined = msg_segments.join("\n");
                             if msg_segments.len() > 1 {
                                 self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &msg_segments,
+                                    &mut report,
+                                    &mut blocked,
+                                );
                             }
                             if !combined.is_empty() {
                                 model_texts.push(combined.clone());
@@ -2000,6 +2057,11 @@ impl LlmGuard {
                                 let extra = non_string_collected.join("\n");
                                 if non_string_collected.len() > 1 {
                                     self.scan_readonly_text(&extra, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &non_string_collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
                                 }
                                 if !has_fim && !extra.is_empty() {
                                     model_texts.push(extra.clone());
@@ -2020,6 +2082,11 @@ impl LlmGuard {
                             let combined = collected.join("\n");
                             if collected.len() > 1 {
                                 self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &collected,
+                                    &mut report,
+                                    &mut blocked,
+                                );
                             }
                             if !has_fim && !combined.is_empty() {
                                 model_texts.push(combined.clone());
@@ -2047,6 +2114,14 @@ impl LlmGuard {
                             );
                             let joined = collected.join("\n");
                             if !joined.is_empty() {
+                                if collected.len() > 1 {
+                                    self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                }
                                 model_texts.push(joined.clone());
                                 all_transcript.push(joined.clone());
                                 documents.push(joined);
@@ -2068,6 +2143,11 @@ impl LlmGuard {
                                 if !joined.is_empty() {
                                     if collected.len() > 1 {
                                         self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                        self.scan_input_cross_segments(
+                                            &collected,
+                                            &mut report,
+                                            &mut blocked,
+                                        );
                                     }
                                     model_texts.push(joined.clone());
                                     all_transcript.push(joined.clone());
@@ -2085,6 +2165,14 @@ impl LlmGuard {
                             );
                             let joined = collected.join("\n");
                             if !joined.is_empty() {
+                                if collected.len() > 1 {
+                                    self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                }
                                 model_texts.push(joined.clone());
                                 all_transcript.push(joined.clone());
                                 documents.push(joined);
@@ -2156,6 +2244,11 @@ impl LlmGuard {
                                 if !joined.is_empty() {
                                     if collected.len() > 1 {
                                         self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                        self.scan_input_cross_segments(
+                                            &collected,
+                                            &mut report,
+                                            &mut blocked,
+                                        );
                                     }
                                     model_texts.push(joined.clone());
                                     all_transcript.push(joined.clone());
@@ -2175,6 +2268,11 @@ impl LlmGuard {
                             if !joined.is_empty() {
                                 if collected.len() > 1 {
                                     self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
                                 }
                                 model_texts.push(joined.clone());
                                 all_transcript.push(joined.clone());
@@ -2203,6 +2301,11 @@ impl LlmGuard {
                         if !joined.is_empty() {
                             if collected.len() > 1 {
                                 self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &collected,
+                                    &mut report,
+                                    &mut blocked,
+                                );
                             }
                             model_texts.push(joined.clone());
                             all_transcript.push(joined.clone());
@@ -2271,6 +2374,9 @@ impl LlmGuard {
             if combined_users.as_deref() != Some(s.as_str()) {
                 self.scan_readonly_text(&s, &mut report, &mut blocked);
                 model_texts.push(s.clone());
+            }
+            if blocked.is_none() {
+                self.scan_input_cross_segments(&all_transcript, &mut report, &mut blocked);
             }
             Some(s)
         } else {
@@ -2923,6 +3029,7 @@ impl LlmGuard {
             }
             Value::Number(n) => {
                 let num_str = n.to_string();
+                let mut tracked = num_str.clone();
                 if num_str.len() >= 8 {
                     let findings = self.output.scan(&num_str);
                     for (f, mode) in &findings {
@@ -2937,11 +3044,14 @@ impl LlmGuard {
                     if !redactions.is_empty() {
                         let redacted = detectors::redact(&num_str, &redactions);
                         if redacted != num_str {
-                            *value = Value::String(redacted);
+                            *value = Value::String(redacted.clone());
+                            tracked = redacted;
                             *modified = true;
                         }
                     }
-                    collected.push_value(field_key, &num_str);
+                }
+                if !tracked.is_empty() {
+                    collected.push_value(field_key, &tracked);
                 }
             }
             Value::Array(items) => {
@@ -3410,8 +3520,8 @@ impl LlmGuard {
             report: Report::default(),
             released: String::new(),
             sse_control_tails: BTreeMap::new(),
-            extra_values_pieces: std::collections::VecDeque::new(),
-            extra_keys_pieces: std::collections::VecDeque::new(),
+            extra_values_pieces: Vec::new(),
+            extra_keys_pieces: Vec::new(),
             extra_field_tails: BTreeMap::new(),
             pinned_meta: BTreeMap::new(),
             cross_bucket_edges: BTreeMap::new(),
@@ -3624,11 +3734,13 @@ pub struct StreamFilter {
     released: String,
     /// Rolling cross-event tails per SSE control field (`event`, `id`, `comment`).
     sse_control_tails: BTreeMap<String, String>,
-    /// Bounded recent extra JSON string values (preserving piece boundaries so
-    /// benign alphanumeric siblings cannot mask word-boundary regexes).
-    extra_values_pieces: std::collections::VecDeque<String>,
-    /// Bounded recent extra JSON object keys (preserving piece boundaries).
-    extra_keys_pieces: std::collections::VecDeque<String>,
+    /// Non-evicting extra JSON string value edges `(head, tail)` (deduplicated,
+    /// up to `MAX_CROSS_PIECES`, failing closed if exceeded) so intervening
+    /// extra fields cannot evict an earlier prefix/suffix and both forward and
+    /// reverse cross-chunk/cross-bucket splits are detected.
+    extra_values_pieces: Vec<BucketEdge>,
+    /// Non-evicting extra JSON object key edges `(head, tail)`.
+    extra_keys_pieces: Vec<BucketEdge>,
     /// Dedicated per-field rolling tails for extra JSON string values.
     extra_field_tails: BTreeMap<String, String>,
     /// Pinned stream-invariant top-level identifiers (`id`, `model`,
@@ -3640,14 +3752,16 @@ pub struct StreamFilter {
     /// closed if exceeded) so intervening prose or choices cannot evict an
     /// earlier choice's released secret prefix/suffix.
     cross_bucket_edges: BTreeMap<(u64, String), BucketEdge>,
-    /// Non-evicting decoded JSON string segments extracted from released
-    /// streaming tool arguments `(base_bucket_key, sub_id, piece)` (up to
-    /// `MAX_TOOL_JSON_PIECES`, failing closed if exceeded): pre-redaction
-    /// `scan_ordered_buckets` keys by `base_bucket_key` so same-bucket
-    /// `Mode::Redact` tokens are redacted before cross-scanning, while
-    /// post-redaction `release()` keys by `(base_bucket_key.0, "...#j{sub_id}")`
-    /// so cross-chunk and intra-tool JSON splits are caught before emission.
-    tool_json_pieces: Vec<((u64, String), usize, String)>,
+    /// Non-evicting decoded JSON string/number segments extracted from released
+    /// streaming tool arguments `(base_bucket_key, sub_id, BucketEdge)` (up to
+    /// `MAX_TOOL_JSON_PIECES`, failing closed if exceeded): storing both
+    /// leading (`head`) and trailing (`tail`) slices covers both forward and
+    /// reverse-order splits; pre-redaction `scan_ordered_buckets` keys by
+    /// `base_bucket_key` so same-bucket `Mode::Redact` tokens are redacted
+    /// before cross-scanning, while post-redaction `release()` keys by
+    /// `(base_bucket_key.0, "...#j{sub_id}")` so cross-chunk and intra-tool
+    /// JSON splits are caught before emission.
+    tool_json_pieces: Vec<((u64, String), usize, BucketEdge)>,
     /// Choice indices that have already emitted a non-null `finish_reason` or
     /// been flushed; any subsequent non-empty delta, extra field, or repeat
     /// `finish_reason` fails closed.
@@ -3661,11 +3775,10 @@ pub struct StreamFilter {
 }
 
 const MAX_CROSS_PIECES: usize = 64;
-const MAX_CROSS_PIECE_BYTES: usize = 128;
-const MAX_EXTRA_PIECES_TOTAL_BYTES: usize = 8 * 1024;
+const MAX_CROSS_PIECE_BYTES: usize = 512;
 const MAX_TRACKED_CROSS_BUCKETS: usize = 128;
 const MAX_TOOL_JSON_PIECES: usize = 128;
-const CROSS_EDGE_BYTES: usize = 128;
+const CROSS_EDGE_BYTES: usize = 512;
 
 fn tail_bytes_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -3689,22 +3802,30 @@ fn head_bytes_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn push_bounded_piece(buf: &mut std::collections::VecDeque<String>, piece: &str) {
+fn push_bounded_edge(buf: &mut Vec<BucketEdge>, piece: &str) -> bool {
     if piece.is_empty() {
-        return;
+        return true;
     }
-    let capped = tail_bytes_utf8(piece, MAX_CROSS_PIECE_BYTES).to_string();
-    buf.push_back(capped);
-    let mut total: usize = buf.iter().map(String::len).sum();
-    while buf.len() > MAX_CROSS_PIECES || (buf.len() > 1 && total > MAX_EXTRA_PIECES_TOTAL_BYTES) {
-        if let Some(removed) = buf.pop_front() {
-            total = total.saturating_sub(removed.len());
-        }
+    let edge = BucketEdge {
+        head: head_bytes_utf8(piece, MAX_CROSS_PIECE_BYTES).to_string(),
+        tail: tail_bytes_utf8(piece, MAX_CROSS_PIECE_BYTES).to_string(),
+    };
+    if buf
+        .iter()
+        .any(|prev| prev.head == edge.head && prev.tail == edge.tail)
+    {
+        return true;
     }
+    if buf.len() >= MAX_CROSS_PIECES {
+        return false;
+    }
+    buf.push(edge);
+    true
 }
 
-/// Recursively extract string keys, string values, and long numeric literals
-/// from a parsed JSON value for cross-segment scanning.
+/// Recursively extract string keys, string values, and numeric literals
+/// (regardless of digit count) from a parsed JSON value for cross-segment
+/// scanning.
 fn collect_json_value_segments(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(s) => {
@@ -3714,7 +3835,7 @@ fn collect_json_value_segments(value: &Value, out: &mut Vec<String>) {
         }
         Value::Number(n) => {
             let s = n.to_string();
-            if s.len() >= 8 {
+            if !s.is_empty() {
                 out.push(s);
             }
         }
@@ -3813,14 +3934,14 @@ fn scan_cross_segment_spans<K: PartialEq>(
     }
 
     const CHUNK_FLUSH_BYTES: usize = 64 * 1024;
-    const MAX_PAIRS_SCAN_BYTES: usize = 4 * 1024 * 1024;
-    const MAX_CONTIG_SCAN_BYTES: usize = 1024 * 1024;
-    const MAX_TRIPLES_SCAN_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_QUADS_SCAN_BYTES: usize = 1024 * 1024;
-    const BOUNDARY_SLICE_BYTES: usize = 128;
-    const PAIR_SLICE_BYTES: usize = 96;
-    const TRIPLE_SLICE_BYTES: usize = 48;
-    const QUAD_SLICE_BYTES: usize = 32;
+    const MAX_PAIRS_SCAN_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_CONTIG_SCAN_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_TRIPLES_SCAN_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_QUADS_SCAN_BYTES: usize = 2 * 1024 * 1024;
+    const BOUNDARY_SLICE_BYTES: usize = 512;
+    const PAIR_SLICE_BYTES: usize = 512;
+    const TRIPLE_SLICE_BYTES: usize = 128;
+    const QUAD_SLICE_BYTES: usize = 64;
     const MAX_MID_BYTES: usize = 512;
     const MAX_TRIPLE_MID_BYTES: usize = 128;
     const MAX_QUAD_MID_BYTES: usize = 64;
@@ -4073,6 +4194,7 @@ fn scan_cross_segment_spans<K: PartialEq>(
         }
     }
     contig_scan.flush(stage, &segs);
+    let contig_budget_exceeded = contig_scan.budget_exceeded;
     hits.extend(contig_scan.hits);
     if hits
         .iter()
@@ -4080,9 +4202,22 @@ fn scan_cross_segment_spans<K: PartialEq>(
     {
         return hits;
     }
+    if contig_budget_exceeded {
+        hits.push((
+            Finding {
+                start: 0,
+                end: 0,
+                kind: "cross_segment_scan_limit_exceeded".to_string(),
+                class: Class::Secret,
+            },
+            Mode::Block,
+        ));
+        return hits;
+    }
 
     // Pass 5: Non-contiguous 3-field splits `[i, j, k]` over deduplicated
-    // segments (up to 3 distinct-key copies per unique string).
+    // segments (up to 3 distinct-key copies per unique string), failing closed
+    // if the triple budget is exhausted by benign padding.
     let triple_idxs = dedup_indices(&segs, 3);
     let mut triple_scan = BatchScanner::new(Some(MAX_TRIPLES_SCAN_BYTES));
     'triples: for &i in &triple_idxs {
@@ -4101,11 +4236,24 @@ fn scan_cross_segment_spans<K: PartialEq>(
         }
     }
     triple_scan.flush(stage, &segs);
+    let triple_budget_exceeded = triple_scan.budget_exceeded;
     hits.extend(triple_scan.hits);
     if hits
         .iter()
         .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
     {
+        return hits;
+    }
+    if triple_budget_exceeded {
+        hits.push((
+            Finding {
+                start: 0,
+                end: 0,
+                kind: "cross_segment_scan_limit_exceeded".to_string(),
+                class: Class::Secret,
+            },
+            Mode::Block,
+        ));
         return hits;
     }
 
@@ -4206,37 +4354,29 @@ impl StreamFilter {
         true
     }
 
-    /// Feed non-standard streaming JSON keys and values into bounded piece
-    /// queues (values-only, keys-only) and per-field rolling tails so secrets
-    /// or PII split across consecutive chunks or sibling fields fail closed.
+    /// Feed non-standard streaming JSON keys and values into non-evicting edge
+    /// lists and per-field rolling tails, then cross-scan them against each
+    /// other and against all tracked stream buckets/metadata so secrets or PII
+    /// split across consecutive chunks, extra fields, and choice deltas fail
+    /// closed.
     fn record_extra_sink(&mut self, sink: &ExtraStreamSink) -> bool {
-        if !sink.keys.is_empty() {
-            for k in &sink.keys {
-                push_bounded_piece(&mut self.extra_keys_pieces, k);
-            }
-            let key_segs: Vec<(usize, &str)> = self
-                .extra_keys_pieces
-                .iter()
-                .enumerate()
-                .map(|(idx, s)| (idx, s.as_str()))
-                .collect();
-            for (f, mode) in scan_cross_segment_spans(&self.guard.output, &key_segs) {
-                match mode {
-                    Mode::Block | Mode::Redact => {
-                        self.report.add(Mode::Block, &f.kind);
-                        self.stopped = true;
-                        return false;
-                    }
-                    Mode::Log => self.report.add(Mode::Log, &f.kind),
-                    Mode::Off => {}
+        let mut saw_any = false;
+        for k in &sink.keys {
+            if !k.is_empty() {
+                if !push_bounded_edge(&mut self.extra_keys_pieces, k) {
+                    self.fail_closed("too_many_extra_stream_pieces");
+                    return false;
                 }
+                saw_any = true;
             }
         }
-        let mut saw_value = false;
         for (field, val) in &sink.values {
             if !val.is_empty() {
-                push_bounded_piece(&mut self.extra_values_pieces, val);
-                saw_value = true;
+                if !push_bounded_edge(&mut self.extra_values_pieces, val) {
+                    self.fail_closed("too_many_extra_stream_pieces");
+                    return false;
+                }
+                saw_any = true;
             }
             if !field.is_empty() {
                 if !self.extra_field_tails.contains_key(field)
@@ -4254,42 +4394,65 @@ impl StreamFilter {
                 }
             }
         }
-        if saw_value {
-            let val_segs: Vec<(usize, &str)> = self
-                .extra_values_pieces
-                .iter()
-                .enumerate()
-                .map(|(idx, s)| (idx, s.as_str()))
-                .collect();
-            for (f, mode) in scan_cross_segment_spans(&self.guard.output, &val_segs) {
-                match mode {
-                    Mode::Block | Mode::Redact => {
-                        self.report.add(Mode::Block, &f.kind);
-                        self.stopped = true;
-                        return false;
-                    }
-                    Mode::Log => self.report.add(Mode::Log, &f.kind),
-                    Mode::Off => {}
+        if saw_any {
+            let mut segs: Vec<((u64, String), &str)> = Vec::new();
+            for (k, v) in &self.pinned_meta {
+                if !v.is_empty() {
+                    segs.push(((u64::MAX, format!("meta:{k}")), v.as_str()));
                 }
             }
-        }
-        if !self.extra_keys_pieces.is_empty() && !self.extra_values_pieces.is_empty() {
-            let combined: Vec<(usize, &str)> = self
-                .extra_keys_pieces
-                .iter()
-                .chain(self.extra_values_pieces.iter())
-                .enumerate()
-                .map(|(idx, s)| (idx, s.as_str()))
-                .collect();
-            for (f, mode) in scan_cross_segment_spans(&self.guard.output, &combined) {
-                match mode {
-                    Mode::Block | Mode::Redact => {
-                        self.report.add(Mode::Block, &f.kind);
-                        self.stopped = true;
-                        return false;
+            for (i, edge) in self.extra_keys_pieces.iter().enumerate() {
+                let ek = (u64::MAX - 1, format!("ek:{i}"));
+                if !edge.tail.is_empty() {
+                    segs.push((ek.clone(), edge.tail.as_str()));
+                }
+                if !edge.head.is_empty() && edge.head != edge.tail {
+                    segs.push((ek, edge.head.as_str()));
+                }
+            }
+            for (i, edge) in self.extra_values_pieces.iter().enumerate() {
+                let ev = (u64::MAX - 1, format!("ev:{i}"));
+                if !edge.tail.is_empty() {
+                    segs.push((ev.clone(), edge.tail.as_str()));
+                }
+                if !edge.head.is_empty() && edge.head != edge.tail {
+                    segs.push((ev, edge.head.as_str()));
+                }
+            }
+            for (pk, edge) in &self.cross_bucket_edges {
+                if !edge.tail.is_empty() {
+                    segs.push((pk.clone(), edge.tail.as_str()));
+                }
+                if !edge.head.is_empty() && edge.head != edge.tail {
+                    segs.push((pk.clone(), edge.head.as_str()));
+                }
+            }
+            for (pk, sub_id, edge) in &self.tool_json_pieces {
+                let sub_key = (pk.0, format!("{}#j{sub_id}", pk.1));
+                if !edge.tail.is_empty() {
+                    segs.push((sub_key.clone(), edge.tail.as_str()));
+                }
+                if !edge.head.is_empty() && edge.head != edge.tail {
+                    segs.push((sub_key, edge.head.as_str()));
+                }
+            }
+            for (pk, val) in &self.pending {
+                if !val.is_empty() {
+                    segs.push((pk.clone(), val.as_str()));
+                }
+            }
+            if segs.len() >= 2 {
+                for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
+                    match mode {
+                        Mode::Block | Mode::Redact => {
+                            self.report.add(Mode::Block, &f.kind);
+                            self.stopped = true;
+                            self.cross_bucket_blocked = true;
+                            return false;
+                        }
+                        Mode::Log => self.report.add(Mode::Log, &f.kind),
+                        Mode::Off => {}
                     }
-                    Mode::Log => self.report.add(Mode::Log, &f.kind),
-                    Mode::Off => {}
                 }
             }
         }
@@ -4497,6 +4660,24 @@ impl StreamFilter {
                     segs.push(((u64::MAX, format!("meta:{k}")), v.as_str()));
                 }
             }
+            for (i, edge) in self.extra_keys_pieces.iter().enumerate() {
+                let ek = (u64::MAX - 1, format!("ek:{i}"));
+                if !edge.tail.is_empty() {
+                    segs.push((ek.clone(), edge.tail.as_str()));
+                }
+                if !edge.head.is_empty() && edge.head != edge.tail {
+                    segs.push((ek, edge.head.as_str()));
+                }
+            }
+            for (i, edge) in self.extra_values_pieces.iter().enumerate() {
+                let ev = (u64::MAX - 1, format!("ev:{i}"));
+                if !edge.tail.is_empty() {
+                    segs.push((ev.clone(), edge.tail.as_str()));
+                }
+                if !edge.head.is_empty() && edge.head != edge.tail {
+                    segs.push((ev, edge.head.as_str()));
+                }
+            }
             for (pk, edge) in &self.cross_bucket_edges {
                 if pk != &key {
                     if !edge.tail.is_empty() {
@@ -4507,9 +4688,13 @@ impl StreamFilter {
                     }
                 }
             }
-            for (pk, sub_id, pv) in &self.tool_json_pieces {
-                if !pv.is_empty() {
-                    segs.push(((pk.0, format!("{}#j{sub_id}", pk.1)), pv.as_str()));
+            for (pk, sub_id, edge) in &self.tool_json_pieces {
+                let sub_key = (pk.0, format!("{}#j{sub_id}", pk.1));
+                if !edge.tail.is_empty() {
+                    segs.push((sub_key.clone(), edge.tail.as_str()));
+                }
+                if !edge.head.is_empty() && edge.head != edge.tail {
+                    segs.push((sub_key, edge.head.as_str()));
                 }
             }
             if is_tool_arg && !tool_pieces.is_empty() {
@@ -4590,11 +4775,13 @@ impl StreamFilter {
             if piece.is_empty() {
                 continue;
             }
-            let capped = tail_bytes_utf8(piece, CROSS_EDGE_BYTES).to_string();
-            let already = self
-                .tool_json_pieces
-                .iter()
-                .any(|(pk, _, prev)| pk == &key && prev == &capped);
+            let edge = BucketEdge {
+                head: head_bytes_utf8(piece, CROSS_EDGE_BYTES).to_string(),
+                tail: tail_bytes_utf8(piece, CROSS_EDGE_BYTES).to_string(),
+            };
+            let already = self.tool_json_pieces.iter().any(|(pk, _, prev)| {
+                pk == &key && prev.head == edge.head && prev.tail == edge.tail
+            });
             if already {
                 continue;
             }
@@ -4605,7 +4792,7 @@ impl StreamFilter {
                 return false;
             }
             let sub_idx = self.tool_json_pieces.len();
-            self.tool_json_pieces.push((key.clone(), sub_idx, capped));
+            self.tool_json_pieces.push((key.clone(), sub_idx, edge));
         }
         true
     }
@@ -4620,6 +4807,24 @@ impl StreamFilter {
                 segs.push(((u64::MAX, format!("meta:{k}")), v.as_str()));
             }
         }
+        for (i, edge) in self.extra_keys_pieces.iter().enumerate() {
+            let ek = (u64::MAX - 1, format!("ek:{i}"));
+            if !edge.tail.is_empty() {
+                segs.push((ek.clone(), edge.tail.as_str()));
+            }
+            if !edge.head.is_empty() && edge.head != edge.tail {
+                segs.push((ek, edge.head.as_str()));
+            }
+        }
+        for (i, edge) in self.extra_values_pieces.iter().enumerate() {
+            let ev = (u64::MAX - 1, format!("ev:{i}"));
+            if !edge.tail.is_empty() {
+                segs.push((ev.clone(), edge.tail.as_str()));
+            }
+            if !edge.head.is_empty() && edge.head != edge.tail {
+                segs.push((ev, edge.head.as_str()));
+            }
+        }
         for (pk, edge) in &self.cross_bucket_edges {
             if !edge.tail.is_empty() {
                 segs.push((pk.clone(), edge.tail.as_str()));
@@ -4628,9 +4833,13 @@ impl StreamFilter {
                 segs.push((pk.clone(), edge.head.as_str()));
             }
         }
-        for (pk, sub_id, pv) in &self.tool_json_pieces {
-            if !pv.is_empty() {
-                segs.push(((pk.0, format!("{}#j{sub_id}", pk.1)), pv.as_str()));
+        for (pk, sub_id, edge) in &self.tool_json_pieces {
+            let sub_key = (pk.0, format!("{}#j{sub_id}", pk.1));
+            if !edge.tail.is_empty() {
+                segs.push((sub_key.clone(), edge.tail.as_str()));
+            }
+            if !edge.head.is_empty() && edge.head != edge.tail {
+                segs.push((sub_key, edge.head.as_str()));
             }
         }
         if segs.len() < 2 {
@@ -4677,9 +4886,12 @@ impl StreamFilter {
                 owned.push((pk.clone(), edge.head.clone()));
             }
         }
-        for (pk, _, pv) in &self.tool_json_pieces {
-            if !pv.is_empty() {
-                owned.push((pk.clone(), pv.clone()));
+        for (pk, _, edge) in &self.tool_json_pieces {
+            if !edge.tail.is_empty() {
+                owned.push((pk.clone(), edge.tail.clone()));
+            }
+            if !edge.head.is_empty() && edge.head != edge.tail {
+                owned.push((pk.clone(), edge.head.clone()));
             }
         }
         for key in ordered {

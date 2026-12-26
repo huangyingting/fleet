@@ -22,13 +22,25 @@ pub fn read_secret(path: &Path) -> anyhow::Result<String> {
     Ok(value)
 }
 
+/// Extract the token from an `Authorization: Bearer <token>` header value,
+/// matching the auth scheme case-insensitively per RFC 9110 §11.1.
+pub fn bearer_token(header: &str) -> Option<&str> {
+    let trimmed = header.trim_start_matches([' ', '\t']);
+    let (scheme, rest) = trimmed.split_once([' ', '\t'])?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim_matches([' ', '\t']);
+    (!token.is_empty()).then_some(token)
+}
+
 /// Constant-time check of an `Authorization: Bearer <token>` header value.
 /// An empty expected token always fails closed so unset secrets never match.
 pub fn bearer_matches(header: Option<&str>, expected: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
-    let Some(token) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
+    let Some(token) = header.and_then(bearer_token) else {
         return false;
     };
     ct_eq(token.as_bytes(), expected.as_bytes())
@@ -107,6 +119,12 @@ mod tests {
     #[test]
     fn bearer_requires_exact_token() {
         assert!(bearer_matches(Some("Bearer abc"), "abc"));
+        assert!(bearer_matches(Some("bearer abc"), "abc"));
+        assert!(bearer_matches(Some("BEARER abc"), "abc"));
+        assert!(bearer_matches(Some("bEaReR\tabc"), "abc"));
+        assert_eq!(bearer_token("BEARER  tok "), Some("tok"));
+        assert_eq!(bearer_token("Bearer   "), None);
+        assert_eq!(bearer_token("Basic abc"), None);
         assert!(!bearer_matches(Some("Bearer abcd"), "abc"));
         assert!(!bearer_matches(Some("abc"), "abc"));
         assert!(!bearer_matches(None, "abc"));
