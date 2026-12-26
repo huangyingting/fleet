@@ -29,6 +29,10 @@ pub struct BodyConfig {
     pub request_body_variable_always: bool,
     /// `SecJsonArgNames V2`: ModSecurity v2's JSON argument names.
     pub json_v2_names: bool,
+    /// `SecArgumentsLimit` and `SecRequestBodyNoFilesLimit`.
+    pub limits: crate::variables::BodyLimits,
+    /// The upload directives (`SecUploadDir`, `SecUploadKeepFiles`, ...).
+    pub uploads: std::sync::Arc<crate::variables::uploads::UploadConfig>,
 }
 
 impl Default for BodyConfig {
@@ -44,6 +48,8 @@ impl Default for BodyConfig {
             xml_args: XmlArgsMode::Off,
             request_body_variable_always: true,
             json_v2_names: false,
+            limits: crate::variables::BodyLimits::default(),
+            uploads: Default::default(),
         }
     }
 }

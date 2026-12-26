@@ -3,7 +3,9 @@
 //!
 //! * Sessions: one per client address, with its own upstream socket (so
 //!   replies find their way back); closed after `idle_timeout_secs` without
-//!   traffic either way; at most `max_sessions`.
+//!   traffic either way; at most `max_sessions`, and `max_sessions_per_source`
+//!   per client (IPv6 per /64). An idle session holds no buffer, so a flood
+//!   of new sources (UDP sources are easily forged) costs little memory.
 //! * Protection: bans and network bans (as for HTTP; the XDP filter drops
 //!   them before they arrive, and caps each source's packet rate on these
 //!   ports), throttles (their requests per second as packets per second),
@@ -44,10 +46,12 @@ struct Listener {
     allow: Option<IpSet>,
     socket: Arc<UdpSocket>,
     sessions: DashMap<SocketAddr, Arc<Session>>,
+    /// Sessions per source (IPv6 per /64).
+    per_source: DashMap<IpAddr, usize>,
     buckets: DashMap<IpAddr, Bucket>,
     next: AtomicUsize,
-    packets: prometheus::IntCounterVec,
-    active: prometheus::IntGauge,
+    packets: wafi_common::metrics::IntCounterVec,
+    active: wafi_common::metrics::IntGauge,
 }
 
 impl Listener {
@@ -116,15 +120,28 @@ impl Listener {
             self.count("full");
             return None;
         }
+        let source = client_key(client.ip().to_canonical());
+        if self
+            .per_source
+            .get(&source)
+            .is_some_and(|n| *n >= self.config.max_sessions_per_source)
+        {
+            self.count("full");
+            return None;
+        }
         let upstreams = &self.config.upstreams;
         let target = &upstreams[self.next.fetch_add(1, Ordering::Relaxed) % upstreams.len()];
-        let addr = match tokio::net::lookup_host(target.as_str()).await {
-            Ok(mut addrs) => addrs.next()?,
-            Err(e) => {
-                tracing::warn!(udp = %self.config.name, upstream = %target, error = %e, "upstream does not resolve");
-                self.count("error");
-                return None;
-            }
+        // Addresses need no lookup (a name is looked up per new session).
+        let addr = match target.parse::<SocketAddr>() {
+            Ok(addr) => addr,
+            Err(_) => match tokio::net::lookup_host(target.as_str()).await {
+                Ok(mut addrs) => addrs.next()?,
+                Err(e) => {
+                    tracing::warn!(udp = %self.config.name, upstream = %target, error = %e, "upstream does not resolve");
+                    self.count("error");
+                    return None;
+                }
+            },
         };
         let bind: SocketAddr = if addr.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
@@ -143,26 +160,29 @@ impl Listener {
             last: AtomicU64::new(now_ms()),
         });
         self.sessions.insert(client, session.clone());
+        *self.per_source.entry(source).or_default() += 1;
         self.active.inc();
         // Replies back to the client, until the session idles out.
         let this = self.clone();
         let reader = session.clone();
         tokio::spawn(async move {
             let idle = Duration::from_secs(this.config.idle_timeout_secs.max(1));
-            let mut buf = vec![0u8; 65_535];
             loop {
-                match tokio::time::timeout(idle, reader.upstream.recv(&mut buf)).await {
-                    Ok(Ok(n)) => {
-                        reader.last.store(now_ms(), Ordering::Relaxed);
-                        if this.socket.send_to(&buf[..n], client).await.is_ok() {
-                            this.count("returned");
+                match tokio::time::timeout(idle, reader.upstream.readable()).await {
+                    Ok(Ok(())) => match receive(&reader.upstream) {
+                        Some(Ok(reply)) => {
+                            reader.last.store(now_ms(), Ordering::Relaxed);
+                            if this.socket.send_to(&reply, client).await.is_ok() {
+                                this.count("returned");
+                            }
                         }
-                    }
-                    // A port unreachable from the upstream, say: try again
-                    // until idle.
-                    Ok(Err(_)) => {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
+                        // Readiness that was not (it happens): wait again.
+                        None => {}
+                        // A port unreachable from the upstream, say: try
+                        // again until idle.
+                        Some(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    },
+                    Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
                     Err(_) => {
                         let quiet = now_ms().saturating_sub(reader.last.load(Ordering::Relaxed));
                         if quiet >= idle.as_millis() as u64 {
@@ -172,10 +192,29 @@ impl Listener {
                 }
             }
             this.sessions.remove(&client);
+            if let dashmap::Entry::Occupied(mut n) = this.per_source.entry(source) {
+                *n.get_mut() -= 1;
+                if *n.get() == 0 {
+                    n.remove();
+                }
+            }
             this.active.dec();
         });
         Some(session)
     }
+}
+
+/// One datagram waiting on a socket, copied out of a per-thread buffer
+/// (sessions hold none while they wait); `None` when nothing was there.
+fn receive(socket: &UdpSocket) -> Option<std::io::Result<bytes::Bytes>> {
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 65_535]);
+    }
+    BUFFER.with_borrow_mut(|buf| match socket.try_recv(buf) {
+        Ok(n) => Some(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(e) => Some(Err(e)),
+    })
 }
 
 /// Serve one `[[udp]]` listener until `stop`.
@@ -200,6 +239,7 @@ pub async fn serve(
         allow,
         socket: Arc::new(socket),
         sessions: DashMap::new(),
+        per_source: DashMap::new(),
         buckets: DashMap::new(),
         next: AtomicUsize::new(0),
         config,

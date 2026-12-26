@@ -57,7 +57,7 @@ impl Managed {
 
 struct OnDemand {
     config: OnDemandTls,
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
     refused: DashMap<String, Instant>,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     minute: Mutex<(Instant, u32)>,
@@ -129,7 +129,8 @@ impl Acme {
     pub fn new(
         tls: &Tls,
         groups: Vec<Vec<String>>,
-        http: reqwest::Client,
+        http: wafi_http::client::Client,
+        imds: wafi_http::client::Client,
     ) -> anyhow::Result<Arc<Self>> {
         let Tls::Acme {
             contact,
@@ -162,7 +163,9 @@ impl Acme {
             contact: contact.clone(),
             cache_dir: cache_dir.clone(),
             challenge: *challenge,
-            dns: dns.as_deref().map(|d| Dns::new(d, http.clone())),
+            dns: dns
+                .as_deref()
+                .map(|d| Dns::new(d, http.clone(), imds.clone())),
             resolvers: dns_resolvers.clone(),
             propagation: Duration::from_secs(*dns_propagation_timeout_secs),
             on_demand: on_demand.as_ref().map(|config| OnDemand {
@@ -215,30 +218,18 @@ impl Acme {
             .context("certificate PEM")?;
         let key = PrivateKeyDer::from_pem_slice(pem).context("private key PEM")?;
         let leaf = chain.first().context("no certificate")?;
-        let (_, parsed) = x509_parser::parse_x509_certificate(leaf).context("certificate")?;
+        let parsed = crate::x509::parse(leaf).context("certificate")?;
         let names: Vec<String> = parsed
-            .subject_alternative_name()
-            .ok()
-            .flatten()
-            .map(|san| {
-                san.value
-                    .general_names
-                    .iter()
-                    .filter_map(|n| match n {
-                        x509_parser::extensions::GeneralName::DNSName(d) => {
-                            Some(d.to_ascii_lowercase())
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .dns_names()
+            .unwrap_or_default()
+            .iter()
+            .map(|d| d.to_ascii_lowercase())
+            .collect();
         ensure!(!names.is_empty(), "certificate without DNS names");
-        let validity = parsed.validity();
         let managed = Managed {
             names: names.clone(),
-            not_before: validity.not_before.timestamp(),
-            not_after: validity.not_after.timestamp(),
+            not_before: parsed.not_before,
+            not_after: parsed.not_after,
         };
         let certified = Arc::new(CertifiedKey::from_der(chain, key, &self.provider)?);
         for name in &names {
@@ -286,12 +277,11 @@ impl Acme {
     async fn account(&self) -> anyhow::Result<&Account> {
         self.account
             .get_or_try_init(|| async {
-                let builder = match &self.ca_file {
-                    Some(ca) => Account::builder_with_root(ca)?,
-                    None => Account::builder()?,
-                };
+                let builder =
+                    Account::builder_with_http(Box::new(AcmeHttp::new(self.ca_file.as_deref())?));
                 use sha2::Digest;
-                let digest = hex::encode(&sha2::Sha256::digest(self.directory.as_bytes())[..8]);
+                let digest =
+                    wafi_common::hex::encode(&sha2::Sha256::digest(self.directory.as_bytes())[..8]);
                 let file = self.cache_dir.join(format!("account-{digest}.json"));
                 if let Ok(text) = std::fs::read_to_string(&file) {
                     let credentials: AccountCredentials =
@@ -445,24 +435,13 @@ impl Acme {
 
     /// Wait until the resolvers see the TXT value (DNS propagation).
     async fn wait_for_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
-        use hickory_resolver::proto::rr::{RData, RecordType};
         let resolver = self.resolver()?;
         let deadline = Instant::now() + self.propagation;
         loop {
-            if let Ok(lookup) = resolver.lookup(format!("{fqdn}."), RecordType::TXT).await {
-                let found = lookup.answers().iter().any(|record| match &record.data {
-                    RData::TXT(txt) => {
-                        txt.txt_data
-                            .iter()
-                            .map(|part| String::from_utf8_lossy(part).into_owned())
-                            .collect::<String>()
-                            == value
-                    }
-                    _ => false,
-                });
-                if found {
-                    return Ok(());
-                }
+            if let Ok(records) = resolver.txt(fqdn).await
+                && records.iter().any(|txt| txt == value.as_bytes())
+            {
+                return Ok(());
             }
             if Instant::now() > deadline {
                 bail!(
@@ -474,35 +453,25 @@ impl Acme {
         }
     }
 
-    fn resolver(&self) -> anyhow::Result<hickory_resolver::TokioResolver> {
-        use hickory_resolver::config::{NameServerConfig, ResolverConfig};
-        let mut builder = if self.resolvers.is_empty() {
-            hickory_resolver::TokioResolver::builder_tokio()?
+    /// The configured resolvers, else the system's (no cache: every check
+    /// asks again).
+    fn resolver(&self) -> anyhow::Result<crate::dns::Resolver> {
+        let resolver = if self.resolvers.is_empty() {
+            crate::dns::Resolver::system()?
         } else {
             let servers = self
                 .resolvers
                 .iter()
                 .map(|r| {
-                    let addr: std::net::SocketAddr = r
-                        .parse()
+                    r.parse::<std::net::SocketAddr>()
                         .or_else(|_| format!("{r}:53").parse())
-                        .with_context(|| format!("dns_resolvers: {r} is not an address"))?;
-                    let mut server = NameServerConfig::udp(addr.ip());
-                    for connection in &mut server.connections {
-                        connection.port = addr.port();
-                    }
-                    Ok(server)
+                        .or_else(|_| format!("[{r}]:53").parse())
+                        .with_context(|| format!("dns_resolvers: {r} is not an address"))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            hickory_resolver::TokioResolver::builder_with_config(
-                ResolverConfig::from_name_servers(servers),
-                hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
-            )
+            crate::dns::Resolver::new(servers)
         };
-        // Every check asks again (no cached negative answers).
-        builder.options_mut().cache_size = 0;
-        builder.options_mut().timeout = Duration::from_secs(3);
-        Ok(builder.build()?)
+        Ok(resolver.with_timeout(Duration::from_secs(3)))
     }
 
     /// Issue missing certificates and renew those due, then every hour.
@@ -650,15 +619,78 @@ impl Acme {
         let Some(ask) = &on_demand.config.ask else {
             return Ok(false);
         };
-        let url = reqwest::Url::parse_with_params(ask, &[("domain", name)])?;
         let response = on_demand
             .http
-            .get(url)
+            .get(ask)
+            .query(&[("domain", name)])
             .timeout(Duration::from_secs(5))
             .send()
             .await
             .context("on_demand.ask")?;
         Ok(response.status().is_success())
+    }
+}
+
+/// instant-acme's requests, through wafi-http's client: the platform's
+/// roots, or only the CA in `ca_file` (a test CA such as Pebble's); no
+/// redirects, as the ACME protocol has none.
+struct AcmeHttp(wafi_http::client::Client);
+
+impl AcmeHttp {
+    fn new(ca_file: Option<&std::path::Path>) -> anyhow::Result<Self> {
+        let builder = wafi_http::client::Client::builder()
+            .redirect(wafi_http::client::Redirect::none())
+            .timeout(Duration::from_secs(30));
+        let builder = match ca_file {
+            Some(ca) => {
+                let mut roots = rustls::RootCertStore::empty();
+                for cert in CertificateDer::pem_file_iter(ca)
+                    .with_context(|| format!("ACME CA {}", ca.display()))?
+                {
+                    roots.add(cert.with_context(|| format!("ACME CA {}", ca.display()))?)?;
+                }
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let tls = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                builder.use_preconfigured_tls(tls)
+            }
+            None => builder,
+        };
+        Ok(Self(builder.build()?))
+    }
+}
+
+impl instant_acme::HttpClient for AcmeHttp {
+    fn request(
+        &self,
+        request: http::Request<instant_acme::BodyWrapper<bytes::Bytes>>,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<instant_acme::BytesResponse, instant_acme::Error>> + Send>,
+    > {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let other = |e: Box<dyn std::error::Error + Send + Sync>| instant_acme::Error::Other(e);
+            let (parts, body) = request.into_parts();
+            let Ok(body) = http_body_util::BodyExt::collect(body).await;
+            let body = body.to_bytes();
+            let response = client
+                .request(parts.method, parts.uri)
+                .headers(parts.headers)
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| other(Box::new(e)))?;
+            let (mut head, ()) = http::Response::new(()).into_parts();
+            head.status = response.status();
+            head.headers = response.headers().clone();
+            let body = response.bytes().await.map_err(|e| other(Box::new(e)))?;
+            Ok(instant_acme::BytesResponse {
+                parts: head,
+                body: Box::new(body),
+            })
+        })
     }
 }
 
@@ -723,17 +755,23 @@ fn file_name(name: &str) -> String {
 /// A DNS provider for dns-01 TXT records.
 pub struct Dns {
     config: DnsProvider,
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
+    imds: wafi_http::client::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// Cloudflare record IDs, by (name, value).
     created: DashMap<(String, String), String>,
 }
 
 impl Dns {
-    fn new(config: &DnsProvider, http: reqwest::Client) -> Self {
+    fn new(
+        config: &DnsProvider,
+        http: wafi_http::client::Client,
+        imds: wafi_http::client::Client,
+    ) -> Self {
         Self {
             config: config.clone(),
             http,
+            imds,
             token: tokio::sync::Mutex::new(None),
             created: DashMap::new(),
         }
@@ -828,7 +866,7 @@ impl Dns {
             Some(file) => wafi_common::util::read_secret(file)?,
             None => {
                 crate::azure::managed_identity_token(
-                    &self.http,
+                    &self.imds,
                     "https://management.azure.com/",
                     managed_identity_client_id.as_deref(),
                     &self.token,
@@ -843,7 +881,7 @@ impl Dns {
             .timeout(Duration::from_secs(30))
             .send()
             .await?;
-        let mut values: Vec<String> = if current.status() == reqwest::StatusCode::NOT_FOUND {
+        let mut values: Vec<String> = if current.status() == http::StatusCode::NOT_FOUND {
             Vec::new()
         } else {
             let body: serde_json::Value = current.error_for_status()?.json().await?;
@@ -998,7 +1036,8 @@ mod handshake_tests {
         let acme = Acme::new(
             &tls,
             vec![vec!["a.example.com".into()]],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         let cert = acme.alpn_certificate("a.example.com", &[7u8; 32]).unwrap();
@@ -1071,12 +1110,11 @@ mod handshake_tests {
         let (_, session) = tls.get_ref();
         assert_eq!(session.alpn_protocol(), Some(ACME_TLS_ALPN));
         let presented = &session.peer_certificates().unwrap()[0];
-        let (_, parsed) = x509_parser::parse_x509_certificate(presented).unwrap();
+        let parsed = crate::x509::parse(presented).unwrap();
         assert!(
             parsed
-                .extensions()
-                .iter()
-                .any(|e| e.oid.to_id_string() == "1.3.6.1.5.5.7.1.31")
+                .extension_oids()
+                .any(|oid| oid == "1.3.6.1.5.5.7.1.31")
         );
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1085,17 +1123,17 @@ mod handshake_tests {
 #[cfg(test)]
 mod dns_tests {
     use super::*;
-    use axum::extract::{Path as UrlPath, State};
-    use axum::response::IntoResponse;
-    use axum::routing::{delete, get, post};
     use std::sync::Mutex as StdMutex;
+    use wafi_http::router::IntoResponse;
+    use wafi_http::router::{Path as UrlPath, State};
+    use wafi_http::router::{delete, get, post};
 
     type Records = Arc<StdMutex<HashMap<String, serde_json::Value>>>;
 
-    async fn serve(router: axum::Router) -> String {
+    async fn serve(router: wafi_http::router::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(async move { wafi_http::router::serve(listener, router).await });
         format!("http://{addr}")
     }
 
@@ -1111,34 +1149,37 @@ mod dns_tests {
     async fn azure_dns_merges_txt_values() {
         let records: Records = Default::default();
         let path = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/dnsZones/example.com/TXT/{name}";
-        let router = axum::Router::new()
-            .route(
-                path,
-                get(
-                    |State(r): State<Records>,
-                     UrlPath(name): UrlPath<String>,
-                     headers: axum::http::HeaderMap| async move {
-                        assert_eq!(headers["authorization"], "Bearer t0ken");
-                        match r.lock().unwrap().get(&name) {
-                            Some(v) => axum::Json(v.clone()).into_response(),
-                            None => axum::http::StatusCode::NOT_FOUND.into_response(),
-                        }
-                    },
+        let router =
+            wafi_http::router::Router::new()
+                .route(
+                    path,
+                    get(
+                        |State(r): State<Records>,
+                         UrlPath(name): UrlPath<String>,
+                         headers: http::HeaderMap| async move {
+                            assert_eq!(headers["authorization"], "Bearer t0ken");
+                            match r.lock().unwrap().get(&name) {
+                                Some(v) => wafi_http::router::Json(v.clone()).into_response(),
+                                None => http::StatusCode::NOT_FOUND.into_response(),
+                            }
+                        },
+                    )
+                    .put(
+                        |State(r): State<Records>,
+                         UrlPath(name): UrlPath<String>,
+                         wafi_http::router::Json(body): wafi_http::router::Json<
+                            serde_json::Value,
+                        >| async move {
+                            r.lock().unwrap().insert(name, body);
+                        },
+                    )
+                    .delete(
+                        |State(r): State<Records>, UrlPath(name): UrlPath<String>| async move {
+                            r.lock().unwrap().remove(&name);
+                        },
+                    ),
                 )
-                .put(
-                    |State(r): State<Records>,
-                     UrlPath(name): UrlPath<String>,
-                     axum::Json(body): axum::Json<serde_json::Value>| async move {
-                        r.lock().unwrap().insert(name, body);
-                    },
-                )
-                .delete(
-                    |State(r): State<Records>, UrlPath(name): UrlPath<String>| async move {
-                        r.lock().unwrap().remove(&name);
-                    },
-                ),
-            )
-            .with_state(records.clone());
+                .with_state(records.clone());
         let base = serve(router).await;
         let dns = Dns::new(
             &DnsProvider::Azure {
@@ -1149,7 +1190,8 @@ mod dns_tests {
                 token_file: Some(token_file("azure")),
                 management_url: Some(base),
             },
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
+            wafi_http::client::Client::new(),
         );
         let fqdn = "_acme-challenge.wild.example.com";
         dns.present(fqdn, "one").await.unwrap();
@@ -1178,30 +1220,35 @@ mod dns_tests {
     #[tokio::test]
     async fn cloudflare_dns_creates_and_deletes_records() {
         let records: Records = Default::default();
-        let router = axum::Router::new()
-            .route(
-                "/zones/z1/dns_records",
-                post(
-                    |State(r): State<Records>,
-                     headers: axum::http::HeaderMap,
-                     axum::Json(body): axum::Json<serde_json::Value>| async move {
-                        assert_eq!(headers["authorization"], "Bearer t0ken");
-                        assert_eq!(body["type"], "TXT");
-                        let id = format!("id{}", r.lock().unwrap().len());
-                        r.lock().unwrap().insert(id.clone(), body);
-                        axum::Json(serde_json::json!({"success": true, "result": {"id": id}}))
-                    },
-                ),
-            )
-            .route(
-                "/zones/z1/dns_records/{id}",
-                delete(
-                    |State(r): State<Records>, UrlPath(id): UrlPath<String>| async move {
-                        r.lock().unwrap().remove(&id);
-                    },
-                ),
-            )
-            .with_state(records.clone());
+        let router =
+            wafi_http::router::Router::new()
+                .route(
+                    "/zones/z1/dns_records",
+                    post(
+                        |State(r): State<Records>,
+                         headers: http::HeaderMap,
+                         wafi_http::router::Json(body): wafi_http::router::Json<
+                            serde_json::Value,
+                        >| async move {
+                            assert_eq!(headers["authorization"], "Bearer t0ken");
+                            assert_eq!(body["type"], "TXT");
+                            let id = format!("id{}", r.lock().unwrap().len());
+                            r.lock().unwrap().insert(id.clone(), body);
+                            wafi_http::router::Json(
+                                serde_json::json!({"success": true, "result": {"id": id}}),
+                            )
+                        },
+                    ),
+                )
+                .route(
+                    "/zones/z1/dns_records/{id}",
+                    delete(
+                        |State(r): State<Records>, UrlPath(id): UrlPath<String>| async move {
+                            r.lock().unwrap().remove(&id);
+                        },
+                    ),
+                )
+                .with_state(records.clone());
         let base = serve(router).await;
         let dns = Dns::new(
             &DnsProvider::Cloudflare {
@@ -1209,7 +1256,8 @@ mod dns_tests {
                 api_token_file: token_file("cloudflare"),
                 api_url: Some(base),
             },
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
+            wafi_http::client::Client::new(),
         );
         let fqdn = "_acme-challenge.example.com";
         dns.present(fqdn, "one").await.unwrap();

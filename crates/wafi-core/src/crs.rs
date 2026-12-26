@@ -65,7 +65,7 @@ fn previous_marker(dir: &Path) -> PathBuf {
 
 /// (download URL, sha256) of a release's minimal tarball.
 async fn resolve(
-    http: &reqwest::Client,
+    http: &wafi_http::client::Client,
     api: &str,
     version: &str,
 ) -> anyhow::Result<(String, String, String)> {
@@ -105,7 +105,7 @@ async fn resolve(
     Ok((version, download, digest))
 }
 
-async fn download(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
+async fn download(http: &wafi_http::client::Client, url: &str) -> anyhow::Result<Vec<u8>> {
     use futures_util::StreamExt;
     let response = http
         .get(url)
@@ -128,16 +128,129 @@ async fn download(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> 
 
 /// Unpack a release tarball into `<dir>-<version>`; returns that directory.
 fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
+    const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_UNCOMPRESSED_STREAM_BYTES: u64 = 96 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 4096;
+
     let parent = dir.parent().context("CRS directory has no parent")?;
-    let staging = parent.join(format!(".crs-staging-{:016x}", fastrand::u64(..)));
+    let staging = parent.join(format!(".crs-staging-{:016x}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&staging)?;
     let result = (|| {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tarball));
-        archive.set_preserve_permissions(false);
-        // `unpack` refuses entries that would land outside `staging`.
-        archive
-            .unpack(&staging)
-            .context("unpacking the CRS release")?;
+        let decoder = std::io::Read::take(
+            flate2::read::GzDecoder::new(tarball),
+            MAX_UNCOMPRESSED_STREAM_BYTES + 1,
+        );
+        let mut archive = wafi_common::tar::Archive::new(decoder);
+        let mut total_bytes: u64 = 0;
+        let mut entry_count: usize = 0;
+        while let Some(entry) = archive
+            .next_entry()
+            .context("reading a CRS archive entry")?
+        {
+            entry_count += 1;
+            ensure!(
+                entry_count <= MAX_ENTRIES,
+                "CRS archive exceeds maximum entry count ({MAX_ENTRIES})"
+            );
+            let entry_type = entry.kind;
+            let raw_path = &entry.path;
+            // Enforce entry type BEFORE normalizing/skipping empty paths so a
+            // PAX global header (`g`) or disallowed entry with path `"."` or
+            // `""` can never be silently discarded.
+            match entry_type {
+                wafi_common::tar::Kind::Directory | wafi_common::tar::Kind::Regular => {}
+                other => {
+                    anyhow::bail!(
+                        "CRS archive entry {} has disallowed type {other:?}",
+                        raw_path.display()
+                    );
+                }
+            }
+            let mut rel = PathBuf::new();
+            for comp in raw_path.components() {
+                match comp {
+                    std::path::Component::Normal(part) => {
+                        let s = part.to_string_lossy();
+                        ensure!(!s.contains('\0'), "CRS archive entry contains NUL byte");
+                        rel.push(part);
+                    }
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {
+                        anyhow::bail!(
+                            "CRS archive entry has disallowed path: {}",
+                            raw_path.display()
+                        );
+                    }
+                }
+            }
+            if rel.as_os_str().is_empty() {
+                if entry_type == wafi_common::tar::Kind::Directory {
+                    continue;
+                }
+                anyhow::bail!(
+                    "CRS archive regular entry has empty path: {}",
+                    raw_path.display()
+                );
+            }
+            let dest = staging.join(&rel);
+            match entry_type {
+                wafi_common::tar::Kind::Directory => {
+                    std::fs::create_dir_all(&dest)?;
+                }
+                wafi_common::tar::Kind::Regular => {
+                    // Use PAX-aware `entry.size()` rather than USTAR `header().size()`,
+                    // and enforce both declared size and actual copied bytes against the
+                    // cumulative budget.
+                    let size = entry.size;
+                    ensure!(
+                        size <= MAX_ENTRY_BYTES,
+                        "CRS archive entry {} exceeds size limit ({size} bytes)",
+                        rel.display()
+                    );
+                    ensure!(
+                        total_bytes.saturating_add(size) <= MAX_TOTAL_BYTES,
+                        "CRS archive exceeds unpacked size limit"
+                    );
+                    if let Some(p) = dest.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    // Reject duplicate entries and never follow an existing symlink.
+                    let mut out = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)
+                        .with_context(|| format!("creating {}", rel.display()))?;
+                    let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+                    let entry_limit = MAX_ENTRY_BYTES.min(remaining);
+                    let mut data = archive.data();
+                    let mut limited = std::io::Read::take(&mut data, entry_limit + 1);
+                    let written = std::io::copy(&mut limited, &mut out)?;
+                    ensure!(
+                        written <= MAX_ENTRY_BYTES,
+                        "CRS archive entry {} exceeded size limit",
+                        rel.display()
+                    );
+                    total_bytes = total_bytes.saturating_add(written);
+                    ensure!(
+                        total_bytes <= MAX_TOTAL_BYTES,
+                        "CRS archive exceeds unpacked size limit"
+                    );
+                }
+                other => {
+                    anyhow::bail!(
+                        "CRS archive entry {} has disallowed type {other:?}",
+                        rel.display()
+                    );
+                }
+            }
+        }
+        ensure!(
+            archive.into_inner().limit() > 0,
+            "CRS archive uncompressed stream exceeded safety limit"
+        );
         let mut roots = std::fs::read_dir(&staging)?.filter_map(Result::ok);
         let root = roots.next().context("empty archive")?.path();
         ensure!(roots.next().is_none(), "unexpected archive layout");
@@ -167,9 +280,21 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
 fn set_readable(dir: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     for entry in walk(dir)? {
-        let mode = if entry.is_dir() { 0o755 } else { 0o644 };
+        let meta = std::fs::symlink_metadata(&entry)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "unexpected symlink in CRS directory: {}",
+            entry.display()
+        );
+        let mode = if meta.is_dir() { 0o755 } else { 0o644 };
         std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode))?;
     }
+    let root_meta = std::fs::symlink_metadata(dir)?;
+    ensure!(
+        !root_meta.file_type().is_symlink(),
+        "unexpected symlink at CRS root: {}",
+        dir.display()
+    );
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
@@ -178,7 +303,13 @@ fn walk(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.is_dir() && !path.is_symlink() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "unexpected symlink in CRS directory: {}",
+            path.display()
+        );
+        if meta.is_dir() {
             out.extend(walk(&path)?);
         }
         out.push(path);
@@ -212,7 +343,7 @@ pub fn smoke_test(config: &Config, dir: &Path, candidate: &Path) -> anyhow::Resu
     trial.waf = Some(candidate_rules(config, dir, candidate));
     let (_, waf) = crate::security::Security::check(&trial).context("the new rules do not load")?;
     let waf: Waf = waf.context("WAF did not load")?;
-    let mut headers = axum::http::HeaderMap::new();
+    let mut headers = http::HeaderMap::new();
     headers.insert("host", "wafi.example".parse()?);
     headers.insert("accept", "*/*".parse()?);
     headers.insert("user-agent", "Mozilla/5.0".parse()?);
@@ -263,7 +394,7 @@ fn switch(dir: &Path, target: &Path) -> anyhow::Result<Option<PathBuf>> {
         .file_name()
         .map(PathBuf::from)
         .context("bad target")?;
-    let temp = dir.with_file_name(format!(".crs-link-{:016x}", fastrand::u64(..)));
+    let temp = dir.with_file_name(format!(".crs-link-{:016x}", wafi_common::rand::u64(..)));
     std::os::unix::fs::symlink(&relative, &temp)?;
     std::fs::rename(&temp, dir).context("switching the CRS symlink")?;
     Ok(previous)
@@ -273,7 +404,7 @@ fn switch(dir: &Path, target: &Path) -> anyhow::Result<Option<PathBuf>> {
 async fn reload(config: &Config) -> anyhow::Result<bool> {
     let token = wafi_common::util::read_secret(&config.admin_token_file)?;
     let url = format!("http://{}/admin/v1/security/reload", config.admin_listen);
-    let response = match reqwest::Client::new()
+    let response = match wafi_http::client::Client::new()
         .post(url)
         .bearer_auth(token)
         .timeout(std::time::Duration::from_secs(120))
@@ -314,7 +445,7 @@ fn prune(dir: &Path, keep: &[&Path]) {
 pub async fn update(opts: &UpdateOptions) -> anyhow::Result<String> {
     let config = Config::load(&opts.config)?;
     let current = installed_version(&opts.dir);
-    let http = reqwest::Client::builder()
+    let http = wafi_http::client::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
     let (tarball, expected) = match &opts.file {
@@ -335,7 +466,7 @@ pub async fn update(opts: &UpdateOptions) -> anyhow::Result<String> {
         }
     };
     if let Some(expected) = expected {
-        let actual = hex::encode(Sha256::digest(&tarball));
+        let actual = wafi_common::hex::encode(Sha256::digest(&tarball));
         ensure!(
             actual.eq_ignore_ascii_case(expected.trim()),
             "SHA-256 mismatch: expected {expected}, got {actual}"
@@ -427,4 +558,119 @@ pub async fn rollback(
         "CRS rolled back to {}",
         installed_version(dir).unwrap_or_else(|| "unknown".into())
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gzip_tar(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+        let mut tar_builder = tar::Builder::new(Vec::new());
+        build(&mut tar_builder);
+        let tar_bytes = tar_builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn unpack_rejects_symlinks_traversal_and_duplicates() {
+        let root =
+            std::env::temp_dir().join(format!("wafi-crs-test-{}", wafi_common::rand::u64(..)));
+        let crs_dir = root.join("crs");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Symlink inside archive must be rejected.
+        let with_symlink = gzip_tar(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_cksum();
+            b.append_link(&mut h, "coreruleset-4.0.0/rules/evil.conf", "/etc/passwd")
+                .unwrap();
+        });
+        assert!(unpack(&with_symlink, &crs_dir).is_err());
+
+        // Duplicate regular file inside archive must be rejected.
+        let with_dup = gzip_tar(|b| {
+            for body in [b"SecRule 1".as_slice(), b"SecRule 2".as_slice()] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(body.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, "coreruleset-4.0.0/rules/a.conf", body)
+                    .unwrap();
+            }
+        });
+        assert!(unpack(&with_dup, &crs_dir).is_err());
+
+        // Entry count exceeding the archive entry cap (4096) must be rejected.
+        let too_many = gzip_tar(|b| {
+            for i in 0..=4096usize {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(0);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(
+                    &mut h,
+                    format!("coreruleset-4.0.0/rules/f{i}.conf"),
+                    &[][..],
+                )
+                .unwrap();
+            }
+        });
+        assert!(unpack(&too_many, &crs_dir).is_err());
+
+        // Gzip bomb expanding beyond MAX_UNCOMPRESSED_STREAM_BYTES (96 MiB) must be rejected.
+        let bomb = {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let zeros = vec![0u8; 1024 * 1024];
+            for _ in 0..97 {
+                std::io::Write::write_all(&mut gz, &zeros).unwrap();
+            }
+            gz.finish().unwrap()
+        };
+        assert!(unpack(&bomb, &crs_dir).is_err());
+
+        // Non-regular/directory entries (Symlink, GlobalHeader) with an empty
+        // relative path after stripping the top directory, as well as a Regular
+        // file with an empty normalized path, must be rejected (not silently
+        // skipped by `rel.as_os_str().is_empty()`).
+        let symlink_at_root = gzip_tar(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_cksum();
+            b.append_link(&mut h, "coreruleset-4.0.0/", "/etc").unwrap();
+        });
+        assert!(unpack(&symlink_at_root, &crs_dir).is_err());
+
+        let regular_at_root = gzip_tar(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(3);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "coreruleset-4.0.0/.", b"abc".as_slice())
+                .unwrap();
+        });
+        assert!(unpack(&regular_at_root, &crs_dir).is_err());
+
+        let global_hdr_at_root = gzip_tar(|b| {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(tar::EntryType::XGlobalHeader);
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "coreruleset-4.0.0/", &[][..])
+                .unwrap();
+        });
+        assert!(unpack(&global_hdr_at_root, &crs_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

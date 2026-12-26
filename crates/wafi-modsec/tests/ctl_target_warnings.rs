@@ -43,16 +43,20 @@ fn an_unknown_variable_is_reported_once_with_a_count() {
     );
 }
 
+/// A list of targets takes nothing out; a key regex does (as Coraza takes
+/// it), unless it does not compile.
 #[test]
-fn a_regex_or_a_list_of_targets_is_reported() {
+fn a_list_of_targets_or_a_broken_regex_is_reported() {
     let rules = format!(
-        "SecRuleEngine On\n{}{}",
+        "SecRuleEngine On\n{}{}{}",
         ctl_rule(1, "ruleRemoveTargetById=942100;ARGS:/^tok/"),
         ctl_rule(2, "ruleRemoveTargetByTag=attack-sqli;ARGS:a|ARGS:b"),
+        ctl_rule(3, "ruleRemoveTargetById=942100;ARGS:/(unclosed/"),
     );
     let log = load_log(&rules);
-    assert!(log.contains("ARGS:/^tok/"), "{log}");
+    assert!(!log.contains("ARGS:/^tok/"), "{log}");
     assert!(log.contains("ARGS:a|ARGS:b"), "{log}");
+    assert!(log.contains("ARGS:/(unclosed/"), "{log}");
     assert_eq!(log.matches("will leave nothing out").count(), 2, "{log}");
 }
 

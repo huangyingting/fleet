@@ -14,13 +14,10 @@ path = "src/main.rs"
 
 [dependencies]
 wafi-common.workspace = true
+wafi-http.workspace = true
 anyhow.workspace = true
-axum.workspace = true
 bytes.workspace = true
-clap.workspace = true
-fastrand = "2"
-prometheus.workspace = true
-reqwest.workspace = true
+http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

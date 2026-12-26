@@ -3,7 +3,6 @@
 //! Optimized with perfect hash function for O(1) operator name lookup.
 
 use crate::error::{Error, Result};
-use phf::phf_map;
 
 /// An operator specification in a SecRule.
 #[derive(Debug, Clone)]
@@ -16,18 +15,37 @@ pub struct OperatorSpec {
     pub argument: String,
 }
 
+impl OperatorSpec {
+    /// Whether the operand has `%{...}` macros to expand per transaction. A
+    /// dataset operator's operand is the dataset's entries, taken as
+    /// written (Coraza expands nothing in them).
+    pub fn expands_macros(&self) -> bool {
+        !matches!(
+            self.name,
+            OperatorName::PmFromDataset | OperatorName::IpMatchFromDataset
+        ) && self.argument.contains("%{")
+    }
+}
+
 /// Operator names supported by ModSecurity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorName {
     // Pattern matching
     /// Regular expression match.
     Rx,
+    /// Every match of a regular expression (`@rxGlobal`, v3): all the
+    /// matches' groups are the captures.
+    RxGlobal,
     /// Phrase match (Aho-Corasick).
     Pm,
     /// Phrase match from file.
     PmFromFile,
     /// Phrase match (alias).
     Pmf,
+    /// Phrase match against a `SecDataset` list (Coraza).
+    PmFromDataset,
+    /// A path template whose placeholders fill `ARGS_PATH` (Coraza).
+    RestPath,
 
     // String comparison
     /// String equals.
@@ -86,6 +104,11 @@ pub enum OperatorName {
     VerifySsn,
     /// Verify CPF (Brazilian ID).
     VerifyCpf,
+    /// Austrian social insurance number (`@verifySVNR`, v3).
+    VerifySvnr,
+    /// A national identity number, Chile's or the US's (`@validateNid`,
+    /// Coraza).
+    ValidateNid,
 
     // Network
     /// IP address match.
@@ -94,6 +117,8 @@ pub enum OperatorName {
     IpMatchFromFile,
     /// IP address match (alias).
     IpMatchF,
+    /// IP address match against a `SecDataset` list (Coraza).
+    IpMatchFromDataset,
     /// RBL lookup.
     Rbl,
     /// Geo lookup.
@@ -118,48 +143,57 @@ pub enum OperatorName {
     Rsub,
 }
 
-/// Perfect hash map for O(1) operator name lookup.
-static OPERATOR_MAP: phf::Map<&'static str, OperatorName> = phf_map! {
-    "rx" => OperatorName::Rx,
-    "pm" => OperatorName::Pm,
-    "pmfromfile" => OperatorName::PmFromFile,
-    "pmf" => OperatorName::Pmf,
-    "streq" => OperatorName::StreQ,
-    "contains" => OperatorName::Contains,
-    "containsword" => OperatorName::ContainsWord,
-    "beginswith" => OperatorName::BeginsWith,
-    "endswith" => OperatorName::EndsWith,
-    "within" => OperatorName::Within,
-    "strmatch" => OperatorName::StrMatch,
-    "eq" => OperatorName::Eq,
-    "ne" => OperatorName::Ne,
-    "gt" => OperatorName::Gt,
-    "ge" => OperatorName::Ge,
-    "lt" => OperatorName::Lt,
-    "le" => OperatorName::Le,
-    "detectsqli" => OperatorName::DetectSqli,
-    "detectxss" => OperatorName::DetectXss,
-    "validateurlencoding" => OperatorName::ValidateUrlEncoding,
-    "validateutf8encoding" => OperatorName::ValidateUtf8Encoding,
-    "validatebyterange" => OperatorName::ValidateByteRange,
-    "validatehash" => OperatorName::ValidateHash,
-    "validatedtd" => OperatorName::ValidateDtd,
-    "validateschema" => OperatorName::ValidateSchema,
-    "verifycc" => OperatorName::VerifyCc,
-    "verifyssn" => OperatorName::VerifySsn,
-    "verifycpf" => OperatorName::VerifyCpf,
-    "ipmatch" => OperatorName::IpMatch,
-    "ipmatchfromfile" => OperatorName::IpMatchFromFile,
-    "ipmatchf" => OperatorName::IpMatchF,
-    "rbl" => OperatorName::Rbl,
-    "geolookup" => OperatorName::GeoLookup,
-    "gsblookup" => OperatorName::GsbLookup,
-    "inspectfile" => OperatorName::InspectFile,
-    "fuzzyhash" => OperatorName::FuzzyHash,
-    "nomatch" => OperatorName::NoMatch,
-    "unconditionalmatch" => OperatorName::UnconditionalMatch,
-    "rsub" => OperatorName::Rsub,
-};
+/// The operator a (lower-case) name stands for.
+fn operator_named(name: &str) -> Option<OperatorName> {
+    match name {
+        "rx" => Some(OperatorName::Rx),
+        "rxglobal" => Some(OperatorName::RxGlobal),
+        "pm" => Some(OperatorName::Pm),
+        "pmfromfile" => Some(OperatorName::PmFromFile),
+        "pmf" => Some(OperatorName::Pmf),
+        "pmfromdataset" => Some(OperatorName::PmFromDataset),
+        "restpath" => Some(OperatorName::RestPath),
+        "streq" => Some(OperatorName::StreQ),
+        "contains" => Some(OperatorName::Contains),
+        "containsword" => Some(OperatorName::ContainsWord),
+        "beginswith" => Some(OperatorName::BeginsWith),
+        "endswith" => Some(OperatorName::EndsWith),
+        "within" => Some(OperatorName::Within),
+        "strmatch" => Some(OperatorName::StrMatch),
+        "eq" => Some(OperatorName::Eq),
+        "ne" => Some(OperatorName::Ne),
+        "gt" => Some(OperatorName::Gt),
+        "ge" => Some(OperatorName::Ge),
+        "lt" => Some(OperatorName::Lt),
+        "le" => Some(OperatorName::Le),
+        "detectsqli" => Some(OperatorName::DetectSqli),
+        "detectxss" => Some(OperatorName::DetectXss),
+        "validateurlencoding" => Some(OperatorName::ValidateUrlEncoding),
+        "validateutf8encoding" => Some(OperatorName::ValidateUtf8Encoding),
+        "validatebyterange" => Some(OperatorName::ValidateByteRange),
+        "validatehash" => Some(OperatorName::ValidateHash),
+        "validatedtd" => Some(OperatorName::ValidateDtd),
+        "validateschema" => Some(OperatorName::ValidateSchema),
+        "verifycc" => Some(OperatorName::VerifyCc),
+        "verifyssn" => Some(OperatorName::VerifySsn),
+        "verifycpf" => Some(OperatorName::VerifyCpf),
+        "verifysvnr" => Some(OperatorName::VerifySvnr),
+        "validatenid" => Some(OperatorName::ValidateNid),
+        "ipmatch" => Some(OperatorName::IpMatch),
+        "ipmatchfromfile" => Some(OperatorName::IpMatchFromFile),
+        "ipmatchf" => Some(OperatorName::IpMatchF),
+        "ipmatchfromdataset" => Some(OperatorName::IpMatchFromDataset),
+        "rbl" => Some(OperatorName::Rbl),
+        "geolookup" => Some(OperatorName::GeoLookup),
+        "gsblookup" => Some(OperatorName::GsbLookup),
+        "inspectfile" => Some(OperatorName::InspectFile),
+        "fuzzyhash" => Some(OperatorName::FuzzyHash),
+        "nomatch" => Some(OperatorName::NoMatch),
+        "unconditionalmatch" => Some(OperatorName::UnconditionalMatch),
+        "rsub" => Some(OperatorName::Rsub),
+        _ => None,
+    }
+}
 
 impl OperatorName {
     /// Parse an operator name from a string (O(1) lookup).
@@ -171,7 +205,7 @@ impl OperatorName {
     pub fn from_str(s: &str) -> Option<Self> {
         // Fast path: check if already lowercase ASCII
         if s.bytes().all(|b| b.is_ascii_lowercase()) {
-            return OPERATOR_MAP.get(s).copied();
+            return operator_named(s);
         }
         // Slow path: need to lowercase
         let mut buf = [0u8; 32];
@@ -180,7 +214,7 @@ impl OperatorName {
             buf[i] = b.to_ascii_lowercase();
         }
         let lower = std::str::from_utf8(&buf[..len]).ok()?;
-        OPERATOR_MAP.get(lower).copied()
+        operator_named(lower)
     }
 
     /// Check if this operator requires an argument.

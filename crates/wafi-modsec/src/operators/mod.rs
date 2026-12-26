@@ -1,19 +1,26 @@
 //! Operator implementations for ModSecurity.
 
-mod comparison;
+pub(crate) mod comparison;
 mod detection;
+mod fuzzy_hash;
+mod geo;
+mod inspect_file;
 mod network;
 mod pattern;
-mod requirements;
+pub(crate) mod requirements;
+pub(crate) mod restpath;
+mod schema;
 pub(crate) use requirements::{is_dotted, is_token};
 mod traits;
 mod validation;
 mod verify;
 
+pub use crate::bytes::Profile;
 pub use comparison::{BeginsWithOperator, ContainsOperator, EndsWithOperator, StreqOperator};
 pub use comparison::{EqOperator, GeOperator, GtOperator, LeOperator, LtOperator};
 pub use detection::{DetectSqliOperator, DetectXssOperator};
-pub use network::IpMatchOperator;
+pub(crate) use geo::geo_lookup;
+pub use network::{IpMatchOperator, RblOperator};
 pub use pattern::{PmOperator, RxOperator};
 pub use traits::{Operator, OperatorResult};
 pub use validation::{ValidateUrlEncodingOperator, ValidateUtf8EncodingOperator};
@@ -43,10 +50,16 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
     let argument = &spec.argument;
     match name {
         OperatorName::Rx => Ok(Arc::new(RxOperator::new(argument)?)),
+        OperatorName::RxGlobal => Ok(Arc::new(pattern::RxGlobalOperator::new(argument)?)),
         OperatorName::Pm => Ok(Arc::new(PmOperator::new(argument)?)),
         OperatorName::PmFromFile | OperatorName::Pmf => {
             Ok(Arc::new(PmOperator::from_file(argument)?))
         }
+        // The parser made the operand the dataset's entries, a line each.
+        OperatorName::PmFromDataset => Ok(Arc::new(PmOperator::from_dataset(argument)?)),
+        OperatorName::IpMatchFromDataset => Ok(Arc::new(
+            IpMatchOperator::new(&argument.replace('\n', ","))?.negated(spec.negated),
+        )),
         OperatorName::Contains => Ok(Arc::new(ContainsOperator::new(argument))),
         OperatorName::BeginsWith => Ok(Arc::new(BeginsWithOperator::new(argument))),
         OperatorName::EndsWith => Ok(Arc::new(EndsWithOperator::new(argument))),
@@ -60,10 +73,12 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::DetectXss => Ok(Arc::new(DetectXssOperator)),
         OperatorName::ValidateUrlEncoding => Ok(Arc::new(ValidateUrlEncodingOperator)),
         OperatorName::ValidateUtf8Encoding => Ok(Arc::new(ValidateUtf8EncodingOperator)),
-        OperatorName::IpMatch => Ok(Arc::new(IpMatchOperator::new(argument)?)),
-        OperatorName::IpMatchFromFile | OperatorName::IpMatchF => {
-            Ok(Arc::new(IpMatchOperator::from_file(argument)?))
-        }
+        OperatorName::IpMatch => Ok(Arc::new(
+            IpMatchOperator::new(argument)?.negated(spec.negated),
+        )),
+        OperatorName::IpMatchFromFile | OperatorName::IpMatchF => Ok(Arc::new(
+            IpMatchOperator::from_file(argument)?.negated(spec.negated),
+        )),
         OperatorName::NoMatch => Ok(Arc::new(NoMatchOperator)),
         OperatorName::UnconditionalMatch => Ok(Arc::new(UnconditionalMatchOperator)),
         OperatorName::ValidateByteRange => {
@@ -72,14 +87,38 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::VerifyCc => Ok(Arc::new(VerifyCcOperator::new(argument)?)),
         OperatorName::VerifySsn => Ok(Arc::new(VerifySsnOperator::new(argument)?)),
         OperatorName::VerifyCpf => Ok(Arc::new(VerifyCpfOperator::new(argument)?)),
+        OperatorName::VerifySvnr => Ok(Arc::new(verify::VerifySvnrOperator::new(argument)?)),
+        OperatorName::RestPath => Ok(Arc::new(restpath::RestPathOperator::new(argument)?)),
+        OperatorName::ValidateNid => Ok(Arc::new(verify::ValidateNidOperator::new(argument)?)),
         // Placeholder operators - acknowledge but don't match
+        OperatorName::ValidateSchema if schema::JsonSchemaOperator::takes(argument) => {
+            Ok(Arc::new(schema::JsonSchemaOperator::new(argument)?))
+        }
+        // v3's XML Schema and DTD validation is not implemented, nor
+        // `@validateHash` (neither v3 nor Coraza has it): such a rule never
+        // matches, which is said when it loads rather than passed over.
         OperatorName::ValidateHash | OperatorName::ValidateDtd | OperatorName::ValidateSchema => {
+            tracing::warn!(
+                operator = ?spec.name,
+                argument = %argument,
+                "operator not implemented: this rule never matches"
+            );
             Ok(Arc::new(NoMatchOperator))
         }
-        OperatorName::Rbl | OperatorName::GeoLookup | OperatorName::GsbLookup => {
-            Ok(Arc::new(NoMatchOperator))
+        OperatorName::Rbl => Ok(Arc::new(RblOperator::new(argument))),
+        // The engine runs @geoLookup (it fills GEO).
+        OperatorName::GeoLookup => Ok(Arc::new(NoMatchOperator)),
+        OperatorName::InspectFile => {
+            Ok(Arc::new(inspect_file::InspectFileOperator::new(argument)?))
         }
-        OperatorName::InspectFile | OperatorName::FuzzyHash | OperatorName::Rsub => {
+        OperatorName::FuzzyHash => Ok(Arc::new(fuzzy_hash::FuzzyHashOperator::new(argument)?)),
+        // Not implemented, as in v3.
+        OperatorName::Rsub | OperatorName::GsbLookup => {
+            tracing::warn!(
+                operator = ?spec.name,
+                argument = %argument,
+                "operator not implemented: this rule never matches"
+            );
             Ok(Arc::new(NoMatchOperator))
         }
         OperatorName::ContainsWord => Ok(Arc::new(comparison::ContainsWordOperator::new(argument))),
@@ -118,6 +157,8 @@ impl Operator for UnconditionalMatchOperator {
 /// Validates that all bytes are within specified ranges.
 pub struct ValidateByteRangeOperator {
     ranges: Vec<(u8, u8)>,
+    /// The bytes of `ranges`.
+    allowed: crate::bytes::ByteSet,
 }
 
 /// A `@validateByteRange` entry ModSecurity v3 rejects, with v3's reason.
@@ -167,7 +208,13 @@ impl ValidateByteRangeOperator {
                 }),
             }
         }
-        (Self { ranges }, invalid)
+        let mut allowed: crate::bytes::ByteSet = [0; 4];
+        for &(start, end) in &ranges {
+            for byte in start..=end {
+                allowed[usize::from(byte >> 6)] |= 1 << (byte & 63);
+            }
+        }
+        (Self { ranges, allowed }, invalid)
     }
 }
 
@@ -193,7 +240,7 @@ fn byte_range(entry: &str) -> std::result::Result<(u8, u8), String> {
 /// The number `std::stoi` reads: after leading white space, an optional sign
 /// and at least one decimal digit; whatever follows the digits is ignored.
 /// `None` where `stoi` throws, for no digit or a value outside `int`.
-fn stoi(text: &str) -> Option<i32> {
+pub(crate) fn stoi(text: &str) -> Option<i32> {
     let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
     let digits_from = usize::from(text.starts_with(['+', '-']));
     let digits = text[digits_from..]
@@ -221,6 +268,11 @@ impl Operator for ValidateByteRangeOperator {
             }
         }
         OperatorResult::no_match()
+    }
+
+    fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        // Every byte allowed: nothing to report.
+        profile.within(&self.allowed)
     }
 
     fn name(&self) -> &'static str {

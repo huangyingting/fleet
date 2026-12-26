@@ -1,6 +1,6 @@
 //! What a transaction keeps of the matches it saw: the matched rules, the
 //! variable and value each one matched on, `MATCHED_VAR` and its relatives
-//! for the rules that follow, captures, and rule messages.
+//! for the rule's own actions and later links, captures, and rule messages.
 
 use wafi_modsec::engine::transaction::{MatchedData, Transaction};
 use wafi_modsec::ModSecurity;
@@ -91,82 +91,65 @@ fn a_completed_chain_reports_every_link_and_a_failed_one_nothing() {
 }
 
 #[test]
-fn matched_vars_hold_every_value_of_the_rule_before() {
+fn matched_vars_hold_every_value_of_the_rule_and_its_links_so_far() {
     let tx = run(
         r#"
         SecRuleEngine On
-        SecRule ARGS "@contains a" "id:1,phase:2,pass,nolog"
-        SecRule &MATCHED_VARS "@eq 2" "id:2,phase:2,pass,nolog"
-        SecRule ARGS "@contains a" "id:3,phase:2,pass,nolog"
-        SecRule MATCHED_VARS_NAMES "@streq ARGS:b" "id:4,phase:2,pass,nolog,setvar:tx.name=%{MATCHED_VAR}"
-        SecRule ARGS "@contains a" "id:5,phase:2,pass,nolog"
-        SecRule MATCHED_VAR "@streq avocado" "id:6,phase:2,pass,nolog,setvar:tx.last=%{MATCHED_VAR_NAME}"
-        SecRule ARGS "@contains a" "id:7,phase:2,pass,nolog"
-        SecRule MATCHED_VARS "@contains a" "id:8,phase:2,pass,nolog"
+        SecRule ARGS "@contains a" "id:1,phase:2,pass,nolog,chain"
+            SecRule &MATCHED_VARS "@eq 2" ""
+        SecRule ARGS "@contains a" "id:3,phase:2,pass,nolog,chain"
+            SecRule MATCHED_VARS_NAMES "@streq ARGS:b" "setvar:tx.name=%{MATCHED_VAR}"
+        SecRule ARGS "@contains a" "id:5,phase:2,pass,nolog,chain"
+            SecRule MATCHED_VAR "@streq avocado" "setvar:tx.last=%{MATCHED_VAR_NAME}"
+        SecRule ARGS:c "@streq xy" "id:7,phase:2,pass,nolog,chain"
+            SecRule ARGS:a "@streq banana" "chain"
+            SecRule MATCHED_VARS "@rx ^(?:xy|banana)$" ""
         "#,
         "/?a=banana&b=avocado&c=xy",
     );
-    assert_eq!(tx.matched_rules(), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+    assert_eq!(tx.matched_rules(), ["1", "3", "5", "7"]);
     assert_eq!(tx_value(&tx, "name").as_deref(), Some("ARGS:b"));
     assert_eq!(tx_value(&tx, "last").as_deref(), Some("MATCHED_VAR"));
-    // The record keeps the first value of each rule.
+    // The record keeps the first value of each rule and link.
     assert_eq!(
         tx.matched_data(),
         [
             entry("1", "ARGS:a", "banana", Some("a")),
-            entry("2", "MATCHED_VARS", "2", Some("2")),
+            entry("1", "MATCHED_VARS", "2", Some("2")),
             entry("3", "ARGS:a", "banana", Some("a")),
-            entry("4", "MATCHED_VARS_NAMES:ARGS:b", "ARGS:b", Some("ARGS:b")),
+            entry("3", "MATCHED_VARS_NAMES:ARGS:b", "ARGS:b", Some("ARGS:b")),
             entry("5", "ARGS:a", "banana", Some("a")),
-            entry("6", "MATCHED_VAR", "avocado", Some("avocado")),
-            entry("7", "ARGS:a", "banana", Some("a")),
-            entry("8", "MATCHED_VARS:ARGS:a", "banana", Some("a")),
+            entry("5", "MATCHED_VAR", "avocado", Some("avocado")),
+            entry("7", "ARGS:c", "xy", Some("xy")),
+            entry("7", "ARGS:a", "banana", Some("banana")),
+            entry("7", "MATCHED_VARS:ARGS:c", "xy", Some("xy")),
         ]
     );
 }
 
+/// ModSecurity v3 clears `MATCHED_VAR` and its relatives after each rule
+/// (`RulesSet::cleanMatchedVars`), whether it matched or not.
 #[test]
-fn a_rule_without_targets_clears_the_matched_variables() {
+fn the_matched_variables_end_with_each_rule() {
     let tx = run(
         r#"
         SecRuleEngine On
         SecRule ARGS:a "@streq one" "id:1,phase:2,pass,nolog"
-        SecAction "id:2,phase:2,pass,nolog"
-        SecRule &MATCHED_VARS "@eq 0" "id:3,phase:2,pass,nolog"
-        SecRule MATCHED_VAR "@rx ." "id:4,phase:2,pass,nolog"
-        "#,
-        "/?a=one",
-    );
-    assert_eq!(tx.matched_rules(), ["1", "2", "3", "4"]);
-    assert_eq!(
-        tx.matched_data(),
-        [
-            entry("1", "ARGS:a", "one", Some("one")),
-            entry("3", "MATCHED_VARS", "0", Some("0")),
-            entry("4", "MATCHED_VAR", "0", Some("0")),
-        ]
-    );
-}
-
-#[test]
-fn a_failed_chain_leaves_its_last_matching_link_as_the_matched_variable() {
-    let tx = run(
-        r#"
-        SecRuleEngine On
-        SecRule ARGS:a "@streq one" "id:1,phase:2,pass,nolog"
-        SecRule ARGS:b "@streq two" "id:2,phase:2,pass,nolog,chain"
+        SecRule &MATCHED_VARS "@eq 0" "id:2,phase:2,pass,nolog"
+        SecRule MATCHED_VAR "@rx ." "id:3,phase:2,pass,nolog"
+        SecRule ARGS:b "@streq two" "id:4,phase:2,pass,nolog,chain"
             SecRule ARGS:a "@streq nope"
-        SecRule MATCHED_VAR "@streq two" "id:3,phase:2,pass,nolog,setvar:tx.name=%{MATCHED_VAR_NAME}"
+        SecRule MATCHED_VAR "@streq two" "id:5,phase:2,pass,nolog"
+        SecAction "id:6,phase:2,pass,nolog"
         "#,
         "/?a=one&b=two",
     );
-    assert_eq!(tx.matched_rules(), ["1", "3"]);
-    assert_eq!(tx_value(&tx, "name").as_deref(), Some("MATCHED_VAR"));
+    assert_eq!(tx.matched_rules(), ["1", "2", "6"]);
     assert_eq!(
         tx.matched_data(),
         [
             entry("1", "ARGS:a", "one", Some("one")),
-            entry("3", "MATCHED_VAR", "two", Some("two")),
+            entry("2", "MATCHED_VARS", "0", Some("0")),
         ]
     );
 }
@@ -177,8 +160,8 @@ fn the_records_can_be_read_between_phases_and_again() {
         r#"
         SecRuleEngine On
         SecRule ARGS "@contains a" "id:1,phase:1,pass,nolog"
-        SecRule MATCHED_VAR "@streq avocado" "id:2,phase:2,pass,nolog"
-        SecRule &MATCHED_VARS "@eq 1" "id:3,phase:2,pass,nolog"
+        SecRule ARGS:b "@streq avocado" "id:2,phase:2,pass,nolog"
+        SecRule &MATCHED_VARS "@eq 0" "id:3,phase:2,pass,nolog"
         SecRule ARGS:a "@streq banana" "id:4,phase:5,pass,nolog"
         "#,
         "/?a=banana&b=avocado",
@@ -189,12 +172,12 @@ fn the_records_can_be_read_between_phases_and_again() {
     assert_eq!(tx.matched_data(), first);
     assert_eq!(tx.matched_data(), first);
 
-    // The last value phase 1 matched is still MATCHED_VAR in phase 2.
+    // What phase 1 matched is not MATCHED_VARS in phase 2.
     tx.process_request_body().unwrap();
     let second = [
         entry("1", "ARGS:a", "banana", Some("a")),
-        entry("2", "MATCHED_VAR", "avocado", Some("avocado")),
-        entry("3", "MATCHED_VARS", "1", Some("1")),
+        entry("2", "ARGS:b", "avocado", Some("avocado")),
+        entry("3", "MATCHED_VARS", "0", Some("0")),
     ];
     assert_eq!(tx.matched_rules(), ["1", "2", "3"]);
     assert_eq!(tx.matched_data(), second);
@@ -337,7 +320,7 @@ fn a_chain_removed_for_the_transaction_leaves_the_records_around_it_whole() {
             SecRule ARGS:c "@streq three"
         SecRule ARGS:b "@streq two" "id:3,phase:2,pass,nolog,chain"
             SecRule ARGS:c "@streq nope"
-        SecRule MATCHED_VAR "@streq two" "id:4,phase:2,pass,nolog"
+        SecRule ARGS:b "@streq two" "id:4,phase:2,pass,nolog"
         "#,
         "/?a=one&b=two&c=three",
     );
@@ -346,7 +329,7 @@ fn a_chain_removed_for_the_transaction_leaves_the_records_around_it_whole() {
         tx.matched_data(),
         [
             entry("1", "ARGS:a", "one", Some("one")),
-            entry("4", "MATCHED_VAR", "two", Some("two")),
+            entry("4", "ARGS:b", "two", Some("two")),
         ]
     );
 }

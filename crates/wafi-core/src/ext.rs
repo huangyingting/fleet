@@ -28,11 +28,11 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use axum::body::Bytes;
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use http::{HeaderValue, StatusCode, header};
+use wafi_http::router::Request;
+use wafi_http::router::{IntoResponse, Response};
 
 use crate::App;
 use crate::config::Config;
@@ -78,12 +78,12 @@ pub trait Module: Sync + Send + 'static {
     /// Start it for a running gateway.
     fn start(&self, app: &Arc<App>) -> anyhow::Result<Arc<dyn Extension>>;
     /// A command of its own (`keys`, `guard`, ...).
-    fn command(&self) -> Option<clap::Command> {
+    fn command(&self) -> Option<wafi_common::cli::Command> {
         None
     }
     fn run_command<'a>(
         &'a self,
-        _matches: &'a clap::ArgMatches,
+        _matches: &'a wafi_common::cli::Matches,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async { anyhow::bail!("no such command") })
     }
@@ -114,7 +114,7 @@ pub trait Extension: Send + Sync + 'static {
         Ok(Vec::new())
     }
     /// Routes on the admin listener (behind its token).
-    fn admin_routes(&self) -> Option<axum::Router> {
+    fn admin_routes(&self) -> Option<wafi_http::router::Router> {
         None
     }
     /// Signs operators in to the admin API (`[admin_auth]`).
@@ -292,19 +292,26 @@ pub struct FilterContext {
     pub scheme: &'static str,
 }
 
+/// Set on `parts.extensions` during [`FilterStream::request`] so filters that
+/// do not buffer the request body still know accurately whether the incoming
+/// stream carries a body (including HTTP/2 & HTTP/3 streams without
+/// `Content-Length`).
+#[derive(Clone, Copy, Debug)]
+pub struct RequestHasBody(pub bool);
+
 /// A filter's view of one request; dropped when the request ends.
 pub trait FilterStream: Send {
     /// Before the site: may change the request, or answer it.
     fn request<'a>(
         &'a mut self,
-        parts: &'a mut axum::http::request::Parts,
+        parts: &'a mut http::request::Parts,
         body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>>;
     /// After the site, its status and headers: may change them, or
     /// replace the response.
     fn response<'a>(
         &'a mut self,
-        parts: &'a mut axum::http::response::Parts,
+        parts: &'a mut http::response::Parts,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>>;
     /// The response body as it streams (filters that want it): a chunk in,
     /// what to send on now out. A filter holding data back returns nothing

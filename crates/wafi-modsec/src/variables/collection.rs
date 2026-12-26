@@ -1,7 +1,7 @@
 //! Collection trait and implementations.
 
 use super::KeyRegex;
-use indexmap::IndexMap;
+use wafi_common::ordered::OrderedMap;
 
 /// A collection of key-value pairs.
 pub trait Collection: Send + Sync {
@@ -50,7 +50,7 @@ pub trait MutableCollection: Collection {
 /// The name is kept for API compatibility.
 #[derive(Debug, Clone, Default)]
 pub struct HashMapCollection {
-    data: IndexMap<String, MemberValues>,
+    data: OrderedMap<MemberValues>,
 }
 
 /// Most keys have one value. Allocate a list when another value arrives.
@@ -90,11 +90,31 @@ impl HashMapCollection {
 
     /// Add a value to a key.
     pub fn add(&mut self, key: String, value: String) {
-        match self.data.entry(key) {
-            indexmap::map::Entry::Vacant(entry) => {
-                entry.insert(MemberValues::One(value));
+        let mut value = Some(value);
+        let (values, had) = self
+            .data
+            .get_or_insert_with(key, || MemberValues::One(value.take().expect("once")));
+        if had {
+            values.push(value.take().expect("unused"));
+        }
+    }
+
+    /// [`MutableCollection::set`] with the key borrowed: copied only when
+    /// the key is new.
+    pub(crate) fn set_ref(&mut self, key: &str, value: String) {
+        match self.data.get_mut(key) {
+            Some(values) => *values = MemberValues::One(value),
+            None => {
+                self.data.insert(key.to_owned(), MemberValues::One(value));
             }
-            indexmap::map::Entry::Occupied(mut entry) => entry.get_mut().push(value),
+        }
+    }
+
+    /// The value of `key`, if it has exactly one, to change in place.
+    pub(crate) fn single_mut(&mut self, key: &str) -> Option<&mut String> {
+        match self.data.get_mut(key)? {
+            MemberValues::One(value) => Some(value),
+            MemberValues::Many(_) => None,
         }
     }
 
@@ -129,7 +149,7 @@ impl HashMapCollection {
     pub(crate) fn find(&self, key: &str) -> Option<(usize, &[String])> {
         self.data
             .get_full(key)
-            .map(|(position, _, values)| (position, values.as_slice()))
+            .map(|(position, values)| (position, values.as_slice()))
     }
 
     /// Every key with its values, in insertion order.

@@ -31,6 +31,12 @@ impl Operator for ValidateUtf8EncodingOperator {
         }
     }
 
+    fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        // ASCII alone is valid UTF-8.
+        const ASCII: crate::bytes::ByteSet = [!0, !0, 0, 0];
+        profile.within(&ASCII)
+    }
+
     fn name(&self) -> &'static str {
         "validateUtf8Encoding"
     }

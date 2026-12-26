@@ -192,10 +192,12 @@ fn an_ssn_candidate_needs_exactly_nine_digits() {
 }
 
 #[test]
-fn the_last_ssn_match_is_checked_first() {
+fn the_first_valid_ssn_is_the_match() {
+    // v3.0.19 searches the whole value from each offset in turn, so TX:0 is
+    // the first number that passes (regression operator-verify-rescan.json)
     assert_eq!(
         verify_ssn(SSN, "536-22-8726%20and%20219-09-9999"),
-        (true, Some("219-09-9999".to_owned()))
+        (true, Some("536-22-8726".to_owned()))
     );
 }
 
@@ -208,10 +210,12 @@ fn a_capture_group_is_a_candidate_before_its_match() {
 }
 
 #[test]
-fn caret_anchors_at_the_start_of_each_suffix() {
-    // v3 searches the substring from each offset as a value of its own
+fn caret_anchors_at_the_start_of_the_value() {
+    // v3.0.19 searches the whole value, so `^` and `\A` stay at its start
+    // rather than at each offset (operator-verify-rescan.json)
+    assert_eq!(verify_ssn(r"^\d{9}", "id536228726"), (false, None));
     assert_eq!(
-        verify_ssn(r"^\d{9}", "id536228726"),
+        verify_ssn(r"^\d{9}", "536228726id"),
         (true, Some("536228726".to_owned()))
     );
 }
@@ -334,10 +338,12 @@ fn a_cpf_candidate_is_read_from_its_first_eleven_digits() {
 }
 
 #[test]
-fn the_last_cpf_match_is_checked_first() {
+fn the_first_valid_cpf_is_the_match() {
+    // TX:0 is the first number that passes (v3.0.19,
+    // operator-verify-rescan.json)
     assert_eq!(
         verify_cpf(CPF, "529.982.247-25,111.444.777-35"),
-        (true, Some("111.444.777-35".to_owned()))
+        (true, Some("529.982.247-25".to_owned()))
     );
 }
 

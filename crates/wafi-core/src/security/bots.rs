@@ -111,19 +111,19 @@ pub struct StaticDns {
 }
 
 pub enum Dns {
-    System(Box<hickory_resolver::TokioResolver>),
+    System(crate::dns::Resolver),
     Static(StaticDns),
     Unavailable,
 }
 
 impl Dns {
     pub fn system() -> Self {
-        match hickory_resolver::TokioResolver::builder_tokio().and_then(|mut b| {
-            b.options_mut().timeout = Duration::from_millis(1000);
-            b.options_mut().attempts = 1;
-            b.build()
-        }) {
-            Ok(resolver) => Dns::System(Box::new(resolver)),
+        match crate::dns::Resolver::system() {
+            Ok(resolver) => Dns::System(
+                resolver
+                    .with_timeout(Duration::from_millis(1000))
+                    .with_attempts(1),
+            ),
             Err(e) => {
                 tracing::warn!(error = %e, "no DNS resolver; bot verification and DNS blocklists are disabled");
                 Dns::Unavailable
@@ -133,21 +133,10 @@ impl Dns {
 
     async fn ptr(&self, ip: IpAddr) -> Vec<String> {
         match self {
-            Dns::System(r) => {
-                match tokio::time::timeout(LOOKUP_TIMEOUT, r.reverse_lookup(ip)).await {
-                    Ok(Ok(lookup)) => lookup
-                        .answers()
-                        .iter()
-                        .filter_map(|rec| match &rec.data {
-                            hickory_resolver::proto::rr::RData::PTR(name) => {
-                                Some(name.0.to_string())
-                            }
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                }
-            }
+            Dns::System(r) => match tokio::time::timeout(LOOKUP_TIMEOUT, r.reverse(ip)).await {
+                Ok(Ok(names)) => names,
+                _ => Vec::new(),
+            },
             Dns::Static(s) => s.ptr.get(&ip).cloned().unwrap_or_default(),
             Dns::Unavailable => Vec::new(),
         }
@@ -155,12 +144,10 @@ impl Dns {
 
     async fn ips(&self, name: &str) -> Vec<IpAddr> {
         match self {
-            Dns::System(r) => {
-                match tokio::time::timeout(LOOKUP_TIMEOUT, r.lookup_ip(format!("{name}."))).await {
-                    Ok(Ok(lookup)) => lookup.iter().collect(),
-                    _ => Vec::new(),
-                }
-            }
+            Dns::System(r) => match tokio::time::timeout(LOOKUP_TIMEOUT, r.ips(name)).await {
+                Ok(Ok(ips)) => ips,
+                _ => Vec::new(),
+            },
             Dns::Static(s) => s.ip.get(name).cloned().unwrap_or_default(),
             Dns::Unavailable => Vec::new(),
         }

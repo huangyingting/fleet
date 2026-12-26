@@ -13,8 +13,6 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use aws_lc_rs::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -257,9 +255,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 }
 
 fn b64(part: &str) -> Result<Vec<u8>, TokenError> {
-    URL_SAFE_NO_PAD
-        .decode(part.trim_end_matches('='))
-        .map_err(|_| TokenError::Malformed)
+    wafi_common::base64::decode_url(part.trim_end_matches('=')).map_err(|_| TokenError::Malformed)
 }
 
 /// Quick shape test used to tell JWTs from API keys and opaque tokens.
@@ -396,12 +392,15 @@ struct Entry {
 
 pub struct Validator {
     entries: Vec<Entry>,
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
 }
 
 impl Validator {
     /// Introspection client secrets are read here.
-    pub fn new(providers: Vec<Provider>, http: reqwest::Client) -> anyhow::Result<Arc<Self>> {
+    pub fn new(
+        providers: Vec<Provider>,
+        http: wafi_http::client::Client,
+    ) -> anyhow::Result<Arc<Self>> {
         let mut entries = Vec::with_capacity(providers.len());
         for provider in providers {
             let introspector = match &provider.introspection {
@@ -484,10 +483,12 @@ impl Validator {
             "{url} is for issuer {:?}, not {issuer}",
             doc.get("issuer")
         );
-        doc.get("jwks_uri")
+        let jwks_uri = doc
+            .get("jwks_uri")
             .and_then(Value::as_str)
-            .map(String::from)
-            .with_context(|| format!("{url} has no jwks_uri"))
+            .with_context(|| format!("{url} has no jwks_uri"))?;
+        crate::config::validate_auth_url(jwks_uri, "discovered jwks_uri")?;
+        Ok(jwks_uri.to_string())
     }
 
     async fn refresh(&self, provider: &Provider, set: &KeySet) -> anyhow::Result<usize> {
@@ -570,14 +571,35 @@ impl Validator {
     /// Validate a bearer token: JWTs with the provider of their issuer,
     /// opaque tokens by introspection.
     pub async fn validate(&self, token: &str) -> Result<Principal, TokenError> {
+        self.validate_for(token, None).await
+    }
+
+    /// Validate a bearer token restricting verification and outbound
+    /// introspection strictly to `allowed_providers` (when `Some`).
+    pub async fn validate_for(
+        &self,
+        token: &str,
+        allowed_providers: Option<&[String]>,
+    ) -> Result<Principal, TokenError> {
         if looks_like_jwt(token) {
-            self.validate_jwt(token).await
+            self.validate_jwt(token, allowed_providers).await
         } else {
-            self.introspect(token).await
+            self.introspect(token, allowed_providers).await
         }
     }
 
-    async fn validate_jwt(&self, token: &str) -> Result<Principal, TokenError> {
+    fn entry_allowed(entry: &Entry, allowed: Option<&[String]>) -> bool {
+        match allowed {
+            Some(list) => list.iter().any(|name| name == &entry.provider.name),
+            None => true,
+        }
+    }
+
+    async fn validate_jwt(
+        &self,
+        token: &str,
+        allowed_providers: Option<&[String]>,
+    ) -> Result<Principal, TokenError> {
         let mut parts = token.split('.');
         let (Some(h), Some(p), Some(s), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -603,11 +625,9 @@ impl Validator {
         let signature = b64(s)?;
         let input = &token.as_bytes()[..h.len() + 1 + p.len()];
         let mut result = Err(TokenError::Issuer);
-        for entry in self
-            .entries
-            .iter()
-            .filter(|e| e.provider.issuers.iter().any(|i| i == iss))
-        {
+        for entry in self.entries.iter().filter(|e| {
+            Self::entry_allowed(e, allowed_providers) && e.provider.issuers.iter().any(|i| i == iss)
+        }) {
             let Some(set) = &entry.keys else { continue };
             let verified = match Self::verify_signature(set, kid, alg, input, &signature) {
                 Err(TokenError::UnknownKey) => {
@@ -626,10 +646,18 @@ impl Validator {
         result
     }
 
-    async fn introspect(&self, token: &str) -> Result<Principal, TokenError> {
+    async fn introspect(
+        &self,
+        token: &str,
+        allowed_providers: Option<&[String]>,
+    ) -> Result<Principal, TokenError> {
         let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut result = Err(TokenError::Malformed);
-        for entry in &self.entries {
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| Self::entry_allowed(e, allowed_providers))
+        {
             let Some(introspector) = &entry.introspector else {
                 continue;
             };
@@ -669,7 +697,7 @@ impl Validator {
             .header("content-type", "application/x-www-form-urlencoded")
             .header("accept", "application/json")
             .body(
-                serde_urlencoded::to_string([
+                wafi_common::form::to_string([
                     ("token", token),
                     ("token_type_hint", "access_token"),
                 ])
@@ -766,7 +794,7 @@ mod tests {
         }
 
         fn jwk(&self) -> Value {
-            let e = |b: &[u8]| URL_SAFE_NO_PAD.encode(b);
+            let e = |b: &[u8]| wafi_common::base64::encode_url(b);
             match &self.signer {
                 Signer::Rsa(key) => {
                     let public =
@@ -790,8 +818,8 @@ mod tests {
             }
             let input = format!(
                 "{}.{}",
-                URL_SAFE_NO_PAD.encode(header.to_string()),
-                URL_SAFE_NO_PAD.encode(claims.to_string())
+                wafi_common::base64::encode_url(header.to_string()),
+                wafi_common::base64::encode_url(claims.to_string())
             );
             let rng = SystemRandom::new();
             let sig = match &self.signer {
@@ -808,7 +836,7 @@ mod tests {
                 Signer::P256(key) => key.sign(&rng, input.as_bytes()).unwrap().as_ref().to_vec(),
                 Signer::Ed25519(key) => key.sign(input.as_bytes()).as_ref().to_vec(),
             };
-            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
+            format!("{input}.{}", wafi_common::base64::encode_url(sig))
         }
 
         fn sign(&self, claims: &Value) -> String {
@@ -835,25 +863,25 @@ mod tests {
         let discovery = json!({"issuer": advertised_issuer.unwrap_or(&base), "jwks_uri": format!("{base}/keys")});
         let introspections = Arc::new(AtomicUsize::new(0));
         let calls = introspections.clone();
-        let app = axum::Router::new()
+        let app = wafi_http::router::Router::new()
             .route(
                 "/.well-known/openid-configuration",
-                axum::routing::get(move || async move { axum::Json(discovery) }),
+                wafi_http::router::get(move || async move { wafi_http::router::Json(discovery) }),
             )
             .route(
                 "/keys",
-                axum::routing::get(move || async move { axum::Json(jwks) }),
+                wafi_http::router::get(move || async move { wafi_http::router::Json(jwks) }),
             )
             .route(
                 "/introspect",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                wafi_http::router::post(move |headers: http::HeaderMap, body: String| {
                     let calls = calls.clone();
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         // client_secret_basic: "client:secret".
                         assert_eq!(headers["authorization"], "Basic Y2xpZW50OnNlY3JldA==");
                         let now = wafi_common::util::unix_now() as i64;
-                        axum::Json(if body.contains("token=good&") {
+                        wafi_http::router::Json(if body.contains("token=good&") {
                             json!({"active": true, "sub": "u-1", "username": "ann", "aud": AUD,
                                    "scope": "openid wafi.invoke", "exp": now + 600})
                         } else {
@@ -862,7 +890,7 @@ mod tests {
                     }
                 }),
             );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
         Idp {
             base,
             introspections,
@@ -910,7 +938,7 @@ mod tests {
         let server = idp(&[&key], None).await;
         let v = Validator::new(
             vec![entra(format!("{}/keys", server.base))],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         // Keys are fetched on demand.
@@ -942,7 +970,7 @@ mod tests {
         let mut roles = entra(format!("{}/keys", server.base));
         roles.required_roles = vec!["WaFi.User".into()];
         roles.allowed_subjects = vec!["oid-ok".into()];
-        let v = Validator::new(vec![roles], reqwest::Client::new()).unwrap();
+        let v = Validator::new(vec![roles], wafi_http::client::Client::new()).unwrap();
         let mut c = entra_claims(TENANT, "oid-ok");
         assert_eq!(
             v.validate(&key.sign(&c)).await,
@@ -961,7 +989,11 @@ mod tests {
     async fn forged_tampered_and_confused_tokens_are_refused() {
         let key = TestKey::rsa("k1");
         let server = idp(&[&key], None).await;
-        let v = Validator::new(vec![generic("idp", &server.base)], reqwest::Client::new()).unwrap();
+        let v = Validator::new(
+            vec![generic("idp", &server.base)],
+            wafi_http::client::Client::new(),
+        )
+        .unwrap();
         let c = claims(&server.base, "u");
         assert!(v.validate(&key.sign(&c)).await.is_ok());
         // Same key ID, another key.
@@ -971,7 +1003,7 @@ mod tests {
         );
         let token = key.sign(&c);
         let mut parts: Vec<&str> = token.split('.').collect();
-        let tampered = URL_SAFE_NO_PAD.encode(claims(&server.base, "admin").to_string());
+        let tampered = wafi_common::base64::encode_url(claims(&server.base, "admin").to_string());
         parts[1] = &tampered;
         assert_eq!(
             v.validate(&parts.join(".")).await,
@@ -981,8 +1013,8 @@ mod tests {
         // the key is not for.
         let none = format!(
             "{}.{}.",
-            URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#),
-            URL_SAFE_NO_PAD.encode(c.to_string())
+            wafi_common::base64::encode_url(r#"{"alg":"none"}"#),
+            wafi_common::base64::encode_url(c.to_string())
         );
         assert_eq!(
             v.validate(&none).await,
@@ -990,8 +1022,8 @@ mod tests {
         );
         let hs = format!(
             "{}.{}.c2ln",
-            URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#),
-            URL_SAFE_NO_PAD.encode(c.to_string())
+            wafi_common::base64::encode_url(r#"{"alg":"HS256","kid":"k1"}"#),
+            wafi_common::base64::encode_url(c.to_string())
         );
         assert_eq!(v.validate(&hs).await, Err(TokenError::UnsupportedAlgorithm));
         let ec = TestKey::p256("k1");
@@ -1012,7 +1044,11 @@ mod tests {
     async fn discovery_finds_keys_of_every_type() {
         let (rsa, ec, ed) = (TestKey::rsa("r"), TestKey::p256("e"), TestKey::ed25519("d"));
         let server = idp(&[&rsa, &ec, &ed], None).await;
-        let v = Validator::new(vec![generic("idp", &server.base)], reqwest::Client::new()).unwrap();
+        let v = Validator::new(
+            vec![generic("idp", &server.base)],
+            wafi_http::client::Client::new(),
+        )
+        .unwrap();
         let c = claims(&server.base, "u-1");
         for token in [
             rsa.sign(&c),
@@ -1030,7 +1066,11 @@ mod tests {
 
         // A discovery document for another issuer is not trusted.
         let server = idp(&[&rsa], Some("https://someone-else.example")).await;
-        let v = Validator::new(vec![generic("idp", &server.base)], reqwest::Client::new()).unwrap();
+        let v = Validator::new(
+            vec![generic("idp", &server.base)],
+            wafi_http::client::Client::new(),
+        )
+        .unwrap();
         assert_eq!(
             v.validate(&rsa.sign(&claims(&server.base, "u"))).await,
             Err(TokenError::UnknownKey)
@@ -1057,7 +1097,7 @@ mod tests {
         .unwrap();
         let v = Validator::new(
             vec![Provider::from_config(&provider)],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         let mut c = claims(&server.base, "u");
@@ -1118,7 +1158,7 @@ mod tests {
                 &format!("{}/introspect", server.base),
                 "\"wafi.invoke\"",
             )],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         let principal = v.validate("good").await.unwrap();
@@ -1143,7 +1183,7 @@ mod tests {
         // Claim checks apply to the answer.
         let v = Validator::new(
             vec![config(&format!("{}/introspect", server.base), "\"admin\"")],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         assert_eq!(v.validate("good").await, Err(TokenError::MissingScope));
@@ -1151,10 +1191,43 @@ mod tests {
         // An endpoint that cannot be reached gives no verdict.
         let v = Validator::new(
             vec![config("http://127.0.0.1:1/introspect", "")],
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
         )
         .unwrap();
         assert_eq!(v.validate("good").await, Err(TokenError::Unavailable));
+
+        // Pass 5 Alert 7: validate_for restricts introspection strictly to the
+        // site's allowed providers so opaque tokens never leak to earlier ones.
+        let srv_a = idp(&[], None).await;
+        let srv_b = idp(&[], None).await;
+        let make = |name: &str, url: &str| -> Provider {
+            Provider::from_config(
+                &toml::from_str::<OAuth>(&format!(
+                    "name = \"{name}\"\naudiences = [\"{AUD}\"]\n\
+                     introspection = {{ url = \"{url}\", client_id = \"client\", client_secret_file = \"{}\" }}\n",
+                    dir.join("secret").display()
+                ))
+                .unwrap(),
+            )
+        };
+        let multi = Validator::new(
+            vec![
+                make("provider_a", &format!("{}/introspect", srv_a.base)),
+                make("provider_b", &format!("{}/introspect", srv_b.base)),
+            ],
+            wafi_http::client::Client::new(),
+        )
+        .unwrap();
+        let allowed = vec!["provider_b".to_string()];
+        let principal = multi.validate_for("good", Some(&allowed)).await.unwrap();
+        assert_eq!(principal.provider, "provider_b");
+        assert_eq!(
+            srv_a.introspections.load(Ordering::SeqCst),
+            0,
+            "disallowed provider_a must NEVER receive provider_b's opaque token"
+        );
+        assert_eq!(srv_b.introspections.load(Ordering::SeqCst), 1);
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

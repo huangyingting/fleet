@@ -7,16 +7,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Json;
-use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::{Config, SecurityConfig};
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
+use wafi_http::router::Json;
 use wafi_llm::config::{LlmConfig, StaticPool};
 
-/// A model that records prompts and replies with what follows "say:".
+/// A model that records prompts and replies with what follows "say:", or
+/// calls a tool with what follows "tool:" as its arguments. It sends log
+/// probabilities when asked for them, or when the prompt says "logprobs".
 async fn scripted_backend(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     let handler = move |Json(body): Json<Value>| {
         let seen = seen.clone();
@@ -28,17 +30,30 @@ async fn scripted_backend(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
                 .unwrap_or("")
                 .to_string();
             seen.lock().unwrap().push(prompt.clone());
+            if body.get("logprobs").is_some() {
+                seen.lock().unwrap().push("asked for logprobs".into());
+            }
+            let tool = prompt.split("tool:").nth(1).map(str::to_string);
             let reply = prompt.split("say:").nth(1).unwrap_or("ok").to_string();
+            let logprobs = (body.get("logprobs").is_some() || prompt.contains("logprobs"))
+                .then(|| json!({"content": [{"token": reply.clone(), "logprob": -0.1}]}));
             if body["stream"].as_bool() == Some(true) {
-                let bytes = reply.into_bytes();
+                let bytes = tool.clone().unwrap_or(reply).into_bytes();
                 let mut events: Vec<String> = bytes
                     .chunks(5)
-                    .map(|c| {
+                    .enumerate()
+                    .map(|(i, c)| {
                         let piece = String::from_utf8_lossy(c).to_string();
+                        let delta = match &tool {
+                            Some(_) if i == 0 => json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                "function": {"name": "send", "arguments": piece}}]}),
+                            Some(_) => json!({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]}),
+                            None => json!({"content": piece}),
+                        };
                         format!(
                             "data: {}\n\n",
                             json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
-                                   "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]})
+                                   "choices": [{"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": null}]})
                         )
                     })
                     .collect();
@@ -54,16 +69,21 @@ async fn scripted_backend(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
                 events.push("data: [DONE]\n\n".into());
                 let stream = futures_util::stream::iter(events).then(|e| async move {
                     tokio::time::sleep(Duration::from_millis(5)).await;
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from(e))
+                    Ok::<_, std::io::Error>(bytes::Bytes::from(e))
                 });
                 (
                     [("content-type", "text/event-stream")],
-                    axum::body::Body::from_stream(stream),
+                    wafi_http::Body::from_stream(stream),
                 )
                     .into_response()
             } else {
+                let message = match tool {
+                    Some(arguments) => json!({"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "send", "arguments": arguments}}]}),
+                    None => json!({"role": "assistant", "content": reply}),
+                };
                 Json(json!({"id": "c", "object": "chat.completion", "model": "m",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "message": message, "logprobs": logprobs, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 3, "completion_tokens": 7}}))
                 .into_response()
             }
@@ -72,8 +92,9 @@ async fn scripted_backend(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     use futures_util::StreamExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(handler));
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let router = wafi_http::router::Router::new()
+        .route("/v1/chat/completions", wafi_http::router::post(handler));
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -97,7 +118,7 @@ async fn start(policy: &str) -> Gateway {
 
 /// `files` are written first; `{dir}` in the policy is the test directory.
 async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
-    let dir = std::env::temp_dir().join(format!("wafi-llm-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-llm-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, content) in files {
         std::fs::write(dir.join(name), content).unwrap();
@@ -132,14 +153,7 @@ async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = public_router(app);
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     Gateway {
         url,
         secret,
@@ -158,6 +172,29 @@ impl Gateway {
             .send()
             .await
             .unwrap()
+    }
+
+    async fn send(&self, body: Value) -> reqwest::Response {
+        self.http
+            .post(format!("{}/v1/chat/completions", self.url))
+            .bearer_auth(&self.secret)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// A streamed reply's events (without `[DONE]`) and whether it ended
+    /// with `[DONE]`.
+    async fn events(&self, body: Value) -> (Vec<Value>, bool) {
+        let text = self.send(body).await.text().await.unwrap();
+        let events = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        (events, text.trim_end().ends_with("data: [DONE]"))
     }
 
     async fn reply(&self, content: &str) -> (u16, Value) {
@@ -330,6 +367,132 @@ async fn content_safety_shields_and_harm_checks() {
     assert_eq!(gw.reply("hello").await.0, 200);
 }
 
+#[tokio::test]
+async fn tool_calls_and_log_probabilities_are_filtered() {
+    let gw = start("[llm]\noutput = { pii = \"redact\" }\ninput = { pii = \"redact\" }\n").await;
+    let ask = |content: &str, stream: bool| json!({"model": "m", "stream": stream, "messages": [{"role": "user", "content": content}]});
+    // A tool call's arguments are output like any text.
+    let r = gw
+        .send(ask(r#"tool:{"to": "alice@example.com"}"#, false))
+        .await;
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        r#"{"to": "[REDACTED:email]"}"#
+    );
+    // Streamed, the arguments come in pieces and are filtered across them.
+    let (events, done) = gw
+        .events(ask(
+            r#"tool:{"to": "alice@example.com", "cc": "bob@example.org"}"#,
+            true,
+        ))
+        .await;
+    assert!(done);
+    let mut arguments = String::new();
+    let mut names = Vec::new();
+    for e in &events {
+        for call in e["choices"][0]["delta"]["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            arguments.push_str(call["function"]["arguments"].as_str().unwrap_or(""));
+            if let Some(name) = call["function"]["name"].as_str() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    assert_eq!(
+        arguments,
+        r#"{"to": "[REDACTED:email]", "cc": "[REDACTED:email]"}"#
+    );
+    assert_eq!(names, ["send"], "the call keeps its name and id");
+
+    // Log probabilities would repeat the redacted tokens: the model is not
+    // asked for them, and any it sends are dropped.
+    let mut asking = ask("say: write to alice@example.com", false);
+    asking["logprobs"] = json!(true);
+    asking["top_logprobs"] = json!(5);
+    let body: Value = gw.send(asking).await.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        " write to [REDACTED:email]"
+    );
+    assert!(body["choices"][0]["logprobs"].is_null());
+    assert!(
+        !gw.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "asked for logprobs")
+    );
+    let body: Value = gw
+        .send(ask("say: logprobs for alice@example.com", false))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(body["choices"][0]["logprobs"].is_null());
+    let (events, _) = gw
+        .events(ask("say: logprobs for alice@example.com", true))
+        .await;
+    assert!(
+        events.iter().all(|e| e["choices"][0]["logprobs"].is_null()),
+        "{events:?}"
+    );
+
+    // Arguments of earlier tool calls in the conversation are input.
+    gw.send(json!({"model": "m", "messages": [
+        {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+            "function": {"name": "send", "arguments": "{\"to\": \"carol@example.com\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "sent"},
+        {"role": "user", "content": "thanks"},
+    ]}))
+    .await;
+    let audit = gw.audit().await;
+    assert!(
+        audit.iter().any(|e| e["source"] == "llm_input"
+            && e["detail"].as_str().unwrap_or("").contains("redact:email")),
+        "{audit:?}"
+    );
+}
+
+#[tokio::test]
+async fn streamed_completions_are_checked_by_content_safety() {
+    let service = wafi_llm::guard::content_safety::fake_service().await;
+    let gw = start_with(
+        &[("cs.key", "secret-key")],
+        &format!(
+            "[llm.content_safety]\nendpoint = \"http://{service}\"\nauth = {{ kind = \"api_key\", key_file = \"{{dir}}/cs.key\" }}\nfail_open = false\nprompt_shields = \"off\"\nharm = \"off\"\ncheck_output = true\noutput_window_chars = 40\n"
+        ),
+    )
+    .await;
+    // Harmless streams arrive whole.
+    let (text, finish, done) = gw
+        .streamed("say: a long and perfectly harmless answer about the weather in Singapore today")
+        .await;
+    assert_eq!(
+        text,
+        " a long and perfectly harmless answer about the weather in Singapore today"
+    );
+    assert_eq!(finish.as_deref(), Some("stop"));
+    assert!(done);
+    // A harmful window never reaches the client.
+    let (text, finish, done) = gw
+        .streamed("say: the first part is fine, but then comes something HARMFUL and more")
+        .await;
+    assert!(!text.contains("HARMFUL"), "{text}");
+    assert_eq!(finish.as_deref(), Some("content_filter"));
+    assert!(done);
+    let audit = gw.audit().await;
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["source"] == "llm_output" && e["action"] == "block"),
+        "{audit:?}"
+    );
+}
+
 /// The prompt-injection model, from WAFI_TEST_GUARD_MODEL
 /// (`wafi-gateway guard fetch-model --dir ...`); the tests skip without it.
 fn guard_model() -> Option<String> {
@@ -481,8 +644,6 @@ async fn concurrent_requests_share_model_batches() {
 
 /// (batches of one text, all batches) so far.
 fn batch_counts() -> (u64, u64) {
-    use prometheus::core::Collector;
-    let families = wafi_llm::metrics::GUARD_BATCH.collect();
-    let h = families[0].get_metric()[0].get_histogram();
-    (h.get_bucket()[0].cumulative_count(), h.get_sample_count())
+    let h = &wafi_llm::metrics::GUARD_BATCH;
+    (h.cumulative_counts()[0], h.get_sample_count())
 }

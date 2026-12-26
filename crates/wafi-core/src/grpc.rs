@@ -14,15 +14,14 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use http_body::Frame;
 use http_body_util::BodyExt;
-use hyper::body::Frame;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use wafi_http::Body;
+use wafi_http::h2::client::{H2Client, H2ClientConfig};
+use wafi_http::router::Request;
+use wafi_http::router::Response;
 
 /// gRPC status codes the gateway answers with.
 pub mod code {
@@ -39,13 +38,23 @@ pub mod code {
 
 /// A gRPC request (not gRPC-Web, which browsers speak over HTTP/1).
 pub fn is_grpc(headers: &HeaderMap) -> bool {
+    const PREFIX: &str = "application/grpc";
+    if headers
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .nth(1)
+        .is_some()
+    {
+        return false;
+    }
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|t| {
-            let t = t.trim().to_ascii_lowercase();
-            t == "application/grpc"
-                || (t.starts_with("application/grpc+") || t.starts_with("application/grpc;"))
+            let t = t.trim().as_bytes();
+            t.len() >= PREFIX.len()
+                && t[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+                && matches!(t.get(PREFIX.len()), None | Some(b'+') | Some(b';'))
         })
 }
 
@@ -94,7 +103,7 @@ pub fn refusal(status: StatusCode, message: &str) -> Response {
     error(status_for(status), message)
 }
 
-pub type GrpcClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
+pub type GrpcClient = H2Client;
 
 /// The HTTP/2 client for upstreams without `upstream_tls`: h2c for
 /// `http://` (prior knowledge), TLS with ALPN for `https://` (the system's
@@ -116,19 +125,14 @@ pub fn shared_client() -> anyhow::Result<&'static GrpcClient> {
 
 /// An HTTP/2 client with its own TLS (`upstream_tls`); ALPN is set here.
 pub fn client_with(tls: rustls::ClientConfig) -> GrpcClient {
-    let mut http = HttpConnector::new();
-    http.enforce_http(false);
-    http.set_nodelay(true);
-    http.set_connect_timeout(Some(Duration::from_secs(5)));
-    let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_or_http()
-        .enable_http2()
-        .wrap_connector(http);
-    Client::builder(TokioExecutor::new())
-        .http2_only(true)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .build(connector)
+    H2Client::new(
+        tls,
+        H2ClientConfig {
+            connect_timeout: Duration::from_secs(5),
+            pool_idle_timeout: Duration::from_secs(90),
+            ..Default::default()
+        },
+    )
 }
 
 /// Send `req` to `url` (the upstream's base and the request's path) and
@@ -145,19 +149,20 @@ pub async fn forward(
     // gRPC needs this hop-by-hop header on every hop.
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     headers.remove(header::HOST);
-    let (parts, body) = req.into_parts();
+    let (_parts, body) = req.into_parts();
     let oversized = Arc::new(AtomicBool::new(false));
     let body = Body::new(MessageLimit {
         inner: body,
         max: max_message,
         pending: 0,
-        header: Vec::with_capacity(5),
+        header: [0; 5],
+        header_len: 0,
         oversized: oversized.clone(),
     });
-    let mut upstream = hyper::Request::builder()
-        .method(parts.method)
+    let mut upstream = http::Request::builder()
+        .method(http::Method::POST)
         .uri(url)
-        .version(axum::http::Version::HTTP_2)
+        .version(http::Version::HTTP_2)
         .body(body)
         .map_err(|e| (code::INTERNAL, e.to_string()))?;
     *upstream.headers_mut() = headers;
@@ -180,10 +185,18 @@ pub async fn forward(
                 (code::UNAVAILABLE, format!("upstream unavailable: {e}"))
             }
         })?;
+    if !is_grpc(response.headers()) {
+        let code = if response.status().is_success() {
+            code::UNAVAILABLE
+        } else {
+            status_for(response.status())
+        };
+        return Err((code, "upstream returned a non-gRPC response".to_string()));
+    }
     let (parts, body) = response.into_parts();
-    let mut out = Response::from_parts(parts, Body::new(body.map_err(axum::Error::new)));
+    let mut out = Response::from_parts(parts, Body::new(body.map_err(wafi_http::Error::new)));
     // The client's protocol, not the upstream's.
-    *out.version_mut() = axum::http::Version::default();
+    *out.version_mut() = http::Version::default();
     Ok(out)
 }
 
@@ -195,13 +208,14 @@ struct MessageLimit {
     /// Bytes of the current message still to come.
     pending: usize,
     /// The next message's prefix, as far as it has come.
-    header: Vec<u8>,
+    header: [u8; 5],
+    header_len: usize,
     /// Set when a message was over the limit.
     oversized: Arc<AtomicBool>,
 }
 
 impl MessageLimit {
-    fn check(&mut self, mut data: &[u8]) -> Result<(), axum::Error> {
+    fn check(&mut self, mut data: &[u8]) -> Result<(), wafi_http::Error> {
         while !data.is_empty() {
             if self.pending > 0 {
                 let n = self.pending.min(data.len());
@@ -209,20 +223,21 @@ impl MessageLimit {
                 data = &data[n..];
                 continue;
             }
-            let n = (5 - self.header.len()).min(data.len());
-            self.header.extend_from_slice(&data[..n]);
+            let n = (5 - self.header_len).min(data.len());
+            self.header[self.header_len..self.header_len + n].copy_from_slice(&data[..n]);
+            self.header_len += n;
             data = &data[n..];
-            if self.header.len() == 5 {
+            if self.header_len == 5 {
                 let len = u32::from_be_bytes([
                     self.header[1],
                     self.header[2],
                     self.header[3],
                     self.header[4],
                 ]) as usize;
-                self.header.clear();
+                self.header_len = 0;
                 if len > self.max {
                     self.oversized.store(true, Ordering::Relaxed);
-                    return Err(axum::Error::new(std::io::Error::other(format!(
+                    return Err(wafi_http::Error::new(std::io::Error::other(format!(
                         "gRPC message of {len} bytes (limit {})",
                         self.max
                     ))));
@@ -234,24 +249,26 @@ impl MessageLimit {
     }
 }
 
-impl hyper::body::Body for MessageLimit {
+impl http_body::Body for MessageLimit {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = wafi_http::Error;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(frame))) = &polled
-            && let Some(data) = frame.data_ref()
-        {
-            let data = data.clone();
-            if let Err(e) = self.check(&data) {
-                return Poll::Ready(Some(Err(e)));
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref()
+                    && let Err(e) = this.check(data)
+                {
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(Some(Ok(frame)))
             }
+            other => other,
         }
-        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -275,6 +292,16 @@ mod tests {
         assert!(with("Application/GRPC; charset=utf-8"));
         assert!(!with("application/grpc-web"));
         assert!(!with("application/json"));
+        let mut dup = HeaderMap::new();
+        dup.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        dup.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(!is_grpc(&dup));
         assert_eq!(status_for(StatusCode::FORBIDDEN), code::PERMISSION_DENIED);
         assert_eq!(
             status_for(StatusCode::TOO_MANY_REQUESTS),
@@ -292,7 +319,8 @@ mod tests {
             inner: Body::empty(),
             max: 4,
             pending: 0,
-            header: Vec::new(),
+            header: [0; 5],
+            header_len: 0,
             oversized: Arc::default(),
         };
         // Two messages of 4 bytes, the second split oddly.
@@ -301,5 +329,34 @@ mod tests {
         assert!(limit.check(&[0, 4, 9, 9]).is_ok());
         assert!(limit.check(&[9, 9]).is_ok());
         assert!(limit.check(&[0, 0, 0, 0, 5]).is_err(), "5 bytes is over");
+    }
+
+    #[tokio::test]
+    async fn message_limit_streams_frames_and_rejects_oversized() {
+        let oversized = Arc::new(AtomicBool::new(false));
+        let ok_payload = Bytes::from_static(&[0, 0, 0, 0, 4, 1, 2, 3, 4]);
+        let body = Body::new(MessageLimit {
+            inner: Body::from(ok_payload.clone()),
+            max: 4,
+            pending: 0,
+            header: [0; 5],
+            header_len: 0,
+            oversized: oversized.clone(),
+        });
+        let collected = body.collect().await.unwrap().to_bytes();
+        assert_eq!(collected, ok_payload);
+        assert!(!oversized.load(Ordering::Relaxed));
+
+        let bad_payload = Bytes::from_static(&[0, 0, 0, 0, 5, 1, 2, 3, 4, 5]);
+        let body = Body::new(MessageLimit {
+            inner: Body::from(bad_payload),
+            max: 4,
+            pending: 0,
+            header: [0; 5],
+            header_len: 0,
+            oversized: oversized.clone(),
+        });
+        assert!(body.collect().await.is_err());
+        assert!(oversized.load(Ordering::Relaxed));
     }
 }

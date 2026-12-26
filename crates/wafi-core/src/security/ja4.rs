@@ -33,10 +33,6 @@ impl<'a> Reader<'a> {
     fn u16(&mut self) -> Option<u16> {
         self.take(2).map(|b| u16::from_be_bytes([b[0], b[1]]))
     }
-    fn u24(&mut self) -> Option<usize> {
-        self.take(3)
-            .map(|b| (b[0] as usize) << 16 | (b[1] as usize) << 8 | b[2] as usize)
-    }
     fn vec8(&mut self) -> Option<&'a [u8]> {
         let n = self.u8()? as usize;
         self.take(n)
@@ -60,7 +56,7 @@ fn hash12(text: &str) -> String {
     if text.is_empty() {
         return "000000000000".into();
     }
-    hex::encode(Sha256::digest(text.as_bytes()))[..12].to_string()
+    wafi_common::hex::encode(Sha256::digest(text.as_bytes()))[..12].to_string()
 }
 
 fn join(values: &[u16]) -> String {
@@ -80,19 +76,130 @@ pub fn record_len(prefix: &[u8]) -> Option<usize> {
     Some(5 + u16::from_be_bytes([prefix[3], prefix[4]]) as usize)
 }
 
+/// Outcome of reassembling one or more consecutive TLS Handshake (`0x16`)
+/// records into a single `ClientHello` handshake body.
+enum HelloAssembly<'a> {
+    /// Complete ClientHello body (after the 4-byte Handshake header) and total
+    /// raw record bytes consumed.
+    Complete {
+        body: std::borrow::Cow<'a, [u8]>,
+        total_bytes: usize,
+    },
+    /// First TLS Handshake record is complete, not a ClientHello (`msg_type != 1`).
+    OtherHandshake { total_bytes: usize },
+    /// Valid TLS Handshake prefix; more bytes are required to complete the
+    /// ClientHello (still within `MAX_HELLO`).
+    Incomplete,
+    /// Not a TLS Handshake record at all (e.g., plaintext HTTP on a TLS port).
+    NotTls,
+    /// Malformed or oversized TLS Handshake record (empty record, length >
+    /// `MAX_HELLO`, or non-handshake record interleaved mid-ClientHello).
+    Malformed(&'static str),
+}
+
+fn reassemble_client_hello(buf: &[u8]) -> HelloAssembly<'_> {
+    if buf.is_empty() {
+        return HelloAssembly::Incomplete;
+    }
+    if buf[0] != 0x16 || (buf.len() >= 2 && buf[1] != 0x03) {
+        return HelloAssembly::NotTls;
+    }
+    if buf.len() < 5 {
+        return HelloAssembly::Incomplete;
+    }
+    let rec0_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if rec0_len == 0 {
+        return HelloAssembly::Malformed("empty TLS handshake record");
+    }
+    let rec0_end = 5 + rec0_len;
+    if rec0_end > MAX_HELLO {
+        return HelloAssembly::Malformed("TLS ClientHello exceeds inspection limit");
+    }
+    if buf.len() < rec0_end {
+        // Early bound check if the 4-byte Handshake header already arrived.
+        if buf.len() >= 9 && buf[5] == 0x01 {
+            let hello_len =
+                ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+            if 4 + hello_len > MAX_HELLO {
+                return HelloAssembly::Malformed("TLS ClientHello exceeds inspection limit");
+            }
+        }
+        return HelloAssembly::Incomplete;
+    }
+
+    let frag0 = &buf[5..rec0_end];
+    if frag0[0] != 0x01 {
+        return HelloAssembly::OtherHandshake {
+            total_bytes: rec0_end,
+        };
+    }
+    // Single-record fast path (zero allocation).
+    if frag0.len() >= 4 {
+        let hello_len =
+            ((frag0[1] as usize) << 16) | ((frag0[2] as usize) << 8) | (frag0[3] as usize);
+        if 4 + hello_len > MAX_HELLO {
+            return HelloAssembly::Malformed("TLS ClientHello exceeds inspection limit");
+        }
+        if frag0.len() >= 4 + hello_len {
+            return HelloAssembly::Complete {
+                body: std::borrow::Cow::Borrowed(&frag0[4..4 + hello_len]),
+                total_bytes: rec0_end,
+            };
+        }
+    }
+
+    // Multi-record reassembly per RFC 8446 §5.1 / RFC 5246 §6.2.1.
+    let mut assembled = Vec::with_capacity(frag0.len().max(256));
+    assembled.extend_from_slice(frag0);
+    let mut offset = rec0_end;
+    loop {
+        if assembled.len() >= 4 {
+            let hello_len = ((assembled[1] as usize) << 16)
+                | ((assembled[2] as usize) << 8)
+                | (assembled[3] as usize);
+            if 4 + hello_len > MAX_HELLO {
+                return HelloAssembly::Malformed("TLS ClientHello exceeds inspection limit");
+            }
+            if assembled.len() >= 4 + hello_len {
+                assembled.truncate(4 + hello_len);
+                assembled.drain(..4);
+                return HelloAssembly::Complete {
+                    body: std::borrow::Cow::Owned(assembled),
+                    total_bytes: offset,
+                };
+            }
+        }
+        if offset >= MAX_HELLO {
+            return HelloAssembly::Malformed("fragmented TLS ClientHello exceeds inspection limit");
+        }
+        if buf.len() - offset < 5 {
+            return HelloAssembly::Incomplete;
+        }
+        if buf[offset] != 0x16 || buf[offset + 1] != 0x03 {
+            return HelloAssembly::Malformed("unexpected record type mid-ClientHello");
+        }
+        let rlen = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
+        if rlen == 0 {
+            return HelloAssembly::Malformed("empty TLS handshake record");
+        }
+        let next_end = offset + 5 + rlen;
+        if next_end > MAX_HELLO {
+            return HelloAssembly::Malformed("fragmented TLS ClientHello exceeds inspection limit");
+        }
+        if buf.len() < next_end {
+            return HelloAssembly::Incomplete;
+        }
+        assembled.extend_from_slice(&buf[offset + 5..next_end]);
+        offset = next_end;
+    }
+}
+
 /// The name a ClientHello asks for (SNI), lower case.
 pub fn server_name(record: &[u8]) -> Option<String> {
-    let mut r = Reader(record);
-    if r.u8()? != 0x16 {
+    let HelloAssembly::Complete { body, .. } = reassemble_client_hello(record) else {
         return None;
-    }
-    r.u16()?;
-    let mut r = Reader(r.vec16()?);
-    if r.u8()? != 0x01 {
-        return None;
-    }
-    let len = r.u24()?;
-    let mut r = Reader(r.take(len)?);
+    };
+    let mut r = Reader(&body);
     r.u16()?;
     r.take(32)?;
     r.vec8()?;
@@ -118,21 +225,12 @@ pub fn server_name(record: &[u8]) -> Option<String> {
     None
 }
 
-/// JA4 of a ClientHello in a TLS record (header included).
+/// JA4 of a ClientHello across one or more TLS handshake records (headers included).
 pub fn fingerprint(record: &[u8]) -> Option<String> {
-    let mut r = Reader(record);
-    if r.u8()? != 0x16 {
+    let HelloAssembly::Complete { body, .. } = reassemble_client_hello(record) else {
         return None;
-    }
-    r.u16()?;
-    let body = r.vec16()?;
-    let mut r = Reader(body);
-    if r.u8()? != 0x01 {
-        return None;
-    }
-    let len = r.u24()?;
-    // A ClientHello split over several records is not fingerprinted.
-    let mut r = Reader(r.take(len)?);
+    };
+    let mut r = Reader(&body);
     let legacy_version = r.u16()?;
     r.take(32)?;
     r.vec8()?;
@@ -196,7 +294,7 @@ pub fn fingerprint(record: &[u8]) -> Option<String> {
             if first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric() {
                 format!("{}{}", first as char, last as char)
             } else {
-                let h = hex::encode(&a);
+                let h = wafi_common::hex::encode(&a);
                 format!("{}{}", &h[..1], &h[h.len() - 1..])
             }
         }
@@ -258,24 +356,39 @@ impl Drop for Ja4Guard {
     }
 }
 
-/// Peek (without consuming) the first TLS record and fingerprint it.
+/// Peek (without consuming) the ClientHello across one or more TLS records and
+/// fingerprint it.
 pub async fn peek(stream: &tokio::net::TcpStream) -> Option<String> {
     fingerprint(&peek_hello(stream).await?)
 }
 
-/// The first TLS record of a connection (the ClientHello), not consumed.
+/// Like [`peek`], but returns `Err` on malformed, oversized, or excessively
+/// fragmented TLS `ClientHello` records so the TLS acceptor fails closed rather
+/// than bypassing JA4 bans and rules.
+pub async fn peek_strict(stream: &tokio::net::TcpStream) -> Result<Option<String>, &'static str> {
+    match peek_hello_inner(stream).await? {
+        Some(bytes) => Ok(fingerprint(&bytes)),
+        None => Ok(None),
+    }
+}
+
+/// The TLS Handshake record(s) carrying the ClientHello, not consumed.
 ///
-/// A hello may come in several segments (post-quantum key shares make
-/// browsers' hellos larger than one). Until it is whole, the socket's
-/// readiness is cleared and the next segment awaited: no sleeping, no
-/// spinning. The non-blocking peek runs inside `try_io`, so a segment that
-/// arrives during the peek is not missed.
+/// A hello may arrive in multiple TCP segments or fragmented across multiple
+/// TLS `0x16` handshake records (post-quantum key shares or intentional
+/// record-splitting). Until the ClientHello is complete, the socket's readiness
+/// is cleared and the next segment awaited: no sleeping, no spinning.
 pub async fn peek_hello(stream: &tokio::net::TcpStream) -> Option<Vec<u8>> {
+    peek_hello_inner(stream).await.ok().flatten()
+}
+
+async fn peek_hello_inner(stream: &tokio::net::TcpStream) -> Result<Option<Vec<u8>>, &'static str> {
     use std::os::fd::AsRawFd;
     let mut buf = vec![0u8; MAX_HELLO];
     let fd = stream.as_raw_fd();
+    let mut saw_tls_handshake = false;
     for _ in 0..64 {
-        stream.readable().await.ok()?;
+        stream.readable().await.map_err(|_| "socket read error")?;
         let peeked = stream.try_io(tokio::io::Interest::READABLE, || {
             // SAFETY: recv(2) into our buffer on a descriptor the stream
             // owns; MSG_PEEK leaves the bytes for the TLS library.
@@ -291,26 +404,36 @@ pub async fn peek_hello(stream: &tokio::net::TcpStream) -> Option<Vec<u8>> {
                 return Err(std::io::Error::last_os_error());
             }
             let n = n as usize;
-            match (n, record_len(&buf[..n])) {
-                (0, _) => Ok(None),
-                (n, Some(needed)) if n >= needed => Ok(Some(needed)),
-                // Not a TLS record: nothing to fingerprint.
-                (n, None) if n >= 5 => Ok(None),
-                // Part of it: wait for more.
-                _ => Err(std::io::ErrorKind::WouldBlock.into()),
+            if n == 0 {
+                return Ok(Ok(None));
+            }
+            if buf[0] == 0x16 {
+                saw_tls_handshake = true;
+            }
+            match reassemble_client_hello(&buf[..n]) {
+                HelloAssembly::Complete { total_bytes, .. }
+                | HelloAssembly::OtherHandshake { total_bytes } => Ok(Ok(Some(total_bytes))),
+                HelloAssembly::NotTls => Ok(Ok(None)),
+                HelloAssembly::Malformed(reason) => Ok(Err(reason)),
+                HelloAssembly::Incomplete => Err(std::io::ErrorKind::WouldBlock.into()),
             }
         });
         match peeked {
-            Ok(Some(needed)) => {
+            Ok(Ok(Some(needed))) => {
                 buf.truncate(needed);
-                return Some(buf);
+                return Ok(Some(buf));
             }
-            Ok(None) => return None,
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(reason)) => return Err(reason),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
     }
-    None
+    if saw_tls_handshake {
+        Err("excessively fragmented TLS ClientHello")
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -423,5 +546,57 @@ pub(crate) mod tests {
         assert_eq!(fingerprint(b"GET / HTTP/1.1\r\n\r\n"), None);
         assert_eq!(record_len(b"GET / HTTP/1.1"), None);
         assert!(grease(0x0a0a) && grease(0xfafa) && !grease(0x0a1a) && !grease(0x1301));
+    }
+
+    #[tokio::test]
+    async fn pass3_alert7_reassembles_fragmented_client_hello_and_rejects_malformed() {
+        use tokio::io::AsyncWriteExt;
+
+        let single = chrome_hello();
+        let expected_fp = fingerprint(&single).unwrap();
+        let expected_sni = server_name(&single).unwrap();
+        assert_eq!(expected_sni, "example.com");
+
+        // Split the TLS Handshake payload (`single[5..]`) across multiple 3-byte TLS records
+        // (RFC 8446 §5.1 fragmentation) and verify both `fingerprint()` and `server_name()`.
+        let hs_payload = &single[5..];
+        let mut fragmented = Vec::new();
+        for chunk in hs_payload.chunks(7) {
+            fragmented.extend_from_slice(&[0x16, 0x03, 0x01]);
+            fragmented.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            fragmented.extend_from_slice(chunk);
+        }
+        assert_eq!(
+            fingerprint(&fragmented).as_deref(),
+            Some(expected_fp.as_str())
+        );
+        assert_eq!(server_name(&fragmented).as_deref(), Some("example.com"));
+
+        // Verify `peek_strict` reassembles over a real TCP stream without consuming bytes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frag_clone = fragmented.clone();
+        tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            client.write_all(&frag_clone[..25]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.write_all(&frag_clone[25..]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let (server, _) = listener.accept().await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), peek_strict(&server))
+            .await
+            .expect("no stall")
+            .expect("valid fragmented ClientHello");
+        assert_eq!(got.as_deref(), Some(expected_fp.as_str()));
+
+        // Verify zero-length TLS Handshake record fails closed.
+        let empty_rec = [0x16u8, 0x03, 0x01, 0x00, 0x00];
+        assert!(matches!(
+            reassemble_client_hello(&empty_rec),
+            HelloAssembly::Malformed(_)
+        ));
+        assert_eq!(fingerprint(&empty_rec), None);
     }
 }

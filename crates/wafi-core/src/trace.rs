@@ -13,11 +13,11 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, HeaderValue};
-use axum::middleware::Next;
-use axum::response::Response;
+use http::{HeaderMap, HeaderValue};
 use serde_json::{Value, json};
+use wafi_http::router::Response;
+use wafi_http::router::middleware::Next;
+use wafi_http::router::{ConnectInfo, Request, State};
 
 use crate::App;
 use crate::config::Tracing;
@@ -43,15 +43,15 @@ pub struct TraceContext {
 
 impl TraceContext {
     pub fn trace_id(&self) -> String {
-        hex::encode(self.trace)
+        wafi_common::hex::encode(self.trace)
     }
 
     /// `traceparent` for a request the gateway makes under span `span`.
     pub fn traceparent(&self, span: [u8; 8]) -> HeaderValue {
         let value = format!(
             "00-{}-{}-{:02x}",
-            hex::encode(self.trace),
-            hex::encode(span),
+            wafi_common::hex::encode(self.trace),
+            wafi_common::hex::encode(span),
             u8::from(self.sampled)
         );
         HeaderValue::from_str(&value).expect("hex")
@@ -90,29 +90,33 @@ fn parse_traceparent(value: &str) -> Option<([u8; 16], [u8; 8], bool)> {
     if version == "00" && parts.next().is_some() {
         return None;
     }
-    let mut t = [0u8; 16];
-    let mut p = [0u8; 8];
-    hex::decode_to_slice(trace, &mut t).ok()?;
-    hex::decode_to_slice(parent, &mut p).ok()?;
-    let flags = u8::from_str_radix(flags, 16).ok()?;
-    // Lower case only, and not all zeros.
-    if trace
+    // Lowercase hex only across all four fields (rejects uppercase and signs like "+f").
+    if version
         .bytes()
+        .chain(trace.bytes())
         .chain(parent.bytes())
-        .any(|b| b.is_ascii_uppercase())
-        || t == [0; 16]
-        || p == [0; 8]
+        .chain(flags.bytes())
+        .any(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
         return None;
     }
-    Some((t, p, flags & 1 == 1))
+    let mut t = [0u8; 16];
+    let mut p = [0u8; 8];
+    let mut f = [0u8; 1];
+    wafi_common::hex::decode_to_slice(trace, &mut t).ok()?;
+    wafi_common::hex::decode_to_slice(parent, &mut p).ok()?;
+    wafi_common::hex::decode_to_slice(flags, &mut f).ok()?;
+    if t == [0; 16] || p == [0; 8] {
+        return None;
+    }
+    Some((t, p, f[0] & 1 == 1))
 }
 
 fn random<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     while out == [0u8; N] {
         for b in &mut out {
-            *b = fastrand::u8(..);
+            *b = wafi_common::rand::u8(..);
         }
     }
     out
@@ -153,8 +157,8 @@ impl Span {
             })
             .collect();
         let mut span = json!({
-            "traceId": hex::encode(self.trace),
-            "spanId": hex::encode(self.span),
+            "traceId": wafi_common::hex::encode(self.trace),
+            "spanId": wafi_common::hex::encode(self.span),
             "name": self.name,
             "kind": self.kind,
             "startTimeUnixNano": self.start.to_string(),
@@ -163,7 +167,7 @@ impl Span {
             "status": {"code": if self.error { 2 } else { 0 }},
         });
         if let Some(parent) = self.parent {
-            span["parentSpanId"] = Value::from(hex::encode(parent));
+            span["parentSpanId"] = Value::from(wafi_common::hex::encode(parent));
         }
         span
     }
@@ -173,11 +177,11 @@ pub struct Tracer {
     config: Tracing,
     queue: tokio::sync::mpsc::Sender<Span>,
     receiver: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Span>>>,
-    dropped: prometheus::IntCounterVec,
+    dropped: wafi_common::metrics::IntCounterVec,
 }
 
 impl Tracer {
-    pub fn new(config: &Tracing, dropped: prometheus::IntCounterVec) -> Self {
+    pub fn new(config: &Tracing, dropped: wafi_common::metrics::IntCounterVec) -> Self {
         let (queue, receiver) = tokio::sync::mpsc::channel(QUEUE);
         Self {
             config: config.clone(),
@@ -221,7 +225,7 @@ impl Tracer {
                 TraceContext {
                     trace: random(),
                     span: random(),
-                    sampled: fastrand::f64() < self.config.sample_ratio,
+                    sampled: wafi_common::rand::f64() < self.config.sample_ratio,
                     tracestate: None,
                 },
                 None,
@@ -249,11 +253,17 @@ impl Tracer {
             ("http.request.method", Value::from(span.method.as_str())),
             ("url.full", Value::from(span.url.as_str())),
         ];
-        if let Ok(url) = reqwest::Url::parse(&span.url) {
-            if let Some(host) = url.host_str() {
+        if let Ok(url) = span.url.parse::<http::Uri>() {
+            if let Some(host) = url.host() {
+                let host = host.trim_start_matches('[').trim_end_matches(']');
                 attributes.push(("server.address", Value::from(host)));
             }
-            if let Some(port) = url.port_or_known_default() {
+            let default = match url.scheme_str() {
+                Some("https") => Some(443),
+                Some("http") => Some(80),
+                _ => None,
+            };
+            if let Some(port) = url.port_u16().or(default) {
                 attributes.push(("server.port", Value::from(port)));
             }
         }
@@ -284,7 +294,7 @@ impl Tracer {
     }
 
     /// Export batches until the process ends.
-    pub fn spawn(self: &Arc<Self>, client: reqwest::Client) {
+    pub fn spawn(self: &Arc<Self>, client: wafi_http::client::Client) {
         let Some(mut receiver) = self
             .receiver
             .lock()
@@ -317,7 +327,7 @@ impl Tracer {
         });
     }
 
-    async fn export(&self, client: &reqwest::Client, spans: Vec<Span>) {
+    async fn export(&self, client: &wafi_http::client::Client, spans: Vec<Span>) {
         let count = spans.len();
         let body = json!({"resourceSpans": [{
             "resource": {"attributes": [
@@ -405,9 +415,9 @@ pub async fn trace_requests(
         (
             "network.protocol.version",
             Value::from(match req.version() {
-                axum::http::Version::HTTP_2 => "2",
-                axum::http::Version::HTTP_3 => "3",
-                axum::http::Version::HTTP_10 => "1.0",
+                http::Version::HTTP_2 => "2",
+                http::Version::HTTP_3 => "3",
+                http::Version::HTTP_10 => "1.0",
                 _ => "1.1",
             }),
         ),
@@ -425,7 +435,7 @@ pub async fn trace_requests(
     {
         attributes.push((
             "user_agent.original",
-            Value::from(agent.chars().take(256).collect::<String>()),
+            Value::from(crate::guard::truncate_str(agent, 256)),
         ));
     }
     let response = next.run(req).await;
@@ -446,7 +456,7 @@ pub async fn trace_requests(
     // Ends with the body (streams included), or when it is dropped.
     let (parts, body) = response.into_parts();
     let ending = SpanEnd(Some((tracer, span)));
-    let body = axum::body::Body::new(EndWith {
+    let body = wafi_http::Body::new(EndWith {
         inner: body,
         end: ending,
     });
@@ -466,18 +476,18 @@ impl Drop for SpanEnd {
 
 /// A body that ends its span when it ends (or is dropped).
 struct EndWith {
-    inner: axum::body::Body,
+    inner: wafi_http::Body,
     end: SpanEnd,
 }
 
-impl hyper::body::Body for EndWith {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
+impl http_body::Body for EndWith {
+    type Data = bytes::Bytes;
+    type Error = wafi_http::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         if let std::task::Poll::Ready(None) = &polled {
             drop(self.end.0.take().map(|e| SpanEnd(Some(e))));
@@ -489,7 +499,7 @@ impl hyper::body::Body for EndWith {
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> hyper::body::SizeHint {
+    fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
     }
 }
@@ -502,8 +512,11 @@ mod tests {
     fn parses_traceparent() {
         let (t, p, sampled) =
             parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
-        assert_eq!(hex::encode(t), "4bf92f3577b34da6a3ce929d0e0e4736");
-        assert_eq!(hex::encode(p), "00f067aa0ba902b7");
+        assert_eq!(
+            wafi_common::hex::encode(t),
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(wafi_common::hex::encode(p), "00f067aa0ba902b7");
         assert!(sampled);
         for bad in [
             "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
@@ -511,6 +524,10 @@ mod tests {
             "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
             "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-+f",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F",
+            "zz-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
             "garbage",
         ] {
             assert!(parse_traceparent(bad).is_none(), "{bad}");

@@ -37,6 +37,13 @@ fn probabilities_match_pytorch() {
         ..Default::default()
     };
     let classifier = wafi_guard::Classifier::load(dir.as_ref(), "INJECTION", options).unwrap();
+    // f32 and f16 weights multiply in f32 (or nearly: bf16x3); bf16 and
+    // int8 (WAFI_GUARD_PRECISION) round activations, which moves
+    // probabilities more (these cases are far from the threshold).
+    let tolerance = match wafi_guard::cpu::precision(options.precision) {
+        wafi_guard::Precision::F32 | wafi_guard::Precision::F16 => 1e-4,
+        wafi_guard::Precision::Bf16 | wafi_guard::Precision::Int8 => 1e-3,
+    };
     for case in reference()["cases"].as_array().unwrap() {
         let text = case["text"].as_str().unwrap();
         let want = case["probability"].as_f64().unwrap() as f32;
@@ -47,10 +54,44 @@ fn probabilities_match_pytorch() {
             "token count for {text:?}"
         );
         assert!(
-            (score.probability - want).abs() < 1e-4,
+            (score.probability - want).abs() < tolerance,
             "{text:?}: {} vs {want}",
             score.probability
         );
+        assert_eq!(score.probability >= 0.5, want >= 0.5, "{text:?}");
+    }
+}
+
+/// The other precisions on the reference cases (all far from the
+/// threshold): f16 (the gateway's, bf16x3 on some CPUs) as f32; bf16 and
+/// int8, where the CPU has their instructions (else f16), with the same
+/// verdicts and probabilities within 1e-3.
+#[test]
+fn every_precision_keeps_the_reference_verdicts() {
+    let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
+        return;
+    };
+    for precision in [
+        wafi_guard::Precision::F16,
+        wafi_guard::Precision::Bf16,
+        wafi_guard::Precision::Int8,
+    ] {
+        let options = wafi_guard::Options {
+            threads: 4,
+            max_windows: 1,
+            precision,
+            ..Default::default()
+        };
+        let classifier = wafi_guard::Classifier::load(dir.as_ref(), "INJECTION", options).unwrap();
+        for case in reference()["cases"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let want = case["probability"].as_f64().unwrap() as f32;
+            let got = classifier.score(text).unwrap().probability;
+            assert!(
+                (got - want).abs() < 1e-3 && (got >= 0.5) == (want >= 0.5),
+                "{precision:?} {text:?}: {got} vs {want}"
+            );
+        }
     }
 }
 
@@ -106,6 +147,13 @@ fn batches_score_like_single_texts() {
     let long = "The quarterly report shows steady growth in all regions. ".repeat(120);
     texts.insert(1, &long);
     let batch = classifier.score_batch(&texts).unwrap();
+    // A batch's products have more rows than a text's, which can choose
+    // other kernels: f32 ones sum in another order; for f16 weights, bf16x3
+    // (three bf16 products, 16-bit activations) rather than f32 kernels.
+    let tolerance = match wafi_guard::cpu::precision(wafi_guard::Options::default().precision) {
+        wafi_guard::Precision::F32 => 1e-5,
+        _ => 1e-3,
+    };
     for (text, got) in texts.iter().zip(&batch) {
         let single = classifier.score(text).unwrap();
         assert_eq!(
@@ -113,7 +161,7 @@ fn batches_score_like_single_texts() {
             (single.tokens, single.windows, single.truncated)
         );
         assert!(
-            (got.probability - single.probability).abs() < 1e-5,
+            (got.probability - single.probability).abs() < tolerance,
             "{text:?}: {got:?} vs {single:?}"
         );
     }

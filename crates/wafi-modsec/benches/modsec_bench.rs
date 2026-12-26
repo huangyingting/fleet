@@ -6,7 +6,10 @@
 #[path = "modsec_bench/full_crs.rs"]
 mod full_crs;
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+#[macro_use]
+mod harness;
+
+use harness::{BenchmarkId, Criterion, Throughput};
 use std::time::Duration;
 use wafi_modsec::ModSecurity;
 
@@ -533,10 +536,10 @@ fn generate_body(size: usize, with_attack: bool) -> String {
 }
 
 // ============================================================================
-// Criterion Configuration
+// Benchmark groups
 // ============================================================================
 
-criterion_group!(
+bench_group!(
     benches,
     bench_rule_parsing,
     bench_crs_parsing,
@@ -548,4 +551,4 @@ criterion_group!(
     bench_throughput,
 );
 
-criterion_main!(benches);
+bench_main!(benches);

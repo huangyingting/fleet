@@ -59,11 +59,13 @@ fn args_is_the_query_string_followed_by_the_body() {
     assert_eq!(resolved("ARGS:/^[ac]$/"), "ARGS:a=2;ARGS:a=5;ARGS:c=6;");
 }
 
+/// A key selects regardless of case, as in v3: a backend that reads names
+/// without case takes `Ab` for `ab`. Each value is named by its own key.
 #[test]
-fn a_key_selects_its_values_and_argument_names_are_case_sensitive() {
+fn a_key_selects_its_values_whatever_their_case() {
     assert_eq!(resolved("ARGS_GET:b"), "ARGS_GET:b=1;ARGS_GET:b=3;");
-    assert_eq!(resolved("ARGS_GET:ab"), "");
-    assert_eq!(resolved("ARGS_GET:Ab"), "ARGS_GET:Ab=4;");
+    assert_eq!(resolved("ARGS_GET:ab"), "ARGS_GET:Ab=4;");
+    assert_eq!(resolved("ARGS_GET:AB"), "ARGS_GET:Ab=4;");
     assert_eq!(resolved("ARGS_GET:missing"), "");
 }
 
@@ -164,4 +166,18 @@ SecRule REQUEST_HEADERS:Missing|&REQUEST_COOKIES "@eq 0" "id:2,phase:2,pass"
     assert_eq!(tx.matched_rules(), ["1", "2"]);
     assert_eq!(tx.matched_data()[0].variable, "ARGS:q");
     assert_eq!(tx.matched_data()[1].value, "0");
+}
+
+#[test]
+fn a_comma_separates_targets_as_a_pipe_does() {
+    // v3's scanner reads `,` between targets as `|`; not inside a regex key.
+    assert_eq!(resolved("ARGS:a,ARGS:c"), "ARGS:a=2;ARGS:a=5;ARGS:c=6;");
+    assert_eq!(
+        resolved("ARGS_POST|!ARGS_POST:a,!ARGS_POST:x"),
+        "ARGS_POST:c=6;"
+    );
+    assert_eq!(
+        resolved("ARGS:/^[ac]{1,1}$/,ARGS:Ab"),
+        "ARGS:a=2;ARGS:a=5;ARGS:c=6;ARGS:Ab=4;"
+    );
 }

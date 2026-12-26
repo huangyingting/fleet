@@ -10,6 +10,7 @@
 //! out, but a value it rules out has no match. Where the syntax gives no
 //! clear answer the requirement is left empty.
 
+use crate::bytes::{byte_set, ByteSet, Profile};
 use regex_syntax::hir::{Class, Hir, HirKind};
 
 /// Values longer than this are not scanned for their alphabet.
@@ -23,17 +24,22 @@ const BYTE_SEARCH_LIMIT: usize = 128;
 const DEPTH_LIMIT: usize = 32;
 
 /// A letter, a digit, or the punctuation of names and paths: `-./:_`.
-pub(crate) fn is_token(byte: u8) -> bool {
+pub(crate) const fn is_token(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'/' | b':' | b'_')
 }
 
-pub(crate) fn is_dotted(byte: u8) -> bool {
+pub(crate) const fn is_dotted(byte: u8) -> bool {
     byte == b'.' || byte.is_ascii_alphanumeric()
 }
 
-fn is_alphanumeric(byte: u8) -> bool {
+const fn is_alphanumeric(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
 }
+
+/// The token bytes ([`is_token`]), the dotted ones and the alphanumeric ones.
+pub(crate) const TOKEN: ByteSet = byte_set!(is_token);
+pub(crate) const DOTTED: ByteSet = byte_set!(is_dotted);
+pub(crate) const ALPHANUMERIC: ByteSet = byte_set!(is_alphanumeric);
 
 /// Necessary conditions for a value to match a pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +95,19 @@ impl MatchRequirements {
             && self
                 .byte
                 .is_some_and(|byte| memchr::memchr(byte, value).is_none())
+    }
+
+    /// Whether a value whose bytes have `profile` cannot match: what
+    /// [`rule_out`](Self::rule_out) checks, for a value of any length, as
+    /// the profile answers each check at once.
+    #[inline]
+    pub(super) fn rule_out_profile(&self, profile: &Profile) -> bool {
+        let len = profile.len();
+        len < self.len
+            || len < self.token_len && profile.within(&TOKEN)
+            || len < self.dotted_len && profile.within(&DOTTED)
+            || len < self.alphanumeric_len && profile.within(&ALPHANUMERIC)
+            || self.byte.is_some_and(|byte| !profile.has(byte))
     }
 }
 

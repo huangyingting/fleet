@@ -249,7 +249,7 @@ fn set_prefixes(set: &IpSet) -> Prefixes {
 
 /// Reads bans and IP sets from the gateway's admin API.
 struct Gateway {
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
     base: String,
     token: String,
 }
@@ -623,7 +623,7 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
         .trim()
         .to_string();
     let gateway = std::sync::Arc::new(Gateway {
-        http: reqwest::Client::builder().no_proxy().build()?,
+        http: wafi_http::client::Client::builder().no_proxy().build()?,
         base: format!("http://{}", config.admin_listen),
         token,
     });

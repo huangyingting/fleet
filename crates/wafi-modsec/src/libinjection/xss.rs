@@ -53,7 +53,15 @@ pub(super) const TYPE_ATTR_INDIRECT: Attribute = 4;
 /// Check if the input contains XSS (`libinjection_xss`).
 #[inline]
 pub fn is_xss(input: &str) -> bool {
-    libinjection_xss(input.as_bytes()) != LIBINJECTION_RESULT_FALSE
+    is_xss_bytes(input.as_bytes())
+}
+
+/// Check if bytes contain XSS (`libinjection_xss`): what a rule passes is
+/// the request's bytes as they came (`crate::bytes::request_bytes`), as
+/// libinjection reads them in C, not their stand-ins.
+#[inline]
+pub fn is_xss_bytes(input: &[u8]) -> bool {
+    libinjection_xss(input) != LIBINJECTION_RESULT_FALSE
 }
 
 /// Detect XSS in input (`libinjection_xss`). libinjection reports no
@@ -74,9 +82,10 @@ fn is_hex_entity_prefix(src: &[u8]) -> bool {
     src[2] == b'x' || src[2] == b'X'
 }
 
-/// `html_decode_char_at`: decode one byte or one numeric HTML entity
-/// (`&#65;`, `&#x41`, the `;` is optional) at the start of `src`. Returns the
-/// value and the number of bytes consumed; -1 only for empty input.
+/// `html_decode_char_at`: decode one byte, one numeric HTML entity
+/// (`&#65;`, `&#x41`, the `;` is optional), `&Tab;` or `&NewLine;` at the
+/// start of `src`. Returns the value and the number of bytes consumed; -1
+/// only for empty input.
 fn html_decode_char_at(src: &[u8]) -> (i32, usize) {
     let len = src.len();
     if len == 0 {
@@ -92,8 +101,16 @@ fn html_decode_char_at(src: &[u8]) -> (i32, usize) {
     }
 
     // check if the second character is '#'
-    // if not, return '&' (we don't handle named entities here)
+    // if not, it is a named entity: not decoded, except &Tab; and &NewLine;
+    // (4.0.3, GHSA-r97g-xfh2-h3jj), the only ones that give characters
+    // browsers strip from URLs (so "ja&Tab;vascript:" is "javascript:").
+    // Case-sensitive and only with the ';', as in the WHATWG table.
     if src[1] != b'#' {
+        for (name, value) in [(&b"&Tab;"[..], 9), (b"&NewLine;", 10)] {
+            if src.starts_with(name) {
+                return (value, name.len());
+            }
+        }
         return (i32::from(b'&'), consumed);
     }
 
@@ -225,15 +242,15 @@ fn htmlencode_startswith(a: &[u8], b: &[u8]) -> bool {
         }
         first = false;
 
-        if cb == 0 {
-            // always ignore null characters in user input
+        if cb == 0 || cb == 9 || cb == 10 || cb == 13 {
+            // ignore nulls; browsers strip TAB, LF and CR anywhere in a URL
             continue;
         }
 
-        if cb == 10 {
-            // always ignore vertical tab characters in user input
-            // who allows this??
-            continue;
+        if cb > 255 {
+            // a reference above 0xFF is no ASCII letter; do not let the
+            // `as u8` below truncate it into one (&#330; -> 'J') (4.0.3)
+            return false;
         }
 
         if (i32::from(b'a')..=i32::from(b'z')).contains(&cb) {
@@ -484,8 +501,9 @@ mod tests {
         assert!(is_xss("<a href=\"javascript:alert(1)\">click</a>"));
         assert!(is_xss("<a href=\"&#106;ava&#x73;cript:alert(1)\">"));
         assert!(is_xss("<a href=\" \x01java\nscript:x\">"));
-        // `(char)cb`: only the low byte of a decoded entity counts.
-        assert!(is_xss("<a href=\"&#x14A;ava:x\">"));
+        // A number above 0xFF is no letter (4.0.3; 4.0.2's `(char)cb` made
+        // &#x14A; a 'J').
+        assert!(!is_xss("<a href=\"&#x14A;ava:x\">"));
     }
 
     #[test]
@@ -526,6 +544,10 @@ mod tests {
 
     #[test]
     fn test_html_decode_char_at() {
+        assert_eq!(html_decode_char_at(b"&Tab;x"), (9, 5));
+        assert_eq!(html_decode_char_at(b"&NewLine;"), (10, 9));
+        assert_eq!(html_decode_char_at(b"&tab;"), (38, 1));
+        assert_eq!(html_decode_char_at(b"&Tab x"), (38, 1));
         assert_eq!(html_decode_char_at(b""), (-1, 0));
         assert_eq!(html_decode_char_at(b"a"), (97, 1));
         assert_eq!(html_decode_char_at(b"&#65;x"), (65, 5));
@@ -541,5 +563,32 @@ mod tests {
         assert_eq!(cstrcasecmp_with_null(b"SCRIPT", b"sc\0ript", 7), 0);
         assert_eq!(cstrcasecmp_with_null(b"SCRIPT", b"scrip", 5), 1);
         assert_eq!(cstrcasecmp_with_null(b"SCRIPT", b"scripts", 7), 1);
+    }
+
+    /// GHSA-r97g-xfh2-h3jj (libinjection 4.0.3): characters browsers strip
+    /// from URLs, written as they are, as numbers or as &Tab;/&NewLine;,
+    /// do not hide a javascript: or data: URL; a number above 0xFF is no
+    /// letter.
+    #[test]
+    fn url_schemes_with_stripped_characters_are_xss() {
+        for attack in [
+            &b"<a href=\"ja&Tab;vascript:alert(1)\">x</a>"[..],
+            b"<a href=\"ja&#9;vascript:alert(1)\">x</a>",
+            b"<a href=\"ja\tvascript:alert(1)\">x</a>",
+            b"<a href=\"ja\rvascript:alert(1)\">x</a>",
+            b"<a href=\"ja&#x0D;vascript:alert(1)\">x</a>",
+            b"<form action=\"ja&Tab;vascript:alert(1)\">",
+            b"<a href=\"da&Tab;ta:text/html,<script>alert(1)</script>\">x</a>",
+            b"<a href=\"ja&NewLine;vascript:alert(1)\">x</a>",
+        ] {
+            assert!(is_xss_bytes(attack), "{}", String::from_utf8_lossy(attack));
+        }
+        for safe in [
+            &b"<a href=\"&#330;avascript:alert(1)\">x</a>"[..],
+            b"<a href=\"ja&tab;vascript:alert(1)\">x</a>",
+            b"<a href=\"ja&Tab vascript:alert(1)\">x</a>",
+        ] {
+            assert!(!is_xss_bytes(safe), "{}", String::from_utf8_lossy(safe));
+        }
     }
 }

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use reqwest::header::{HeaderName, HeaderValue};
+use http::header::{HeaderName, HeaderValue};
 
 use crate::config::{LlmConfig as Config, ProviderAuth, Strategy};
 use crate::nodes::NodeRegistry;
@@ -40,13 +40,15 @@ pub struct ProviderRuntime {
 
 impl ProviderRuntime {
     fn from_config(p: &crate::config::Provider) -> anyhow::Result<Self> {
+        let base_url = crate::nodes::validate_provider_base_url(&p.base_url)
+            .map_err(|reason| anyhow::anyhow!("provider {} invalid base_url: {reason}", p.name))?;
         let auth = match &p.auth {
             ProviderAuth::None => Auth::None,
             ProviderAuth::ApiKey { key_file, header } => {
                 let key = wafi_common::util::read_secret(key_file)?;
                 let name = HeaderName::from_bytes(header.to_ascii_lowercase().as_bytes())
                     .with_context(|| format!("provider {}: bad header {header}", p.name))?;
-                let value = if name == reqwest::header::AUTHORIZATION {
+                let value = if name == http::header::AUTHORIZATION {
                     format!("Bearer {key}")
                 } else {
                     key
@@ -76,7 +78,7 @@ impl ProviderRuntime {
             .collect::<anyhow::Result<_>>()?;
         Ok(Self {
             name: p.name.clone(),
-            base_url: p.base_url.trim_end_matches('/').to_string(),
+            base_url,
             auth,
             headers,
             circuit_open_until: AtomicU64::new(0),
@@ -100,9 +102,9 @@ impl ProviderRuntime {
     /// Add authentication and configured headers to an upstream request.
     pub async fn authorize(
         &self,
-        builder: reqwest::RequestBuilder,
-        imds: &reqwest::Client,
-    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        builder: wafi_http::client::RequestBuilder,
+        imds: &wafi_http::client::Client,
+    ) -> anyhow::Result<wafi_http::client::RequestBuilder> {
         let mut builder = builder;
         for (k, v) in &self.headers {
             builder = builder.header(k, v);
@@ -227,7 +229,7 @@ impl Router {
         if route.strategy == Strategy::Weighted && targets.len() > 1 {
             let total: u32 = targets.iter().map(|(_, w)| *w).sum();
             if total > 0 {
-                let mut pick = fastrand::u32(..total);
+                let mut pick = wafi_common::rand::u32(..total);
                 let first = targets
                     .iter()
                     .position(|(_, w)| {

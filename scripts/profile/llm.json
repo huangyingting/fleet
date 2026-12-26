@@ -1,0 +1,1 @@
+{"model":"mock-small","stream":true,"max_tokens":64,"messages":[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"Write a short poem about the sea and the wind, in four lines."}]}

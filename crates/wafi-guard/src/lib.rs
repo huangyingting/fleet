@@ -1,16 +1,21 @@
 //! Pure-Rust CPU inference for DeBERTa-v2/v3 text classifiers, used by the
 //! WaFi Gateway for prompt-injection detection with
 //! `protectai/deberta-v3-base-prompt-injection-v2`. No Python, PyTorch or
-//! native runtime: the tokenizer is `tokenizers` (pure Rust), linear layers
-//! use SIMD kernels over pre-packed weights (`packed`), and attention
-//! products use the `gemm` crate.
+//! native runtime, and no third-party code for the model itself: the
+//! tokenizer (`tokenizer`) reproduces Hugging Face's, linear layers use SIMD
+//! kernels over pre-packed weights (`packed`), attention products register-
+//! tiled kernels (`attention`), each picked for the CPU at hand (`cpu`).
 //!
 //! Texts longer than the model's window are scored in overlapping windows;
 //! the text's score is the highest window score.
 
+pub mod attention;
+pub mod cpu;
 pub mod model;
 pub mod ops;
 pub mod packed;
+pub mod safetensors;
+pub mod tokenizer;
 
 use std::path::Path;
 
@@ -31,7 +36,10 @@ pub struct Options {
     pub overlap: usize,
     /// Windows scored at most; text beyond them is not scored.
     pub max_windows: usize,
-    /// How encoder weights are stored.
+    /// How encoder weights are stored: f32 and f16 multiply in f32 (the
+    /// reference's verdicts); bf16 and int8, where the CPU has instructions
+    /// for them, multiply in those types, faster but with verdicts that
+    /// can differ near the threshold.
     pub precision: Precision,
 }
 
@@ -60,7 +68,7 @@ pub struct Score {
 
 pub struct Classifier {
     model: Model,
-    tokenizer: tokenizers::Tokenizer,
+    tokenizer: tokenizer::Tokenizer,
     cls: u32,
     sep: u32,
     positive: usize,
@@ -79,18 +87,36 @@ impl Classifier {
             .thread_name(|i| format!("wafi-guard-{i}"))
             .build()?;
         let model = pool.install(|| Model::load(dir, options.precision))?;
-        let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
-            .map_err(|e| anyhow::anyhow!("{}: {e}", dir.join("tokenizer.json").display()))?;
-        // tokenizer.json may carry truncation (512) and padding settings;
-        // windows are cut here instead, so text past the first window is
-        // scored too.
-        tokenizer
-            .with_truncation(None)
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
-        tokenizer.with_padding(None);
+        // One line on what runs, as operators cannot tell otherwise (a
+        // precision the CPU has no instructions for falls back to f16).
+        let requested = cpu::precision(options.precision);
+        let held = model.precision();
+        let fallback = if held == requested {
+            String::new()
+        } else {
+            format!(" ({} not supported on this CPU)", requested.name())
+        };
+        // (The levels only: naming the attention tiles would measure them
+        // all now rather than as texts first need them.)
+        let choice = cpu::choice();
+        let short = if choice.short == choice.isa {
+            String::new()
+        } else {
+            format!(", {} for short texts", choice.short.name())
+        };
+        tracing::info!(
+            "prompt-injection model: {} weights{fallback}; kernels {}{short} ({}); {}",
+            held.name(),
+            choice.isa.name(),
+            choice.by,
+            cpu::plan(held),
+        );
+        // tokenizer.json's truncation and padding settings are not applied:
+        // windows are cut here, so text past the first window is scored too.
+        let tokenizer = tokenizer::Tokenizer::from_file(&dir.join("tokenizer.json"))?;
         let id = |token: &str| {
             tokenizer
-                .token_to_id(token)
+                .token_id(token)
                 .with_context(|| format!("tokenizer has no {token}"))
         };
         let (cls, sep) = (id("[CLS]")?, id("[SEP]")?);
@@ -115,6 +141,8 @@ impl Classifier {
             "overlap must be smaller than the window"
         );
         ensure!(options.max_windows >= 1, "max_windows must be at least 1");
+        // Last, so a background measurement does not slow loading down.
+        model.prepare();
         Ok(Self {
             model,
             tokenizer,
@@ -157,11 +185,7 @@ impl Classifier {
         // (text, token ids with [CLS] and [SEP]) of every window.
         let mut windows: Vec<(usize, Vec<u32>)> = Vec::new();
         for (t, text) in texts.iter().enumerate() {
-            let encoding = self
-                .tokenizer
-                .encode(*text, false)
-                .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
-            let tokens = encoding.get_ids();
+            let tokens = self.tokenizer.encode(text);
             let mut starts = vec![0usize];
             while starts.last().unwrap() + window < tokens.len() {
                 starts.push(starts.last().unwrap() + step);

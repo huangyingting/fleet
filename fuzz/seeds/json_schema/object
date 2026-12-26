@@ -1,0 +1,1 @@
+{"type":"object","properties":{"id":{"type":"string","format":"uuid"},"n":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":false}ÿ{"id":"123e4567-e89b-12d3-a456-426614174000","n":3}

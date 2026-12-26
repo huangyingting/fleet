@@ -37,7 +37,7 @@ async fn spawn_mock(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = wafi_mock_llm::router(state.clone());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     (addr, state)
 }
 
@@ -71,8 +71,12 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
             first_byte_ms: 2_000,
             idle_ms: 2_000,
             total_ms: 20_000,
+            ..Timeouts::default()
         },
-        circuit: Circuit { open_ms: 5_000 },
+        circuit: Circuit {
+            open_ms: 5_000,
+            ..Circuit::default()
+        },
         tls: None,
         edge: Edge::default(),
         waf: None,
@@ -104,16 +108,9 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
     let url = format!("http://{}", public.local_addr().unwrap());
     let admin_url = format!("http://{}", admin.local_addr().unwrap());
     let public_app = public_router(app.clone());
-    tokio::spawn(async move {
-        axum::serve(
-            public,
-            public_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(public, public_app).await.unwrap() });
     let admin_app = admin_router(app.clone());
-    tokio::spawn(async move { axum::serve(admin, admin_app).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(admin, admin_app).await.unwrap() });
     Gateway {
         url,
         admin_url,
@@ -430,7 +427,7 @@ async fn restarted_gateway_restores_the_last_node_table() {
     let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_url = format!("http://{}", admin.local_addr().unwrap());
     let router = admin_router(first);
-    tokio::spawn(async move { axum::serve(admin, router).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(admin, router).await.unwrap() });
     let status = reqwest::Client::new()
         .put(format!("{admin_url}/admin/v1/nodes"))
         .bearer_auth(ADMIN_TOKEN)
@@ -494,14 +491,7 @@ async fn backend_auth_failure_is_not_reported_as_client_401() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = public_router(app);
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     let resp = gw
         .http
         .post(format!("{url}/v1/chat/completions"))

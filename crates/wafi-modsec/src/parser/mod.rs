@@ -94,6 +94,200 @@ pub trait ParserHost: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Validate an untrusted inline SecLang virtual patch without touching the
+/// host filesystem and return its parsed action-level rule ID. Enforces that
+/// `rule` parses into exactly one standalone `SecRule` directive with exactly
+/// one numeric `id:` action and valid transformations (no `Include`,
+/// `SecRuleEngine`, `SecAction`, chained continuation, or extra directives) and
+/// uses no filesystem-reading or external-lookup operators (`@pmFromFile`,
+/// `@pmf`, `@ipMatchFromFile`, `@ipMatchF`, `@inspectFile`, `@geoLookup`,
+/// `@rbl`, `@gsbLookup`, `@validateDtd`, `@validateSchema`, `@fuzzyHash`).
+pub fn validate_inline_secrule(rule: &str) -> Result<u64> {
+    struct NoFsHost;
+
+    impl ParserHost for NoFsHost {
+        fn includes(
+            &self,
+            _declaring_file: Option<&Path>,
+            _operand: &Path,
+        ) -> Result<Vec<PathBuf>> {
+            Err(Error::Parse {
+                message: "Include directives are forbidden in inline rules".to_string(),
+                location: "1:1".to_string(),
+                source_text: None,
+            })
+        }
+
+        fn data_file(&self, _declaring_file: Option<&Path>, _operand: &Path) -> Result<PathBuf> {
+            Err(Error::Parse {
+                message: "filesystem data files are forbidden in inline rules".to_string(),
+                location: "1:1".to_string(),
+                source_text: None,
+            })
+        }
+
+        fn unknown_directive(
+            &self,
+            name: &str,
+            _argument: &str,
+            location: &SourceLocation,
+        ) -> Result<()> {
+            Err(Error::Parse {
+                message: format!("directive '{name}' is forbidden in inline rules"),
+                location: location.to_string(),
+                source_text: None,
+            })
+        }
+    }
+
+    // Every quoted value in the SecRule action list must be closed and declare
+    // at most one `id:` action (restricting this check to the action-list token
+    // — the 4th token after `SecRule <vars> <operator>` — so operator regexes
+    // containing quotes/apostrophes are never misclassified as action lists).
+    let mut lexer = Lexer::new(rule);
+    let mut tokens = Vec::new();
+    while let Some(token) = lexer.next_token() {
+        if !matches!(
+            token.kind,
+            TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+        ) {
+            tokens.push(token);
+        }
+    }
+    if let Some(action_token) = tokens.get(3) {
+        if let TokenKind::QuotedString(text) | TokenKind::Word(text) = &action_token.kind {
+            if action::leaves_quote_open(text) {
+                return Err(Error::Parse {
+                    message: "inline SecRule has an unclosed quote in its actions".to_string(),
+                    location: format!("{}:{}", action_token.line, action_token.column),
+                    source_text: None,
+                });
+            }
+            // One `id` (the parsed rule keeps only the last of several).
+            let ids = action::parse_actions(text).map_or(0, |actions| {
+                actions
+                    .iter()
+                    .filter(|a| matches!(a, Action::Metadata(MetadataAction::Id(_))))
+                    .count()
+            });
+            if ids > 1 {
+                return Err(Error::Parse {
+                    message: "inline SecRule must declare only one id: action".to_string(),
+                    location: format!("{}:{}", action_token.line, action_token.column),
+                    source_text: None,
+                });
+            }
+        }
+    }
+    let mut parser = Parser::new().with_host(Arc::new(NoFsHost));
+    parser.parse(rule)?;
+    let directives = parser.directives();
+    if directives.len() != 1 {
+        return Err(Error::Parse {
+            message: format!(
+                "inline patch must contain exactly one SecRule directive (got {})",
+                directives.len()
+            ),
+            location: "1:1".to_string(),
+            source_text: None,
+        });
+    }
+    let sec_rule = match &directives[0] {
+        Directive::SecRule(r) => r,
+        _ => {
+            return Err(Error::Parse {
+                message: "inline patch must be a single SecRule directive".to_string(),
+                location: "1:1".to_string(),
+                source_text: None,
+            });
+        }
+    };
+    if matches!(
+        sec_rule.operator.name,
+        OperatorName::PmFromFile
+            | OperatorName::Pmf
+            | OperatorName::IpMatchFromFile
+            | OperatorName::IpMatchF
+            | OperatorName::InspectFile
+            | OperatorName::GeoLookup
+            | OperatorName::Rbl
+            | OperatorName::GsbLookup
+            | OperatorName::ValidateDtd
+            | OperatorName::ValidateSchema
+            | OperatorName::FuzzyHash
+    ) {
+        return Err(Error::Parse {
+            message: format!(
+                "operator '@{:?}' is forbidden in inline rules",
+                sec_rule.operator.name
+            ),
+            location: sec_rule.location.to_string(),
+            source_text: None,
+        });
+    }
+    let mut rule_id: Option<u64> = None;
+    let mut transforms = Vec::new();
+    for action in &sec_rule.actions {
+        match action {
+            Action::Flow(FlowAction::Chain | FlowAction::Skip(_) | FlowAction::SkipAfter(_)) => {
+                return Err(Error::Parse {
+                    message:
+                        "flow-altering actions (chain/skip/skipAfter) are forbidden in inline rules"
+                            .to_string(),
+                    location: sec_rule.location.to_string(),
+                    source_text: None,
+                });
+            }
+            Action::Control(_) => {
+                return Err(Error::Parse {
+                    message: "ctl: actions are forbidden in inline rules".to_string(),
+                    location: sec_rule.location.to_string(),
+                    source_text: None,
+                });
+            }
+            Action::Disruptive(
+                DisruptiveAction::Allow
+                | DisruptiveAction::AllowPhase
+                | DisruptiveAction::AllowRequest,
+            ) => {
+                return Err(Error::Parse {
+                    message: "allow actions are forbidden in inline rules".to_string(),
+                    location: sec_rule.location.to_string(),
+                    source_text: None,
+                });
+            }
+            Action::Data(DataAction::Capture) => {}
+            Action::Data(_) => {
+                return Err(Error::Parse {
+                    message: "state-mutating data actions (setvar/initcol/exec/...) are forbidden in inline rules".to_string(),
+                    location: sec_rule.location.to_string(),
+                    source_text: None,
+                });
+            }
+            Action::Metadata(MetadataAction::Id(id)) => {
+                if rule_id.is_some() {
+                    return Err(Error::Parse {
+                        message: "inline SecRule must declare only one id: action".to_string(),
+                        location: sec_rule.location.to_string(),
+                        source_text: None,
+                    });
+                }
+                rule_id = Some(*id);
+            }
+            Action::Transformation(name) => transforms.push(name.clone()),
+            _ => {}
+        }
+    }
+    let rule_id = rule_id.ok_or_else(|| Error::Parse {
+        message: "inline SecRule must declare an id: action".to_string(),
+        location: sec_rule.location.to_string(),
+        source_text: None,
+    })?;
+    crate::transformations::TransformationPipeline::from_names(&transforms)?;
+    crate::operators::compile_operator(&sec_rule.operator)?;
+    Ok(rule_id)
+}
+
 /// Parser for ModSecurity configuration files.
 pub struct Parser {
     /// Who resolves files and takes unknown directives, if not the parser.
@@ -116,6 +310,15 @@ pub struct Parser {
     /// (`Driver::addSecRule`, `src/parser/driver.cc`), so a link inherits
     /// that phase's defaults.
     open_chain_phase: Option<u8>,
+    /// The `SecDataset` lists defined so far, by name.
+    datasets: HashMap<String, Vec<String>>,
+    /// `SecIgnoreRuleCompilationErrors On` (Coraza): a rule that does not
+    /// load is left out, with its whole chain, instead of failing the load.
+    ignore_rule_errors: bool,
+    /// Where the open chain's starter is among `directives`.
+    chain_start: Option<usize>,
+    /// The rest of a chain a faulty rule broke is being left out.
+    dropping_chain: bool,
 }
 
 impl Parser {
@@ -128,6 +331,10 @@ impl Parser {
             location: SourceLocation::default(),
             default_actions: HashMap::new(),
             open_chain_phase: None,
+            datasets: HashMap::new(),
+            ignore_rule_errors: false,
+            chain_start: None,
+            dropping_chain: false,
         }
     }
 
@@ -144,11 +351,13 @@ impl Parser {
         let count = self.directives.len();
         let defaults = self.default_actions.clone();
         let open_chain_phase = self.open_chain_phase;
+        let (chain_start, dropping_chain) = (self.chain_start, self.dropping_chain);
         let location = self.location.clone();
         if let Err(error) = parse(self) {
             self.directives.truncate(count);
             self.default_actions = defaults;
             self.open_chain_phase = open_chain_phase;
+            (self.chain_start, self.dropping_chain) = (chain_start, dropping_chain);
             self.location = location;
             return Err(error);
         }
@@ -178,8 +387,20 @@ impl Parser {
 
             match token.kind {
                 TokenKind::Directive(name) => {
-                    let directive = self.parse_directive(&name, &mut lexer)?;
-                    self.directives.push(directive);
+                    let start = lexer.offset();
+                    let in_chain = self.open_chain_phase.is_some();
+                    match self.parse_directive(&name, &mut lexer) {
+                        Ok(directive) => self.add_directive(directive, in_chain),
+                        Err(error)
+                            if self.ignore_rule_errors
+                                && (name.eq_ignore_ascii_case("SecRule")
+                                    || name.eq_ignore_ascii_case("SecAction")) =>
+                        {
+                            self.skip_to_end_of_line(&mut lexer);
+                            self.leave_out_rule(&error, lexer.read_since(start), in_chain);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 TokenKind::Comment => {
                     // Skip comments
@@ -197,6 +418,50 @@ impl Parser {
         }
 
         Ok(())
+    }
+
+    /// Add a parsed directive, unless it is a link of a chain a faulty rule
+    /// broke (`SecIgnoreRuleCompilationErrors`), which a marker ends.
+    fn add_directive(&mut self, directive: Directive, in_chain: bool) {
+        let is_rule = matches!(directive, Directive::SecRule(_) | Directive::SecAction(_));
+        if self.dropping_chain {
+            if is_rule && self.open_chain_phase.is_some() {
+                return;
+            }
+            self.dropping_chain = false;
+            self.open_chain_phase = None;
+            if is_rule {
+                return;
+            }
+        }
+        if is_rule && !in_chain && self.open_chain_phase.is_some() {
+            self.chain_start = Some(self.directives.len());
+        }
+        if matches!(directive, Directive::SecMarker(_)) {
+            self.open_chain_phase = None;
+        }
+        self.directives.push(directive);
+    }
+
+    /// Leave out a rule that did not load (`SecIgnoreRuleCompilationErrors`,
+    /// as Coraza): its chain with it, the links before it and, when it says
+    /// `chain`, the links after it.
+    fn leave_out_rule(&mut self, error: &Error, text: &str, in_chain: bool) {
+        tracing::warn!(
+            location = %self.location,
+            %error,
+            "rule left out (SecIgnoreRuleCompilationErrors On): it does not load"
+        );
+        if in_chain && !self.dropping_chain {
+            if let Some(start) = self.chain_start.take() {
+                self.directives.truncate(start);
+            }
+        }
+        let declares_chain = text
+            .split(|c: char| c == ',' || c == '"' || c == '\'' || c.is_whitespace())
+            .any(|word| word.eq_ignore_ascii_case("chain"));
+        self.dropping_chain = declares_chain;
+        self.open_chain_phase = declares_chain.then_some(DEFAULT_PHASE);
     }
 
     /// Parse a configuration file.
@@ -278,6 +543,29 @@ impl Parser {
             "secrequestbodyaccess" => self.parse_boolean_directive(lexer, "SecRequestBodyAccess"),
             "secresponsebodyaccess" => self.parse_boolean_directive(lexer, "SecResponseBodyAccess"),
             "secrequestbodylimit" => self.parse_body_limit(lexer, Directive::SecRequestBodyLimit),
+            "secrequestbodynofileslimit" => {
+                self.parse_body_limit(lexer, Directive::SecRequestBodyNoFilesLimit)
+            }
+            "secargumentslimit" => self.parse_body_limit(lexer, Directive::SecArgumentsLimit),
+            "secargumentseparator" => {
+                // As v3.0.19 reads it: the rest of the line, blanks and a CR
+                // after it dropped, and quotes around it; one character
+                // left, or the load fails (so `; # comment` is refused
+                // rather than read as `;`).
+                match lexer.remaining_argument().as_bytes() {
+                    [separator] => Ok(Directive::SecArgumentSeparator(*separator)),
+                    _ => Err(Error::parse(
+                        "Argument separator should be set to a single character.",
+                        self.location.to_string(),
+                    )),
+                }
+            }
+            "secrequestbodyjsondepthlimit" => {
+                self.parse_body_limit(lexer, Directive::SecRequestBodyJsonDepthLimit)
+            }
+            "secresponsebodyjsondepthlimit" => {
+                self.parse_body_limit(lexer, Directive::SecResponseBodyJsonDepthLimit)
+            }
             "secresponsebodylimit" => self.parse_body_limit(lexer, Directive::SecResponseBodyLimit),
             "secrequestbodylimitaction" => {
                 self.parse_limit_action(lexer, Directive::SecRequestBodyLimitAction)
@@ -351,8 +639,129 @@ impl Parser {
             // rule evaluation — skip quietly rather than warning.
             "seccomponentsignature" => self.parse_component_signature(lexer),
             "seccollectiontimeout" => {
-                self.skip_to_end_of_line(lexer);
-                Ok(Directive::Unknown(name.to_string()))
+                let value = lexer.remaining_argument();
+                value
+                    .parse::<u64>()
+                    .map(Directive::SecCollectionTimeout)
+                    .map_err(|_| {
+                        Error::parse(
+                            format!(
+                                "SecCollectionTimeout takes a number of seconds, not '{value}'"
+                            ),
+                            self.location.to_string(),
+                        )
+                    })
+            }
+            "secwebappid" => Ok(Directive::SecWebAppId(lexer.remaining_argument())),
+            "secuploaddir" => Ok(Directive::SecUploadDir(PathBuf::from(
+                lexer.remaining_argument(),
+            ))),
+            "secuploadkeepfiles" => {
+                use crate::variables::uploads::KeepFiles;
+                let value = lexer.remaining_argument();
+                Ok(Directive::SecUploadKeepFiles(
+                    match value.to_ascii_lowercase().as_str() {
+                        "on" => KeepFiles::On,
+                        "off" => KeepFiles::Off,
+                        "relevantonly" => KeepFiles::RelevantOnly,
+                        _ => {
+                            return Err(Error::parse(
+                                format!(
+                                "SecUploadKeepFiles takes On, Off or RelevantOnly, not '{value}'"
+                            ),
+                                self.location.to_string(),
+                            ))
+                        }
+                    },
+                ))
+            }
+            "sectmpsaveuploadedfiles" => {
+                let value = lexer.remaining_argument();
+                match value.to_ascii_lowercase().as_str() {
+                    "on" => Ok(Directive::SecTmpSaveUploadedFiles(true)),
+                    "off" => Ok(Directive::SecTmpSaveUploadedFiles(false)),
+                    _ => Err(Error::parse(
+                        format!("SecTmpSaveUploadedFiles takes On or Off, not '{value}'"),
+                        self.location.to_string(),
+                    )),
+                }
+            }
+            "secuploadfilelimit" => {
+                let value = lexer.remaining_argument();
+                value
+                    .parse::<usize>()
+                    .map(Directive::SecUploadFileLimit)
+                    .map_err(|_| {
+                        Error::parse(
+                            format!(
+                                "Failed to parse SecUploadFileLimit: '{value}' is not a number"
+                            ),
+                            self.location.to_string(),
+                        )
+                    })
+            }
+            // v3: an octal number (leading zeroes ignored), at most 07777.
+            "secuploadfilemode" => {
+                let value = lexer.remaining_argument();
+                u32::from_str_radix(&value, 8)
+                    .ok()
+                    .filter(|mode| *mode <= 0o7777 && !value.is_empty())
+                    .map(Directive::SecUploadFileMode)
+                    .ok_or_else(|| {
+                        Error::parse(
+                            "Failed to parse SecUploadFileMode: Invalid octal number",
+                            self.location.to_string(),
+                        )
+                    })
+            }
+            "sechttpblkey" => Ok(Directive::SecHttpBlKey(lexer.remaining_argument())),
+            "secgeolookupdb" => {
+                let file = lexer.remaining_argument();
+                Ok(Directive::SecGeoLookupDb(self.data_file(Path::new(&file))?))
+            }
+            "secignorerulecompilationerrors" => {
+                let value = lexer.remaining_argument();
+                self.ignore_rule_errors = match value.to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(Error::parse(
+                            format!(
+                                "SecIgnoreRuleCompilationErrors takes On or Off, not '{value}'"
+                            ),
+                            self.location.to_string(),
+                        ))
+                    }
+                };
+                if self.ignore_rule_errors {
+                    tracing::warn!(
+                        location = %self.location,
+                        "SecIgnoreRuleCompilationErrors On: a rule that does not load is left \
+                         out, and protects nothing"
+                    );
+                }
+                Ok(Directive::SecIgnoreRuleCompilationErrors(
+                    self.ignore_rule_errors,
+                ))
+            }
+            "secdataset" => {
+                let Some((name, entries)) = lexer.dataset_argument() else {
+                    return Err(Error::parse(
+                        "SecDataset: backticks left open",
+                        self.location.to_string(),
+                    ));
+                };
+                if name.is_empty() {
+                    return Err(Error::parse(
+                        "SecDataset expects a name and a list: SecDataset <name> `...`",
+                        self.location.to_string(),
+                    ));
+                }
+                if self.datasets.contains_key(&name) {
+                    tracing::warn!(dataset = %name, location = %self.location, "dataset redefined");
+                }
+                self.datasets.insert(name.clone(), entries.clone());
+                Ok(Directive::SecDataset { name, entries })
             }
             _ => {
                 if let Some(host) = &self.host {
@@ -416,6 +825,15 @@ impl Parser {
         } else {
             Vec::new()
         };
+        // Anything after the actions on the line (actions left unquoted, an
+        // operator left unquoted) is not a rule v3 reads either.
+        if self.peek_more_arguments(lexer) {
+            return Err(Error::parse(
+                "SecRule takes variables, an operator and actions, each quoted where it \
+                 holds blanks; there is more on the line",
+                self.location.to_string(),
+            ));
+        }
         let phase = self
             .open_chain_phase
             .take()
@@ -441,13 +859,45 @@ impl Parser {
     /// against the directory of the file currently being parsed, matching how
     /// ModSecurity/CRS reference their `.data` files.
     fn resolve_operator_file_path(&self, operator: &mut OperatorSpec) -> Result<()> {
+        // A dataset operator's operand names a `SecDataset` defined before
+        // it; it becomes the list's entries, a line each.
+        if matches!(
+            operator.name,
+            OperatorName::PmFromDataset | OperatorName::IpMatchFromDataset
+        ) {
+            let name = operator.argument.trim();
+            let entries = self.datasets.get(name).filter(|entries| {
+                operator.name == OperatorName::PmFromDataset || !entries.is_empty()
+            });
+            let Some(entries) = entries else {
+                return Err(Error::parse(
+                    format!("dataset \"{name}\" not found"),
+                    self.location.to_string(),
+                ));
+            };
+            operator.argument = entries.join("\n");
+            return Ok(());
+        }
         if !matches!(
             operator.name,
             OperatorName::PmFromFile
                 | OperatorName::Pmf
                 | OperatorName::IpMatchFromFile
                 | OperatorName::IpMatchF
+                | OperatorName::InspectFile
+                | OperatorName::ValidateSchema
+                | OperatorName::ValidateDtd
+                | OperatorName::FuzzyHash
         ) {
+            return Ok(());
+        }
+        // `<file> <threshold>`: the file is resolved, the threshold kept.
+        if operator.name == OperatorName::FuzzyHash {
+            if let Some(blank) = operator.argument.trim().rfind(' ') {
+                let argument = operator.argument.trim().to_owned();
+                let file = self.data_file(Path::new(argument[..blank].trim()))?;
+                operator.argument = format!("{}{}", file.display(), &argument[blank..]);
+            }
             return Ok(());
         }
         operator.argument = self
@@ -882,7 +1332,7 @@ impl Parser {
                         self.location.to_string(),
                     )
                 })?;
-                let pattern = Path::new(&glob::Pattern::escape(literal_parent)).join(given);
+                let pattern = Path::new(&wafi_common::glob::escape(literal_parent)).join(given);
                 Ok((parent.join(given), glob_files(&pattern.to_string_lossy())?))
             }
             _ => Ok((given.to_path_buf(), files)),
@@ -1045,21 +1495,16 @@ fn resolve_data_file(declaring_file: Option<&Path>, operand: &Path) -> PathBuf {
 /// A match that cannot be inspected, such as a dangling symlink, is skipped
 /// with a warning so that it does not fail the whole load.
 fn glob_files(pattern: &str) -> Result<Vec<PathBuf>> {
-    let entries = glob::glob(pattern)
+    let entries = wafi_common::glob::glob(pattern)
         .map_err(|e| Error::parse(format!("invalid glob pattern: {}", e), pattern))?;
 
     let mut files = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(path) => match path.metadata() {
-                Ok(metadata) if metadata.is_file() => files.push(path),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "skipping unreadable glob match");
-                }
-            },
+    for path in entries {
+        match path.metadata() {
+            Ok(metadata) if metadata.is_file() => files.push(path),
+            Ok(_) => {}
             Err(error) => {
-                tracing::warn!(path = %error.path().display(), error = %error.error(), "skipping unreadable glob match");
+                tracing::warn!(path = %path.display(), %error, "skipping unreadable glob match");
             }
         }
     }

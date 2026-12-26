@@ -9,7 +9,7 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_wafi-edge");
 
 fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-edge-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-edge-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("admin.token"), "admin-token").unwrap();
     std::fs::write(dir.join("keys.json"), "{\"keys\":[]}").unwrap();
@@ -101,9 +101,9 @@ async fn serves_proxy_sites() {
     let upstream = {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
-        let app = axum::Router::new()
-            .fallback(|uri: axum::http::Uri| async move { format!("upstream saw {uri}") });
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let app = wafi_http::router::Router::new()
+            .fallback(|uri: http::Uri| async move { format!("upstream saw {uri}") });
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
         addr
     };
     let dir = temp_dir();

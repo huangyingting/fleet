@@ -40,6 +40,8 @@ pub struct Config {
     #[serde(default)]
     pub circuit: Circuit,
     #[serde(default)]
+    pub upstream_pool: UpstreamPoolConfig,
+    #[serde(default)]
     pub edge: Edge,
     /// Embedded OWASP CRS evaluation; disabled when absent.
     pub waf: Option<crate::waf::WafConfig>,
@@ -190,6 +192,8 @@ pub struct Site {
     pub retries: Option<Retries>,
     /// Proxy sites: instead of the global `[timeouts]`.
     pub timeouts: Option<RouteTimeouts>,
+    /// Proxy sites: per-site and per-upstream concurrency bulkhead isolation.
+    pub bulkhead: Option<BulkheadConfig>,
     /// Proxy sites: responses kept in memory and served again (RFC 9111).
     pub cache: Option<Cache>,
     /// Ask TLS clients for a certificate (`[client_certs]`): `required`
@@ -259,6 +263,8 @@ pub struct SiteRoute {
     pub lb: Option<LoadBalancing>,
     pub retries: Option<Retries>,
     pub timeouts: Option<RouteTimeouts>,
+    /// Instead of the site's `bulkhead`.
+    pub bulkhead: Option<BulkheadConfig>,
 }
 
 /// Header changes: `set` replaces, `add` appends, `default` sets when
@@ -459,13 +465,56 @@ pub struct RouteTimeouts {
     pub connect_ms: Option<u64>,
     /// Until the response headers.
     pub first_byte_ms: Option<u64>,
+    /// Longest silence between response stream chunks (`Some(0)` disables).
+    pub idle_ms: Option<u64>,
+    /// Hard wall-clock deadline for the entire request/response (`Some(0)` disables).
+    pub total_ms: Option<u64>,
+    /// Maximum time allowed to write the upstream request body (`Some(0)` disables).
+    pub write_ms: Option<u64>,
+}
+
+/// Concurrency bulkhead and optional adaptive concurrency limiter isolating
+/// slow or overloaded upstreams from healthy sibling sites on the same gateway.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BulkheadConfig {
+    /// Maximum concurrent in-flight requests allowed for this site/route
+    /// (`0` = unlimited).
+    pub max_in_flight: usize,
+    /// Maximum concurrent in-flight requests allowed per individual upstream
+    /// (`0` = unlimited).
+    pub max_upstream_in_flight: usize,
+    /// Wait up to this many milliseconds for a bulkhead slot before shedding
+    /// with `503 Service Unavailable` (`0` = fail immediately).
+    pub queue_timeout_ms: u64,
+    /// Value emitted in `Retry-After` on `503` bulkhead shedding.
+    pub retry_after_secs: u64,
+    /// Enable Gradient2 / Little's Law adaptive concurrency limiting bounded
+    /// by `[adaptive_min_limit, max_in_flight]` when `max_in_flight > 0`.
+    pub adaptive: bool,
+    /// Minimum concurrency floor when `adaptive = true`.
+    pub adaptive_min_limit: usize,
+}
+
+impl Default for BulkheadConfig {
+    fn default() -> Self {
+        Self {
+            max_in_flight: 0,
+            max_upstream_in_flight: 0,
+            queue_timeout_ms: 0,
+            retry_after_secs: 1,
+            adaptive: false,
+            adaptive_min_limit: 4,
+        }
+    }
 }
 
 /// An in-memory HTTP cache (RFC 9111) for a proxy site.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Cache {
-    /// Memory for the site's entries (least recently used go first).
+    /// Memory for the site's entries (those least likely to be used again,
+    /// approximately least recently used, go first).
     #[serde(default = "default_cache_bytes")]
     pub max_bytes: u64,
     /// Larger responses are not kept.
@@ -710,6 +759,10 @@ pub struct UdpProxy {
     pub idle_timeout_secs: u64,
     #[serde(default = "default_udp_sessions")]
     pub max_sessions: usize,
+    /// Sessions one source may hold (IPv6: per /64): forged sources cannot
+    /// take every session, nor one client all of them.
+    #[serde(default = "default_udp_sessions_per_source")]
+    pub max_sessions_per_source: usize,
     /// Datagrams per second from one source (IPv6: per /64); 0: no limit.
     #[serde(default)]
     pub packets_per_second_per_source: u32,
@@ -723,6 +776,9 @@ fn default_udp_idle() -> u64 {
 }
 fn default_udp_sessions() -> usize {
     100_000
+}
+fn default_udp_sessions_per_source() -> usize {
+    64
 }
 
 /// A TCP listener forwarding connections to upstreams (layer 4).
@@ -753,6 +809,14 @@ pub struct TcpProxy {
     /// Send upstreams a PROXY protocol v2 header with the client address.
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// Accept an inbound PROXY protocol v1/v2 header from `edge.trusted_proxies`
+    /// to recover the real client IP before allowlist, ban, SNI, or TLS stages.
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
+    /// Load-balancing policy across TCP upstreams (`round_robin`, `least_conn`,
+    /// `ip_hash`, `first`). `least_conn` is recommended for long-lived DB/SSH.
+    #[serde(default)]
+    pub lb: TcpLbPolicy,
     /// `tls = "terminate"`: clients must present a certificate of
     /// `[client_certs]`.
     #[serde(default)]
@@ -765,17 +829,162 @@ pub struct TcpProxy {
     pub max_connections: usize,
     #[serde(default = "default_tcp_connections_per_ip")]
     pub max_connections_per_ip: usize,
+    /// Per-upstream active connection bulkhead (`0` = unlimited). When one
+    /// upstream reaches this cap, new connections spill to an idle peer.
+    #[serde(default)]
+    pub max_upstream_connections: usize,
+    /// Per-IP new connection rate limit per minute (`0` = unlimited). Protects
+    /// DB/SSH backends against connection storms and brute-force floods.
+    #[serde(default)]
+    pub connections_per_minute_per_ip: u32,
     #[serde(default = "default_tcp_connect_timeout")]
     pub connect_timeout_ms: u64,
+    /// Maximum time to wait for a single write chunk to flush (`0` = disabled).
+    /// Prevents slow-read clients or stalled upstreams from pinning sessions.
+    #[serde(default = "default_tcp_write_timeout")]
+    pub write_timeout_ms: u64,
     /// Silence in both directions after which a connection is closed.
     #[serde(default = "default_tcp_idle")]
     pub idle_timeout_secs: u64,
+    /// Hard wall-clock cap on a single TCP session (`0` = unlimited). Defeats
+    /// trickle keepalives and forces periodic re-authentication when needed.
+    #[serde(default)]
+    pub max_session_secs: u64,
+    /// TCP keepalive idle probe interval on both client and upstream sockets
+    /// (`0` = disabled). Reaps half-open dead peers promptly.
+    #[serde(default = "default_tcp_keepalive")]
+    pub tcp_keepalive_secs: u64,
+    /// Linux `TCP_USER_TIMEOUT` on client and upstream sockets (`0` = disabled).
+    #[serde(default = "default_tcp_user_timeout")]
+    pub tcp_user_timeout_ms: u64,
+    /// Passive circuit-breaker ejection window after consecutive upstream
+    /// connect failures (`0` = disabled).
+    #[serde(default = "default_tcp_circuit_open")]
+    pub circuit_open_ms: u64,
+    /// Consecutive connect failures required to eject a TCP upstream.
+    #[serde(default = "default_tcp_circuit_failures")]
+    pub circuit_consecutive_failures: u32,
+    /// Per-direction relay buffer size in bytes (clamped to 4 KiB..256 KiB).
+    #[serde(default = "default_tcp_relay_buffer")]
+    pub relay_buffer_bytes: usize,
     /// After a reload or stop, how long open connections may go on.
     #[serde(default = "default_tcp_drain")]
     pub drain_secs: u64,
+    /// Protocol-aware L4.5 engine (`raw`, `postgres`, `mysql`, `redis`, `ssh`).
+    /// `raw` (default) adds zero inspection overhead.
+    #[serde(default)]
+    pub protocol: TcpProtocol,
+    /// Policy rules, allowlists, blocked commands, and slow-command thresholds
+    /// applied when `protocol != "raw"`.
+    #[serde(default)]
+    pub protocol_policy: ProtocolPolicy,
     /// Stream filters (proxy-wasm plugins), in order.
     #[serde(default)]
     pub plugins: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpProtocol {
+    #[default]
+    Raw,
+    Postgres,
+    Mysql,
+    Redis,
+    Ssh,
+}
+
+impl TcpProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+            Self::Redis => "redis",
+            Self::Ssh => "ssh",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolPolicy {
+    /// Allowed database usernames (empty = allow all). Applies to Postgres/MySQL.
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    /// Allowed database/schema names (empty = allow all). Applies to Postgres/MySQL.
+    #[serde(default)]
+    pub allowed_databases: Vec<String>,
+    /// Blocked commands or leading SQL verbs (case-insensitive), e.g.
+    /// `["FLUSHALL", "CONFIG", "KEYS"]` for Redis or `["DROP", "TRUNCATE"]`
+    /// for Postgres/MySQL.
+    #[serde(default)]
+    pub blocked_commands: Vec<String>,
+    /// Read-only enforcement: blocks mutating SQL verbs (Postgres/MySQL) or
+    /// mutating Redis commands while keeping the client session usable.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Slow query/command threshold in milliseconds (`0` = disabled).
+    #[serde(default)]
+    pub slow_command_ms: u64,
+    /// Maximum failed AUTH responses per Redis session before closing (`0` = unlimited).
+    #[serde(default)]
+    pub max_auth_failures: u32,
+    /// PostgreSQL: reply `'N'` to client `SSLRequest` packets so the client
+    /// proceeds with a cleartext `StartupMessage` inside the gateway tunnel,
+    /// enabling full database routing and SQL policy inspection. Automatically
+    /// enforced whenever any policy (`allowed_users`, `allowed_databases`,
+    /// `read_only`, `blocked_commands`) or `tcp.routes` entry is configured.
+    #[serde(default)]
+    pub postgres_reject_ssl: bool,
+    /// SSH: require `SSH-2.0-` client banner prefix (rejects SSH-1.x / malformed).
+    #[serde(default = "default_true")]
+    pub ssh_require_v2: bool,
+    /// SSH: allowed client banner substrings (empty = allow all SSH-2.0 clients).
+    #[serde(default)]
+    pub ssh_allowed_clients: Vec<String>,
+    /// SSH: blocked client banner substrings (case-insensitive).
+    #[serde(default)]
+    pub ssh_blocked_clients: Vec<String>,
+    /// SSH: timeout in milliseconds to receive the client banner line.
+    #[serde(default = "default_ssh_banner_timeout_ms")]
+    pub ssh_banner_timeout_ms: u64,
+    /// SSH: tarpit delay in milliseconds before closing a rejected SSH client (`0` = immediate).
+    #[serde(default)]
+    pub ssh_tarpit_ms: u64,
+}
+
+impl Default for ProtocolPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_users: Vec::new(),
+            allowed_databases: Vec::new(),
+            blocked_commands: Vec::new(),
+            read_only: false,
+            slow_command_ms: 0,
+            max_auth_failures: 0,
+            postgres_reject_ssl: false,
+            ssh_require_v2: true,
+            ssh_allowed_clients: Vec::new(),
+            ssh_blocked_clients: Vec::new(),
+            ssh_banner_timeout_ms: default_ssh_banner_timeout_ms(),
+            ssh_tarpit_ms: 0,
+        }
+    }
+}
+
+fn default_ssh_banner_timeout_ms() -> u64 {
+    5_000
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpLbPolicy {
+    #[default]
+    RoundRobin,
+    LeastConn,
+    IpHash,
+    First,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -801,8 +1010,26 @@ fn default_tcp_connections_per_ip() -> usize {
 fn default_tcp_connect_timeout() -> u64 {
     5_000
 }
+fn default_tcp_write_timeout() -> u64 {
+    30_000
+}
 fn default_tcp_idle() -> u64 {
     600
+}
+fn default_tcp_keepalive() -> u64 {
+    60
+}
+fn default_tcp_user_timeout() -> u64 {
+    30_000
+}
+fn default_tcp_circuit_open() -> u64 {
+    10_000
+}
+fn default_tcp_circuit_failures() -> u32 {
+    3
+}
+fn default_tcp_relay_buffer() -> usize {
+    32 * 1024
 }
 fn default_tcp_drain() -> u64 {
     60
@@ -1120,6 +1347,19 @@ pub struct Edge {
     /// Refuse requests without this header value (e.g. Azure Front Door's
     /// X-Azure-FDID), so the origin cannot be reached around the proxy.
     pub require_header: Option<RequiredHeader>,
+    /// Process-wide cap on concurrently buffered HTTP request bodies (bytes;
+    /// `0` = unlimited). Prevents many slow uploads from exhausting gateway RAM.
+    pub max_buffered_body_bytes: usize,
+    /// Process-wide soft file descriptor admission budget across L7 + L4
+    /// listeners (`0` = auto-detect from `RLIMIT_NOFILE` minus safety headroom).
+    pub max_open_fds: usize,
+    /// Soft RSS memory watermark in bytes (`0` = monitor only). When exceeded,
+    /// response caches are evicted across sites to reclaim memory.
+    pub rss_soft_limit_bytes: u64,
+    /// Hard RSS memory watermark in bytes (`0` = disabled). When exceeded,
+    /// non-exempt incoming HTTP requests (`503`) and new L4 TCP sessions shed
+    /// before the kernel OOM killer triggers.
+    pub rss_hard_limit_bytes: u64,
 }
 
 impl Default for Edge {
@@ -1140,6 +1380,10 @@ impl Default for Edge {
             trusted_proxies: Vec::new(),
             client_ip_header: "x-forwarded-for".into(),
             require_header: None,
+            max_buffered_body_bytes: 256 * 1024 * 1024,
+            max_open_fds: 0,
+            rss_soft_limit_bytes: 0,
+            rss_hard_limit_bytes: 0,
         }
     }
 }
@@ -1150,9 +1394,12 @@ pub struct Timeouts {
     pub connect_ms: u64,
     /// Until response headers and, for streams, the first chunk arrive.
     pub first_byte_ms: u64,
-    /// Longest silence between stream chunks.
+    /// Longest silence between stream chunks (`0` = disabled).
     pub idle_ms: u64,
+    /// Hard wall-clock deadline for an entire proxied request (`0` = disabled).
     pub total_ms: u64,
+    /// Maximum time to write a request body to an upstream (`0` = disabled).
+    pub write_ms: u64,
 }
 
 impl Default for Timeouts {
@@ -1162,6 +1409,7 @@ impl Default for Timeouts {
             first_byte_ms: 60_000,
             idle_ms: 60_000,
             total_ms: 1_800_000,
+            write_ms: 0,
         }
     }
 }
@@ -1176,21 +1424,105 @@ impl Timeouts {
     pub fn idle(&self) -> Duration {
         Duration::from_millis(self.idle_ms)
     }
+    pub fn idle_opt(&self) -> Option<Duration> {
+        (self.idle_ms > 0).then(|| Duration::from_millis(self.idle_ms))
+    }
     pub fn total(&self) -> Duration {
         Duration::from_millis(self.total_ms)
     }
+    pub fn total_opt(&self) -> Option<Duration> {
+        (self.total_ms > 0).then(|| Duration::from_millis(self.total_ms))
+    }
+    pub fn write_opt(&self) -> Option<Duration> {
+        (self.write_ms > 0).then(|| Duration::from_millis(self.write_ms))
+    }
 }
 
-/// Passive circuit breaking on connection failures and 502/503/504.
+/// Passive circuit breaking and outlier eviction for upstreams.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Circuit {
+    /// How long an ejected upstream stays out of rotation.
     pub open_ms: u64,
+    /// Consecutive transport/timeout failures required before tripping the
+    /// circuit (`1` trips immediately on the first error).
+    pub consecutive_failures: u32,
+    /// Consecutive 502/503/504 upstream responses required before tripping
+    /// (`0` disables 5xx-only passive ejection unless retried).
+    pub consecutive_5xx: u32,
+    /// Maximum percentage of a route's upstreams that may be ejected at once
+    /// (`0..=100`; e.g. `50` keeps at least half the pool serving during
+    /// partial outages).
+    pub max_ejection_percent: u8,
+    /// Gradual traffic ramp-up window after an ejected upstream recovers
+    /// (`0` = immediate full weight).
+    pub slow_start_ms: u64,
 }
 
 impl Default for Circuit {
     fn default() -> Self {
-        Self { open_ms: 10_000 }
+        Self {
+            open_ms: 10_000,
+            consecutive_failures: 1,
+            consecutive_5xx: 0,
+            max_ejection_percent: 100,
+            slow_start_ms: 0,
+        }
+    }
+}
+
+impl Circuit {
+    /// True when only legacy 1-failure trip semantics are active (keeps the
+    /// zero-overhead reverse-proxy fast path active).
+    #[inline]
+    pub fn is_simple(&self) -> bool {
+        self.consecutive_failures <= 1
+            && self.consecutive_5xx == 0
+            && self.max_ejection_percent >= 100
+            && self.slow_start_ms == 0
+    }
+}
+
+/// Upstream HTTP/1.1 connection pool lifecycle and TCP liveness settings.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpstreamPoolConfig {
+    /// Evict idle pooled upstream connections after this many milliseconds.
+    pub idle_timeout_ms: u64,
+    /// Maximum idle connections retained per upstream origin per worker thread.
+    pub max_idle_per_origin: usize,
+    /// Maximum wall-clock lifetime of a pooled upstream connection (`0` = unlimited).
+    pub max_lifetime_ms: u64,
+    /// TCP keepalive idle probe time on upstream sockets (`0` = OS default).
+    pub tcp_keepalive_ms: u64,
+    /// Linux `TCP_USER_TIMEOUT` on upstream sockets (`0` = OS default).
+    pub tcp_user_timeout_ms: u64,
+}
+
+impl Default for UpstreamPoolConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_ms: 90_000,
+            max_idle_per_origin: 1024,
+            max_lifetime_ms: 300_000,
+            tcp_keepalive_ms: 60_000,
+            tcp_user_timeout_ms: 30_000,
+        }
+    }
+}
+
+impl UpstreamPoolConfig {
+    pub fn policy(&self) -> crate::upstream_pool::PoolPolicy {
+        crate::upstream_pool::PoolPolicy {
+            idle_timeout: Duration::from_millis(self.idle_timeout_ms),
+            max_idle_per_origin: self.max_idle_per_origin,
+            max_conn_lifetime: (self.max_lifetime_ms > 0)
+                .then(|| Duration::from_millis(self.max_lifetime_ms)),
+            tcp_keepalive: (self.tcp_keepalive_ms > 0)
+                .then(|| Duration::from_millis(self.tcp_keepalive_ms)),
+            tcp_user_timeout: (self.tcp_user_timeout_ms > 0)
+                .then(|| Duration::from_millis(self.tcp_user_timeout_ms)),
+        }
     }
 }
 
@@ -1221,6 +1553,7 @@ impl Default for Config {
             max_body_bytes: default_max_body_bytes(),
             timeouts: Timeouts::default(),
             circuit: Circuit::default(),
+            upstream_pool: UpstreamPoolConfig::default(),
             edge: Edge::default(),
             waf: None,
             security: SecurityConfig::default(),
@@ -1341,6 +1674,16 @@ impl Config {
             self.max_body_bytes >= 1024,
             "max_body_bytes is unreasonably small"
         );
+        ensure!(
+            self.circuit.max_ejection_percent <= 100,
+            "circuit.max_ejection_percent must be 0..=100"
+        );
+        ensure!(
+            self.edge.rss_soft_limit_bytes == 0
+                || self.edge.rss_hard_limit_bytes == 0
+                || self.edge.rss_soft_limit_bytes <= self.edge.rss_hard_limit_bytes,
+            "edge.rss_soft_limit_bytes must be <= edge.rss_hard_limit_bytes"
+        );
         if let Some(certs) = &self.client_certs {
             for file in std::iter::once(&certs.ca_file).chain(&certs.crl_files) {
                 ensure!(
@@ -1361,8 +1704,8 @@ impl Config {
             );
             for (name, value) in &tracing.headers {
                 ensure!(
-                    axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok()
-                        && axum::http::HeaderValue::from_str(value).is_ok(),
+                    http::HeaderName::from_bytes(name.as_bytes()).is_ok()
+                        && http::HeaderValue::from_str(value).is_ok(),
                     "tracing.headers: {name}"
                 );
             }
@@ -1461,7 +1804,7 @@ impl Config {
                 );
                 for name in &auth.copy_headers {
                     ensure!(
-                        axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                        http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
                         "forward_auth.copy_headers: {name} is not a header name"
                     );
                 }
@@ -1560,8 +1903,8 @@ impl Config {
                 );
             }
             ensure!(
-                udp.max_sessions >= 1,
-                "udp {name}: max_sessions must be at least 1"
+                udp.max_sessions >= 1 && udp.max_sessions_per_source >= 1,
+                "udp {name}: max_sessions and max_sessions_per_source must be at least 1"
             );
             crate::security::ipset::IpSet::parse(udp.allow.iter().map(String::as_str))
                 .with_context(|| format!("udp {name}: allow"))?;
@@ -1602,6 +1945,10 @@ impl Config {
             match tcp.tls {
                 TcpTls::Passthrough => {
                     ensure!(
+                        tcp.protocol == TcpProtocol::Raw,
+                        "tcp {name}: protocol inspection is incompatible with tls = \"passthrough\""
+                    );
+                    ensure!(
                         !tcp.upstreams.is_empty() || !tcp.routes.is_empty(),
                         "tcp {name} has no upstreams or routes"
                     );
@@ -1618,11 +1965,24 @@ impl Config {
                     }
                 }
                 TcpTls::Terminate | TcpTls::None => {
-                    ensure!(!tcp.upstreams.is_empty(), "tcp {name} has no upstreams");
-                    ensure!(
-                        tcp.routes.is_empty(),
-                        "tcp {name}: routes are for tls = \"passthrough\""
-                    );
+                    if tcp.protocol == TcpProtocol::Postgres {
+                        ensure!(
+                            !tcp.upstreams.is_empty() || !tcp.routes.is_empty(),
+                            "tcp {name} has no upstreams or database routes"
+                        );
+                        for db in tcp.routes.keys() {
+                            ensure!(
+                                !db.is_empty() && !db.contains('\0'),
+                                "tcp {name}: route {db:?} is not a valid database name"
+                            );
+                        }
+                    } else {
+                        ensure!(!tcp.upstreams.is_empty(), "tcp {name} has no upstreams");
+                        ensure!(
+                            tcp.routes.is_empty(),
+                            "tcp {name}: routes are for tls = \"passthrough\" or protocol = \"postgres\""
+                        );
+                    }
                 }
             }
             ensure!(
@@ -1816,13 +2176,13 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         );
         for method in &cors.allow_methods {
             ensure!(
-                axum::http::Method::from_bytes(method.as_bytes()).is_ok(),
+                http::Method::from_bytes(method.as_bytes()).is_ok(),
                 "cors.allow_methods: {method}"
             );
         }
         for name in cors.allow_headers.iter().chain(&cors.expose_headers) {
             ensure!(
-                name == "*" || axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                name == "*" || http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
                 "cors: {name} is not a header name"
             );
         }
@@ -1893,7 +2253,7 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         );
         if let Some(header) = &lb.header {
             ensure!(
-                axum::http::HeaderName::from_bytes(header.as_bytes()).is_ok(),
+                http::HeaderName::from_bytes(header.as_bytes()).is_ok(),
                 "lb.header: {header}"
             );
         }
@@ -1962,7 +2322,7 @@ fn check_header_ops(ops: &HeaderOps, protected: &[&str]) -> anyhow::Result<()> {
         .chain(&ops.remove);
     for name in names {
         ensure!(
-            axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+            http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
             "{name} is not a header name"
         );
         let lower = name.to_ascii_lowercase();
@@ -2018,7 +2378,7 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                 header,
                 scheme,
             } => {
-                let parsed = axum::http::HeaderName::from_bytes(header.as_bytes());
+                let parsed = http::HeaderName::from_bytes(header.as_bytes());
                 ensure!(
                     parsed.is_ok(),
                     "upstream_auth.header: {header} is not a header name"
@@ -2093,10 +2453,11 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                         );
                     }
                 }
-                let url = reqwest::Url::parse(token_url)
+                let url: http::Uri = token_url
+                    .parse()
                     .with_context(|| format!("upstream_auth.token_url {token_url}"))?;
                 // The client secret goes there: TLS, except on this machine.
-                let local = match url.host_str() {
+                let local = match url.host() {
                     Some("localhost") => true,
                     Some(host) => host
                         .trim_matches(['[', ']'])
@@ -2105,7 +2466,8 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                     None => false,
                 };
                 ensure!(
-                    url.scheme() == "https" || (url.scheme() == "http" && local),
+                    url.scheme_str() == Some("https")
+                        || (url.scheme_str() == Some("http") && local),
                     "upstream_auth.token_url must be https:// (http:// only on loopback)"
                 );
                 ensure!(!client_id.is_empty(), "upstream_auth.client_id is empty");

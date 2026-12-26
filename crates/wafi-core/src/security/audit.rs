@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use axum::http::{HeaderMap, Uri};
+use http::{HeaderMap, Uri};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -117,7 +117,7 @@ impl SecurityEvent {
             path: clip(uri.path()),
             query: uri.query().map(clip),
             user_agent: headers
-                .get(axum::http::header::USER_AGENT)
+                .get(http::header::USER_AGENT)
                 .map(|v| clip(&String::from_utf8_lossy(v.as_bytes()))),
             headers: redacted,
             ja4: ctx.ja4.as_deref().map(str::to_string),
@@ -140,7 +140,7 @@ impl SecurityEvent {
 #[derive(Clone)]
 pub struct AuditLog {
     tx: Option<mpsc::Sender<SecurityEvent>>,
-    dropped: prometheus::IntCounter,
+    dropped: wafi_common::metrics::IntCounter,
     /// The latest events, for the console (with or without a log file).
     recent: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<SecurityEvent>>>,
 }
@@ -149,7 +149,7 @@ pub struct AuditLog {
 const RECENT: usize = 1000;
 
 impl AuditLog {
-    pub fn disabled(dropped: prometheus::IntCounter) -> Self {
+    pub fn disabled(dropped: wafi_common::metrics::IntCounter) -> Self {
         Self {
             tx: None,
             dropped,
@@ -178,7 +178,7 @@ impl AuditLog {
     pub fn spawn(
         path: Option<PathBuf>,
         exporters: super::export::Exporters,
-        dropped: prometheus::IntCounter,
+        dropped: wafi_common::metrics::IntCounter,
     ) -> anyhow::Result<Self> {
         if path.is_none() && exporters.is_empty() {
             return Ok(Self::disabled(dropped));
@@ -254,7 +254,7 @@ mod tests {
         headers.insert("cookie", "session=secret".parse().unwrap());
         headers.insert(
             "x-long",
-            axum::http::HeaderValue::from_bytes("é".repeat(400).as_bytes()).unwrap(),
+            http::HeaderValue::from_bytes("é".repeat(400).as_bytes()).unwrap(),
         );
         headers.append("x-multi", "a".parse().unwrap());
         headers.append("x-multi", "b".parse().unwrap());

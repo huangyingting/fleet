@@ -4,14 +4,13 @@
 use anyhow::{Context, bail};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
-use base64::Engine;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject;
 use serde_json::Value;
 
 /// Base64url without padding, as JWS wants.
 pub fn b64(bytes: impl AsRef<[u8]>) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    wafi_common::base64::encode_url(bytes)
 }
 
 pub enum SigningKey {
@@ -159,9 +158,7 @@ mod tests {
 
     fn verify(token: &str, alg: &'static dyn signature::VerificationAlgorithm, public: &[u8]) {
         let (input, sig) = token.rsplit_once('.').unwrap();
-        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(sig)
-            .unwrap();
+        let sig = wafi_common::base64::decode_url(sig).unwrap();
         UnparsedPublicKey::new(alg, public)
             .verify(input.as_bytes(), &sig)
             .expect("valid signature");
@@ -190,7 +187,7 @@ mod tests {
         let der: aws_lc_rs::encoding::Pkcs8V1Der = rsa.as_der().unwrap();
         let pem = format!(
             "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            base64::engine::general_purpose::STANDARD.encode(der.as_ref())
+            wafi_common::base64::encode(der.as_ref())
         );
         let key = SigningKey::from_pem(&pem).unwrap();
         for (alg, verifier) in [

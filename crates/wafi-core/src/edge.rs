@@ -5,22 +5,19 @@
 //! nearly full), ones whose client stopped taking a response, and silent
 //! WebSockets.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use axum::response::IntoResponse;
-use axum_server::accept::{Accept, DefaultAcceptor};
 use dashmap::DashMap;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
-use hyper_util::server::conn::auto::Builder;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -28,6 +25,29 @@ use tokio::net::TcpStream;
 
 use crate::App;
 use crate::config::{Edge, Tls};
+
+/// Minimal stream acceptor abstraction replacing `axum-server`.
+pub trait Accept<I, S> {
+    type Stream;
+    type Service;
+    type Future: Future<Output = io::Result<(Self::Stream, Self::Service)>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future;
+}
+
+/// Identity acceptor for plain TCP connections.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultAcceptor;
+
+impl<I, S> Accept<I, S> for DefaultAcceptor {
+    type Stream = I;
+    type Service = S;
+    type Future = std::future::Ready<io::Result<(I, S)>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        std::future::ready(Ok((stream, service)))
+    }
+}
 
 /// The TLS side of a connection, for its requests.
 #[derive(Debug, Default)]
@@ -51,8 +71,8 @@ pub struct ClientCert {
 impl ClientCert {
     fn new(chain: &[CertificateDer<'_>]) -> Option<Self> {
         let leaf = chain.first()?;
-        let subject = x509_parser::parse_x509_certificate(leaf)
-            .map(|(_, c)| c.subject().to_string())
+        let subject = crate::x509::parse(leaf)
+            .map(|c| c.subject().to_string())
             .unwrap_or_default();
         Some(Self {
             chain: chain.iter().map(|c| c.clone().into_owned()).collect(),
@@ -62,15 +82,12 @@ impl ClientCert {
 
     /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440): DER as byte
     /// sequences (`:base64:`).
-    pub fn rfc9440(&self) -> (axum::http::HeaderValue, Option<axum::http::HeaderValue>) {
-        use base64::Engine;
-        let item = |c: &CertificateDer| {
-            format!(":{}:", base64::engine::general_purpose::STANDARD.encode(c))
-        };
-        let leaf = axum::http::HeaderValue::from_str(&item(&self.chain[0])).expect("base64");
+    pub fn rfc9440(&self) -> (http::HeaderValue, Option<http::HeaderValue>) {
+        let item = |c: &CertificateDer| format!(":{}:", wafi_common::base64::encode(c));
+        let leaf = http::HeaderValue::from_str(&item(&self.chain[0])).expect("base64");
         let chain = (self.chain.len() > 1).then(|| {
             let list: Vec<String> = self.chain[1..].iter().map(item).collect();
-            axum::http::HeaderValue::from_str(&list.join(", ")).expect("base64")
+            http::HeaderValue::from_str(&list.join(", ")).expect("base64")
         });
         (leaf, chain)
     }
@@ -79,6 +96,9 @@ impl ClientCert {
 /// Connections that may carry TLS details.
 pub trait ConnInfo {
     fn tls_info(&self) -> Option<Arc<TlsInfo>> {
+        None
+    }
+    fn alpn(&self) -> Option<&[u8]> {
         None
     }
 }
@@ -94,6 +114,9 @@ pub struct TlsConn {
 impl ConnInfo for TlsConn {
     fn tls_info(&self) -> Option<Arc<TlsInfo>> {
         Some(self.info.clone())
+    }
+    fn alpn(&self) -> Option<&[u8]> {
+        self.inner.get_ref().1.alpn_protocol()
     }
 }
 
@@ -140,7 +163,7 @@ pub struct ConnectionLimiter {
     per_ip: DashMap<IpAddr, usize>,
     /// Trusted proxies carry many clients' connections: no per-IP cap.
     exempt: crate::security::ipset::IpSet,
-    rejected: prometheus::IntCounter,
+    rejected: wafi_common::metrics::IntCounter,
 }
 
 impl ConnectionLimiter {
@@ -148,7 +171,7 @@ impl ConnectionLimiter {
         max_total: usize,
         max_per_ip: usize,
         exempt: crate::security::ipset::IpSet,
-        rejected: prometheus::IntCounter,
+        rejected: wafi_common::metrics::IntCounter,
     ) -> Arc<Self> {
         Arc::new(Self {
             max_total,
@@ -216,216 +239,18 @@ pub struct GuardedStream<S> {
     inner: S,
     tls: Option<Arc<TlsInfo>>,
     _guard: ConnectionGuard,
+    _fd: crate::bulkhead::FdPermit,
     _ja4: Option<crate::security::ja4::Ja4Guard>,
     activity: Registration,
-    h2: H2Meter,
-    flooded: prometheus::IntCounter,
+}
+
+impl<S: ConnInfo> GuardedStream<S> {
+    fn alpn(&self) -> Option<&[u8]> {
+        self.inner.alpn()
+    }
 }
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-/// Control frames a client may send at once, and per second after that.
-const H2_CONTROL_BURST: f64 = 500.0;
-const H2_CONTROL_PER_SEC: f64 = 50.0;
-
-/// Watches an HTTP/2 client's frames for floods of frames that cost the
-/// server work but carry no request: PING and SETTINGS (each answered),
-/// PRIORITY, and empty DATA. (WINDOW_UPDATE is not counted: downloads
-/// legitimately send many.) Reads frame headers only; other protocols turn
-/// it off at the first bytes.
-struct H2Meter {
-    state: MeterState,
-    tokens: f64,
-    last: std::time::Instant,
-    fingerprint: H2Fingerprinting,
-}
-
-enum MeterState {
-    Preface(usize),
-    Header([u8; 9], usize),
-    /// Bytes left of a frame's payload, kept when the fingerprint wants it.
-    Payload(usize, bool),
-    Off,
-}
-
-/// The client's first SETTINGS frame and connection WINDOW_UPDATE, read
-/// as they pass (`SETTINGS|WINDOW_UPDATE`, as `1:65536;2:0;4:6291456|15663105`;
-/// `00` for a WINDOW_UPDATE not sent before the first request).
-#[derive(Default)]
-struct H2Fingerprinting {
-    settings: Option<String>,
-    window: Option<u32>,
-    /// The payload being read (kind, bytes).
-    payload: Option<(u8, Vec<u8>)>,
-    done: bool,
-    ready: Option<String>,
-}
-
-impl H2Fingerprinting {
-    fn frame(&mut self, kind: u8, flags: u8, stream: u32, len: usize) -> bool {
-        if self.done {
-            return false;
-        }
-        match kind {
-            // HEADERS: the first request; what was sent before it is all.
-            1 => {
-                self.finish();
-                false
-            }
-            4 if flags & 1 == 0 && self.settings.is_none() && len <= 120 => {
-                self.payload = Some((4, Vec::with_capacity(len)));
-                true
-            }
-            8 if stream == 0 && self.window.is_none() && len == 4 => {
-                self.payload = Some((8, Vec::with_capacity(4)));
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn bytes(&mut self, data: &[u8]) {
-        if let Some((_, buf)) = &mut self.payload {
-            buf.extend_from_slice(data);
-        }
-    }
-
-    fn end(&mut self) {
-        match self.payload.take() {
-            Some((4, buf)) => {
-                let settings: Vec<String> = buf
-                    .as_chunks::<6>()
-                    .0
-                    .iter()
-                    .map(|s| {
-                        format!(
-                            "{}:{}",
-                            u16::from_be_bytes([s[0], s[1]]),
-                            u32::from_be_bytes([s[2], s[3], s[4], s[5]])
-                        )
-                    })
-                    .collect();
-                self.settings = Some(settings.join(";"));
-            }
-            Some((8, buf)) if buf.len() == 4 => {
-                self.window =
-                    Some(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0x7fff_ffff);
-            }
-            _ => {}
-        }
-        if self.settings.is_some() && self.window.is_some() {
-            self.finish();
-        }
-    }
-
-    fn finish(&mut self) {
-        if self.done {
-            return;
-        }
-        self.done = true;
-        if let Some(settings) = self.settings.take() {
-            let window = self.window.map_or("00".to_string(), |w| w.to_string());
-            self.ready = Some(format!("{settings}|{window}"));
-        }
-    }
-}
-
-impl H2Meter {
-    fn new() -> Self {
-        Self {
-            state: MeterState::Preface(0),
-            tokens: H2_CONTROL_BURST,
-            last: std::time::Instant::now(),
-            fingerprint: H2Fingerprinting::default(),
-        }
-    }
-
-    /// Whether it still reads (an HTTP/2 connection).
-    fn active(&self) -> bool {
-        !matches!(self.state, MeterState::Off)
-    }
-
-    /// Feed received bytes; false when the client floods control frames.
-    fn feed(&mut self, mut data: &[u8]) -> bool {
-        while !data.is_empty() {
-            match &mut self.state {
-                MeterState::Off => return true,
-                MeterState::Preface(seen) => {
-                    let take = (H2_PREFACE.len() - *seen).min(data.len());
-                    if data[..take] != H2_PREFACE[*seen..*seen + take] {
-                        self.state = MeterState::Off;
-                        return true;
-                    }
-                    *seen += take;
-                    data = &data[take..];
-                    if *seen == H2_PREFACE.len() {
-                        self.state = MeterState::Header([0; 9], 0);
-                    }
-                }
-                MeterState::Header(header, have) => {
-                    let take = (9 - *have).min(data.len());
-                    header[*have..*have + take].copy_from_slice(&data[..take]);
-                    *have += take;
-                    data = &data[take..];
-                    if *have == 9 {
-                        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-                        let (kind, flags) = (header[3], header[4]);
-                        let stream =
-                            u32::from_be_bytes([header[5], header[6], header[7], header[8]])
-                                & 0x7fff_ffff;
-                        let control = match kind {
-                            // SETTINGS, PING: not acknowledgements.
-                            4 | 6 => flags & 1 == 0,
-                            // PRIORITY.
-                            2 => true,
-                            // Empty DATA that does not end the stream.
-                            0 => len == 0 && flags & 1 == 0,
-                            _ => false,
-                        };
-                        if control && !self.take() {
-                            return false;
-                        }
-                        let keep = self.fingerprint.frame(kind, flags, stream, len);
-                        self.state = if len > 0 {
-                            MeterState::Payload(len, keep)
-                        } else {
-                            if keep {
-                                self.fingerprint.end();
-                            }
-                            MeterState::Header([0; 9], 0)
-                        };
-                    }
-                }
-                MeterState::Payload(left, keep) => {
-                    let take = (*left).min(data.len());
-                    if *keep {
-                        self.fingerprint.bytes(&data[..take]);
-                    }
-                    *left -= take;
-                    data = &data[take..];
-                    if *left == 0 {
-                        if *keep {
-                            self.fingerprint.end();
-                        }
-                        self.state = MeterState::Header([0; 9], 0);
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    fn take(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        let refill = now.duration_since(self.last).as_secs_f64() * H2_CONTROL_PER_SEC;
-        self.last = now;
-        self.tokens = (self.tokens + refill).min(H2_CONTROL_BURST);
-        if self.tokens < 1.0 {
-            return false;
-        }
-        self.tokens -= 1.0;
-        true
-    }
-}
 
 impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
     fn poll_read(
@@ -433,30 +258,29 @@ impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let activity = self.activity.activity.clone();
+        let this = &mut *self;
+        let activity = &this.activity.activity;
         // A connection closed by the watcher reads as ended: HTTP/1 and
         // HTTP/2 shut down, a spliced WebSocket stops.
         if activity.closed.load(Ordering::Acquire) {
             return Poll::Ready(Ok(()));
         }
-        activity.waker.register(cx.waker());
         let before = buf.filled().len();
-        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            activity.last_io.store(now_ms(), Ordering::Relaxed);
-            if self.h2.active() {
-                if !self.h2.feed(&buf.filled()[before..]) {
-                    // An HTTP/2 control-frame flood: drop what was read and
-                    // end the connection.
-                    buf.set_filled(before);
-                    self.flooded.inc();
-                    activity.close();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        match &result {
+            Poll::Pending => {
+                activity.waker.register(cx.waker());
+                if activity.closed.load(Ordering::SeqCst) {
                     return Poll::Ready(Ok(()));
                 }
-                if let Some(fingerprint) = self.h2.fingerprint.ready.take() {
-                    let _ = activity.h2_fingerprint.set(fingerprint.into());
+            }
+            Poll::Ready(_) if buf.filled().len() > before => {
+                let now = now_ms();
+                if activity.last_io.load(Ordering::Relaxed) != now {
+                    activity.last_io.store(now, Ordering::Relaxed);
                 }
             }
+            _ => {}
         }
         result
     }
@@ -468,14 +292,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let activity = self.activity.activity.clone();
+        let this = &mut *self;
+        let activity = &this.activity.activity;
         if activity.closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        activity.waker.register(cx.waker());
-        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            activity.last_io.store(now_ms(), Ordering::Relaxed);
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        match &result {
+            Poll::Pending => {
+                activity.waker.register(cx.waker());
+                if activity.closed.load(Ordering::SeqCst) {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+            }
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                let now = now_ms();
+                if activity.last_io.load(Ordering::Relaxed) != now {
+                    activity.last_io.store(now, Ordering::Relaxed);
+                }
+            }
+            _ => {}
         }
         result
     }
@@ -490,14 +326,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let activity = self.activity.activity.clone();
+        let this = &mut *self;
+        let activity = &this.activity.activity;
         if activity.closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        activity.waker.register(cx.waker());
-        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            activity.last_io.store(now_ms(), Ordering::Relaxed);
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        match &result {
+            Poll::Pending => {
+                activity.waker.register(cx.waker());
+                if activity.closed.load(Ordering::SeqCst) {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+            }
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                let now = now_ms();
+                if activity.last_io.load(Ordering::Relaxed) != now {
+                    activity.last_io.store(now, Ordering::Relaxed);
+                }
+            }
+            _ => {}
         }
         result
     }
@@ -506,14 +354,35 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
     }
 }
 
-/// Milliseconds on a monotonic clock.
+/// Milliseconds on a monotonic clock. Uses `CLOCK_MONOTONIC_COARSE` on Linux
+/// (~3ns vDSO load, ~4ms resolution — more than enough for second-scale idle
+/// and stall timers).
+#[inline]
 fn now_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
-        + 1
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid out-pointer for `clock_gettime`.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts);
+        }
+        (ts.tv_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+            .saturating_add(1)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+            + 1
+    }
 }
 
 /// What one connection is doing, for the watcher.
@@ -528,9 +397,9 @@ pub struct Activity {
     last_io: AtomicU64,
     /// Upgraded to a WebSocket: judged by traffic, not by requests.
     upgraded: AtomicBool,
-    /// Per HTTP/2 response: when it last handed data over without being
-    /// asked for more (0: not waiting on the client).
-    streams: Mutex<Vec<Weak<AtomicU64>>>,
+    /// Per HTTP/2 stream waiting on client flow control or socket write:
+    /// timestamp (ms) when the stall began.
+    h2_waiting: Mutex<HashMap<u32, u64>>,
     /// The same for the HTTP/1 response (one at a time).
     handed: AtomicU64,
     closed: AtomicBool,
@@ -549,7 +418,7 @@ impl Activity {
             idle_since: AtomicU64::new(now),
             last_io: AtomicU64::new(now),
             upgraded: AtomicBool::new(false),
-            streams: Mutex::new(Vec::new()),
+            h2_waiting: Mutex::new(HashMap::new()),
             handed: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             waker: futures_util::task::AtomicWaker::new(),
@@ -558,7 +427,7 @@ impl Activity {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::SeqCst);
         self.waker.wake();
     }
 }
@@ -616,12 +485,11 @@ impl Connections {
             } else if stalled(a.handed.load(Ordering::Relaxed)) {
                 Some(1)
             } else {
-                let mut streams = a.streams.lock().unwrap();
-                streams.retain(|s| s.strong_count() > 0);
-                streams
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .any(|s| stalled(s.load(Ordering::Relaxed)))
+                a.h2_waiting
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|&since| stalled(since))
                     .then_some(1)
             };
             if let Some(reason) = reason {
@@ -657,83 +525,6 @@ impl Drop for Registration {
     }
 }
 
-/// A response body that reports to its connection's [`Activity`]: the
-/// request counts as in flight until it is dropped, and a body waiting on
-/// the client is noted for the sweep.
-pub(crate) struct Tracked {
-    inner: axum::body::Body,
-    activity: Arc<Activity>,
-    /// When data was last handed over without the next frame being asked
-    /// for (0: not waiting on the client): the connection's own slot for
-    /// HTTP/1, one per stream for HTTP/2.
-    handed: Option<Arc<AtomicU64>>,
-}
-
-impl Tracked {
-    /// Counts a request in flight on the connection.
-    fn start(activity: &Activity) {
-        activity.active.fetch_add(1, Ordering::AcqRel);
-        activity.requests.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Tracks a response's body (its request counted by [`Tracked::start`]).
-    fn new(activity: Arc<Activity>, inner: axum::body::Body, http1: bool) -> Self {
-        let handed = (!http1).then(|| {
-            let handed = Arc::new(AtomicU64::new(0));
-            activity
-                .streams
-                .lock()
-                .unwrap()
-                .push(Arc::downgrade(&handed));
-            handed
-        });
-        Self {
-            inner,
-            activity,
-            handed,
-        }
-    }
-
-    fn handed(&self) -> &AtomicU64 {
-        self.handed.as_deref().unwrap_or(&self.activity.handed)
-    }
-}
-
-impl hyper::body::Body for Tracked {
-    type Data = bytes::Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        let result = Pin::new(&mut self.inner).poll_frame(cx);
-        let waiting = matches!(&result, Poll::Ready(Some(Ok(_))));
-        self.handed()
-            .store(if waiting { now_ms() } else { 0 }, Ordering::Relaxed);
-        result
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-impl Drop for Tracked {
-    fn drop(&mut self) {
-        if self.handed.is_none() {
-            self.activity.handed.store(0, Ordering::Relaxed);
-        }
-        if self.activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.activity.idle_since.store(now_ms(), Ordering::Relaxed);
-        }
-    }
-}
-
 /// The HTTP/2 fingerprint of a request's connection (request extension).
 #[derive(Clone, Debug)]
 pub struct H2Fingerprint(pub Arc<str>);
@@ -746,6 +537,8 @@ type RefuseJa4 = Arc<dyn Fn(&str, IpAddr) -> bool + Send + Sync>;
 pub struct EdgeAcceptor<A> {
     inner: A,
     limiter: Arc<ConnectionLimiter>,
+    fd_budget: Arc<crate::bulkhead::FdBudget>,
+    fd_rejected: wafi_common::metrics::IntCounter,
     handshake_timeout: Duration,
     /// TLS listeners record each connection's JA4 fingerprint here.
     ja4: Option<crate::security::ja4::Ja4Registry>,
@@ -755,8 +548,6 @@ pub struct EdgeAcceptor<A> {
     /// TLS client fingerprints refused before the handshake (`ja4_deny`,
     /// JA4 bans).
     refuse_ja4: RefuseJa4,
-    /// Connections closed for HTTP/2 control-frame floods.
-    flooded: prometheus::IntCounter,
 }
 
 impl<A, S> Accept<TcpStream, S> for EdgeAcceptor<A>
@@ -772,13 +563,14 @@ where
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let limiter = self.limiter.clone();
+        let fd_budget = self.fd_budget.clone();
+        let fd_rejected = self.fd_rejected.clone();
         let inner = self.inner.clone();
         let handshake_timeout = self.handshake_timeout;
         let ja4 = self.ja4.clone();
         let connections = self.connections.clone();
         let refuse = self.refuse.clone();
         let refuse_ja4 = self.refuse_ja4.clone();
-        let flooded = self.flooded.clone();
         Box::pin(async move {
             let peer = stream.peer_addr()?;
             // A banned client gets nothing, not even a TLS handshake (an
@@ -787,26 +579,39 @@ where
             if refuse(peer.ip().to_canonical()) {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "banned"));
             }
+            let Some(fd_permit) = fd_budget.try_acquire(1) else {
+                fd_rejected.inc();
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "file descriptor budget reached",
+                ));
+            };
             let guard = limiter
                 .try_acquire(crate::security::ipset::client_key(peer.ip()))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::ConnectionRefused, "connection limit reached")
                 })?;
-            stream.set_nodelay(true)?;
+            crate::upstream_pool::configure_tcp_socket(
+                &stream,
+                crate::upstream_pool::PoolPolicy::default(),
+            );
             let handshake = async {
                 // Fingerprint the ClientHello before the TLS library reads it.
                 let fingerprint = match &ja4 {
-                    Some(registry) => match crate::security::ja4::peek(&stream).await {
+                    Some(registry) => match crate::security::ja4::peek_strict(&stream).await {
                         // A refused client gets no ServerHello (and costs no
                         // signature).
-                        Some(fp) if refuse_ja4(&fp, peer.ip().to_canonical()) => {
+                        Ok(Some(fp)) if refuse_ja4(&fp, peer.ip().to_canonical()) => {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "JA4 fingerprint refused",
                             ));
                         }
-                        Some(fp) => Some(registry.insert(peer, fp)),
-                        None => None,
+                        Ok(Some(fp)) => Some(registry.insert(peer, fp)),
+                        Ok(None) => None,
+                        Err(reason) => {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                        }
                     },
                     None => None,
                 };
@@ -823,10 +628,9 @@ where
                     tls: stream.tls_info(),
                     inner: stream,
                     _guard: guard,
+                    _fd: fd_permit,
                     _ja4: fingerprint,
                     activity: connections.register(peer),
-                    h2: H2Meter::new(),
-                    flooded,
                 },
                 service,
             ))
@@ -834,19 +638,113 @@ where
     }
 }
 
-fn harden(builder: &mut Builder<TokioExecutor>, edge: &Edge) {
-    builder
-        .http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_millis(edge.header_read_timeout_ms))
-        .max_buf_size(edge.max_header_bytes.max(8192));
-    builder
-        .http2()
-        .timer(TokioTimer::new())
-        .max_concurrent_streams(edge.http2_max_concurrent_streams)
-        .max_header_list_size(edge.max_header_bytes as u32)
-        .keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(20));
+fn h2_server_config(edge: &Edge) -> wafi_http::h2::server::H2ServerConfig {
+    wafi_http::h2::server::H2ServerConfig {
+        max_concurrent_streams: edge.http2_max_concurrent_streams,
+        max_header_list_size: edge.max_header_bytes.max(8192),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_timeout: Duration::from_secs(20),
+        header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
+        drain_grace: DRAIN,
+        ..Default::default()
+    }
+}
+
+fn h1_server_config(edge: &Edge) -> wafi_http::h1::server::ServerConfig {
+    wafi_http::h1::server::ServerConfig {
+        header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
+        // `Connections::sweep` already enforces idle timeouts >= 2s every 1s
+        // without arming a Tokio timer-wheel entry on every keep-alive request.
+        // Keep the per-read timer only for sub-2s timeouts (typically tests).
+        idle_timeout: (edge.idle_timeout_ms < 2000)
+            .then(|| Duration::from_millis(edge.idle_timeout_ms)),
+        body_read_idle_timeout: Some(Duration::from_millis(edge.idle_timeout_ms.max(1000))),
+        limits: wafi_http::h1::parse::Limits {
+            max_header_bytes: edge.max_header_bytes.max(8192),
+            max_headers: 100,
+        },
+        drain_grace: DRAIN_GRACE,
+    }
+}
+
+/// Hooks connecting `wafi_http::h1::server` directly to [`Activity`] without
+/// any per-request `Tracked` wrapper box.
+struct EdgeH1Hooks {
+    activity: Arc<Activity>,
+}
+
+impl wafi_http::h1::server::ServerHooks for EdgeH1Hooks {
+    #[inline]
+    fn on_request_start(&self) {
+        self.activity.active.fetch_add(1, Ordering::AcqRel);
+        self.activity.requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn on_request_end(&self) {
+        self.activity.handed.store(0, Ordering::Relaxed);
+        if self.activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.activity.idle_since.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn on_write_start(&self) {
+        self.activity.handed.store(now_ms(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn on_write_end(&self) {
+        self.activity.handed.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn on_upgrade(&self) {
+        self.activity.upgraded.store(true, Ordering::Release);
+        self.activity.handed.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Hooks connecting `wafi_http::h2::server` directly to [`Activity`] and
+/// HTTP/2 flood metrics.
+struct EdgeH2Hooks {
+    activity: Arc<Activity>,
+    flooded: wafi_common::metrics::IntCounter,
+}
+
+impl wafi_http::h2::server::H2ServerHooks for EdgeH2Hooks {
+    #[inline]
+    fn on_stream_start(&self) {
+        self.activity.active.fetch_add(1, Ordering::AcqRel);
+        self.activity.requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn on_stream_end(&self) {
+        if self.activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.activity.idle_since.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn on_stream_waiting(&self, stream_id: u32, waiting: bool) {
+        let mut map = self.activity.h2_waiting.lock().unwrap();
+        if waiting {
+            map.insert(stream_id, now_ms());
+        } else {
+            map.remove(&stream_id);
+        }
+    }
+
+    #[inline]
+    fn on_h2_flood(&self) {
+        self.flooded.inc();
+    }
+
+    #[inline]
+    fn on_h2_fingerprint(&self, fingerprint: &str) {
+        let _ = self.activity.h2_fingerprint.set(Arc::from(fingerprint));
+    }
 }
 
 /// The public listeners' crypto: aws-lc-rs, key exchange limited to
@@ -896,45 +794,190 @@ pub async fn serve_redirect(
     acme: Option<Arc<crate::acme::Acme>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    use axum::http::{StatusCode, header};
-    let redirect = move |req: axum::extract::Request| {
-        let acme = acme.clone();
-        async move {
-            if let (Some(acme), Some(token)) = (&acme, crate::acme::http01_token(req.uri().path()))
-                && let Some(answer) = acme.http01(token)
-            {
-                return ([(header::CONTENT_TYPE, "text/plain")], answer).into_response();
-            }
-            let host = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string());
-            let Some(host) = host.filter(|h| {
-                !h.is_empty()
-                    && h.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-            }) else {
-                return (StatusCode::BAD_REQUEST, "missing or invalid Host").into_response();
-            };
-            let port = if https_port == 443 {
-                String::new()
-            } else {
-                format!(":{https_port}")
-            };
-            let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
-            (
-                StatusCode::PERMANENT_REDIRECT,
-                [(header::LOCATION, format!("https://{host}{port}{path}"))],
-            )
-                .into_response()
-        }
-    };
+    serve_redirect_inner(listener, https_port, acme, None, stop).await
+}
+
+/// Plain-HTTP redirect listener enforcing the gateway's [`Edge`] connection
+/// limits, IP ban list, and idle/header timeouts.
+pub async fn serve_redirect_with_app(
+    app: Arc<App>,
+    listener: std::net::TcpListener,
+    https_port: u16,
+    acme: Option<Arc<crate::acme::Acme>>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    serve_redirect_inner(listener, https_port, acme, Some(app), stop).await
+}
+
+async fn serve_redirect_inner(
+    listener: std::net::TcpListener,
+    https_port: u16,
+    acme: Option<Arc<crate::acme::Acme>>,
+    app: Option<Arc<App>>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    use bytes::Bytes;
+    use http::{Response, StatusCode, header};
+    use http_body_util::Full;
+
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tracing::info!(listen = %listener.local_addr()?, "redirecting HTTP to HTTPS");
-    axum::serve(listener, axum::Router::new().fallback(redirect))
-        .with_graceful_shutdown(stop)
-        .await?;
+    let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+    let mut conns = tokio::task::JoinSet::new();
+    let (cfg, limiter) = match &app {
+        Some(app) => {
+            let edge = &app.config.edge;
+            let limiter = ConnectionLimiter::new(
+                edge.max_connections,
+                edge.max_connections_per_ip,
+                crate::security::ipset::IpSet::parse(
+                    edge.trusted_proxies.iter().map(String::as_str),
+                )?,
+                app.metrics.connections_rejected.clone(),
+            );
+            let mut cfg = h1_server_config(edge);
+            // Redirect listener uses NoopHooks without Connections::sweep, so
+            // it must enforce an explicit per-connection idle timeout.
+            cfg.idle_timeout = Some(Duration::from_millis(edge.idle_timeout_ms.max(1000)));
+            (cfg, limiter)
+        }
+        None => {
+            let edge = Edge::default();
+            let rejected = wafi_common::metrics::IntCounter::new(
+                "wafi_redirect_connections_rejected_total",
+                "Rejected plain-HTTP redirect connections",
+            )?;
+            let limiter = ConnectionLimiter::new(
+                edge.max_connections,
+                edge.max_connections_per_ip,
+                crate::security::ipset::IpSet::default(),
+                rejected,
+            );
+            let mut cfg = h1_server_config(&edge);
+            cfg.idle_timeout = Some(Duration::from_millis(edge.idle_timeout_ms.max(1000)));
+            (cfg, limiter)
+        }
+    };
+    tokio::pin!(stop);
+
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((tcp, peer)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let ip = peer.ip().to_canonical();
+                if let Some(app) = &app
+                    && !app.security.client_ip.is_trusted(ip)
+                    && app.security.state.banned(ip).is_some()
+                {
+                    app.metrics
+                        .connections_closed
+                        .with_label_values(&["banned"])
+                        .inc();
+                    drop(tcp);
+                    continue;
+                }
+                let fd_permit = if let Some(app) = &app {
+                    match app.fd_budget.try_acquire(1) {
+                        Some(p) => Some(p),
+                        None => {
+                            app.metrics
+                                .fd_rejected
+                                .with_label_values(&["http_redirect"])
+                                .inc();
+                            drop(tcp);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(permit) = limiter.try_acquire(ip) else {
+                    drop(tcp);
+                    continue;
+                };
+                crate::upstream_pool::configure_tcp_socket(
+                    &tcp,
+                    crate::upstream_pool::PoolPolicy::default(),
+                );
+                let acme = acme.clone();
+                let drain = drain_rx.clone();
+                conns.spawn(async move {
+                    let _permit = permit;
+                    let _fd_permit = fd_permit;
+                    let _ = wafi_http::h1::server::serve(
+                        tcp,
+                        wafi_http::buf::ConnBuf::new(),
+                        cfg,
+                        drain,
+                        wafi_http::h1::server::NoopHooks,
+                        move |req| {
+                            let acme = acme.clone();
+                            async move {
+                                if let (Some(acme), Some(token)) =
+                                    (&acme, crate::acme::http01_token(req.uri().path()))
+                                    && let Some(answer) = acme.http01(token)
+                                {
+                                    return Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/plain")
+                                        .body(Full::new(Bytes::from(answer)))
+                                        .unwrap();
+                                }
+                                let host = req
+                                    .headers()
+                                    .get(header::HOST)
+                                    .and_then(|h| h.to_str().ok())
+                                    .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string());
+                                let Some(host) = host.filter(|h| {
+                                    !h.is_empty()
+                                        && h.chars()
+                                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                                }) else {
+                                    return Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header(header::CONNECTION, "close")
+                                        .body(Full::new(Bytes::from_static(b"missing or invalid Host")))
+                                        .unwrap();
+                                };
+                                let port = if https_port == 443 {
+                                    String::new()
+                                } else {
+                                    format!(":{https_port}")
+                                };
+                                let path = req
+                                    .uri()
+                                    .path_and_query()
+                                    .map(|p| p.as_str())
+                                    .filter(|p| {
+                                        p.starts_with('/')
+                                            && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
+                                    })
+                                    .unwrap_or("/");
+                                Response::builder()
+                                    .status(StatusCode::PERMANENT_REDIRECT)
+                                    .header(header::LOCATION, format!("https://{host}{port}{path}"))
+                                    .header(header::CONNECTION, "close")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap()
+                            }
+                        },
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+    drop(listener);
+    let _ = drain_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
 }
 
@@ -1088,7 +1131,7 @@ pub fn tls_config(app: &App) -> anyhow::Result<Option<TlsSetup>> {
                 !groups.is_empty() || on_demand.is_some(),
                 "ACME needs [tls] domains, sites with hosts, or on_demand"
             );
-            let acme = crate::acme::Acme::new(tls, groups, app.client.clone())?;
+            let acme = crate::acme::Acme::new(tls, groups, app.client.clone(), app.imds.clone())?;
             acme.spawn();
             tracing::info!("TLS with automatic certificates");
             Some(TlsSetup {
@@ -1230,8 +1273,8 @@ pub async fn serve_public(
         let security = app.security.clone();
         Arc::new(move |ja4, ip| security.refuse_ja4(ja4, ip))
     };
-    let mut builder = Builder::new(TokioExecutor::new());
-    harden(&mut builder, &edge);
+    let h2 = h2_server_config(&edge);
+    let h1 = h1_server_config(&edge);
     let listen = listener.local_addr()?;
     let flooded = app
         .metrics
@@ -1242,12 +1285,13 @@ pub async fn serve_public(
             EdgeAcceptor {
                 inner: $inner,
                 limiter,
+                fd_budget: app.fd_budget.clone(),
+                fd_rejected: app.metrics.fd_rejected.with_label_values(&["public"]),
                 handshake_timeout,
                 ja4: $ja4,
                 connections: app.connections.clone(),
                 refuse,
                 refuse_ja4,
-                flooded,
             }
         };
     }
@@ -1261,7 +1305,9 @@ pub async fn serve_public(
                 service.clone(),
                 listener,
                 acceptor,
-                builder,
+                h1,
+                h2,
+                flooded,
                 header_timeout,
                 stop,
             )
@@ -1283,7 +1329,9 @@ pub async fn serve_public(
                 service.clone(),
                 listener,
                 acceptor,
-                builder,
+                h1,
+                h2,
+                flooded,
                 header_timeout,
                 stop,
             )
@@ -1296,12 +1344,15 @@ pub async fn serve_public(
 /// core, each on a single-threaded runtime of its own thread, taking
 /// connections from the same socket: a connection and the tasks it spawns
 /// (its upstream connections) stay on one core, as with nginx's workers.
+#[allow(clippy::too_many_arguments)]
 async fn accept_loops<A>(
     app: Arc<App>,
     service: crate::PublicService,
     listener: std::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
-    builder: Builder<TokioExecutor>,
+    h1: wafi_http::h1::server::ServerConfig,
+    h2: wafi_http::h2::server::H2ServerConfig,
+    flooded: wafi_common::metrics::IntCounter,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
@@ -1325,7 +1376,9 @@ where
             tls_details,
             listener,
             acceptor,
-            builder,
+            h1,
+            h2,
+            flooded,
             header_timeout,
             stop,
         )
@@ -1335,10 +1388,10 @@ where
     let mut finished = Vec::with_capacity(cores);
     for i in 0..cores {
         let listener = listener.try_clone()?;
-        let (service, acceptor, builder, stop) = (
+        let (service, acceptor, flooded, stop) = (
             service.clone(),
             acceptor.clone(),
-            builder.clone(),
+            flooded.clone(),
             stop.clone(),
         );
         let (done, wait) = tokio::sync::oneshot::channel();
@@ -1357,7 +1410,9 @@ where
                                 tls_details,
                                 listener,
                                 acceptor,
-                                builder,
+                                h1,
+                                h2,
+                                flooded,
                                 header_timeout,
                                 stop,
                             )
@@ -1396,12 +1451,185 @@ pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Pre-format and promote the canonical peer IP once per TCP connection so
+/// per-request `X-Forwarded-For` / `X-Real-IP` insertion clones a shared
+/// refcounted `HeaderValue` with zero formatting or heap allocation.
+fn peer_ip_header(peer: SocketAddr) -> Option<http::HeaderValue> {
+    let mut buf = [0u8; 64];
+    let len = {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(cursor, "{}", peer.ip().to_canonical());
+        cursor.position() as usize
+    };
+    let val = http::HeaderValue::from_bytes(&buf[..len]).ok()?;
+    let _promoted = val.clone();
+    Some(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_h1<S>(
+    stream: GuardedStream<S>,
+    read_buf: wafi_http::buf::ConnBuf,
+    peer: SocketAddr,
+    tls: Option<Arc<TlsInfo>>,
+    public: crate::PublicService,
+    cfg: wafi_http::h1::server::ServerConfig,
+    drain: tokio::sync::watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let hooks = EdgeH1Hooks {
+        activity: stream.activity.activity.clone(),
+    };
+    let peer_ip = peer_ip_header(peer);
+    let _ = wafi_http::h1::server::serve(stream, read_buf, cfg, drain, hooks, move |req| {
+        let public = public.clone();
+        let tls = tls.clone();
+        let peer_ip = peer_ip.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let body = match body {
+                wafi_http::h1::server::ServerBody::Empty => wafi_http::Body::empty(),
+                wafi_http::h1::server::ServerBody::Full(Some(b)) => wafi_http::Body::from(b),
+                wafi_http::h1::server::ServerBody::Full(None) => wafi_http::Body::empty(),
+                stream => wafi_http::Body::new(stream),
+            };
+            let mut req = http::Request::from_parts(parts, body);
+            if let Some(tls) = tls {
+                req.extensions_mut().insert(tls);
+            }
+            match &public {
+                crate::PublicService::Direct(gw) => {
+                    crate::serve_request_direct(gw.clone(), peer, peer_ip, req).await
+                }
+                crate::PublicService::Router(router) => {
+                    req.extensions_mut()
+                        .insert(wafi_http::router::ConnectInfo(peer));
+                    router.call(req).await
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_h2<S>(
+    stream: GuardedStream<S>,
+    prefix: &[u8],
+    flooded: wafi_common::metrics::IntCounter,
+    peer: SocketAddr,
+    tls: Option<Arc<TlsInfo>>,
+    public: crate::PublicService,
+    cfg: wafi_http::h2::server::H2ServerConfig,
+    drain: tokio::sync::watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let activity = stream.activity.activity.clone();
+    let served = activity.clone();
+    let hooks = EdgeH2Hooks { activity, flooded };
+    let peer_ip = peer_ip_header(peer);
+    let _ = wafi_http::h2::server::serve(stream, prefix, cfg, drain, hooks, move |req| {
+        let public = public.clone();
+        let tls = tls.clone();
+        let served = served.clone();
+        let peer_ip = peer_ip.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let body = if http_body::Body::is_end_stream(&body) {
+                wafi_http::Body::empty()
+            } else {
+                wafi_http::Body::new(body)
+            };
+            let mut req = http::Request::from_parts(parts, body);
+            if let Some(tls) = tls {
+                req.extensions_mut().insert(tls);
+            }
+            if let Some(fingerprint) = served.h2_fingerprint.get() {
+                req.extensions_mut()
+                    .insert(H2Fingerprint(fingerprint.clone()));
+            }
+            match &public {
+                crate::PublicService::Direct(gw) => {
+                    crate::serve_request_direct(gw.clone(), peer, peer_ip, req).await
+                }
+                crate::PublicService::Router(router) => {
+                    req.extensions_mut()
+                        .insert(wafi_http::router::ConnectInfo(peer));
+                    router.call(req).await
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// Sniff cleartext or non-ALPN connections for HTTP/2 prior knowledge
+/// (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`). HTTP/1.1 requests mismatch on byte 0
+/// or 1 and pass the already-buffered bytes straight to `wafi_http::h1::server`
+/// with zero extra reads or copies.
+async fn sniff_h2_or_h1<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    header_timeout: Duration,
+    drain: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<(bool, wafi_http::buf::ConnBuf)> {
+    let mut buf = wafi_http::buf::ConnBuf::new();
+    let mut deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let filled = buf.filled();
+        let cmp = filled.len().min(H2_PREFACE.len());
+        if filled[..cmp] != H2_PREFACE[..cmp] {
+            return Some((false, buf));
+        }
+        if filled.len() >= H2_PREFACE.len() {
+            return Some((true, buf));
+        }
+        if !filled.is_empty() && deadline.is_none() {
+            deadline = Some(tokio::time::Instant::now() + header_timeout);
+        }
+
+        let read_res = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, buf.read_more(stream, 4096)).await {
+                Ok(r) => r,
+                Err(_) => return None,
+            },
+            None => {
+                if *drain.borrow_and_update() {
+                    deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE + header_timeout);
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    r = buf.read_more(stream, 4096) => r,
+                    changed = drain.changed() => {
+                        if changed.is_ok() && *drain.borrow() {
+                            deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE + header_timeout);
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+
+        match read_res {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn accept_loop<A>(
     public: crate::PublicService,
     tls_details: bool,
     listener: tokio::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
-    builder: Builder<TokioExecutor>,
+    h1: wafi_http::h1::server::ServerConfig,
+    h2: wafi_http::h2::server::H2ServerConfig,
+    flooded: wafi_common::metrics::IntCounter,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
@@ -1410,7 +1638,6 @@ where
     A::Future: Send + 'static,
     A::Stream: AsyncRead + AsyncWrite + Unpin + Send + ConnInfo + 'static,
 {
-    let builder = Arc::new(builder);
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
     let stopped = until_set(stop);
@@ -1429,87 +1656,57 @@ where
                         continue;
                     }
                 };
-                let (acceptor, public, builder) = (acceptor.clone(), public.clone(), builder.clone());
-                let drain = drain_rx.clone();
+                let (acceptor, public, flooded) =
+                    (acceptor.clone(), public.clone(), flooded.clone());
+                let mut drain = drain_rx.clone();
                 connections.spawn(async move {
-                    let stream = match acceptor.accept(tcp, ()).await {
+                    let mut stream = match acceptor.accept(tcp, ()).await {
                         Ok((stream, _)) => stream,
                         Err(e) => {
                             tracing::debug!(%peer, error = %e, "connection refused or handshake failed");
                             return;
                         }
                     };
-                    let activity = stream.activity.activity.clone();
                     let tls = stream.tls.clone().filter(|_| tls_details);
-                    let draining = Arc::new(AtomicBool::new(false));
-                    let closing = draining.clone();
-                    let served = activity.clone();
-                    let service = tower::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-                        req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
-                        if let Some(tls) = &tls {
-                            req.extensions_mut().insert(tls.clone());
+                    match stream.alpn() {
+                        Some(b"http/1.1") => {
+                            serve_h1(
+                                stream,
+                                wafi_http::buf::ConnBuf::new(),
+                                peer,
+                                tls,
+                                public,
+                                h1,
+                                drain,
+                            )
+                            .await;
                         }
-                        let http1 = req.version() < axum::http::Version::HTTP_2;
-                        if !http1 && let Some(fingerprint) = served.h2_fingerprint.get() {
-                            req.extensions_mut().insert(H2Fingerprint(fingerprint.clone()));
+                        Some(b"h2") => {
+                            serve_h2(stream, &[], flooded, peer, tls, public, h2, drain).await;
                         }
-                        Tracked::start(&served);
-                        let response = match &public {
-                            crate::PublicService::Router(router) => {
-                                futures_util::future::Either::Left(tower::ServiceExt::oneshot(router.clone(), req))
+                        _ => {
+                            let Some((is_h2, buf)) =
+                                sniff_h2_or_h1(&mut stream, header_timeout, &mut drain).await
+                            else {
+                                return;
+                            };
+                            if is_h2 {
+                                serve_h2(
+                                    stream,
+                                    buf.filled(),
+                                    flooded,
+                                    peer,
+                                    tls,
+                                    public,
+                                    h2,
+                                    drain,
+                                )
+                                .await;
+                            } else {
+                                serve_h1(stream, buf, peer, tls, public, h1, drain).await;
                             }
-                            // One box for the whole pipeline.
-                            crate::PublicService::Direct(gw) => futures_util::future::Either::Right(Box::pin(
-                                futures_util::FutureExt::map(
-                                    crate::serve_request(gw.clone(), peer, req.map(axum::body::Body::new)),
-                                    Ok::<_, std::convert::Infallible>,
-                                ),
-                            )),
-                        };
-                        let (closing, activity) = (closing.clone(), served.clone());
-                        async move {
-                            let mut response = response.await?;
-                            if http1 && closing.load(Ordering::Acquire) {
-                                response.headers_mut().insert(
-                                    axum::http::header::CONNECTION,
-                                    axum::http::HeaderValue::from_static("close"),
-                                );
-                            }
-                            if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
-                                activity.upgraded.store(true, Ordering::Release);
-                            }
-                            let (parts, body) = response.into_parts();
-                            let body = Tracked::new(activity, body, http1);
-                            Ok::<_, std::convert::Infallible>(axum::http::Response::from_parts(parts, body))
                         }
-                    });
-                    let service = hyper_util::service::TowerToHyperService::new(service);
-                    let conn = builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service);
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        _ = conn.as_mut() => return,
-                        _ = until_set(drain) => {}
                     }
-                    // Draining: HTTP/1 responses ask clients to reconnect
-                    // (to the successor) for a while.
-                    draining.store(true, Ordering::Release);
-                    tokio::select! {
-                        _ = conn.as_mut() => return,
-                        _ = tokio::time::sleep(DRAIN_GRACE) => {}
-                    }
-                    // A connection accepted just before has its request in
-                    // flight: serve it before closing.
-                    let first_request = async {
-                        while activity.requests.load(Ordering::Acquire) == 0 {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    };
-                    tokio::select! {
-                        _ = conn.as_mut() => return,
-                        _ = tokio::time::timeout(header_timeout, first_request) => {}
-                    }
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
                 });
             }
         }
@@ -1538,23 +1735,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn frame(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
-        let len = payload.len() as u32;
-        let mut f = vec![
-            (len >> 16) as u8,
-            (len >> 8) as u8,
-            len as u8,
-            kind,
-            flags,
-            0,
-            0,
-            0,
-            1,
-        ];
-        f.extend_from_slice(payload);
-        f
-    }
 
     #[test]
     fn x25519_shares_are_taken_without_a_retry() {
@@ -1622,71 +1802,44 @@ mod tests {
         );
     }
 
-    #[test]
-    fn h2_fingerprints_are_read_as_they_pass() {
-        let on_stream = |kind: u8, flags: u8, stream: u32, payload: &[u8]| {
-            let len = payload.len() as u32;
-            let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags];
-            f.extend_from_slice(&stream.to_be_bytes());
-            f.extend_from_slice(payload);
-            f
-        };
-        let settings: Vec<u8> = [(1u16, 65536u32), (2, 0), (4, 6291456), (6, 262144)]
-            .iter()
-            .flat_map(|(id, v)| id.to_be_bytes().into_iter().chain(v.to_be_bytes()))
-            .collect();
-        let mut stream = H2_PREFACE.to_vec();
-        stream.extend(on_stream(4, 0, 0, &settings));
-        stream.extend(on_stream(8, 0, 0, &15663105u32.to_be_bytes()));
-        stream.extend(on_stream(1, 4, 1, b"headers"));
-        // Fed a few bytes at a time, as reads come.
-        let mut meter = H2Meter::new();
-        assert!(stream.chunks(5).all(|c| meter.feed(c)));
-        assert_eq!(
-            meter.fingerprint.ready.as_deref(),
-            Some("1:65536;2:0;4:6291456;6:262144|15663105")
-        );
-        // Without a connection WINDOW_UPDATE before the first request.
-        let mut stream = H2_PREFACE.to_vec();
-        stream.extend(on_stream(4, 0, 0, &settings[..12]));
-        stream.extend(on_stream(1, 4, 1, b"h"));
-        let mut meter = H2Meter::new();
-        assert!(meter.feed(&stream));
-        assert_eq!(meter.fingerprint.ready.as_deref(), Some("1:65536;2:0|00"));
-        // HTTP/1: none.
-        let mut meter = H2Meter::new();
-        assert!(meter.feed(b"GET / HTTP/1.1\r\n\r\n"));
-        assert!(!meter.active());
-        assert!(meter.fingerprint.ready.is_none());
-    }
+    #[tokio::test]
+    async fn pass14_redirect_listener_closes_connection_after_308() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn h2_control_floods_are_detected() {
-        // A PING flood trips the meter, however the bytes are split.
-        let mut stream = H2_PREFACE.to_vec();
-        for _ in 0..600 {
-            stream.extend(frame(6, 0, &[0; 8]));
-        }
-        let mut meter = H2Meter::new();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let _ = serve_redirect(std_listener, 443, None, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /hello?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut resp))
+            .await
+            .expect("redirect listener must close the connection cleanly")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 308"), "got: {text}");
         assert!(
-            !stream.chunks(7).all(|c| meter.feed(c)),
-            "PING flood not detected"
+            text.to_ascii_lowercase().contains("connection: close"),
+            "redirect response must include Connection: close: {text}"
+        );
+        assert!(
+            text.contains("location: https://example.com/hello?x=1")
+                || text.contains("Location: https://example.com/hello?x=1"),
+            "missing HTTPS redirect Location: {text}"
         );
 
-        // Acknowledgements, WINDOW_UPDATEs and real data do not count.
-        let mut stream = H2_PREFACE.to_vec();
-        for _ in 0..5_000 {
-            stream.extend(frame(4, 1, &[]));
-            stream.extend(frame(8, 0, &[0, 0, 0x10, 0]));
-            stream.extend(frame(0, 0, &[b'x'; 100]));
-        }
-        let mut meter = H2Meter::new();
-        assert!(stream.chunks(1000).all(|c| meter.feed(c)));
-
-        // Not HTTP/2: the meter stands aside.
-        let mut meter = H2Meter::new();
-        assert!(meter.feed(b"GET / HTTP/1.1\r\n\r\n"));
-        assert!(matches!(meter.state, MeterState::Off));
-        assert!(meter.feed(&frame(6, 0, &[0; 8]).repeat(10_000)));
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }

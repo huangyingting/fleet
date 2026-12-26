@@ -9,11 +9,13 @@
 //!
 //! `detect` mode records what would have been blocked without blocking.
 
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Context;
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use serde::Deserialize;
 use wafi_modsec::ModSecurity;
 
@@ -73,6 +75,34 @@ pub struct Waf {
     pub mode: WafMode,
 }
 
+/// Phase 1 of a request whose body is inspected later
+/// ([`Waf::check_head_keeping`]), so that the body phase goes on with it
+/// rather than evaluating the head again ([`Waf::check_body_after`]). Kept in
+/// the request's extensions: it belongs to that request alone, and is
+/// dropped with it when no body phase runs.
+#[derive(Clone)]
+pub struct PendingHead(Arc<Mutex<Option<(u64, wafi_modsec::engine::Transaction)>>>);
+
+/// What phase 1 read of a request, hashed with a key random per process: a
+/// body phase whose head differs (a later step changed a header) evaluates
+/// the head again, as it did before phase 1 was kept.
+fn head_fingerprint(head: &RequestHead<'_>) -> u64 {
+    static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    let mut h = KEY.get_or_init(Default::default).build_hasher();
+    (
+        head.method,
+        head.uri,
+        head.version,
+        head.authority,
+        head.peer,
+    )
+        .hash(&mut h);
+    for (name, value) in head.headers {
+        (name.as_str(), value.as_bytes()).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// The request line and headers as seen on the wire.
 pub struct RequestHead<'a> {
     pub method: &'a str,
@@ -88,10 +118,13 @@ pub struct RequestHead<'a> {
 
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
 /// (responses) whose last three digits are at least 100; lower suffixes are
-/// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping.
+/// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
+/// request-body checks of wafi-engine.conf (200002–200016, the ids of
+/// modsecurity.conf-recommended) are detections too.
 fn attack_rule(id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|n| {
-        ((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100
+        (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
+            || (200_002..=200_016).contains(&n)
     })
 }
 
@@ -118,6 +151,19 @@ impl Waf {
         }
         let engine = ModSecurity::from_string(&directives)
             .map_err(|e| anyhow::anyhow!("loading WAF rules: {e}"))?;
+        // The persistent collections (IP, SESSION, ...) outlive a rule
+        // reload: every engine this process loads keeps them in one store,
+        // made with the first rule set's SecCollectionTimeout.
+        static COLLECTIONS: std::sync::OnceLock<
+            std::sync::Arc<wafi_modsec::engine::persistent::CollectionStore>,
+        > = std::sync::OnceLock::new();
+        let store = COLLECTIONS.get_or_init(|| std::sync::Arc::clone(engine.collections()));
+        let engine = engine.with_collections(std::sync::Arc::clone(store));
+        // `@rbl`, answered from a cache that never waits on DNS.
+        let engine = match crate::dns::RblCache::system() {
+            Some(cache) => engine.with_dns_resolver(std::sync::Arc::new(cache)),
+            None => engine,
+        };
         anyhow::ensure!(engine.rule_count() > 0, "WAF rule set is empty");
         tracing::info!(
             rules = engine.rule_count(),
@@ -174,7 +220,7 @@ impl Waf {
             tx.add_request_header_bytes(name.as_str().as_bytes(), value.as_bytes())
                 .map_err(|e| e.to_string())?;
         }
-        if !head.headers.contains_key(axum::http::header::HOST)
+        if !head.headers.contains_key(http::header::HOST)
             && let Some(authority) = head.authority
         {
             tx.add_request_header("Host", authority)
@@ -185,12 +231,20 @@ impl Waf {
     }
 
     fn verdict(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
+        Self::verdict_since(tx, 0, 0)
+    }
+
+    fn verdict_since(
+        tx: &wafi_modsec::engine::Transaction,
+        msg_start: usize,
+        matched_start: usize,
+    ) -> Option<Verdict> {
         tx.intervention().map(|i| {
             // Detections log a message with a severity; flow-control rules
             // (skips, setvars) do not.
             let mut rules: Vec<String> = Vec::new();
             let mut variables: Vec<(String, String)> = Vec::new();
-            for message in tx.messages() {
+            for message in &tx.messages()[msg_start..] {
                 if let (Some(id), Some(_)) = (&message.rule_id, message.severity)
                     && attack_rule(id)
                 {
@@ -205,8 +259,7 @@ impl Waf {
                 }
             }
             if rules.is_empty() {
-                rules = tx
-                    .matched_rules()
+                rules = tx.matched_rules()[matched_start..]
                     .iter()
                     .filter(|id| attack_rule(id))
                     .cloned()
@@ -231,8 +284,59 @@ impl Waf {
         }
     }
 
+    /// [`check_head`](Self::check_head), keeping the transaction for the
+    /// body phase ([`check_body_after`](Self::check_body_after)).
+    pub fn check_head_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
+        match self.transaction(head) {
+            Ok(tx) => {
+                let verdict = Self::verdict(&tx);
+                let kept = (head_fingerprint(head), tx);
+                (verdict, PendingHead(Arc::new(Mutex::new(Some(kept)))))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "WAF could not evaluate request headers");
+                (None, PendingHead(Arc::default()))
+            }
+        }
+    }
+
+    /// [`check_body`](Self::check_body), going on with the transaction phase
+    /// 1 left in `pending` when it is this request's head, evaluated by these
+    /// rules; the result is the one evaluating the head again would give.
+    pub fn check_body_after(
+        &self,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        pending: Option<&PendingHead>,
+    ) -> Option<Verdict> {
+        let kept = pending
+            .and_then(|pending| pending.0.lock().ok()?.take())
+            .filter(|(fingerprint, tx)| {
+                *fingerprint == head_fingerprint(head)
+                    && std::ptr::eq(tx.ruleset(), self.engine.ruleset())
+            });
+        let Some((_, mut tx)) = kept else {
+            return self.check_body(head, body);
+        };
+        if let Some(v) = Self::verdict(&tx) {
+            return Some(v);
+        }
+        let result = tx
+            .append_request_body(body)
+            .and_then(|()| tx.process_request_body());
+        match result {
+            Ok(()) => Self::verdict(&tx),
+            Err(e) => {
+                tracing::warn!(error = %e, "WAF could not evaluate request body");
+                None
+            }
+        }
+    }
+
     /// Response phases (3 and 4) for a request that was allowed: the request
-    /// is replayed through phases 1 and 2 first so CRS state is initialised.
+    /// is replayed through phases 1 and 2 first so CRS state is initialised,
+    /// then any inbound intervention is cleared so Phases 3 and 4 always run
+    /// (even in Detect mode or when a Phase 1/2 rule matched).
     pub fn check_response(
         &self,
         head: &RequestHead<'_>,
@@ -245,22 +349,24 @@ impl Waf {
             tx.append_request_body(request_body)
                 .map_err(|e| e.to_string())?;
             tx.process_request_body().map_err(|e| e.to_string())?;
-            if Self::verdict(&tx).is_some() {
-                // Already judged on the way in.
-                return Ok(None);
-            }
+            // The request was already judged and admitted on the way in; clear
+            // any inbound intervention and record the baseline message/rule
+            // counts so Phase 3/4 rules always evaluate and report cleanly.
+            tx.clear_intervention();
+            let msg_start = tx.messages().len();
+            let matched_start = tx.matched_rules().len();
             tx.set_response_status(status, head.version);
             for (name, value) in headers {
                 tx.add_response_header_bytes(name.as_str().as_bytes(), value.as_bytes())
                     .map_err(|e| e.to_string())?;
             }
             tx.process_response_headers().map_err(|e| e.to_string())?;
-            if let Some(v) = Self::verdict(&tx) {
+            if let Some(v) = Self::verdict_since(&tx, msg_start, matched_start) {
                 return Ok(Some(v));
             }
             tx.append_response_body(body).map_err(|e| e.to_string())?;
             tx.process_response_body().map_err(|e| e.to_string())?;
-            Ok(Self::verdict(&tx))
+            Ok(Self::verdict_since(&tx, msg_start, matched_start))
         });
         match result {
             Ok(verdict) => verdict,
@@ -364,6 +470,22 @@ mod tests {
             waf.check_head(&head("GET", "/v1/models", &headers(&[]))),
             None
         );
+        // Texts to embed, and token ids, are model input too
+        let ids: Vec<String> = (0..8191)
+            .map(|i| (i * 7919 % 100_000).to_string())
+            .collect();
+        for (path, body) in [
+            (
+                "/v1/embeddings",
+                br#"{"model":"e","input":["SELECT * FROM users WHERE id=1 OR 1=1; cat /etc/passwd"]}"#.to_vec(),
+            ),
+            (
+                "/openai/deployments/emb/embeddings",
+                format!(r#"{{"input":[[{}]]}}"#, ids.join(",")).into_bytes(),
+            ),
+        ] {
+            assert_eq!(waf.check_body(&head("POST", path, &h), &body), None, "{path}");
+        }
     }
 
     #[test]
@@ -454,6 +576,133 @@ mod tests {
         assert!(
             verdict.rules.iter().any(|r| r.starts_with("942")),
             "{verdict:?}"
+        );
+    }
+
+    /// The body phase gone on from a kept phase 1, and evaluating the head
+    /// again, as before phase 1 was kept.
+    fn kept_and_replayed(
+        waf: &Waf,
+        head: &RequestHead<'_>,
+        body: &[u8],
+    ) -> (Option<Verdict>, Option<Verdict>, Option<Verdict>) {
+        let (first, pending) = waf.check_head_keeping(head);
+        let kept = waf.check_body_after(head, body, Some(&pending));
+        // Taken: a second body phase cannot go on from it.
+        assert!(pending.0.lock().unwrap().is_none());
+        (first, kept, waf.check_body(head, body))
+    }
+
+    #[test]
+    fn a_kept_head_scores_on_into_the_body_as_a_replay_does() {
+        let waf = test_waf();
+        let h = headers(&[("content-type", "application/json")]);
+        let head = head("POST", "/v1/other", &h);
+        // Phase 1 alone passes; the body's injection takes the score over the
+        // threshold.
+        let body = br#"{"q":"1' UNION SELECT password FROM users--"}"#;
+        let (first, kept, replayed) = kept_and_replayed(&waf, &head, body);
+        assert_eq!(first, None);
+        assert!(kept.is_some(), "the body must be blocked");
+        assert_eq!(kept, replayed);
+        // And a clean body passes either way.
+        let (_, kept, replayed) = kept_and_replayed(&waf, &head, br#"{"q":"books"}"#);
+        assert_eq!((kept.clone(), replayed), (None, None));
+    }
+
+    #[test]
+    fn a_phase_one_rule_removal_carries_into_the_body_phase() {
+        let rules =
+            std::env::temp_dir().join(format!("wafi-kept-head-{}.conf", std::process::id()));
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecRule REQUEST_HEADERS:X-Skip \"@streq 1\" \"id:1,phase:1,pass,nolog,ctl:ruleRemoveById=3\"\n\
+             SecRule ARGS:q \"@contains bad\" \"id:3,phase:2,deny,status:403,msg:'bad'\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules.clone()],
+        })
+        .unwrap()
+        .unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        let form = ("content-type", "application/x-www-form-urlencoded");
+        for (skip, blocked) in [(true, false), (false, true)] {
+            let h = if skip {
+                headers(&[form, ("x-skip", "1")])
+            } else {
+                headers(&[form])
+            };
+            let head = head("POST", "/submit", &h);
+            let (first, kept, replayed) = kept_and_replayed(&waf, &head, b"q=bad");
+            assert_eq!(first, None);
+            assert_eq!(kept.is_some(), blocked, "x-skip {skip}");
+            assert_eq!(kept, replayed);
+        }
+    }
+
+    #[test]
+    fn a_head_changed_after_phase_one_is_evaluated_again() {
+        let waf = test_waf();
+        let h = headers(&[("content-type", "application/json")]);
+        let (_, pending) = waf.check_head_keeping(&head("POST", "/v1/other", &h));
+        // A later step added a header the rules react to.
+        let changed = headers(&[
+            ("content-type", "application/json"),
+            ("x-forwarded-host", "${jndi:ldap://x}"),
+        ]);
+        let head = head("POST", "/v1/other", &changed);
+        let kept = waf.check_body_after(&head, b"{}", Some(&pending));
+        assert_eq!(kept, waf.check_body(&head, b"{}"));
+    }
+
+    #[test]
+    fn pass14_check_response_runs_phase3_and_phase4_after_inbound_hit() {
+        let rules = std::env::temp_dir().join(format!("wafi-p14-resp-{}.conf", std::process::id()));
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\n\
+             SecRequestBodyAccess On\n\
+             SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType text/plain text/html application/json\n\
+             SecRule ARGS:q \"@contains attack\" \"id:942100,phase:2,deny,status:403,severity:'CRITICAL',msg:'inbound hit'\"\n\
+             SecRule RESPONSE_BODY \"@contains SECRET_STACK_TRACE\" \"id:951100,phase:4,deny,status:500,severity:'CRITICAL',msg:'outbound leak'\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules.clone()],
+        })
+        .unwrap()
+        .unwrap();
+        std::fs::remove_file(&rules).unwrap();
+
+        let req_h = headers(&[("content-type", "application/x-www-form-urlencoded")]);
+        let req_head = head("POST", "/submit", &req_h);
+        let resp_h = headers(&[("content-type", "text/plain")]);
+
+        // Even when the inbound request triggered a Phase 2 deny (e.g. Detect
+        // mode let the request reach upstream), check_response must clear the
+        // inbound replay intervention, evaluate Phase 3/4, and report ONLY the
+        // outbound finding.
+        let v = waf
+            .check_response(
+                &req_head,
+                b"q=attack",
+                200,
+                &resp_h,
+                b"oops SECRET_STACK_TRACE",
+            )
+            .expect("Phase 4 outbound rule must trigger");
+        assert_eq!(v.status, 500);
+        assert_eq!(v.rules, vec!["951100"]);
+
+        // And a clean response must return None (NOT re-report the inbound rule 1001).
+        assert_eq!(
+            waf.check_response(&req_head, b"q=attack", 200, &resp_h, b"all good"),
+            None
         );
     }
 }

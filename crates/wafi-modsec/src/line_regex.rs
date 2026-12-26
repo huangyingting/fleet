@@ -1,8 +1,14 @@
 //! Patterns compiled with PCRE's MULTILINE flag, as ModSecurity v3 compiles
 //! `@rx` and regex key selections (`Utils::Regex` in `src/utils/regex.cc`).
 
-use regex::bytes::{CaptureLocations, Captures, Match, Regex, RegexBuilder};
+use regex_automata::meta::{self, Regex};
+use regex_automata::util::captures::Captures;
+use regex_automata::util::syntax;
+use regex_automata::{Input, MatchKind, PatternID};
 use regex_syntax::hir::{Hir, HirKind, Look};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// The flags a pattern is parsed and compiled with, besides the DOTALL and
 /// MULTILINE that `Utils::Regex` always sets. One value configures both the
@@ -28,15 +34,173 @@ impl Syntax {
             .map_err(|error| regex::Error::Syntax(error.to_string()))
     }
 
-    /// A builder for `pattern`, compiled as it is parsed, but for multi-line,
-    /// which [`LineRegex::build`] sets per program.
-    fn builder(self, pattern: &str) -> RegexBuilder {
-        let mut builder = RegexBuilder::new(pattern);
-        builder
+    /// `pattern` compiled as it is parsed, but for multi-line, which
+    /// [`LineRegex::build`] sets per program: as the `regex` crate compiles
+    /// a `bytes::Regex` (its `Builder::build_one_bytes`, with its default
+    /// limits).
+    fn build(self, pattern: &str, multi_line: bool) -> Result<Searcher, regex::Error> {
+        let config = meta::Config::new()
+            .nfa_size_limit(Some(10 * (1 << 20)))
+            .hybrid_cache_capacity(2 * (1 << 20))
+            .match_kind(MatchKind::LeftmostFirst)
+            .utf8_empty(false);
+        let syntax = syntax::Config::new()
             .unicode(self.unicode)
             .case_insensitive(self.case_insensitive)
-            .dot_matches_new_line(true);
-        builder
+            .dot_matches_new_line(true)
+            .multi_line(multi_line)
+            .utf8(false);
+        meta::Builder::new()
+            .configure(config)
+            .syntax(syntax)
+            .build(pattern)
+            .map(Searcher::new)
+            // As the `regex` crate reports it (`Error::from_meta_build_error`)
+            .map_err(|error| match error.size_limit() {
+                Some(limit) => regex::Error::CompiledTooBig(limit),
+                None => regex::Error::Syntax(match error.syntax_error() {
+                    Some(syntax) => syntax.to_string(),
+                    None => error.to_string(),
+                }),
+            })
+    }
+}
+
+/// A compiled program with the room its searches need kept per thread.
+///
+/// A `regex` crate regex keeps that room (a `meta::Cache`) in a pool that
+/// serves the first thread to search without locking and every other one
+/// through a mutex; the gateway runs a thread per core, all searching the
+/// same rules. Here each thread keeps a cache of its own for every program,
+/// in a table indexed by the program's [`CacheSlot`].
+#[derive(Debug)]
+struct Searcher {
+    regex: Regex,
+    slot: CacheSlot,
+}
+
+/// Where a [`Searcher`]'s cache is in each thread's table, and the number
+/// telling this searcher from an earlier one that had the same index.
+#[derive(Debug)]
+struct CacheSlot {
+    index: usize,
+    id: u64,
+}
+
+/// Indexes of the searchers dropped, for new ones; and how many there are.
+static FREE_SLOTS: Mutex<(Vec<usize>, usize)> = Mutex::new((Vec::new(), 0));
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A thread's cache for a slot, with the id of the searcher it was made for.
+type SlotCache = (u64, meta::Cache);
+
+thread_local! {
+    /// This thread's caches, by slot index, with the id of the searcher each
+    /// was made for.
+    static CACHES: RefCell<Vec<Option<Box<SlotCache>>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl CacheSlot {
+    fn new() -> Self {
+        let mut free = FREE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let index = free.0.pop().unwrap_or_else(|| {
+            free.1 += 1;
+            free.1 - 1
+        });
+        Self {
+            index,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl Drop for CacheSlot {
+    fn drop(&mut self) {
+        // A thread's cache for this index is replaced when another searcher
+        // with it first searches there, as the id differs.
+        FREE_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .push(self.index);
+    }
+}
+
+impl Searcher {
+    fn new(regex: Regex) -> Self {
+        Self {
+            regex,
+            slot: CacheSlot::new(),
+        }
+    }
+
+    /// `search` with this thread's cache for this program.
+    #[inline]
+    fn with_cache<R>(&self, search: impl FnOnce(&Regex, &mut meta::Cache) -> R) -> R {
+        let mut search = Some(search);
+        let found = CACHES.try_with(|caches| {
+            // A search does not search again, so the table is free; but
+            // should it not be, the search makes a cache of its own below.
+            let mut caches = caches.try_borrow_mut().ok()?;
+            let CacheSlot { index, id } = self.slot;
+            if caches.len() <= index {
+                caches.resize_with(index + 1, || None);
+            }
+            let entry = &mut caches[index];
+            if entry.as_ref().is_none_or(|entry| entry.0 != id) {
+                *entry = Some(Box::new((id, self.regex.create_cache())));
+            }
+            let cache = &mut entry.as_mut()?.1;
+            search.take().map(|search| search(&self.regex, cache))
+        });
+        match (found, search) {
+            (Ok(Some(result)), _) => result,
+            (_, Some(search)) => search(&self.regex, &mut self.regex.create_cache()),
+            (_, None) => unreachable!("a search that ran returned"),
+        }
+    }
+}
+
+/// A match: where it is in its haystack.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Found<'h> {
+    haystack: &'h [u8],
+    start: usize,
+    end: usize,
+}
+
+impl<'h> Found<'h> {
+    #[inline]
+    pub(crate) fn start(&self) -> usize {
+        self.start
+    }
+
+    #[inline]
+    pub(crate) fn end(&self) -> usize {
+        self.end
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &'h [u8] {
+        &self.haystack[self.start..self.end]
+    }
+}
+
+/// Room for the groups of a match, as the `regex` crate's
+/// `CaptureLocations`.
+pub(crate) struct CaptureLocations(Captures);
+
+impl CaptureLocations {
+    /// The number of groups, the whole match included.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.group_info().group_len(PatternID::ZERO)
+    }
+
+    /// Where group `i` is, if it took part in the match.
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> Option<(usize, usize)> {
+        self.0.get_group(i).map(|span| (span.start, span.end))
     }
 }
 
@@ -162,9 +326,9 @@ fn matches_empty_after_final_newline(hir: &Hir) -> bool {
 #[derive(Debug)]
 pub(crate) struct LineRegex {
     /// The pattern without multi-line, for a haystack without a line feed.
-    whole: Regex,
+    whole: Searcher,
     /// The pattern with multi-line, for a pattern with a line anchor.
-    lines: Option<Regex>,
+    lines: Option<Searcher>,
     final_caret: FinalCaret,
 }
 
@@ -183,13 +347,12 @@ impl LineRegex {
         syntax: Syntax,
         anchors: LineAnchors,
     ) -> Result<Self, regex::Error> {
-        let mut builder = syntax.builder(pattern);
         let lines = if anchors.anchors_lines {
-            Some(builder.multi_line(true).build()?)
+            Some(syntax.build(pattern, true)?)
         } else {
             None
         };
-        let whole = builder.multi_line(false).build()?;
+        let whole = syntax.build(pattern, false)?;
         Ok(Self {
             whole,
             lines,
@@ -200,8 +363,14 @@ impl LineRegex {
     /// The program that matches `haystack` as PCRE's multi-line pattern does.
     #[inline]
     pub(crate) fn for_haystack(&self, haystack: &[u8]) -> Program<'_> {
+        self.for_lines(self.lines.is_some() && memchr::memchr(b'\n', haystack).is_some())
+    }
+
+    /// The program for a haystack that holds a line feed, or does not.
+    #[inline]
+    pub(crate) fn for_lines(&self, line_feed: bool) -> Program<'_> {
         match &self.lines {
-            Some(lines) if memchr::memchr(b'\n', haystack).is_some() => Program {
+            Some(lines) if line_feed => Program {
                 regex: lines,
                 empty_final_line_not_pcre: matches!(
                     self.final_caret,
@@ -221,7 +390,7 @@ impl LineRegex {
 /// A [`LineRegex`]'s program for one haystack, or for a suffix of it: a
 /// suffix has a line feed only if the haystack has, and ends where it ends.
 pub(crate) struct Program<'r> {
-    regex: &'r Regex,
+    regex: &'r Searcher,
     /// Whether a match the `regex` crate finds empty at the end of a haystack
     /// ending in a line feed is not PCRE's: there only a `^` lets the pattern
     /// match empty (see [`Program::find`]).
@@ -232,7 +401,7 @@ impl Program<'_> {
     /// The number of groups, the whole match included.
     #[inline]
     pub(crate) fn captures_len(&self) -> usize {
-        self.regex.captures_len()
+        self.regex.regex.group_info().group_len(PatternID::ZERO)
     }
 
     /// Whether the pattern matches `haystack`.
@@ -241,7 +410,10 @@ impl Program<'_> {
         if self.empty_final_line_not_pcre {
             self.find(haystack).is_some()
         } else {
-            self.regex.is_match(haystack)
+            // What `Regex::is_match` asks of the regex
+            let input = Input::new(haystack).earliest(true);
+            self.regex
+                .with_cache(|regex, cache| regex.search_half_with(cache, &input).is_some())
         }
     }
 
@@ -266,23 +438,29 @@ impl Program<'_> {
     /// crate does. A pattern where that `^` follows a consumed byte (`\n^`)
     /// can still match where PCRE does not.
     #[inline]
-    pub(crate) fn find<'h>(&self, haystack: &'h [u8]) -> Option<Match<'h>> {
+    pub(crate) fn find<'h>(&self, haystack: &'h [u8]) -> Option<Found<'h>> {
         self.find_at(haystack, 0)
     }
 
     /// The leftmost match in `haystack` from `start` on, as [`Program::find`]
     /// finds it; the bytes before `start` are there for assertions to read.
     #[inline]
-    pub(crate) fn find_at<'h>(&self, haystack: &'h [u8], start: usize) -> Option<Match<'h>> {
+    pub(crate) fn find_at<'h>(&self, haystack: &'h [u8], start: usize) -> Option<Found<'h>> {
+        let input = Input::new(haystack).span(start..haystack.len());
         self.regex
-            .find_at(haystack, start)
+            .with_cache(|regex, cache| regex.search_with(cache, &input))
             .filter(|found| self.is_pcre(haystack, found.start()))
+            .map(|found| Found {
+                haystack,
+                start: found.start(),
+                end: found.end(),
+            })
     }
 
     /// Room for the groups of a match, for [`Program::captures_read_at`].
     #[inline]
     pub(crate) fn capture_locations(&self) -> CaptureLocations {
-        self.regex.capture_locations()
+        CaptureLocations(self.regex.regex.create_captures())
     }
 
     /// The leftmost match in `haystack` from `start` on, as
@@ -293,19 +471,28 @@ impl Program<'_> {
         locations: &mut CaptureLocations,
         haystack: &'h [u8],
         start: usize,
-    ) -> Option<Match<'h>> {
+    ) -> Option<Found<'h>> {
+        let input = Input::new(haystack).span(start..haystack.len());
         self.regex
-            .captures_read_at(locations, haystack, start)
+            .with_cache(|regex, cache| regex.search_captures_with(cache, &input, &mut locations.0));
+        locations
+            .0
+            .get_match()
             .filter(|found| self.is_pcre(haystack, found.start()))
+            .map(|found| Found {
+                haystack,
+                start: found.start(),
+                end: found.end(),
+            })
     }
 
     /// The leftmost match in `haystack`, with its groups, as [`Program::find`]
-    /// finds it.
+    /// finds it: each group's place in `haystack`, if it took part.
     #[inline]
-    pub(crate) fn captures<'h>(&self, haystack: &'h [u8]) -> Option<Captures<'h>> {
-        self.regex
-            .captures(haystack)
-            .filter(|captures| self.is_pcre(haystack, captures.get_match().start()))
+    pub(crate) fn captures(&self, haystack: &[u8]) -> Option<Vec<Option<(usize, usize)>>> {
+        let mut locations = self.capture_locations();
+        self.captures_read_at(&mut locations, haystack, 0)?;
+        Some((0..locations.len()).map(|i| locations.get(i)).collect())
     }
 }
 

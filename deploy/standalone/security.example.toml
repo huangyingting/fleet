@@ -161,7 +161,7 @@ unless = { verified_bot = true }
 # threads = 2                         # CPU threads per batch
 # max_concurrency = 2                 # batches at once; other texts queue
 # max_batch = 8                       # queued texts scored together
-# precision = "f16"                   # f16 | f32 | int8 (AVX-512 VNNI; else f16)
+# precision = "f16"                   # f16 | f32 | bf16 | int8 (bf16, int8: opt-in)
 # timeout_ms = 3000                   # queueing included
 # fail_open = true                    # pass requests that get no verdict in time
 # max_windows = 4                     # 510-token windows scored per text

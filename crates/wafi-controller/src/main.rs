@@ -1,26 +1,21 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use wafi_common::cli::{Arg, Command};
 use wafi_controller::actuator::ActuatorClient;
 use wafi_controller::config::Config;
 use wafi_controller::persist::Persisted;
 use wafi_controller::runtime::ControlLoop;
 use wafi_controller::{Shared, server};
 
-#[derive(Parser)]
-#[command(about = "WaFi capacity controller")]
-struct Cli {
-    #[arg(long, default_value = "/etc/wafi/controller.toml")]
-    config: PathBuf,
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     wafi_common::util::init_logging();
-    let cli = Cli::parse();
-    let config = Config::load(&cli.config)?;
+    let matches = Command::new("wafi-controller")
+        .about("WaFi capacity controller")
+        .arg(Arg::option("config").default("/etc/wafi/controller.toml"))
+        .parse();
+    let config = Config::load(&matches.required::<PathBuf>("config"))?;
 
     // A new epoch fences actuators against any older controller instance.
     let mut persisted = Persisted::load(&config.state_file)?;
@@ -53,19 +48,14 @@ async fn main() -> anyhow::Result<()> {
     let agent = tokio::net::TcpListener::bind(agent_listen).await?;
     let agent_app = server::agent_router(shared.clone());
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(
-            agent,
-            agent_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
+        if let Err(e) = wafi_http::router::serve(agent, agent_app).await {
             tracing::error!(error = %e, "agent listener failed");
         }
     });
     let admin = tokio::net::TcpListener::bind(admin_listen).await?;
     let admin_app = server::admin_router(shared.clone());
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(admin, admin_app).await {
+        if let Err(e) = wafi_http::router::serve(admin, admin_app).await {
             tracing::error!(error = %e, "admin listener failed");
         }
     });

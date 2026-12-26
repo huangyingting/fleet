@@ -21,30 +21,23 @@ name = "wafi-modsec"
 path = "src/main.rs"
 
 [dependencies]
+# Base64, hex, percent-decoding, globs: our own small readers.
+wafi-common = { path = "../wafi-common" }
 # Pattern matching
 regex = "1.10"
 # Syntax validation without building the automaton, so an invalid pattern is a
 # load error while compilation itself stays lazy.
 regex-syntax = "0.8"
-aho-corasick = "1.1"
+# The engine under `regex`, for searching with a cache of our own per thread
+# (src/line_regex.rs). Already in the tree through regex.
+regex-automata = "0.4"
 # Substring search over raw bytes (multipart boundaries). Already in the tree
-# through regex and aho-corasick.
+# through regex.
 memchr = "2.7"
 
-# IP address matching
-ipnetwork = "0.21"
-
-# Hashing (for md5/sha1/sha2 transformations)
-md-5 = "0.10"
-sha1 = "0.10"
+# SHA-256 for t:sha256 (MD5 and SHA-1, for t:md5 and t:sha1, are ours:
+# src/transformations/digest.rs)
 sha2 = "0.10"
-hex = "0.4"
-
-# HTML entity decoding
-html-escape = "0.2"
-
-# Base64 encoding/decoding
-base64 = "0.22"
 
 # JSON request body processor
 serde = "1.0"
@@ -53,58 +46,33 @@ serde_json = "1.0"
 # XML request body processor. Pull-based, and it does not resolve or expand
 # entities on its own — external entity references arrive as raw tokens, so
 # XXE and entity-expansion attacks are not reachable through it.
-quick-xml = "0.41"
-
-# URL encoding/decoding
-percent-encoding = "2.3"
-
-# File globbing
-glob = "0.3"
 
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-# Error handling
-thiserror = "2.0"
-
-# CLI
-clap = { version = "4.5", features = ["derive", "env"] }
-
-# Insertion-ordered collections: rule evaluation order over a collection is
-# part of the result (MATCHED_VAR, captures), so it must not depend on a hash
-# seed (#53).
-indexmap = "2"
-
-# Lazy initialization
-once_cell = "1.19"
-
-# The local time zone, for the TIME variables. The standard library has no
-# local time, and the C library's needs unsafe code.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-
-# Perfect hash function for fast lookups
-phf = { version = "0.13", features = ["macros"] }
-
-# Optional: geolocation
-maxminddb = { version = "0.27", optional = true }
+# TIME variables: the local time, read as libmodsecurity reads it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 default = []
-geo = ["maxminddb"]
 # Enable comparison benchmarks against libmodsecurity (requires libmodsecurity installed)
 libmodsec-compare = []
 
 [dev-dependencies]
-criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
-# Reading the OWASP CRS regression corpus in tests/crs_conformance.rs
+# Reading the OWASP CRS regression corpus in tests/crs_conformance.rs (YAML
+# read by wafi-common, our own reader).
 serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
-walkdir = "2"
+serde_json = "1"
 
 [[bench]]
 name = "modsec_bench"
+harness = false
+
+[[bench]]
+name = "crs_transaction"
 harness = false
 
 [[bench]]

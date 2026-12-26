@@ -109,11 +109,14 @@ fn a_removed_scalar_leaves_the_collections_beside_it() {
     assert!(rule_10_matches(rule, "/evil?a=ok", None));
 }
 
+/// Argument keys are excluded exactly as written (v3 ignores their case;
+/// an exclusion here never widens), header keys without case.
 #[test]
 fn argument_keys_compare_exactly_and_header_keys_without_case() {
     let upper_arg = with_ctl("ruleRemoveTargetById=10;ARGS:FOO", ARGS_OR_HEADER);
     assert!(rule_10_matches(&upper_arg, "/?foo=evil", None));
     assert!(!rule_10_matches(&upper_arg, "/?FOO=evil", None));
+    assert!(rule_10_matches(&upper_arg, "/?FOO=ok&fooo=evil", None));
 
     for ctl in [
         "ruleRemoveTargetById=10;REQUEST_HEADERS:x-probe",

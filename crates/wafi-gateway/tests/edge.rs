@@ -78,7 +78,7 @@ async fn start(config: Config) -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = listener.local_addr().unwrap();
     let mock = wafi_mock_llm::router(MockState::new(args, None));
-    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, mock).await.unwrap() });
     running
         .llm
         .nodes
@@ -343,28 +343,52 @@ async fn http2_clients_pass_the_waf() {
 
 /// An upstream with an endless download and a WebSocket echo.
 async fn slot_upstream() -> SocketAddr {
-    use axum::extract::ws::{Message, WebSocketUpgrade};
     let endless = || async {
-        let chunk = axum::body::Bytes::from(vec![b'x'; 64 * 1024]);
+        let chunk = bytes::Bytes::from(vec![b'x'; 64 * 1024]);
         let stream =
             futures_util::stream::repeat_with(move || Ok::<_, std::io::Error>(chunk.clone()));
-        axum::body::Body::from_stream(stream)
+        wafi_http::Body::from_stream(stream)
     };
-    let ws = |upgrade: WebSocketUpgrade| async move {
-        upgrade.on_upgrade(|mut socket| async move {
-            while let Some(Ok(msg)) = socket.recv().await {
+    let ws = |mut req: wafi_http::router::Request| async move {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            Message, handshake::derive_accept_key, protocol::Role,
+        };
+        let key = req
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let accept = derive_accept_key(key.as_bytes());
+        let on_upgrade = req
+            .extensions_mut()
+            .remove::<wafi_http::h1::server::OnUpgrade>();
+        tokio::spawn(async move {
+            let Some(u) = on_upgrade else { return };
+            let Ok(io) = u.upgraded().await else { return };
+            let mut socket =
+                tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+            while let Some(Ok(msg)) = socket.next().await {
                 if let Message::Text(t) = msg {
                     let _ = socket.send(Message::Text(t)).await;
                 }
             }
-        })
+        });
+        http::Response::builder()
+            .status(http::StatusCode::SWITCHING_PROTOCOLS)
+            .header(http::header::CONNECTION, "upgrade")
+            .header(http::header::UPGRADE, "websocket")
+            .header("sec-websocket-accept", accept)
+            .body(wafi_http::Body::empty())
+            .unwrap()
     };
-    let router = axum::Router::new()
-        .route("/endless", axum::routing::get(endless))
-        .route("/ws", axum::routing::get(ws));
+    let router = wafi_http::router::Router::new()
+        .route("/endless", wafi_http::router::get(endless))
+        .route("/ws", wafi_http::router::get(ws));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -550,9 +574,9 @@ async fn h3_client(
 
 async fn h3_request(
     send: &mut h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
-    request: axum::http::Request<()>,
+    request: http::Request<()>,
     body: Option<&str>,
-) -> (u16, axum::http::HeaderMap, String) {
+) -> (u16, http::HeaderMap, String) {
     use bytes::Buf;
     let mut stream = send.send_request(request).await.unwrap();
     if let Some(body) = body {
@@ -631,7 +655,7 @@ async fn http3_serves_the_same_router() {
     let mut h3 = h3_client(cert.clone(), udp).await.unwrap();
     let base = format!("https://localhost:{}", udp.port());
     let get = |path: &str| {
-        axum::http::Request::get(format!("{base}{path}"))
+        http::Request::get(format!("{base}{path}"))
             .body(())
             .unwrap()
     };
@@ -639,7 +663,7 @@ async fn http3_serves_the_same_router() {
     assert_eq!((status, body.as_str()), (200, "ok"));
     assert!(headers.contains_key("strict-transport-security"));
     // A request body through the LLM API.
-    let chat = axum::http::Request::post(format!("{base}/v1/chat/completions"))
+    let chat = http::Request::post(format!("{base}/v1/chat/completions"))
         .header("authorization", format!("Bearer {}", running.secret))
         .header("content-type", "application/json")
         .body(())
@@ -659,7 +683,7 @@ async fn http3_serves_the_same_router() {
         .unwrap()
         .status();
     let signed = |path: &str| {
-        axum::http::Request::get(format!("{base}{path}"))
+        http::Request::get(format!("{base}{path}"))
             .header("authorization", format!("Bearer {}", running.secret))
             .body(())
             .unwrap()

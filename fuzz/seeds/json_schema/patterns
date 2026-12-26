@@ -1,0 +1,1 @@
+{"patternProperties":{"^x-":{"type":"string","pattern":"^[a-z]{2,8}$"}},"propertyNames":{"maxLength":10},"oneOf":[{"required":["a"]},{"required":["b"]}]}ÿ{"x-a":"abc","a":1}

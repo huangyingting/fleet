@@ -156,28 +156,40 @@ fn matched_data_names_the_specific_collection_member() {
 }
 
 #[test]
-fn matched_var_is_readable_from_a_later_rule() {
+fn matched_var_is_readable_from_a_chain_link() {
     // MATCHED_VAR previously resolved to nothing, so a rule reading it could
     // never fire.
+    let rules = "SecRuleEngine On\n\
+         SecRule ARGS:q \"@contains evil\" \"id:1,phase:1,deny,chain\"\n\
+         SecRule MATCHED_VAR \"@contains evil\" \"\"";
+
+    let tx = transaction_matching_uri(rules, "/search?q=evil-input");
+    assert!(
+        tx.has_intervention(),
+        "the link should have seen what the chain starter matched"
+    );
+}
+
+#[test]
+fn matched_var_name_is_readable_from_a_chain_link() {
+    let rules = "SecRuleEngine On\n\
+         SecRule ARGS:token \"@contains bad\" \"id:1,phase:1,deny,chain\"\n\
+         SecRule MATCHED_VAR_NAME \"@streq ARGS:token\" \"\"";
+
+    let tx = transaction_matching_uri(rules, "/x?token=bad-value");
+    assert!(tx.has_intervention());
+}
+
+/// ModSecurity v3 clears MATCHED_VAR and its kin after each rule
+/// (`RulesSet::cleanMatchedVars`): a later rule does not see them.
+#[test]
+fn matched_var_ends_with_its_rule() {
     let rules = "SecRuleEngine On\n\
          SecRule ARGS:q \"@contains evil\" \"id:1,phase:1,pass,nolog\"\n\
          SecRule MATCHED_VAR \"@contains evil\" \"id:2,phase:1,deny\"";
 
     let tx = transaction_matching_uri(rules, "/search?q=evil-input");
-    assert!(
-        tx.has_intervention(),
-        "rule 2 should have seen what rule 1 matched"
-    );
-}
-
-#[test]
-fn matched_var_name_is_readable_from_a_later_rule() {
-    let rules = "SecRuleEngine On\n\
-         SecRule ARGS:token \"@contains bad\" \"id:1,phase:1,pass,nolog\"\n\
-         SecRule MATCHED_VAR_NAME \"@streq ARGS:token\" \"id:2,phase:1,deny\"";
-
-    let tx = transaction_matching_uri(rules, "/x?token=bad-value");
-    assert!(tx.has_intervention());
+    assert!(!tx.has_intervention());
 }
 
 /// `MATCHED_VARS` is scoped to the current rule in ModSecurity. If it
@@ -193,7 +205,7 @@ fn matched_vars_does_not_leak_between_rules() {
     let tx = transaction_matching_uri(rules, "/x?a=first-hit&b=second-hit");
     assert!(
         !tx.has_intervention(),
-        "rule 3 should see rule 2's match, not rule 1's"
+        "rule 3 should not see rule 1's match"
     );
 }
 

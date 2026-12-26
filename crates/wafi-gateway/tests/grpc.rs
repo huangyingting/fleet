@@ -231,7 +231,7 @@ impl Drop for Gw {
 /// and the given sites (`{up}`: the gRPC server).
 async fn gateway(sites: &str, up: SocketAddr) -> Gw {
     wafi_gateway::install();
-    let dir = std::env::temp_dir().join(format!("wafi-grpc-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-grpc-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
@@ -269,14 +269,7 @@ policy_file = "{dir}/policy.toml"
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = public_router(gw);
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     Gw { addr, secret, dir }
 }
 
@@ -536,7 +529,7 @@ async fn grpc_tls_server(
 
 #[tokio::test]
 async fn calls_upstreams_with_client_certificates_and_credentials() {
-    let dir = std::env::temp_dir().join(format!("wafi-grpc-tls-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-grpc-tls-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let (ca, server, (cert, key)) = pki(&dir);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -622,22 +615,23 @@ upstream_auth = {{ kind = "oauth", token_url = "http://{dead}/token", client_id 
 
 #[tokio::test]
 async fn refuses_in_grpc_form_for_forward_auth() {
-    use axum::http::StatusCode;
+    use http::StatusCode;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let up = grpc_server(seen.clone()).await;
     // Signed in: "Bearer ok"; others are sent to a login page, "Bearer
     // nope" is forbidden.
     let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let auth_addr = auth.local_addr().unwrap();
-    let service = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
-        match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-            Some("Bearer ok") => StatusCode::OK.into_response(),
-            Some("Bearer nope") => StatusCode::FORBIDDEN.into_response(),
-            _ => (StatusCode::FOUND, [("location", "https://login.test/")]).into_response(),
-        }
-    });
-    use axum::response::IntoResponse;
-    tokio::spawn(async move { axum::serve(auth, service).await.unwrap() });
+    let service =
+        wafi_http::router::Router::new().fallback(|headers: http::HeaderMap| async move {
+            match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                Some("Bearer ok") => StatusCode::OK.into_response(),
+                Some("Bearer nope") => StatusCode::FORBIDDEN.into_response(),
+                _ => (StatusCode::FOUND, [("location", "https://login.test/")]).into_response(),
+            }
+        });
+    use wafi_http::router::IntoResponse;
+    tokio::spawn(async move { wafi_http::router::serve(auth, service).await.unwrap() });
     let dead = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -677,4 +671,59 @@ forward_auth = {{ url = "http://{dead}/check" }}
     assert_eq!(out.status.as_deref(), Some("7"), "{out:?}");
     let out = status(&[], "authdown.test").await;
     assert_eq!(out.status.as_deref(), Some("14"), "{out:?}");
+}
+
+#[tokio::test]
+async fn pass6_rejects_non_post_http1_and_duplicate_ct_grpc_requests() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = grpc_server(seen.clone()).await;
+    let gw = gateway(SITES, up).await;
+
+    // 1. HTTP/2 GET claiming Content-Type: application/grpc must be rejected
+    // with INVALID_ARGUMENT (3) without reaching upstream.
+    let tcp = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+    let (client, connection) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(connection);
+    let mut client = client.ready().await.unwrap();
+    let req = http::Request::get("http://grpc.test/test.Echo/Unary")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let (resp, _) = client.send_request(req, true).unwrap();
+    let resp = resp.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["grpc-status"], "3");
+    assert!(seen.lock().unwrap().is_empty());
+
+    // 2. HTTP/1.1 POST claiming Content-Type: application/grpc must be rejected
+    // with INVALID_ARGUMENT (3) without reaching upstream.
+    let http1 = reqwest::Client::builder().http1_only().build().unwrap();
+    let r = http1
+        .post(format!("http://{}/test.Echo/Unary", gw.addr))
+        .header("host", "grpc.test")
+        .header("content-type", "application/grpc")
+        .body("not-grpc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.headers().get("grpc-status").map(|v| v.as_bytes()),
+        Some(&b"3"[..])
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    // 3. Duplicate Content-Type header rejected with 400 Bad Request at guard.
+    let mut dup_headers = reqwest::header::HeaderMap::new();
+    dup_headers.append("content-type", "application/grpc".parse().unwrap());
+    dup_headers.append("content-type", "application/json".parse().unwrap());
+    let r = http1
+        .post(format!("http://{}/test.Echo/Unary", gw.addr))
+        .header("host", "grpc.test")
+        .headers(dup_headers)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(seen.lock().unwrap().is_empty());
 }

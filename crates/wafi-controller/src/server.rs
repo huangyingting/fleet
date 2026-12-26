@@ -3,26 +3,25 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::Json;
-use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use http::{StatusCode, header};
 use wafi_common::agent::{Heartbeat, HeartbeatAck};
+use wafi_http::Body;
+use wafi_http::router::{
+    ConnectInfo, IntoResponse, Json, Path, Response, Router, State, get, post,
+};
 
 use crate::Shared;
 use crate::planner::ReceivedHeartbeat;
 
-pub fn agent_router(shared: Arc<Shared>) -> axum::Router {
-    axum::Router::new()
+pub fn agent_router(shared: Arc<Shared>) -> Router {
+    Router::new()
         .route("/v1/agent/heartbeat", post(heartbeat))
         .route("/v1/artifacts/{name}", get(artifact))
         .with_state(shared)
 }
 
-pub fn admin_router(shared: Arc<Shared>) -> axum::Router {
-    axum::Router::new()
+pub fn admin_router(shared: Arc<Shared>) -> Router {
+    Router::new()
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
         .with_state(shared)
@@ -49,6 +48,20 @@ async fn heartbeat(
     if node_id != hb.node_id {
         tracing::warn!(%peer, claimed = %hb.node_id, expected = node_id, "heartbeat node mismatch");
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !crate::config::is_valid_boot_id(&hb.boot_id) {
+        tracing::warn!(%peer, node = node_id, "heartbeat has invalid boot_id");
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(eviction) = &hb.eviction
+        && (!crate::config::is_allowed_eviction_type(
+            &eviction.event_type,
+            shared.config.allow_simulated_evictions,
+        ) || eviction.event_id.len() > 128
+            || eviction.not_before.len() > 64)
+    {
+        tracing::warn!(%peer, node = node_id, "heartbeat has invalid eviction notice");
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let wake = {
         let mut heartbeats = shared.heartbeats.lock().unwrap();

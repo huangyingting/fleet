@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use serde_json::Value;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
@@ -15,23 +15,15 @@ use wafi_core::waf::{WafConfig, WafMode};
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
 async fn upstream() -> SocketAddr {
-    use axum::extract::ws::{Message, WebSocketUpgrade};
-    let echo = |uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| async move {
+    let echo = |uri: http::Uri, headers: HeaderMap, body: bytes::Bytes| async move {
         let encoding = headers
             .get("accept-encoding")
             .and_then(|v| v.to_str().ok())
@@ -50,20 +42,45 @@ async fn upstream() -> SocketAddr {
         )
     };
     let image = || async { ([("content-type", "image/png")], SQL_ERROR) };
-    let ws = |upgrade: WebSocketUpgrade| async move {
-        upgrade.on_upgrade(|mut socket| async move {
-            while let Some(Ok(msg)) = socket.recv().await {
+    let ws = |mut req: wafi_http::router::Request| async move {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            Message, handshake::derive_accept_key, protocol::Role,
+        };
+        let key = req
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let accept = derive_accept_key(key.as_bytes());
+        let on_upgrade = req
+            .extensions_mut()
+            .remove::<wafi_http::h1::server::OnUpgrade>();
+        tokio::spawn(async move {
+            let Some(u) = on_upgrade else { return };
+            let Ok(io) = u.upgraded().await else { return };
+            let mut socket =
+                tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+            while let Some(Ok(msg)) = socket.next().await {
                 if let Message::Text(t) = msg {
                     let _ = socket.send(Message::Text(format!("echo:{t}").into())).await;
                 }
             }
-        })
+        });
+        http::Response::builder()
+            .status(http::StatusCode::SWITCHING_PROTOCOLS)
+            .header(http::header::CONNECTION, "upgrade")
+            .header(http::header::UPGRADE, "websocket")
+            .header("sec-websocket-accept", accept)
+            .body(wafi_http::Body::empty())
+            .unwrap()
     };
     serve(
-        axum::Router::new()
-            .route("/leak", axum::routing::get(leak))
-            .route("/image", axum::routing::get(image))
-            .route("/ws", axum::routing::get(ws))
+        wafi_http::router::Router::new()
+            .route("/leak", wafi_http::router::get(leak))
+            .route("/image", wafi_http::router::get(image))
+            .route("/ws", wafi_http::router::get(ws))
             .fallback(echo),
     )
     .await
@@ -87,7 +104,8 @@ struct Gateway {
 
 impl Gateway {
     async fn start(policy: &str, customize: impl FnOnce(&mut Config)) -> Self {
-        let dir = std::env::temp_dir().join(format!("wafi-security-{}", fastrand::u64(..)));
+        let dir =
+            std::env::temp_dir().join(format!("wafi-security-{}", wafi_common::rand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("policy.toml"), policy).unwrap();
         let up = upstream().await;
@@ -139,7 +157,9 @@ impl Gateway {
         };
         customize(&mut config);
         let (entry, secret) = new_key("security", 1_000_000, 1_000_000_000, 64, None);
-        let gw = build(Settings::new(config, KeyStore::from_entries(vec![entry]))).unwrap();
+        let mut settings = Settings::new(config, KeyStore::from_entries(vec![entry]));
+        settings.admin_token = "admin".into();
+        let gw = build(settings).unwrap();
         gw.spawn_tasks();
         let app = gw.app.clone();
         let url = format!("http://{}", serve(public_router(gw.clone())).await);
@@ -312,7 +332,7 @@ async fn rules_allow_block_rate_limit_and_log() {
 
 #[tokio::test]
 async fn geography_and_networks() {
-    let dir = std::env::temp_dir().join(format!("wafi-geo-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-geo-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("geo.mmdb");
     std::fs::write(
@@ -632,7 +652,7 @@ async fn browsers_solve_the_challenge_and_get_a_clearance() {
             .header("user-agent", ua)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(
-                serde_urlencoded::to_string([
+                wafi_common::form::to_string([
                     ("token", token),
                     ("nonce", nonce),
                     ("return", "/shop/cart?item=7".into()),
@@ -756,7 +776,7 @@ async fn crawlers_are_verified_through_dns_and_blocklists_apply() {
 
 #[tokio::test]
 async fn ja4_fingerprints_are_recorded_and_matchable() {
-    let dir = std::env::temp_dir().join(format!("wafi-ja4-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-ja4-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_pem = generated.cert.pem();
@@ -927,6 +947,22 @@ async fn request_bodies_are_validated_against_schemas() {
     let text = details["details"].to_string();
     assert!(text.contains("/qty") && text.contains("admin"), "{text}");
     assert_eq!(post("/api/orders", "not json").await.unwrap().status(), 400);
+    // Empty POST (no Content-Length / Content-Length: 0, no Content-Type)
+    // must still enforce `[sites.schemas]`.
+    assert_eq!(
+        gw.http
+            .post(format!("{}/api/orders", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.1")
+            .header("user-agent", "Mozilla/5.0")
+            .header("accept", "*/*")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400,
+        "empty POST must not bypass [sites.schemas]"
+    );
     // Spellings an application may route to the same handler do not get
     // around the schema.
     for path in [
@@ -1108,6 +1144,42 @@ async fn odd_content_lengths_do_not_skip_the_waf() {
         assert!(
             status.contains(" 403 ") || status.contains(" 400 "),
             "Content-Length {length:?} reached the upstream: {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_upgrade_with_body_cannot_bypass_waf_phase2() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Alert 1 (CRITICAL): sending `Connection: upgrade` + `Upgrade: websocket`
+    // with a 1-byte body previously deferred CRS Phase 2 via `WafBodyPending`
+    // and then skipped `body_phase` inside `site_proxy::handle`, letting SQLi
+    // in the query string reach the upstream.
+    let gw = Gateway::start("", |_| {}).await;
+    let addr = gw.url.trim_start_matches("http://").to_string();
+
+    for (label, framing) in [
+        ("content-length-1", "Content-Length: 1\r\n\r\nx"),
+        (
+            "chunked-body",
+            "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        ),
+    ] {
+        let mut conn = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let request = format!(
+            "GET {SQLI} HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 198.51.100.78\r\nUser-Agent: Mozilla/5.0\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{framing}"
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut response)).await;
+        let status = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            status.contains(" 400 ") || status.contains(" 403 "),
+            "{label}: WebSocket upgrade with body reached upstream: {status}"
         );
     }
 }

@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::{Path, Request, State};
-use axum::http::{StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use http::{StatusCode, header};
 use serde_json::json;
+use wafi_http::router::Json;
+use wafi_http::router::middleware::Next;
+use wafi_http::router::{IntoResponse, Response};
+use wafi_http::router::{Path, Request, State};
 
 use crate::App;
 use crate::ext::Gateway;
@@ -46,7 +46,10 @@ pub async fn require_admin(
     let mut by_cookie = false;
     let operator = if wafi_common::util::bearer_matches(presented.as_deref(), &app.admin_token) {
         Some(Operator::token())
-    } else if let Some(token) = presented.as_deref().and_then(|p| p.strip_prefix("Bearer ")) {
+    } else if let Some(token) = presented
+        .as_deref()
+        .and_then(wafi_common::util::bearer_token)
+    {
         let mut found = None;
         for ext in &gw.extensions {
             if let Some(auth) = ext.admin_authenticator()
@@ -74,7 +77,7 @@ pub async fn require_admin(
         )
             .into_response();
     }
-    let writes = method != axum::http::Method::GET && method != axum::http::Method::HEAD;
+    let writes = method != http::Method::GET && method != http::Method::HEAD;
     if writes && by_cookie && !req.headers().contains_key(CSRF_HEADER) {
         return (
             StatusCode::FORBIDDEN,
@@ -104,7 +107,9 @@ pub async fn require_admin(
 
 /// Who the caller is (the console shows it).
 pub async fn whoami(
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
 ) -> Response {
     Json(json!(operator)).into_response()
 }
@@ -131,7 +136,7 @@ pub struct GeoQuery {
 /// databases (for the XDP guard's deny list).
 pub async fn geo_networks(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(query): axum::extract::Query<GeoQuery>,
+    wafi_http::router::Query(query): wafi_http::router::Query<GeoQuery>,
 ) -> Response {
     let countries: Vec<String> = query
         .countries
@@ -176,7 +181,7 @@ pub struct Purge {
 /// Drop response cache entries.
 pub async fn purge_cache(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(purge): axum::extract::Query<Purge>,
+    wafi_http::router::Query(purge): wafi_http::router::Query<Purge>,
 ) -> Response {
     let mut purged = Vec::new();
     for site in gw.app.sites.all() {
@@ -206,7 +211,7 @@ pub async fn list_bans(State(gw): State<Arc<Gateway>>) -> Response {
 /// filter).
 pub async fn ip_set(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    wafi_http::router::Path(name): wafi_http::router::Path<String>,
 ) -> Response {
     let app = &gw.app;
     let policy = app.security.policy.load();
@@ -289,7 +294,7 @@ pub async fn put_ban(
 pub async fn delete_ban(
     State(gw): State<Arc<Gateway>>,
     Path(ip): Path<String>,
-    axum::extract::Query(prefix): axum::extract::Query<Prefix>,
+    wafi_http::router::Query(prefix): wafi_http::router::Query<Prefix>,
 ) -> Response {
     let app = &gw.app;
     let ip = match parse_ip(&ip) {
@@ -349,7 +354,7 @@ fn half_life_ms(gw: &Gateway) -> u64 {
 /// The highest reputation scores.
 pub async fn reputation_top(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<Top>,
+    wafi_http::router::Query(q): wafi_http::router::Query<Top>,
 ) -> Response {
     let half = half_life_ms(&gw);
     Json(json!({
@@ -679,12 +684,12 @@ pub async fn enforcement(State(gw): State<Arc<Gateway>>) -> Response {
 /// reader fell behind). The XDP guard follows this.
 pub async fn enforcement_stream(
     State(gw): State<Arc<Gateway>>,
-) -> axum::response::sse::Sse<
-    impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+) -> wafi_http::sse::Sse<
+    impl futures_util::Stream<Item = Result<wafi_http::sse::Event, std::convert::Infallible>>,
 > {
     use crate::security::state::Change;
-    use axum::response::sse::{Event, KeepAlive, Sse};
     use tokio::sync::broadcast::error::RecvError;
+    use wafi_http::sse::{Event, KeepAlive, Sse};
     let security = gw.app.security.clone();
     let changes = security.state.subscribe();
     let snapshot = |security: &crate::security::Security| {
@@ -733,7 +738,7 @@ fn default_true() -> bool {
 /// (one CIDR a line, what `[ip_sets]` feeds read) or JSON.
 pub async fn intel(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<IntelQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<IntelQuery>,
 ) -> Response {
     let list = gw.app.security.intel(q.min_score, q.bans);
     if q.format.as_deref() == Some("json") {
@@ -770,7 +775,7 @@ fn site_api(gw: &Gateway, name: &str) -> Result<Arc<crate::api::SiteApi>, Respon
 /// The endpoints a site's clients called (`[sites.api] discover`).
 pub async fn api_inventory(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<SiteQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
 ) -> Response {
     match site_api(&gw, &q.site) {
         Ok(api) => Json(api.inventory.list()).into_response(),
@@ -781,7 +786,7 @@ pub async fn api_inventory(
 /// The same as an OpenAPI 3 draft.
 pub async fn api_openapi(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<SiteQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
 ) -> Response {
     match site_api(&gw, &q.site) {
         Ok(api) => Json(api.inventory.openapi(&q.site)).into_response(),
@@ -848,8 +853,10 @@ pub struct PublishQuery {
 /// ones); this instance applies it when its channel takes it.
 pub async fn publish_policy(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
-    axum::extract::Query(q): axum::extract::Query<PublishQuery>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
+    wafi_http::router::Query(q): wafi_http::router::Query<PublishQuery>,
     body: String,
 ) -> Response {
     publish(&gw, &operator, &body, q.stage, &q.comment).await
@@ -921,7 +928,9 @@ pub async fn policy_version(State(gw): State<Arc<Gateway>>, Path(version): Path<
 /// Publish an earlier version's text again, to every instance.
 pub async fn rollback_policy(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     Path(version): Path<u64>,
 ) -> Response {
     let d = match distribution(&gw) {
@@ -979,11 +988,93 @@ pub async fn policy_status(State(gw): State<Arc<Gateway>>) -> Response {
     }
 }
 
+/// Live operational snapshot of HTTP upstream pools, circuit breakers,
+/// EWMA latencies, slow-start windows, and concurrency bulkheads.
+pub async fn debug_upstreams(State(gw): State<Arc<Gateway>>) -> Response {
+    let app = &gw.app;
+    let slow_start_ms = app.config.circuit.slow_start_ms;
+    let sites: Vec<serde_json::Value> = app
+        .sites
+        .all()
+        .into_iter()
+        .map(|site| {
+            let routes: Vec<serde_json::Value> = site
+                .routes
+                .iter()
+                .map(|route| {
+                    let upstreams: Vec<serde_json::Value> = route
+                        .upstreams
+                        .iter()
+                        .map(|u| {
+                            json!({
+                                "base": u.base,
+                                "id": u.id,
+                                "healthy": u.healthy(),
+                                "down": u.is_down(),
+                                "circuit_open": u.is_circuit_open(),
+                                "in_flight": u.in_flight(),
+                                "ewma_latency_us": u.ewma_latency_us(),
+                                "consecutive_failures": u.consecutive_failures(),
+                                "consecutive_5xx": u.consecutive_5xx(),
+                                "slow_start_factor_pct": u.slow_start_factor(slow_start_ms),
+                                "bulkhead": u.bulkhead.as_ref().map(|b| json!({
+                                    "in_flight": b.in_flight(),
+                                    "limit": b.limit(),
+                                })),
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "prefix": route.prefix,
+                        "bulkhead": route.bulkhead.as_ref().map(|b| json!({
+                            "in_flight": b.in_flight(),
+                            "limit": b.limit(),
+                        })),
+                        "upstreams": upstreams,
+                    })
+                })
+                .collect();
+            json!({
+                "site": site.name,
+                "kind": site.kind.as_str(),
+                "routes": routes,
+            })
+        })
+        .collect();
+    Json(json!({ "sites": sites })).into_response()
+}
+
+/// Live operational snapshot of process resource guards (FD budget, HTTP body
+/// memory budget, Linux RSS watermarks) and the caching DNS resolver.
+pub async fn debug_runtime(State(gw): State<Arc<Gateway>>) -> Response {
+    let app = &gw.app;
+    Json(json!({
+        "fd_budget": {
+            "used": app.fd_budget.used_fds(),
+            "limit": app.fd_budget.max_fds(),
+        },
+        "body_memory_budget": {
+            "used_bytes": app.body_budget.used_bytes(),
+            "max_bytes": app.body_budget.max_bytes(),
+        },
+        "rss_guard": app.rss_guard.snapshot(),
+        "dns_cache": app.dns_cache.snapshot(),
+    }))
+    .into_response()
+}
+
+/// Live operational snapshot of active L4 TCP listeners and their upstream pools.
+pub async fn debug_tcp(State(gw): State<Arc<Gateway>>) -> Response {
+    Json(json!({ "listeners": gw.app.tcp_registry.snapshot() })).into_response()
+}
+
 /// Turn a dry-run rule on for real: the current policy with the rule's
 /// `dry_run` off, published as a new version.
 pub async fn promote_rule(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     Path(rule): Path<String>,
 ) -> Response {
     let d = match distribution(&gw) {
@@ -1028,7 +1119,7 @@ pub struct SuggestQuery {
 /// Exclusions that would silence WAF hits, if they are false positives.
 pub async fn waf_suggestions(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<SuggestQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SuggestQuery>,
 ) -> Response {
     Json(json!({"suggestions": gw.app.security.rule_stats.suggestions(q.site.as_deref())}))
         .into_response()
@@ -1060,7 +1151,9 @@ fn default_patch_status() -> u16 {
 /// Put a virtual patch in force on every instance (validated first).
 pub async fn put_patch(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Extension(operator): axum::extract::Extension<crate::admin_auth::Operator>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     Json(request): Json<PatchRequest>,
 ) -> Response {
     let security = gw.app.security.clone();
@@ -1196,7 +1289,7 @@ fn default_events() -> usize {
 /// The latest security events (this instance), newest first.
 pub async fn events(
     State(gw): State<Arc<Gateway>>,
-    axum::extract::Query(q): axum::extract::Query<EventsQuery>,
+    wafi_http::router::Query(q): wafi_http::router::Query<EventsQuery>,
 ) -> Response {
     let list = gw.app.security.audit.recent(q.limit.min(1000), |e| {
         q.ip.as_deref().is_none_or(|ip| e.client_ip == ip)

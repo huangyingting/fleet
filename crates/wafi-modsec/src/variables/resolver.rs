@@ -6,6 +6,68 @@ use crate::parser::{Selection, VariableName, VariableSpec, XmlTarget};
 use std::borrow::Cow;
 use std::fmt;
 
+/// `MODSEC_BUILD`: the ModSecurity release this engine follows, laid out as
+/// v3's `MODSECURITY_VERSION_NUM` (major, minor, patch level, tag number).
+pub const MODSEC_BUILD: &str = "030019100";
+
+/// What some variables read from the transaction rather than the request or
+/// the response.
+#[derive(Debug, Clone)]
+pub struct TransactionVars {
+    /// `ENV`: what `setenv` set in this transaction (none until then). The
+    /// process environment is not exposed (v3 exposes it, Coraza does not):
+    /// it holds the gateway's secrets, which `%{ENV...}` would put into
+    /// logs.
+    pub env: Option<Box<HashMapCollection>>,
+    /// `HIGHEST_SEVERITY`: the lowest (most severe) severity of the rules
+    /// that matched, `NO_SEVERITY` before any.
+    pub highest_severity: u8,
+    /// `MSC_PCRE_ERROR`: a pattern a macro made did not compile (the only
+    /// regex error here: matching has no limit to reach).
+    pub regex_error: std::cell::Cell<bool>,
+    /// The persistent collections this transaction named (none until a
+    /// rule does).
+    pub persistent: Option<Box<PersistentVars>>,
+}
+
+/// The records of the persistent collections a transaction named: each
+/// one's key and its variables as loaded and written since.
+#[derive(Debug, Clone, Default)]
+pub struct PersistentVars {
+    /// Each collection's key, by `Persistent::index` (SESSIONID and USERID
+    /// are the SESSION and USER keys).
+    pub keys: [Option<String>; 5],
+    /// Each collection's variables, by name, lower case.
+    pub values: [HashMapCollection; 5],
+}
+
+/// What a resolver reads from the transaction besides the request and the
+/// response: its own variables, and the rule running (`RULE`).
+pub struct RuleContext<'a> {
+    /// ENV and HIGHEST_SEVERITY.
+    pub vars: &'a TransactionVars,
+    /// The running rule, if any.
+    pub rule: Option<&'a crate::actions::RuleMetadata>,
+    /// `WEBAPPID`: the rule set's `SecWebAppId`.
+    pub web_app: &'a str,
+}
+
+impl TransactionVars {
+    /// `HIGHEST_SEVERITY` before a rule with a severity matched, as v3.
+    pub const NO_SEVERITY: u8 = 255;
+}
+
+impl Default for TransactionVars {
+    fn default() -> Self {
+        Self {
+            env: None,
+            highest_severity: Self::NO_SEVERITY,
+            regex_error: std::cell::Cell::new(false),
+            persistent: None,
+        }
+    }
+}
+
 /// The name of one resolved value, kept in parts until someone needs the text.
 ///
 /// Most values a rule resolves never match, so their names are never read.
@@ -61,6 +123,17 @@ impl fmt::Display for ResolvedName<'_> {
 pub type ResolvedValue<'a> = (ResolvedName<'a>, Cow<'a, str>);
 
 /// Hand a scalar variable's single value to `visit`.
+/// The host a `Host` header names, without its port or a trailing dot, in
+/// lower case; an IPv6 literal keeps its brackets.
+fn server_name(host: &str) -> String {
+    let host = host.trim();
+    let name = match host.find(']') {
+        Some(end) if host.starts_with('[') => &host[..=end],
+        _ => host.split(':').next().unwrap_or_default(),
+    };
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
 fn scalar<'s>(
     visit: &mut impl FnMut(ResolvedName<'s>, Cow<'s, str>),
     name: &'static str,
@@ -69,10 +142,75 @@ fn scalar<'s>(
     visit(ResolvedName::scalar(name), value.into());
 }
 
-/// The local time in a `strftime` format, as ModSecurity's `TIME` variables
-/// give it: each reads the clock when a rule asks for it.
-fn clock(format: &str) -> String {
-    chrono::Local::now().format(format).to_string()
+/// The local time's fields, as ModSecurity's `TIME` variables give them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Clock {
+    year: i64,
+    /// 1 to 12.
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    /// 1 (Monday) to 7 (Sunday), as `strftime`'s `%u`.
+    weekday: i64,
+}
+
+/// The clock now, in the local time zone (`TZ`, else /etc/localtime), read
+/// with `localtime_r` as libmodsecurity reads it; in UTC where there is no
+/// such call. Each `TIME` variable reads it when a rule asks for it.
+///
+/// The crate's one `unsafe` call: it touches no request data, only the
+/// time, and spares the crate a time-zone database reader.
+#[allow(unsafe_code)]
+fn clock() -> Clock {
+    let secs = since_epoch().as_secs() as i64;
+    #[cfg(unix)]
+    {
+        let t = secs as libc::time_t;
+        // SAFETY: `tm` is plain data that localtime_r fills in; both
+        // pointers are valid for the duration of the call.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return Clock {
+                year: i64::from(tm.tm_year) + 1900,
+                month: i64::from(tm.tm_mon) + 1,
+                day: i64::from(tm.tm_mday),
+                hour: i64::from(tm.tm_hour),
+                minute: i64::from(tm.tm_min),
+                second: i64::from(tm.tm_sec),
+                weekday: if tm.tm_wday == 0 {
+                    7
+                } else {
+                    i64::from(tm.tm_wday)
+                },
+            };
+        }
+    }
+    utc(secs)
+}
+
+/// The UTC fields of a Unix time (days to dates: Howard Hinnant's
+/// `civil_from_days`).
+fn utc(secs: i64) -> Clock {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    Clock {
+        year: yoe + era * 400 + i64::from(month <= 2),
+        month,
+        day: doy - (153 * mp + 2) / 5 + 1,
+        hour: rest / 3600,
+        minute: rest % 3600 / 60,
+        second: rest % 60,
+        // 1970-01-01 was a Thursday.
+        weekday: (days.rem_euclid(7) + 3) % 7 + 1,
+    }
 }
 
 /// The time since the Unix epoch.
@@ -96,6 +234,9 @@ fn multipart_flag<'s>(
 
 /// Variable resolver for transaction context.
 pub struct VariableResolver<'a> {
+    /// ENV, HIGHEST_SEVERITY and the running rule, when the transaction
+    /// gives them (one pointer: the resolver is built for every rule).
+    context: Option<&'a RuleContext<'a>>,
     request: &'a RequestData,
     response: &'a ResponseData,
     tx: &'a TxCollection,
@@ -118,6 +259,7 @@ impl<'a> VariableResolver<'a> {
         captures: &'a [String],
     ) -> Self {
         Self {
+            context: None,
             request,
             response,
             tx,
@@ -125,6 +267,12 @@ impl<'a> VariableResolver<'a> {
             matched_vars,
             captures,
         }
+    }
+
+    /// With the transaction's own variables and the running rule.
+    pub fn with_context(mut self, context: &'a RuleContext<'a>) -> Self {
+        self.context = Some(context);
+        self
     }
 
     /// Resolve a variable specification to owned name and value pairs.
@@ -175,6 +323,18 @@ impl<'a> VariableResolver<'a> {
                 }
             });
         }
+    }
+
+    /// Visit every value of `variable`, as a target naming it without a key
+    /// selection or exclusions does.
+    pub(crate) fn visit_all<'s>(
+        &self,
+        variable: VariableName,
+        mut visit: impl FnMut(ResolvedName<'s>, Cow<'s, str>),
+    ) where
+        'a: 's,
+    {
+        self.visit_variable(variable, &None, &mut visit);
     }
 
     /// Visit `TX:key` for a rule whose plan holds the key as `TX` stores it
@@ -257,20 +417,22 @@ impl<'a> VariableResolver<'a> {
             VariableName::RequestProtocol => scalar(visit, "REQUEST_PROTOCOL", &request.protocol),
             VariableName::QueryString => scalar(visit, "QUERY_STRING", &request.query_string),
             VariableName::RequestFilename => scalar(visit, "REQUEST_FILENAME", &request.path),
+            VariableName::PathInfo => scalar(visit, "PATH_INFO", &request.path),
             VariableName::RequestLine => {
                 // The request line as it arrived. CRS 920100 tests this with a
                 // negated regex, so leaving it unresolved made that rule match
                 // every request rather than none.
-                let uri = if request.uri_raw.is_empty() {
-                    &request.uri
-                } else {
-                    &request.uri_raw
-                };
-                scalar(
-                    visit,
-                    "REQUEST_LINE",
-                    format!("{} {} {}", request.method, uri, request.protocol),
-                )
+                scalar(visit, "REQUEST_LINE", request.request_line())
+            }
+            VariableName::FullRequest => {
+                if let Some(full) = request.full_request() {
+                    scalar(visit, "FULL_REQUEST", full)
+                }
+            }
+            VariableName::FullRequestLength => {
+                if let Some(length) = request.full_request_length() {
+                    scalar(visit, "FULL_REQUEST_LENGTH", length.to_string())
+                }
             }
             VariableName::RequestBasename => {
                 // Final path segment. ModSecurity splits on both separators, so
@@ -279,7 +441,7 @@ impl<'a> VariableResolver<'a> {
                 scalar(visit, "REQUEST_BASENAME", basename)
             }
             VariableName::ArgsCombinedSize => {
-                let size: usize = [&request.args_get, &request.args_post]
+                let size: usize = [&request.args_get, &request.args_post, &request.args_path]
                     .iter()
                     .flat_map(|c| c.iter())
                     .map(|(name, value)| name.len() + value.len())
@@ -288,6 +450,82 @@ impl<'a> VariableResolver<'a> {
             }
             // The raw body, always, whichever body processor ran or none.
             // This is why ctl:forceRequestBodyVariable is accepted as a no-op.
+            // Coraza's, kept for compatibility: no data.
+            VariableName::Json => {}
+            VariableName::FilesTmpnames | VariableName::FilesTmpContent => {
+                if let Some(uploads) = &request.uploads {
+                    let (collection, label) = if name == VariableName::FilesTmpnames {
+                        (&uploads.tmpnames, "FILES_TMPNAMES")
+                    } else {
+                        (&uploads.tmp_content, "FILES_TMP_CONTENT")
+                    };
+                    visit_php_collection(visit, collection, label, selection, true)
+                }
+            }
+            VariableName::Geo => {
+                if let Some(geo) = &request.geo {
+                    visit_collection(visit, geo, "GEO", selection, false)
+                }
+            }
+            VariableName::ResponseArgs => {
+                if let Some(processor) = &response.processor {
+                    visit_collection(visit, &processor.args, "RESPONSE_ARGS", selection, false)
+                }
+            }
+            VariableName::ResponseXml => {
+                if let Some(processor) = &response.processor {
+                    visit_collection(visit, &processor.xml, "RESPONSE_XML", selection, false)
+                }
+            }
+            VariableName::ResBodyProcessor => scalar(
+                visit,
+                "RES_BODY_PROCESSOR",
+                response.processor.as_ref().map_or("", |p| p.name.as_str()),
+            ),
+            VariableName::ResBodyError | VariableName::ResBodyProcessorError => scalar(
+                visit,
+                if matches!(name, VariableName::ResBodyError) {
+                    "RES_BODY_ERROR"
+                } else {
+                    "RES_BODY_PROCESSOR_ERROR"
+                },
+                if response
+                    .processor
+                    .as_ref()
+                    .is_some_and(|p| p.error.is_some())
+                {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
+            VariableName::ResBodyErrorMsg | VariableName::ResBodyProcessorErrorMsg => scalar(
+                visit,
+                if matches!(name, VariableName::ResBodyErrorMsg) {
+                    "RES_BODY_ERROR_MSG"
+                } else {
+                    "RES_BODY_PROCESSOR_ERROR_MSG"
+                },
+                response
+                    .processor
+                    .as_ref()
+                    .and_then(|p| p.error.as_deref())
+                    .unwrap_or(""),
+            ),
+            VariableName::ArgumentsLimitReached => scalar(
+                visit,
+                "ARGUMENTS_LIMIT_REACHED",
+                if request.arguments_limit_reached {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
+            VariableName::UriParseError => scalar(
+                visit,
+                "URI_PARSE_ERROR",
+                if request.uri_parse_error { "1" } else { "0" },
+            ),
             VariableName::InboundDataError => scalar(
                 visit,
                 "INBOUND_DATA_ERROR",
@@ -313,27 +551,45 @@ impl<'a> VariableResolver<'a> {
 
             // Collections
             VariableName::Args => {
-                for collection in [&request.args_get, &request.args_post] {
-                    visit_collection(visit, collection, "ARGS", selection, false);
-                }
+                visit_php_collection(visit, &request.args_get, "ARGS", selection, true);
+                let php = request.php_post_names();
+                visit_php_collection(visit, &request.args_post, "ARGS", selection, php);
+                visit_collection(visit, &request.args_path, "ARGS", selection, false);
             }
             VariableName::ArgsGet => {
-                visit_collection(visit, &request.args_get, "ARGS_GET", selection, false)
+                visit_php_collection(visit, &request.args_get, "ARGS_GET", selection, true)
             }
-            VariableName::ArgsPost => {
-                visit_collection(visit, &request.args_post, "ARGS_POST", selection, false)
-            }
-            VariableName::ArgsNames => visit_names(
+            VariableName::ArgsPost => visit_php_collection(
                 visit,
-                &[&request.args_get, &request.args_post],
-                "ARGS_NAMES",
+                &request.args_post,
+                "ARGS_POST",
                 selection,
+                request.php_post_names(),
             ),
+            VariableName::ArgsPath => {
+                visit_collection(visit, &request.args_path, "ARGS_PATH", selection, false)
+            }
+            VariableName::ArgsNames => {
+                visit_names(
+                    visit,
+                    &[&request.args_get, &request.args_post, &request.args_path],
+                    "ARGS_NAMES",
+                    selection,
+                );
+                visit_php_names(visit, &request.args_get, "ARGS_NAMES", selection);
+                if request.php_post_names() {
+                    visit_php_names(visit, &request.args_post, "ARGS_NAMES", selection);
+                }
+            }
             VariableName::ArgsGetNames => {
-                visit_names(visit, &[&request.args_get], "ARGS_GET_NAMES", selection)
+                visit_names(visit, &[&request.args_get], "ARGS_GET_NAMES", selection);
+                visit_php_names(visit, &request.args_get, "ARGS_GET_NAMES", selection);
             }
             VariableName::ArgsPostNames => {
-                visit_names(visit, &[&request.args_post], "ARGS_POST_NAMES", selection)
+                visit_names(visit, &[&request.args_post], "ARGS_POST_NAMES", selection);
+                if request.php_post_names() {
+                    visit_php_names(visit, &request.args_post, "ARGS_POST_NAMES", selection);
+                }
             }
             VariableName::RequestHeaders => {
                 visit_collection(visit, &request.headers, "REQUEST_HEADERS", selection, true)
@@ -345,14 +601,17 @@ impl<'a> VariableResolver<'a> {
                 selection,
             ),
             VariableName::RequestCookies => {
-                visit_collection(visit, &request.cookies, "REQUEST_COOKIES", selection, false)
+                visit_php_collection(visit, &request.cookies, "REQUEST_COOKIES", selection, true)
             }
-            VariableName::RequestCookiesNames => visit_names(
-                visit,
-                &[&request.cookies],
-                "REQUEST_COOKIES_NAMES",
-                selection,
-            ),
+            VariableName::RequestCookiesNames => {
+                visit_names(
+                    visit,
+                    &[&request.cookies],
+                    "REQUEST_COOKIES_NAMES",
+                    selection,
+                );
+                visit_php_names(visit, &request.cookies, "REQUEST_COOKIES_NAMES", selection);
+            }
 
             // Multipart body processor results
             VariableName::MultipartPartHeaders => visit_collection(
@@ -391,13 +650,14 @@ impl<'a> VariableResolver<'a> {
                 false,
             ),
             VariableName::Files => {
-                visit_collection(visit, &request.files, "FILES", selection, false)
+                visit_php_collection(visit, &request.files, "FILES", selection, true)
             }
             VariableName::FilesNames => {
-                visit_names(visit, &[&request.files], "FILES_NAMES", selection)
+                visit_names(visit, &[&request.files], "FILES_NAMES", selection);
+                visit_php_names(visit, &request.files, "FILES_NAMES", selection);
             }
             VariableName::FilesSizes => {
-                visit_collection(visit, &request.files_sizes, "FILES_SIZES", selection, false)
+                visit_php_collection(visit, &request.files_sizes, "FILES_SIZES", selection, true)
             }
             // Always present -- "0" without uploads -- so a rule comparing the
             // total against a limit, or against 0, finds a value, as in
@@ -453,6 +713,11 @@ impl<'a> VariableResolver<'a> {
                     (f.crlf_line && f.lf_line).into()
                 })
             }
+            VariableName::MultipartSemicolonMissing => {
+                multipart_flag(visit, request, "MULTIPART_SEMICOLON_MISSING", |f| {
+                    f.missing_semicolon.into()
+                })
+            }
             VariableName::MultipartMissingSemicolon => {
                 multipart_flag(visit, request, "MULTIPART_MISSING_SEMICOLON", |f| {
                     f.missing_semicolon.into()
@@ -473,10 +738,16 @@ impl<'a> VariableResolver<'a> {
                     f.invalid_part.into()
                 })
             }
+            // v3 never sets it (multipart.cc counts files only when it
+            // writes them to disk), so it is absent, as there
             VariableName::MultipartFileLimitExceeded => {
-                multipart_flag(visit, request, "MULTIPART_FILE_LIMIT_EXCEEDED", |f| {
-                    f.file_limit_exceeded.into()
-                })
+                if request
+                    .multipart
+                    .as_ref()
+                    .is_some_and(|f| f.file_limit_exceeded)
+                {
+                    scalar(visit, "MULTIPART_FILE_LIMIT_EXCEEDED", "1");
+                }
             }
             VariableName::MultipartUnmatchedBoundary => {
                 multipart_flag(visit, request, "MULTIPART_UNMATCHED_BOUNDARY", |f| {
@@ -484,14 +755,20 @@ impl<'a> VariableResolver<'a> {
                 })
             }
             // The clock, read when a rule asks for it, as ModSecurity does.
-            VariableName::Time => scalar(visit, "TIME", clock("%H:%M:%S")),
-            VariableName::TimeDay => scalar(visit, "TIME_DAY", clock("%d")),
-            VariableName::TimeHour => scalar(visit, "TIME_HOUR", clock("%H")),
-            VariableName::TimeMin => scalar(visit, "TIME_MIN", clock("%M")),
-            VariableName::TimeSec => scalar(visit, "TIME_SEC", clock("%S")),
-            VariableName::TimeWday => scalar(visit, "TIME_WDAY", clock("%u")),
-            VariableName::TimeMon => scalar(visit, "TIME_MON", clock("%-m")),
-            VariableName::TimeYear => scalar(visit, "TIME_YEAR", clock("%Y")),
+            // In the `strftime` formats libmodsecurity uses: `%H:%M:%S`, `%d`,
+            // `%H`, `%M`, `%S`, `%u`, `%-m` and `%Y`.
+            VariableName::Time => {
+                let c = clock();
+                let text = format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second);
+                scalar(visit, "TIME", text)
+            }
+            VariableName::TimeDay => scalar(visit, "TIME_DAY", format!("{:02}", clock().day)),
+            VariableName::TimeHour => scalar(visit, "TIME_HOUR", format!("{:02}", clock().hour)),
+            VariableName::TimeMin => scalar(visit, "TIME_MIN", format!("{:02}", clock().minute)),
+            VariableName::TimeSec => scalar(visit, "TIME_SEC", format!("{:02}", clock().second)),
+            VariableName::TimeWday => scalar(visit, "TIME_WDAY", clock().weekday.to_string()),
+            VariableName::TimeMon => scalar(visit, "TIME_MON", clock().month.to_string()),
+            VariableName::TimeYear => scalar(visit, "TIME_YEAR", format!("{:04}", clock().year)),
             VariableName::TimeEpoch => {
                 scalar(visit, "TIME_EPOCH", since_epoch().as_secs().to_string())
             }
@@ -536,6 +813,126 @@ impl<'a> VariableResolver<'a> {
             VariableName::ResponseStatus => {
                 scalar(visit, "RESPONSE_STATUS", response.status.to_string())
             }
+            // v3 gives STATUS and STATUS_LINE the status code too, once the
+            // response headers are known.
+            VariableName::Status | VariableName::StatusLine if response.status != 0 => {
+                let label = if name == VariableName::Status {
+                    "STATUS"
+                } else {
+                    "STATUS_LINE"
+                };
+                scalar(visit, label, response.status.to_string())
+            }
+            VariableName::ResponseProtocol if !response.protocol.is_empty() => {
+                scalar(visit, "RESPONSE_PROTOCOL", &response.protocol)
+            }
+            VariableName::ResponseContentLength => {
+                if let Some(length) = response.inspected_length {
+                    scalar(visit, "RESPONSE_CONTENT_LENGTH", length.to_string())
+                }
+            }
+            VariableName::RemoteUser => {
+                if let Some(user) = request.remote_user() {
+                    scalar(visit, "REMOTE_USER", user)
+                }
+            }
+            VariableName::UrlencodedError => scalar(
+                visit,
+                "URLENCODED_ERROR",
+                if request.urlencoded_error { "1" } else { "0" },
+            ),
+            VariableName::ModsecBuild => scalar(visit, "MODSEC_BUILD", MODSEC_BUILD),
+            VariableName::MscPcreError => scalar(
+                visit,
+                "MSC_PCRE_ERROR",
+                if self.context.is_some_and(|c| c.vars.regex_error.get()) {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
+            // Regexes here run in linear time with no match limit to reach.
+            VariableName::MscPcreLimitsExceeded => scalar(visit, "MSC_PCRE_LIMITS_EXCEEDED", "0"),
+            VariableName::HighestSeverity => scalar(
+                visit,
+                "HIGHEST_SEVERITY",
+                self.context
+                    .map_or(TransactionVars::NO_SEVERITY, |c| c.vars.highest_severity)
+                    .to_string(),
+            ),
+            VariableName::Env => {
+                if let Some(env) = self.context.and_then(|c| c.vars.env.as_deref()) {
+                    visit_collection(visit, env, "ENV", selection, false)
+                }
+            }
+            VariableName::Rule => {
+                if let Some(rule) = self.context.and_then(|c| c.rule) {
+                    let severity = rule.severity.map(|s| s.to_string());
+                    let fields = [
+                        ("id", rule.id.as_deref().map(Cow::Borrowed)),
+                        ("rev", rule.rev.as_deref().map(Cow::Borrowed)),
+                        ("severity", severity.map(Cow::Owned)),
+                        ("logdata", rule.logdata.as_deref().map(Cow::Borrowed)),
+                        ("msg", rule.msg.as_deref().map(Cow::Borrowed)),
+                    ];
+                    for (key, value) in fields {
+                        let Some(value) = value else { continue };
+                        let selected = match selection {
+                            Some(Selection::Key(k)) => k.eq_ignore_ascii_case(key),
+                            Some(Selection::Regex(pattern)) => pattern.is_match(key),
+                            None => true,
+                        };
+                        if selected {
+                            visit(ResolvedName::member("RULE", key), value);
+                        }
+                    }
+                }
+            }
+            VariableName::Ip
+            | VariableName::Session
+            | VariableName::User
+            | VariableName::Global
+            | VariableName::Resource => {
+                use crate::engine::persistent::Persistent;
+                let collection = match name {
+                    VariableName::Ip => Persistent::Ip,
+                    VariableName::Session => Persistent::Session,
+                    VariableName::User => Persistent::User,
+                    VariableName::Global => Persistent::Global,
+                    _ => Persistent::Resource,
+                };
+                if let Some(vars) = self.context.and_then(|c| c.vars.persistent.as_deref()) {
+                    visit_collection(
+                        visit,
+                        &vars.values[collection.index()],
+                        collection.name(),
+                        selection,
+                        true,
+                    )
+                }
+            }
+            VariableName::SessionId | VariableName::UserId => {
+                use crate::engine::persistent::Persistent;
+                let (label, collection) = if name == VariableName::SessionId {
+                    ("SESSIONID", Persistent::Session)
+                } else {
+                    ("USERID", Persistent::User)
+                };
+                let key = self
+                    .context
+                    .and_then(|c| c.vars.persistent.as_deref())
+                    .and_then(|p| p.keys[collection.index()].as_deref());
+                if let Some(key) = key {
+                    scalar(visit, label, key)
+                }
+            }
+            VariableName::WebAppId => {
+                if let Some(context) = self.context {
+                    scalar(visit, "WEBAPPID", context.web_app)
+                }
+            }
+            // Nothing here is a web server that logs.
+            VariableName::WebserverErrorLog => {}
             VariableName::ResponseBody => scalar(visit, "RESPONSE_BODY", response.body_str()),
             VariableName::ResponseContentType => {
                 scalar(visit, "RESPONSE_CONTENT_TYPE", &response.content_type)
@@ -555,7 +952,8 @@ impl<'a> VariableResolver<'a> {
             ),
 
             // TX collection
-            VariableName::Xml => self.visit_xml(selection, visit),
+            VariableName::Xml => self.visit_xml("XML", selection, visit),
+            VariableName::RequestXml => self.visit_xml("REQUEST_XML", selection, visit),
 
             VariableName::Tx => {
                 let tx: &'a TxCollection = self.tx;
@@ -571,7 +969,23 @@ impl<'a> VariableResolver<'a> {
             VariableName::RemotePort => {
                 scalar(visit, "REMOTE_PORT", request.client_port.to_string())
             }
-            VariableName::ServerName => scalar(visit, "SERVER_NAME", &request.server_name),
+            // As v3 fills them from the request: SERVER_NAME from the Host
+            // header unless the embedder named the server, REMOTE_HOST as the
+            // client's address (no reverse lookup), AUTH_TYPE as the scheme
+            // of the Authorization header.
+            VariableName::ServerName => match request.headers.values("host").first() {
+                Some(host) if request.server_name.is_empty() => {
+                    scalar(visit, "SERVER_NAME", server_name(host))
+                }
+                _ => scalar(visit, "SERVER_NAME", &request.server_name),
+            },
+            VariableName::RemoteHost => scalar(visit, "REMOTE_HOST", &request.client_ip),
+            VariableName::AuthType => {
+                if let Some(credentials) = request.headers.values("authorization").first() {
+                    let scheme = credentials.trim_start().split([' ', '\t']).next();
+                    scalar(visit, "AUTH_TYPE", scheme.unwrap_or_default())
+                }
+            }
             VariableName::ServerAddr => scalar(visit, "SERVER_ADDR", &request.server_addr),
             VariableName::ServerPort => {
                 scalar(visit, "SERVER_PORT", request.server_port.to_string())
@@ -622,6 +1036,7 @@ impl<'a> VariableResolver<'a> {
     /// rule's `logdata` names the node the way the rule addressed it.
     fn visit_xml<'s>(
         &self,
+        variable: &'static str,
         selection: &Option<Selection>,
         visit: &mut impl FnMut(ResolvedName<'s>, Cow<'s, str>),
     ) where
@@ -648,7 +1063,7 @@ impl<'a> VariableResolver<'a> {
             };
             if wanted {
                 visit(
-                    ResolvedName::member("XML", format!("/{}", path.replace('.', "/"))),
+                    ResolvedName::member(variable, format!("/{}", path.replace('.', "/"))),
                     Cow::Borrowed(value),
                 );
             }
@@ -666,13 +1081,25 @@ fn visit_collection<'s>(
     lowercase_key: bool,
 ) {
     match selection {
-        Some(Selection::Key(key)) => {
-            let lookup = if lowercase_key && key.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Selection::Key(key)) if lowercase_key => {
+            let lookup = if key.bytes().any(|b| b.is_ascii_uppercase()) {
                 Cow::Owned(key.to_ascii_lowercase())
             } else {
                 Cow::Borrowed(key.as_str())
             };
             keyed(visit, prefix, key, collection.values(&lookup));
+        }
+        // A key selects regardless of case, as in v3 (and Coraza): a
+        // backend that reads names without case (ASP.NET's `Request["id"]`)
+        // takes `ID=` for `id`. Each key found is named as it is.
+        Some(Selection::Key(key)) => {
+            for (name, values) in collection.entries() {
+                if same_key(name, key) {
+                    for value in values {
+                        visit(ResolvedName::member(prefix, name), Cow::Borrowed(value));
+                    }
+                }
+            }
         }
         Some(Selection::Regex(pattern)) => members(visit, prefix, collection.iter_regex(pattern)),
         None => members(visit, prefix, collection.iter()),
@@ -691,13 +1118,105 @@ fn visit_names<'s>(
     for collection in collections {
         for (key, _) in collection.iter() {
             let selected = match selection {
-                Some(Selection::Key(sel)) => key.eq_ignore_ascii_case(sel),
+                Some(Selection::Key(sel)) => same_key(key, sel),
                 Some(Selection::Regex(pattern)) => pattern.is_match(key),
                 None => true,
             };
             if selected {
                 visit(ResolvedName::member(prefix, key), Cow::Borrowed(key));
             }
+        }
+    }
+}
+
+/// The name PHP files a request argument or cookie sent as `name` under
+/// (`php_register_variable_ex`): cut at a NUL, leading spaces dropped, and
+/// up to the first `[` each space and `.` made `_`; a `[` that no `]`
+/// follows is made `_` too, and what follows it is kept, as is an array
+/// index. `None` when that is `name` itself, or when PHP drops the
+/// argument (nothing left, or a name that starts with `[`).
+pub(crate) fn php_name(name: &str) -> Option<String> {
+    if !name.bytes().any(|b| matches!(b, b' ' | b'.' | b'[' | 0)) {
+        return None;
+    }
+    let sent = name;
+    let name = name.split('\0').next().unwrap_or_default();
+    let name = name.trim_start_matches(' ');
+    let bracket = name.find('[');
+    if name.is_empty() || bracket == Some(0) {
+        return None;
+    }
+    let (base, rest) = name.split_at(bracket.unwrap_or(name.len()));
+    let mut php: String = base
+        .chars()
+        .map(|c| if c == ' ' || c == '.' { '_' } else { c })
+        .collect();
+    match rest.strip_prefix('[') {
+        Some(after) if !after.contains(']') => {
+            php.push('_');
+            php.push_str(after);
+        }
+        _ => php.push_str(rest),
+    }
+    (php != sent).then_some(php)
+}
+
+/// [`visit_collection`] for request arguments, cookies and files, which a PHP
+/// backend reads under another name ([`php_name`]) when `php`: a key or
+/// regex selection also finds the values sent under a name PHP files under
+/// it (`user.id=` is `$_GET['user_id']`), as Coraza does. The values are
+/// named as sent; a whole collection, its count and its limits are as
+/// stored.
+fn visit_php_collection<'s>(
+    visit: &mut impl FnMut(ResolvedName<'s>, Cow<'s, str>),
+    collection: &'s HashMapCollection,
+    prefix: &'static str,
+    selection: &'s Option<Selection>,
+    php: bool,
+) {
+    visit_collection(visit, collection, prefix, selection, false);
+    if !php || selection.is_none() {
+        return;
+    }
+    let found = |name: &str, alias: &str| match selection {
+        Some(Selection::Key(key)) => !same_key(name, key) && same_key(alias, key),
+        Some(Selection::Regex(pattern)) => !pattern.is_match(name) && pattern.is_match(alias),
+        None => false,
+    };
+    for (name, values) in collection.entries() {
+        if php_name(name).is_some_and(|alias| found(name, &alias)) {
+            for value in values {
+                visit(ResolvedName::member(prefix, name), Cow::Borrowed(value));
+            }
+        }
+    }
+}
+
+/// The names PHP files the keys of `collection` under, where they differ
+/// from the keys ([`php_name`]): `*_NAMES` lists both, as Coraza does. A
+/// key selection finds the names sent under the one it gives.
+fn visit_php_names<'s>(
+    visit: &mut impl FnMut(ResolvedName<'s>, Cow<'s, str>),
+    collection: &'s HashMapCollection,
+    prefix: &'static str,
+    selection: &Option<Selection>,
+) {
+    for (key, _) in collection.iter() {
+        let Some(alias) = php_name(key) else {
+            continue;
+        };
+        match selection {
+            Some(Selection::Key(sel)) => {
+                if !same_key(key, sel) && same_key(&alias, sel) {
+                    visit(ResolvedName::member(prefix, key), Cow::Borrowed(key));
+                }
+            }
+            Some(Selection::Regex(pattern)) => {
+                if !pattern.is_match(key) && pattern.is_match(&alias) {
+                    visit(ResolvedName::member(prefix, key), Cow::Owned(alias));
+                }
+            }
+            None => visit(ResolvedName::member(prefix, key), Cow::Owned(alias)),
         }
     }
 }
@@ -711,6 +1230,18 @@ fn members<'s>(
     for (k, v) in entries {
         visit(ResolvedName::member(prefix, k), Cow::Borrowed(v));
     }
+}
+
+/// Whether a collection's key `name` is the key `selected`, case aside:
+/// ASCII case as v3 ignores it, and Unicode's simple case folding for a key
+/// that is not ASCII (`iſ_admin` is `IS_ADMIN` to a backend comparing
+/// names that way, as .NET's `OrdinalIgnoreCase` does).
+pub(crate) fn same_key(name: &str, selected: &str) -> bool {
+    if name.is_ascii() && selected.is_ascii() {
+        return name.eq_ignore_ascii_case(selected);
+    }
+    let fold = |s: &str| -> String { s.to_uppercase().to_lowercase() };
+    fold(name) == fold(selected)
 }
 
 /// Visit every value a `PREFIX:key` selection found, named as the rule wrote
@@ -729,6 +1260,36 @@ fn keyed<'s>(
 #[cfg(test)]
 mod tests {
     use crate::parser::TargetExclusion;
+
+    #[test]
+    fn unix_times_become_utc_dates() {
+        let at = |secs| super::utc(secs);
+        let date = |c: super::Clock| {
+            (
+                c.year, c.month, c.day, c.hour, c.minute, c.second, c.weekday,
+            )
+        };
+        assert_eq!(date(at(0)), (1970, 1, 1, 0, 0, 0, 4));
+        // A leap day, a Tuesday.
+        assert_eq!(date(at(951_782_400)), (2000, 2, 29, 0, 0, 0, 2));
+        assert_eq!(date(at(1_700_000_000)), (2023, 11, 14, 22, 13, 20, 2));
+        // The last second of a year, a Sunday.
+        assert_eq!(date(at(1_704_067_199)), (2023, 12, 31, 23, 59, 59, 7));
+        // Before 1970.
+        assert_eq!(date(at(-1)), (1969, 12, 31, 23, 59, 59, 3));
+        // Every day from 1900 to 2100 follows the one before.
+        let mut previous = at(-2_208_988_800);
+        assert_eq!(date(previous), (1900, 1, 1, 0, 0, 0, 1));
+        for day in 1..73_049 {
+            let c = at(-2_208_988_800 + day * 86_400);
+            let next_day = previous.day + 1 == c.day && previous.month == c.month;
+            let next_month = c.day == 1 && (previous.month % 12 + 1 == c.month);
+            assert!(next_day || next_month, "{previous:?} then {c:?}");
+            assert_eq!(c.weekday, previous.weekday % 7 + 1);
+            previous = c;
+        }
+        assert_eq!(date(previous), (2099, 12, 31, 0, 0, 0, 4));
+    }
 
     /// Whether `exclusion` leaves out a value named `key` in its rendered form.
     fn exclusion_matches(key: &str, exclusion: &str) -> bool {

@@ -7,22 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use clap::Parser;
+use http::StatusCode;
 use serde::Deserialize;
 use tokio::sync::Notify;
 use wafi_common::agent::{EvictionNotice, Heartbeat, HeartbeatAck};
-
-#[derive(Parser)]
-#[command(about = "WaFi node agent")]
-struct Cli {
-    #[arg(long, default_value = "/etc/wafi/node-agent.toml")]
-    config: PathBuf,
-}
+use wafi_common::cli::{Arg, Command};
+use wafi_http::router::{IntoResponse, Json, Response, Router, State, get};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,9 +65,9 @@ struct Agent {
     state: Mutex<AgentState>,
     changed: Notify,
     /// Controller and backend traffic.
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
     /// Instance metadata; never bound to the tunnel address.
-    imds: reqwest::Client,
+    imds: wafi_http::client::Client,
 }
 
 impl Agent {
@@ -116,14 +106,18 @@ impl Agent {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     wafi_common::util::init_logging();
-    let cli = Cli::parse();
-    let raw = std::fs::read_to_string(&cli.config)
-        .with_context(|| format!("reading {}", cli.config.display()))?;
+    let path: PathBuf = Command::new("wafi-node-agent")
+        .about("WaFi node agent")
+        .arg(Arg::option("config").default("/etc/wafi/node-agent.toml"))
+        .parse()
+        .required("config");
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let config: Config = toml::from_str(&raw)?;
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
-    let http = reqwest::Client::builder()
+    let http = wafi_http::client::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .local_address(config.source_ip)
@@ -134,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
         state: Mutex::new(AgentState::default()),
         changed: Notify::new(),
         http,
-        imds: reqwest::Client::builder().no_proxy().build()?,
+        imds: wafi_http::client::Client::builder().no_proxy().build()?,
     });
 
     tokio::spawn(probe_backend(agent.clone()));
@@ -142,13 +136,13 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(watch_scheduled_events(agent.clone()));
     tokio::spawn(send_heartbeats(agent.clone()));
 
-    let router = axum::Router::new()
+    let router = Router::new()
         .route("/ready", get(ready))
         .route("/status", get(status))
         .with_state(agent);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, node = %config.node_id, "node agent started");
-    axum::serve(listener, router).await?;
+    wafi_http::router::serve(listener, router).await?;
     Ok(())
 }
 
@@ -221,7 +215,7 @@ async fn imds_get(
     agent: &Agent,
     path: &str,
     timeout: Duration,
-) -> anyhow::Result<reqwest::Response> {
+) -> anyhow::Result<wafi_http::client::Response> {
     let resp = agent
         .imds
         .get(format!("{}{}", agent.config.imds_url, path))

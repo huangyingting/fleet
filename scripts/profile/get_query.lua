@@ -1,0 +1,6 @@
+wrk.headers["Host"] = "app.test"
+wrk.headers["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+wrk.headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+wrk.headers["Accept-Language"] = "en-US,en;q=0.9"
+wrk.headers["Cookie"] = "session=0123456789abcdef; theme=dark"
+wrk.path = "/products/search?q=wireless+headphones&category=audio&sort=price_asc&page=2"

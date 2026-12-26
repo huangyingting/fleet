@@ -369,11 +369,17 @@ fn deeply_nested_xml_is_reported_rather_than_silently_truncated() {
     assert!(run(BODY_ERROR_RULE, "application/xml", deep.as_bytes()));
 }
 
+/// Every value's name repeats its ancestors' element names: past the budget
+/// of argument bytes (8 times the body, at least 64 KiB) the body is
+/// reported. Many elements under short names are not.
 #[test]
-fn a_huge_number_of_elements_is_reported() {
+fn names_repeating_a_long_element_are_reported() {
+    let many: String = (0..1000).map(|i| format!("<v>{i}</v>")).collect();
+    let doc = format!("<{0}>{many}</{0}>", "r".repeat(1000));
+    assert!(run(BODY_ERROR_RULE, "application/xml", doc.as_bytes()));
     let many: String = (0..5000).map(|i| format!("<v>{i}</v>")).collect();
     let doc = format!("<root>{many}</root>");
-    assert!(run(BODY_ERROR_RULE, "application/xml", doc.as_bytes()));
+    assert!(!run(BODY_ERROR_RULE, "application/xml", doc.as_bytes()));
 }
 
 #[test]
@@ -389,4 +395,179 @@ fn a_non_xml_content_type_is_not_parsed_as_xml() {
     let rules = "SecRuleEngine On\n\
          SecRule ARGS:xml.a \"@rx .\" \"id:1,phase:2,deny\"";
     assert!(!run(rules, "text/plain", b"<a>value</a>"));
+}
+
+#[test]
+fn elementless_out_of_root_multiple_roots_and_non_ascii_charset_set_reqbody_error() {
+    // Non-ASCII HTTP Content-Type charset must be refused before parsing.
+    for ct in [
+        "application/xml; charset=utf-7",
+        "application/xml; charset=\"utf-16\"",
+        "text/xml; charset=ibm037",
+    ] {
+        assert!(run(BODY_ERROR_RULE, ct, b"<a>ok</a>"), "{ct}");
+    }
+    // Allowed HTTP Content-Type charsets continue to work.
+    for ct in [
+        "application/xml; charset=utf-8",
+        "application/xml; charset=iso-8859-1",
+    ] {
+        assert!(!run(BODY_ERROR_RULE, ct, b"<a>ok</a>"), "{ct}");
+    }
+    // Leading UTF-8 BOM is accepted on valid XML.
+    assert!(!run(
+        BODY_ERROR_RULE,
+        "application/xml",
+        b"\xEF\xBB\xBF<a>ok</a>"
+    ));
+
+    // Elementless, out-of-root text/CDATA/entity-ref, and multiple-root bodies
+    // must all fail closed (REQBODY_ERROR=1).
+    for bad in [
+        &b"SELECT 1 UNION SELECT 2"[..],
+        b"<!-- comment only -->",
+        b"<?xml version=\"1.0\"?>",
+        b"<a>ok</a> trailing_payload",
+        b"leading_payload<a>ok</a>",
+        b"<![CDATA[payload]]>",
+        b"&custom;",
+        b"<a>1</a><b>2</b>",
+    ] {
+        assert!(
+            run(BODY_ERROR_RULE, "application/xml", bad),
+            "expected REQBODY_ERROR for {}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn xmlns_entities_are_validated_and_latin1_attributes_are_preserved() {
+    // Malformed or unresolved entities inside xmlns declarations must trigger REQBODY_ERROR.
+    assert!(run(
+        BODY_ERROR_RULE,
+        "application/xml",
+        br#"<a xmlns="http://example.com/&unknown;">ok</a>"#
+    ));
+    assert!(run(
+        BODY_ERROR_RULE,
+        "application/xml",
+        br#"<a xmlns:p="http://example.com/&broken">ok</a>"#
+    ));
+    // Valid xmlns with predefined entity still passes.
+    assert!(!run(
+        BODY_ERROR_RULE,
+        "application/xml",
+        br#"<a xmlns="http://example.com/a&amp;b">ok</a>"#
+    ));
+
+    // ISO-8859-1 attribute value containing non-UTF-8 bytes must not abort parsing
+    // and must be inspected in XML collection with entities expanded.
+    let latin1_xml =
+        b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a v=\"caf\xe9 &lt;script&gt;\">ok</a>";
+    assert!(!run(BODY_ERROR_RULE, "application/xml", latin1_xml));
+    let rules = "SecRuleEngine On\n\
+         SecRule XML \"@contains <script>\" \"id:55,phase:2,deny\"";
+    assert!(run(rules, "application/xml", latin1_xml));
+}
+
+#[test]
+fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
+    let body = br#"<root><v>ok</v></root>"#;
+    // Valid quoted parameter with benign semicolon and valid quoted charset passes.
+    assert!(!run(
+        BODY_ERROR_RULE,
+        r#"application/xml; foo="a;b"; charset="UTF-8""#,
+        body
+    ));
+
+    // All charset smuggling / parser-differential Content-Type forms must set REQBODY_ERROR.
+    for ct in [
+        r#"application/xml; foo="a; charset=utf-16"; charset=utf-8"#,
+        r#"application/xml; charset="utf-8; foo=bar""#,
+        r#"application/xml; charset=utf-8; charset=utf-16"#,
+        r#"application/xml; charset=utf-8; charset=utf-8"#,
+        r#"application/xml; charset="utf-8"#,
+        r#"application/xml; charset="utf-8\"""#,
+        r#"application/xml; foo="unterminated\"#,
+        r#"application/xml; charset=utf-16"#,
+        // Wave-18: quoted parameter names / leading quotes before `=` and
+        // quotes spanning segments[0] (media type) must also fail closed.
+        r#"application/xml; ";charset=utf-7;""#,
+        r#"application/xml; charset=utf-8; ";charset=utf-7;""#,
+        r#"application/xml ";charset=utf-7;""#,
+        r#"application/xml; "bad=name"=val"#,
+        r#"application/xml; foo=bar"baz"#,
+        // Wave-19 (Alerts 5 & 6): unquoted non-token params, unquoted commas,
+        // RFC 2231 charset*, quoted-pair smuggling (`c\harset`), RFC 2045
+        // comments, and reverse-order comma-folded Content-Type headers.
+        r#"application/xml; x=1 charset=utf-7"#,
+        r#"application/xml; x=1, charset=utf-7"#,
+        r#"application/xml; charset*=UTF-7''%2BADw-"#,
+        r#"application/xml; charset*0=utf-7"#,
+        r#"application/xml; x="a; c\harset=utf-7""#,
+        r#"application/xml(x); charset=utf-7"#,
+        r#"text/plain, application/xml; charset=utf-7"#,
+        r#"application/xml; bareparam"#,
+        // Wave-20 (Alert 8): unclosed-quote comma swallowing and leading/infix
+        // RFC 2045 comments or whitespace around `/`.
+        r#"text/plain; x="a, application/xml; charset=utf-7"#,
+        r#"(x)application/xml; charset=utf-7"#,
+        r#"application(x)/xml; charset=utf-7"#,
+        r#"application / xml; charset=utf-7"#,
+    ] {
+        assert!(
+            run(BODY_ERROR_RULE, ct, body),
+            "expected REQBODY_ERROR for smuggled Content-Type: {ct}"
+        );
+    }
+
+    // Duplicate Content-Type headers (text/plain followed by application/xml)
+    // must still route to XML and fail closed via REQBODY_ERROR.
+    let engine = ModSecurity::from_string(BODY_ERROR_RULE).unwrap();
+    let mut tx = engine.new_transaction();
+    tx.process_uri("/xml", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "text/plain").unwrap();
+    tx.add_request_header("Content-Type", "application/xml; charset=utf-7")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(body).unwrap();
+    tx.process_request_body().unwrap();
+    assert!(
+        tx.has_intervention(),
+        "duplicate Content-Type with application/xml must set REQBODY_ERROR"
+    );
+
+    // Reverse-order comma-folded multipart Content-Type must route to
+    // MULTIPART and set MULTIPART_STRICT_ERROR / REQBODY_ERROR.
+    let mp_engine = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule REQBODY_PROCESSOR \"@streq MULTIPART\" \"id:10,phase:1,pass,log\"\n\
+         SecRule MULTIPART_STRICT_ERROR \"!@eq 0\" \"id:11,phase:2,deny,status:403\"",
+    )
+    .unwrap();
+    let mut mp_tx = mp_engine.new_transaction();
+    mp_tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+    mp_tx
+        .add_request_header(
+            "Content-Type",
+            "text/plain, multipart/form-data; boundary=x",
+        )
+        .unwrap();
+    mp_tx.process_request_headers().unwrap();
+    assert!(
+        mp_tx.matched_rules().iter().any(|r| r == "10"),
+        "reverse-order comma-folded multipart Content-Type must set REQBODY_PROCESSOR=MULTIPART in phase 1"
+    );
+    mp_tx
+        .append_request_body(
+            b"--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x--\r\n",
+        )
+        .unwrap();
+    mp_tx.process_request_body().unwrap();
+    assert!(
+        mp_tx.has_intervention(),
+        "reverse-order comma-folded multipart Content-Type must trigger MULTIPART_STRICT_ERROR"
+    );
 }

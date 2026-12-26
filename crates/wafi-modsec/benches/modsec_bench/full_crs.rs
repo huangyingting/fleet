@@ -1,4 +1,4 @@
-use criterion::Criterion;
+use crate::harness::Criterion;
 use std::{hint::black_box, path::Path};
 #[path = "crs_workload.rs"]
 mod workload;

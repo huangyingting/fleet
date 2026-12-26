@@ -113,7 +113,8 @@ fn ids(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
 
-/// Rules after the leading ones that record what those left for them.
+/// Rules after the leading ones that record what those left for them: no
+/// MATCHED_VARS, which end with each rule, but the captures.
 const OBSERVERS: &str = r#"
 SecRule REQUEST_METHOD "@streq GET" "id:800,phase:1,pass,nolog,setvar:'tx.seen_var=%{MATCHED_VAR}',setvar:'tx.seen_name=%{MATCHED_VAR_NAME}'"
 SecRule &MATCHED_VARS "@ge 0" "id:801,phase:1,pass,nolog,setvar:'tx.seen_count=%{MATCHED_VAR}'"
@@ -153,7 +154,7 @@ SecRule TX "@streq 10" "phase:1,pass,nolog,setvar:'!tx.copy'"
             ("2", "0"),
             ("seen_var", "GET"),
             ("seen_name", "REQUEST_METHOD"),
-            ("seen_count", "1"),
+            ("seen_count", "0"),
             ("seen_capture", "1"),
         ])
     );
@@ -189,36 +190,16 @@ SecRule TX "@streq 10" "phase:1,pass,nolog,setvar:'!tx.copy'"
 }
 
 #[test]
-fn the_last_leading_match_is_matched_var_for_the_rule_after_it() {
+fn a_leading_match_is_matched_var_for_its_links_only() {
     let seen = run(r#"
 SecRuleEngine On
 SecAction "id:1,phase:1,pass,nolog,setvar:'tx.a=alpha'"
-SecRule TX:a "@contains lph" "id:2,phase:1,pass,nolog"
-SecRule MATCHED_VAR "@streq alpha" "id:3,phase:1,pass,nolog,setvar:'tx.name=%{MATCHED_VAR_NAME}'"
+SecRule TX:a "@contains lph" "id:2,phase:1,pass,nolog,chain"
+    SecRule MATCHED_VAR "@streq alpha" "setvar:'tx.name=%{MATCHED_VAR_NAME}'"
 SecRule MATCHED_VARS_NAMES "@streq MATCHED_VAR" "id:4,phase:1,pass,nolog"
 "#);
-    assert_eq!(seen.matched_rules, ids(&["1", "2", "3", "4"]));
+    assert_eq!(seen.matched_rules, ids(&["1", "2"]));
     assert_eq!(seen.tx, pairs(&[("a", "alpha"), ("name", "MATCHED_VAR")]));
-    assert_eq!(
-        seen.matched_data[0],
-        (
-            Some("2".into()),
-            "TX:a".into(),
-            "alpha".into(),
-            Some("lph".into())
-        )
-    );
-}
-
-#[test]
-fn a_phase_made_only_of_leading_rules_keeps_its_last_match_for_the_next_phase() {
-    let seen = run(r#"
-SecRuleEngine On
-SecAction "id:1,phase:1,pass,nolog,setvar:'tx.a=alpha'"
-SecRule TX:a "@beginsWith al" "id:2,phase:1,pass,nolog"
-SecRule MATCHED_VAR "@streq alpha" "id:3,phase:2,pass,nolog"
-"#);
-    assert_eq!(seen.matched_rules, ids(&["1", "2", "3"]));
     assert_eq!(
         seen.matched_data,
         [
@@ -226,15 +207,35 @@ SecRule MATCHED_VAR "@streq alpha" "id:3,phase:2,pass,nolog"
                 Some("2".into()),
                 "TX:a".into(),
                 "alpha".into(),
-                Some("al".into())
+                Some("lph".into())
             ),
             (
-                Some("3".into()),
+                Some("2".into()),
                 "MATCHED_VAR".into(),
                 "alpha".into(),
                 Some("alpha".into())
             ),
         ]
+    );
+}
+
+#[test]
+fn a_phase_made_only_of_leading_rules_leaves_its_records_and_no_matched_var() {
+    let seen = run(r#"
+SecRuleEngine On
+SecAction "id:1,phase:1,pass,nolog,setvar:'tx.a=alpha'"
+SecRule TX:a "@beginsWith al" "id:2,phase:1,pass,nolog"
+SecRule MATCHED_VAR "@streq alpha" "id:3,phase:2,pass,nolog"
+"#);
+    assert_eq!(seen.matched_rules, ids(&["1", "2"]));
+    assert_eq!(
+        seen.matched_data,
+        [(
+            Some("2".into()),
+            "TX:a".into(),
+            "alpha".into(),
+            Some("al".into())
+        )]
     );
 }
 
@@ -513,7 +514,8 @@ SecRule TX:host "@streq %{request_headers.host}" "id:5,phase:1,pass,nolog"
 SecRule TX:arg "@within %{ARGS.item} 8 9" "id:6,phase:1,pass,nolog"
 SecRule TX:method|REQUEST_URI "@contains shop" "id:7,phase:1,pass,nolog"
 SecRule TX:method "@streq GET" "id:8,phase:1,pass,log,msg:'on %{REQUEST_URI}',logdata:'%{MATCHED_VAR} via %{tx.host}'"
-SecRule TX:method "@streq %{MATCHED_VAR}" "id:9,phase:1,pass,nolog,setvar:'tx.last=%{MATCHED_VAR_NAME}'"
+SecRule TX:method "@streq GET" "id:9,phase:1,pass,nolog,chain"
+    SecRule TX:method "@streq %{MATCHED_VAR}" "setvar:'tx.last=%{MATCHED_VAR_NAME}'"
 "#);
     assert_eq!(
         seen.matched_rules,

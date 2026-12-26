@@ -10,27 +10,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::routing::{any, post};
-use axum::{Json, Router};
+use http::{HeaderMap, StatusCode, Uri};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
+use wafi_http::router::{Json, Router};
+use wafi_http::router::{any, post};
 
 async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -73,14 +66,7 @@ async fn gateway(sites: &str) -> Gw {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = public_router(gw);
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     Gw { addr, secret }
 }
 
@@ -97,7 +83,8 @@ async fn get(gw: &Gw, host: &str, path: &str, headers: &[(&str, &str)]) -> (u16,
 }
 
 fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-upstream-auth-{}", fastrand::u64(..)));
+    let dir =
+        std::env::temp_dir().join(format!("wafi-upstream-auth-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -170,7 +157,7 @@ async fn token_endpoint(seen: Arc<Mutex<Vec<TokenRequest>>>) -> SocketAddr {
             let (seen, issued) = (seen.clone(), issued.clone());
             async move {
                 let header = |n: &str| headers.get(n).map(|v| v.to_str().unwrap().to_string());
-                let form: Vec<(String, String)> = serde_urlencoded::from_str(&body).unwrap();
+                let form: Vec<(String, String)> = wafi_common::form::from_str(&body).unwrap();
                 seen.lock().unwrap().push(TokenRequest {
                     authorization: header("authorization"),
                     content_type: header("content-type"),
@@ -178,15 +165,13 @@ async fn token_endpoint(seen: Arc<Mutex<Vec<TokenRequest>>>) -> SocketAddr {
                 });
                 let client = match header("authorization") {
                     Some(basic) => {
-                        use base64::Engine;
-                        let raw = base64::engine::general_purpose::STANDARD
-                            .decode(basic.trim_start_matches("Basic "))
+                        let raw = wafi_common::base64::decode(basic.trim_start_matches("Basic "))
                             .unwrap();
                                                 let raw = String::from_utf8(raw).unwrap();
                         // Form-encoded inside (RFC 6749 §2.3.1).
                         let id = raw.split(':').next().unwrap();
                         let decoded: Vec<(String, String)> =
-                            serde_urlencoded::from_str(&format!("id={id}")).unwrap();
+                            wafi_common::form::from_str(&format!("id={id}")).unwrap();
                         decoded[0].1.clone()
                     }
                     None => form
@@ -272,8 +257,7 @@ async fn fetches_caches_and_renews_oauth_tokens() {
         assert_eq!(seen.len(), 1, "cached");
         let request = &seen[0];
         // RFC 6749 §2.3.1: id and secret form-encoded inside HTTP Basic.
-        use base64::Engine;
-        let basic = base64::engine::general_purpose::STANDARD.encode("gw+client:s%3Ae%26cret");
+        let basic = wafi_common::base64::encode("gw+client:s%3Ae%26cret");
         assert_eq!(
             request.authorization.as_deref(),
             Some(format!("Basic {basic}").as_str())
@@ -349,7 +333,7 @@ async fn sends_managed_identity_tokens() {
     let issued = Arc::new(AtomicUsize::new(0));
     let imds = serve(Router::new().route(
         "/token",
-        axum::routing::get(move |headers: HeaderMap, uri: Uri| {
+        wafi_http::router::get(move |headers: HeaderMap, uri: Uri| {
             let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
                 assert_eq!(headers["metadata"], "true");
@@ -463,12 +447,44 @@ async fn mtls_upstream(pki: &Pki, router: Router) -> SocketAddr {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
-                let service = hyper_util::service::TowerToHyperService::new(router);
-                let _ = hyper_util::server::conn::auto::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                )
-                .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
-                .await;
+                let (_drain_tx, drain) = tokio::sync::watch::channel(false);
+                if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    let _ = wafi_http::h2::server::serve(
+                        tls,
+                        &[],
+                        wafi_http::h2::server::H2ServerConfig::default(),
+                        drain,
+                        wafi_http::h2::server::NoopH2Hooks,
+                        move |req| {
+                            let router = router.clone();
+                            async move {
+                                let (parts, body) = req.into_parts();
+                                let req =
+                                    http::Request::from_parts(parts, wafi_http::Body::new(body));
+                                router.call(req).await
+                            }
+                        },
+                    )
+                    .await;
+                } else {
+                    let _ = wafi_http::h1::server::serve(
+                        tls,
+                        wafi_http::buf::ConnBuf::new(),
+                        wafi_http::h1::server::ServerConfig::default(),
+                        drain,
+                        wafi_http::h1::server::NoopHooks,
+                        move |req| {
+                            let router = router.clone();
+                            async move {
+                                let (parts, body) = req.into_parts();
+                                let req =
+                                    http::Request::from_parts(parts, wafi_http::Body::from(body));
+                                router.call(req).await
+                            }
+                        },
+                    )
+                    .await;
+                }
             });
         }
     });
@@ -563,18 +579,14 @@ async fn keeps_the_gateways_own_credentials_from_upstreams() {
 }
 
 fn b64(bytes: impl AsRef<[u8]>) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    wafi_common::base64::encode_url(bytes)
 }
 
 /// A JWT's header and claims.
 fn jwt(token: &str) -> (Value, Value) {
-    use base64::Engine;
     let mut parts = token.split('.');
     let mut part = || -> Value {
-        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(parts.next().unwrap())
-            .unwrap();
+        let raw = wafi_common::base64::decode_url(parts.next().unwrap()).unwrap();
         serde_json::from_slice(&raw).unwrap()
     };
     (part(), part())
@@ -583,11 +595,8 @@ fn jwt(token: &str) -> (Value, Value) {
 /// Whether an ES256 JWT is signed by the key at `point` (uncompressed).
 fn signed_by(token: &str, point: &[u8]) -> bool {
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-    use base64::Engine;
     let (input, sig) = token.rsplit_once('.').unwrap();
-    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(sig)
-        .unwrap();
+    let sig = wafi_common::base64::decode_url(sig).unwrap();
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
         .verify(input.as_bytes(), &sig)
         .is_ok()
@@ -595,12 +604,7 @@ fn signed_by(token: &str, point: &[u8]) -> bool {
 
 /// The point of an EC JWK.
 fn jwk_point(jwk: &Value) -> Vec<u8> {
-    use base64::Engine;
-    let coordinate = |k: &str| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(jwk[k].as_str().unwrap())
-            .unwrap()
-    };
+    let coordinate = |k: &str| wafi_common::base64::decode_url(jwk[k].as_str().unwrap()).unwrap();
     [vec![4u8], coordinate("x"), coordinate("y")].concat()
 }
 
@@ -723,8 +727,8 @@ async fn binds_tokens_with_dpop() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let up = {
         let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
-        serve(Router::new().fallback(
-            move |method: axum::http::Method, uri: Uri, headers: HeaderMap| {
+        serve(
+            Router::new().fallback(move |method: http::Method, uri: Uri, headers: HeaderMap| {
                 let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
                 async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
@@ -755,8 +759,8 @@ async fn binds_tokens_with_dpop() {
                     }
                     (StatusCode::OK, [("x-ok", "1"), ("x-ok2", "1")], "ok")
                 }
-            },
-        ))
+            }),
+        )
         .await
     };
     let dir = temp_dir();

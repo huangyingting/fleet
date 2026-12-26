@@ -29,6 +29,9 @@
 
 use super::sqli_data::{CHAR_PARSE_MAP, SQL_KEYWORDS};
 use super::DetectionResult;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 
 const TOKEN_SIZE: usize = 32;
 const MAX_TOKENS: usize = 5;
@@ -110,9 +113,21 @@ pub fn sqli_fingerprint(input: &str) -> Option<String> {
     detect_sqli(input).fingerprint
 }
 
+/// [`sqli_fingerprint`] of bytes (a request's, as they came).
+pub fn sqli_fingerprint_bytes(input: &[u8]) -> Option<String> {
+    detect_sqli_bytes(input).fingerprint
+}
+
 /// Detect SQL injection in input (`libinjection_sqli`).
 pub fn detect_sqli(input: &str) -> DetectionResult {
-    let mut state = State::new(input.as_bytes());
+    detect_sqli_bytes(input.as_bytes())
+}
+
+/// Detect SQL injection in bytes (`libinjection_sqli`): what a rule passes
+/// is the request's bytes as they came (`crate::bytes::request_bytes`),
+/// as libinjection reads them in C, not their stand-ins.
+pub fn detect_sqli_bytes(input: &[u8]) -> DetectionResult {
+    let mut state = State::new(input);
     if state.is_sqli() {
         DetectionResult::detected(state.fingerprint_str())
     } else {
@@ -121,24 +136,52 @@ pub fn detect_sqli(input: &str) -> DetectionResult {
 }
 
 /// `strchr(set, ch) != NULL`: the terminating NUL is part of every set.
-fn in_set(set: &[u8], ch: u8) -> bool {
-    ch == 0 || set.contains(&ch)
+/// A set of bytes for `strlenspn` and `strlencspn`: a table, so a byte is
+/// one load (a `contains` over the set was a search per byte, its speed at
+/// the mercy of how the compiler inlined it). NUL is always a member, as
+/// C's `strchr` finds a string's terminator.
+struct ByteSet([bool; 256]);
+
+impl ByteSet {
+    const fn new(bytes: &[u8]) -> Self {
+        let mut table = [false; 256];
+        table[0] = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            table[bytes[i] as usize] = true;
+            i += 1;
+        }
+        Self(table)
+    }
+
+    #[inline]
+    fn has(&self, byte: u8) -> bool {
+        self.0[byte as usize]
+    }
 }
 
+/// What ends a bare word.
+const WORD_END: ByteSet = ByteSet::new(b" []{}<>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r\"\xa0");
+/// What ends a variable name.
+const VARIABLE_END: ByteSet = ByteSet::new(b" <>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r'`\"");
+const WHITE: ByteSet = ByteSet::new(b" \t\n\x0b\x0c\r\xa0");
+const BINARY_DIGITS: ByteSet = ByteSet::new(b"01");
+const HEX_DIGITS: ByteSet = ByteSet::new(b"0123456789ABCDEFabcdef");
+const MONEY: ByteSet = ByteSet::new(b"0123456789.,");
+const LETTERS: ByteSet = ByteSet::new(b"abcdefghjiklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+
 /// `strlenspn`: length of the prefix made only of bytes in `accept`.
-fn strlenspn(s: &[u8], accept: &[u8]) -> usize {
-    s.iter()
-        .position(|&c| !in_set(accept, c))
-        .unwrap_or(s.len())
+fn strlenspn(s: &[u8], accept: &ByteSet) -> usize {
+    s.iter().position(|&c| !accept.has(c)).unwrap_or(s.len())
 }
 
 /// `strlencspn`: length of the prefix made only of bytes not in `reject`.
-fn strlencspn(s: &[u8], reject: &[u8]) -> usize {
-    s.iter().position(|&c| in_set(reject, c)).unwrap_or(s.len())
+fn strlencspn(s: &[u8], reject: &ByteSet) -> usize {
+    s.iter().position(|&c| reject.has(c)).unwrap_or(s.len())
 }
 
 fn char_is_white(ch: u8) -> bool {
-    in_set(b" \t\n\x0b\x0c\r\xa0", ch)
+    WHITE.has(ch)
 }
 
 /// `memchr2`: position of the two-byte sequence `c0 c1` in `hay`.
@@ -173,23 +216,68 @@ fn cstrcasecmp(a: &[u8], b: &[u8], n: usize) -> i32 {
     }
 }
 
-/// `bsearch_keyword_type`: the keyword/fingerprint table lookup.
+/// The longest key of [`SQL_KEYWORDS`].
+const MAX_KEYWORD: usize = 32;
+
+/// [`SQL_KEYWORDS`] by key, for [`lookup_word`].
+fn keywords() -> &'static HashMap<&'static [u8], u8, BuildHasherDefault<WordHasher>> {
+    static KEYWORDS: OnceLock<HashMap<&'static [u8], u8, BuildHasherDefault<WordHasher>>> =
+        OnceLock::new();
+    KEYWORDS.get_or_init(|| {
+        debug_assert!(SQL_KEYWORDS.iter().all(|(key, _)| key.len() <= MAX_KEYWORD));
+        SQL_KEYWORDS.iter().copied().collect()
+    })
+}
+
+/// A hasher for the words [`lookup_word`] looks up: eight bytes at a time,
+/// mixed by multiplication. The table is fixed, so a request can only pick
+/// which of its entries a word lands beside, never make a bucket longer.
+#[derive(Default)]
+struct WordHasher(u64);
+
+impl Hasher for WordHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_le_bytes(*chunk));
+        }
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        self.write_u64(u64::from_le_bytes(last));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(26) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+/// `bsearch_keyword_type`: the keyword/fingerprint table lookup. The type
+/// of the entry that is the first `len` bytes of `key` in upper case (a byte
+/// past the end of `key` reads as NUL, which no entry holds), or `CHAR_NULL`.
 fn lookup_word(key: &[u8], len: usize) -> u8 {
-    let mut left = 0;
-    let mut right = SQL_KEYWORDS.len() - 1;
-    while left < right {
-        let pos = (left + right) >> 1;
-        if cstrcasecmp(SQL_KEYWORDS[pos].0, key, len) < 0 {
-            left = pos + 1;
-        } else {
-            right = pos;
+    if len == 0 || len > MAX_KEYWORD {
+        return CHAR_NULL;
+    }
+    let mut word = [0u8; MAX_KEYWORD];
+    for (i, out) in word[..len].iter_mut().enumerate() {
+        match key.get(i) {
+            Some(&b) if b != 0 => *out = b.to_ascii_uppercase(),
+            _ => return CHAR_NULL,
         }
     }
-    if left == right && cstrcasecmp(SQL_KEYWORDS[left].0, key, len) == 0 {
-        SQL_KEYWORDS[left].1
-    } else {
-        CHAR_NULL
-    }
+    keywords().get(&word[..len]).copied().unwrap_or(CHAR_NULL)
 }
 
 fn flag2delim(flags: u32) -> u8 {
@@ -609,7 +697,7 @@ impl<'a> State<'a> {
     }
 
     /// b'0101' and x'ABCD' literals.
-    fn parse_radix_string(&mut self, digits: &[u8]) -> usize {
+    fn parse_radix_string(&mut self, digits: &ByteSet) -> usize {
         let s = self.s;
         let slen = s.len();
         let pos = self.pos;
@@ -625,11 +713,11 @@ impl<'a> State<'a> {
     }
 
     fn parse_bstring(&mut self) -> usize {
-        self.parse_radix_string(b"01")
+        self.parse_radix_string(&BINARY_DIGITS)
     }
 
     fn parse_xstring(&mut self) -> usize {
-        self.parse_radix_string(b"0123456789ABCDEFabcdef")
+        self.parse_radix_string(&HEX_DIGITS)
     }
 
     /// SQL Server [bracket words].
@@ -652,10 +740,7 @@ impl<'a> State<'a> {
     fn parse_word(&mut self) -> usize {
         let s = self.s;
         let pos = self.pos;
-        let wlen = strlencspn(
-            &s[pos..],
-            b" []{}<>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r\"\xa0",
-        );
+        let wlen = strlencspn(&s[pos..], &WORD_END);
         self.cur().assign(TYPE_BAREWORD, pos, wlen, &s[pos..]);
 
         // "SELECT.1" or SELECT`column`: split at a '.' or '`' that follows a
@@ -723,7 +808,7 @@ impl<'a> State<'a> {
             }
         }
 
-        let xlen = strlencspn(&s[pos..], b" <>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r'`\"");
+        let xlen = strlencspn(&s[pos..], &VARIABLE_END);
         self.cur().assign(TYPE_VARIABLE, pos, xlen, &s[pos..]);
         pos + xlen
     }
@@ -739,7 +824,7 @@ impl<'a> State<'a> {
         }
 
         // $1,000.00 or $1.000,00
-        let xlen = strlenspn(&s[pos + 1..], b"0123456789.,");
+        let xlen = strlenspn(&s[pos + 1..], &MONEY);
         if xlen == 0 {
             if s[pos + 1] == b'$' {
                 // $$ ... $$ string
@@ -760,10 +845,7 @@ impl<'a> State<'a> {
                 };
             }
             // Maybe a PostgreSQL $tag$ ... $tag$ string.
-            let xlen = strlenspn(
-                &s[pos + 1..],
-                b"abcdefghjiklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-            );
+            let xlen = strlenspn(&s[pos + 1..], &LETTERS);
             if xlen == 0 || pos + xlen + 1 == slen || s[pos + xlen + 1] != b'$' {
                 self.cur().assign_char(TYPE_BAREWORD, pos, b'$');
                 return pos + 1;
@@ -800,9 +882,9 @@ impl<'a> State<'a> {
         let mut pos = self.pos;
 
         if s[pos] == b'0' && pos + 1 < slen {
-            let digits: Option<&[u8]> = match s[pos + 1] {
-                b'X' | b'x' => Some(b"0123456789ABCDEFabcdef"),
-                b'B' | b'b' => Some(b"01"),
+            let digits: Option<&ByteSet> = match s[pos + 1] {
+                b'X' | b'x' => Some(&HEX_DIGITS),
+                b'B' | b'b' => Some(&BINARY_DIGITS),
                 _ => None,
             };
             if let Some(digits) = digits {
@@ -1528,5 +1610,56 @@ mod tests {
         assert!(!is_sqli("user@example.com"));
         assert!(!is_sqli("John O'Brien"));
         assert!(!is_sqli(""));
+    }
+
+    /// The table lookup as libinjection writes it: a binary search with
+    /// `cstrcasecmp`.
+    fn bsearch_keyword_type(key: &[u8], len: usize) -> u8 {
+        let mut left = 0;
+        let mut right = SQL_KEYWORDS.len() - 1;
+        while left < right {
+            let pos = (left + right) >> 1;
+            if cstrcasecmp(SQL_KEYWORDS[pos].0, key, len) < 0 {
+                left = pos + 1;
+            } else {
+                right = pos;
+            }
+        }
+        if left == right && cstrcasecmp(SQL_KEYWORDS[left].0, key, len) == 0 {
+            SQL_KEYWORDS[left].1
+        } else {
+            CHAR_NULL
+        }
+    }
+
+    #[test]
+    fn word_lookup_finds_what_the_binary_search_finds() {
+        let mut words: Vec<Vec<u8>> = SQL_KEYWORDS.iter().map(|(k, _)| k.to_vec()).collect();
+        for (k, _) in SQL_KEYWORDS.iter().step_by(7) {
+            words.push(k.to_ascii_lowercase());
+            words.push([*k, b"X"].concat());
+            words.push(k[..k.len() - 1].to_vec());
+            words.push([*k, b"\0"].concat());
+        }
+        words.extend(
+            [
+                &b""[..],
+                b"\0",
+                b"a\0b",
+                b"\xff",
+                b"SELECT\xe9",
+                &[b'A'; 40],
+            ]
+            .map(<[u8]>::to_vec),
+        );
+        for word in &words {
+            for len in 0..=word.len() + 1 {
+                assert_eq!(
+                    lookup_word(word, len),
+                    bsearch_keyword_type(word, len),
+                    "{word:?} {len}"
+                );
+            }
+        }
     }
 }

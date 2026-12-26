@@ -278,6 +278,44 @@ impl Operator for LtOperator {
     }
 }
 
+/// A numeric comparison (`@eq`, `@gt`, `@lt`, `@ge`, `@le`) built in place,
+/// as an operand with a macro is built for each transaction it is expanded
+/// in: as [`compile_operator`](super::compile_operator) builds one, without
+/// putting it on the heap.
+pub(crate) enum Numeric {
+    Eq(EqOperator),
+    Gt(GtOperator),
+    Lt(LtOperator),
+    Ge(GeOperator),
+    Le(LeOperator),
+}
+
+impl Numeric {
+    /// The comparison `name` with `argument`, if `name` is one.
+    pub(crate) fn new(name: crate::parser::OperatorName, argument: &str) -> Option<Self> {
+        use crate::parser::OperatorName;
+        Some(match name {
+            OperatorName::Eq => Self::Eq(EqOperator::new(argument)),
+            OperatorName::Gt => Self::Gt(GtOperator::new(argument)),
+            OperatorName::Lt => Self::Lt(LtOperator::new(argument)),
+            OperatorName::Ge => Self::Ge(GeOperator::new(argument)),
+            OperatorName::Le => Self::Le(LeOperator::new(argument)),
+            _ => return None,
+        })
+    }
+
+    /// The comparison as an operator.
+    pub(crate) fn as_operator(&self) -> &dyn Operator {
+        match self {
+            Self::Eq(op) => op,
+            Self::Gt(op) => op,
+            Self::Lt(op) => op,
+            Self::Ge(op) => op,
+            Self::Le(op) => op,
+        }
+    }
+}
+
 /// Greater than or equal operator (@ge).
 pub struct GeOperator {
     target: i64,

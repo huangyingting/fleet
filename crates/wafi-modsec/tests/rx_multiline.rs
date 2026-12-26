@@ -1,4 +1,5 @@
-//! `@rx` anchors at line boundaries, as ModSecurity v3 compiles it.
+//! `@rx` anchors at line boundaries, as ModSecurity v3 compiles it (but a
+//! negated `@rx`, which anchors to the whole value: tests/backend_views.rs).
 //!
 //! libmodsecurity builds `@rx` with PCRE's MULTILINE flag unless it was
 //! configured with `MODSEC_REGEX_DOLLAR_ENDONLY` (`src/operators/rx.cc`), so
@@ -71,12 +72,15 @@ fn an_expanded_pattern_anchors_at_lines_too() {
 
 /// PCRE's multi-line `^` does not match after a newline that ends the value
 /// (pcre2test: `/^$/m` finds no match in `a\n`), so an allow-list anchored
-/// with `^...$` has no empty last line to accept.
+/// with `^...$` has no empty last line to accept. A negated `@rx` reads `^`
+/// and `$` against the whole value besides (tests/backend_views.rs): a value
+/// with a line feed after its clean line is not on the list either.
 #[test]
 fn a_caret_does_not_match_after_a_newline_that_ends_the_value() {
     let allow_list = "SecRule ARGS:id \"!@rx ^[a-z0-9]*$\" \"id:1,phase:2,pass\"";
     assert!(fires(allow_list, "/?id=1%20or%201=1%0A"));
-    assert!(!fires(allow_list, "/?id=abc%0A"));
+    assert!(fires(allow_list, "/?id=abc%0A"));
+    assert!(!fires(allow_list, "/?id=abc"));
     // A match found (no groups), and one captured (with groups)
     assert!(!fires(
         "SecRule ARGS \"@rx ^$\" \"id:1,phase:2,pass\"",

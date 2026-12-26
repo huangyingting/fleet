@@ -239,19 +239,27 @@ fn a_malformed_body_does_not_abort_the_transaction() {
     assert!(run(rules, "application/json", br#"{bad"#));
 }
 
-/// A body can be small on the wire and expand into an enormous number of
-/// arguments. Hitting the cap is reported as a processing error rather than
-/// silently truncating, because a partially inspected body is not a safe one.
+/// A body can be small on the wire and expand into far more argument bytes:
+/// every name repeats the keys of its parents. Going over the budget (8
+/// times the body, at least 64 KiB) is reported as a processing error rather
+/// than silently truncating, because a partially inspected body is not a
+/// safe one. Many short values are not: token-id arrays are ordinary.
 #[test]
-fn exceeding_the_argument_cap_is_reported_as_an_error() {
+fn exceeding_the_argument_budget_is_reported_as_an_error() {
     let crs_200002 = "SecRuleEngine On\n\
          SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"";
 
-    let huge = format!("[{}]", vec!["1"; 5000].join(","));
-    assert!(
-        run(crs_200002, "application/json", huge.as_bytes()),
-        "a body past the argument cap must set REQBODY_ERROR"
+    let amplified = format!(
+        "{{\"{}\":{{{}}}}}",
+        "k".repeat(2000),
+        vec![r#""a":1"#; 100].join(",")
     );
+    assert!(
+        run(crs_200002, "application/json", amplified.as_bytes()),
+        "a body past the argument budget must set REQBODY_ERROR"
+    );
+    let many = format!("[{}]", vec!["1"; 20_000].join(","));
+    assert!(!run(crs_200002, "application/json", many.as_bytes()));
 }
 
 #[test]
@@ -390,4 +398,76 @@ fn a_body_cut_short_by_process_partial_keeps_its_complete_arguments() {
 fn a_document_with_trailing_data_is_still_inspected() {
     let body = br#"{"q":"1 UNION SELECT password FROM users"} trailing"#;
     assert!(run(SQLI_RULE, "application/json", body));
+}
+
+#[test]
+fn pass19_json_content_type_charset_and_folding_validation() {
+    let crs_200002 = "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"";
+
+    // Valid UTF-8 / US-ASCII charsets and quoted RFC 9110 parameters pass.
+    for ct in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "application/json; charset=\"UTF-8\"",
+        "application/json; charset=us-ascii",
+        "application/problem+json; charset=utf-8",
+    ] {
+        assert!(
+            !run(crs_200002, ct, br#"{"q":"ok"}"#),
+            "valid JSON Content-Type must not set REQBODY_ERROR: {ct}"
+        );
+    }
+
+    // Non-UTF-8 charsets, RFC 2231 charset*, RFC 2045 comments, quoted-pair
+    // smuggling, unquoted non-token params, and reverse-order comma-folded
+    // Content-Type headers must all set REQBODY_ERROR.
+    for ct in [
+        "application/json; charset=utf-7",
+        "application/json; charset=utf-16",
+        "application/json; charset=iso-8859-1",
+        "application/json; charset*=UTF-7''%2BADw-",
+        "application/json; charset*0=utf-7",
+        r#"application/json; x="a; c\harset=utf-7""#,
+        "application/json; x=1 charset=utf-7",
+        "application/json(x); charset=utf-7",
+        "text/plain, application/json",
+        "text/plain, application/json; charset=utf-8",
+        "application/json, text/plain",
+        // Wave-20 (Alert 8): unclosed-quote comma swallowing and leading/infix
+        // RFC 2045 comments or whitespace around `/`.
+        r#"text/plain; x="a, application/json"#,
+        "(x)application/json",
+        "application(x)/json",
+        "application / json",
+    ] {
+        assert!(
+            run(crs_200002, ct, br#"{"q":"ok"}"#),
+            "malformed/non-UTF-8 JSON Content-Type must set REQBODY_ERROR: {ct}"
+        );
+    }
+
+    // Defense in depth: reverse-order comma-folded JSON must STILL populate
+    // ARGS_POST for SQLi inspection even when no REQBODY_ERROR rule exists.
+    assert!(
+        run(SQLI_RULE, "text/plain, application/json", SQLI),
+        "reverse-order comma-folded JSON must still inspect ARGS_POST"
+    );
+
+    // Duplicate Content-Type headers (`text/plain` + `application/json`) must
+    // dispatch to JSON and raise REQBODY_ERROR.
+    let engine = ModSecurity::from_string(crs_200002).unwrap();
+    let mut tx = engine.new_transaction();
+    tx.process_uri("/api", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "text/plain").unwrap();
+    tx.add_request_header("Content-Type", "application/json")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(br#"{"q":"ok"}"#).unwrap();
+    tx.process_request_body().unwrap();
+    assert!(
+        tx.has_intervention(),
+        "duplicate Content-Type with application/json must set REQBODY_ERROR"
+    );
 }

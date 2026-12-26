@@ -12,3 +12,8 @@
 *.local.json
 local.settings.json
 __pycache__/
+
+# Separate workspaces (tools/compare, fuzz) build into their own target dirs.
+/tools/compare/target/
+/fuzz/target/
+/fuzz/artifacts/

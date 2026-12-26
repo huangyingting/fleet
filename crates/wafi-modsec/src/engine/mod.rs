@@ -3,13 +3,17 @@
 pub mod body;
 pub mod chain;
 pub mod control;
+pub mod dns;
 pub mod intervention;
+mod literals;
 mod operand_macro;
+pub mod persistent;
 pub mod phase;
 mod plan;
 pub mod ruleset;
 pub mod scoring;
 pub mod transaction;
+mod values;
 
 pub use control::{CtlDirective, TransactionControls};
 pub use intervention::{Intervention, RuleMessage};
@@ -25,15 +29,45 @@ pub struct ModSecurity {
     ruleset: Arc<CompiledRuleset>,
     /// Default block status code.
     default_status: u16,
+    /// The persistent collections (IP, SESSION, ...), shared by every
+    /// transaction of this engine.
+    collections: Arc<persistent::CollectionStore>,
 }
 
 impl ModSecurity {
     /// Create a new ModSecurity instance with the given ruleset.
     pub fn new(ruleset: CompiledRuleset) -> Self {
+        let collections = match ruleset.collection_timeout() {
+            Some(seconds) => {
+                persistent::CollectionStore::new(100_000, std::time::Duration::from_secs(seconds))
+            }
+            None => persistent::CollectionStore::default(),
+        };
         Self {
             ruleset: Arc::new(ruleset),
             default_status: 403,
+            collections: Arc::new(collections),
         }
+    }
+
+    /// The persistent collections, to hand to the engine that replaces this
+    /// one when rules reload ([`ModSecurity::with_collections`]).
+    pub fn collections(&self) -> &Arc<persistent::CollectionStore> {
+        &self.collections
+    }
+
+    /// Answer `@rbl` with `resolver` (`engine::dns`); without one, `@rbl`
+    /// matches nothing. Set once: a second resolver is ignored.
+    pub fn with_dns_resolver(self, resolver: Arc<dyn dns::DnsResolver>) -> Self {
+        let _ = self.ruleset.dns.set(resolver);
+        self
+    }
+
+    /// Keep the persistent collections in `store` (another engine's, so a
+    /// rule reload does not reset counters).
+    pub fn with_collections(mut self, store: Arc<persistent::CollectionStore>) -> Self {
+        self.collections = store;
+        self
     }
 
     /// Load rules from a file.
@@ -55,7 +89,9 @@ impl ModSecurity {
 
     /// Create a new transaction for processing a request.
     pub fn new_transaction(&self) -> Transaction {
-        Transaction::new(Arc::clone(&self.ruleset), self.default_status)
+        let mut tx = Transaction::new(Arc::clone(&self.ruleset), self.default_status);
+        tx.set_collection_store(Arc::clone(&self.collections));
+        tx
     }
 
     /// Get the ruleset.

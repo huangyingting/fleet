@@ -102,11 +102,14 @@ pub enum DataAction {
     SetSid(String),
     /// Expire variable.
     ExpireVar {
-        /// Variable to expire, as written in the rule.
+        /// Variable to expire, as written in the rule (`ip.hits`).
         var: String,
-        /// Seconds from now at which it expires.
-        seconds: u64,
+        /// Seconds from now at which it expires, as written (a number or a
+        /// macro, expanded when the rule matches).
+        seconds: String,
     },
+    /// `setrsc`: name the RESOURCE collection's record.
+    SetRsc(String),
     /// Deprecate variable.
     DeprecateVar(String),
     /// Execute script.
@@ -115,6 +118,9 @@ pub enum DataAction {
     Prepend(String),
     /// Append response body.
     Append(String),
+    /// `setenv:name=value`: set `ENV:name` for this transaction (macros in
+    /// the text expanded when the rule matches).
+    SetEnv(String),
 }
 
 /// SetVar specification.
@@ -221,6 +227,23 @@ fn normalize_line_continuations(input: &str) -> String {
     result
 }
 
+/// Whether an action list (as the lexer gives it, unescaped) leaves a
+/// quote open, as the list splitter below reads quotes. Rule files may
+/// (`ARGS:foo\'bar` unescapes to a lone quote, which v3 loads); inline
+/// virtual patches, which come from the API, may not
+/// (`validate_inline_secrule`).
+pub(crate) fn leaves_quote_open(input: &str) -> bool {
+    let mut quote = None;
+    for c in normalize_line_continuations(input).chars() {
+        match quote {
+            None if c == '"' || c == '\'' => quote = Some(c),
+            Some(q) if c == q => quote = None,
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
 /// Parse an action list from a string.
 pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     // First, normalize line continuations (backslash followed by newline and optional whitespace)
@@ -236,8 +259,18 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     for c in chars {
         match c {
             '"' | '\'' if !in_quotes => {
-                in_quotes = true;
-                quote_char = c;
+                // Only enter quoted-value mode when a quote starts an action's
+                // value (immediately after `:` and optional spaces), so a lone
+                // unescaped quote inside an unquoted value (e.g.
+                // `ctl:ruleRemoveTargetById=2;ARGS:foo'bar,deny`) never
+                // swallows subsequent comma-separated actions.
+                let starts_quoted_value = current
+                    .find(':')
+                    .is_some_and(|i| current[i + 1..].trim().is_empty());
+                if starts_quoted_value {
+                    in_quotes = true;
+                    quote_char = c;
+                }
                 current.push(c);
             }
             c if in_quotes && c == quote_char => {
@@ -264,10 +297,21 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
         }
     }
 
+    if in_quotes {
+        return Err(Error::parse(
+            "Unclosed quote in action list".to_string(),
+            "1:1",
+        ));
+    }
+
     // Don't forget the last action
     if !current.trim().is_empty() {
         actions.extend(parse_single_action(current.trim())?);
     }
+
+    // Several `id` actions: v3 loads the rule (the last one counts).
+    // Inline virtual patches, which come from the API, are held to one
+    // (`validate_inline_secrule`).
 
     Ok(actions)
 }
@@ -285,8 +329,6 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
     };
     if let Some(name) = match &action {
         None => Some(name.as_str()),
-        Some(Action::Data(DataAction::SetSid(_))) => Some("setsid"),
-        Some(Action::Data(DataAction::SetUid(_))) => Some("setuid"),
         Some(Action::Data(DataAction::DeprecateVar(_))) => Some("deprecatevar"),
         Some(Action::Data(DataAction::Exec(_))) => Some("exec"),
         Some(Action::Data(DataAction::Append(_))) => Some("append"),
@@ -301,18 +343,27 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
     Ok(action)
 }
 
+/// `s` without one pair of single quotes around it.
+fn single_quoted(s: &str) -> &str {
+    s.strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .unwrap_or(s)
+}
+
 fn parse_action(input: &str) -> Result<Action> {
     let input = input.trim();
 
     // Check for transformation (t:xxx)
     if let Some(name) = input.strip_prefix("t:") {
-        return Ok(Action::Transformation(name.to_string()));
+        return Ok(Action::Transformation(name.trim().to_string()));
     }
 
-    // Split on : for actions with arguments
+    // Split on : for actions with arguments. Blanks around the name and the
+    // value are dropped, as Coraza drops them (`appendRuleAction`): `id: 2`
+    // is `id:2` (v3's scanner refuses the blank; loading it costs nothing).
     let (name, argument) = if let Some(pos) = input.find(':') {
-        let name = &input[..pos];
-        let arg = &input[pos + 1..];
+        let name = input[..pos].trim();
+        let arg = input[pos + 1..].trim();
         (name.to_lowercase(), Some(arg.to_string()))
     } else {
         (input.to_lowercase(), None)
@@ -391,9 +442,23 @@ fn parse_action(input: &str) -> Result<Action> {
             Ok(Action::Metadata(MetadataAction::Id(id)))
         }
         "phase" => {
+            // As v3's `Phase::init` (actions/phase.cc): a number as `stoi`
+            // reads it, else the names `request`, `response` and `logging`
+            // (phases 2, 4 and 5), in any case.
             let phase: u8 = argument
                 .as_ref()
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| {
+                    let s = s.trim_matches(|c| c == '\'' || c == '"');
+                    match crate::operators::stoi(s) {
+                        Some(n) => u8::try_from(n).ok(),
+                        None => match s.to_ascii_lowercase().as_str() {
+                            "request" => Some(2),
+                            "response" => Some(4),
+                            "logging" => Some(5),
+                            _ => None,
+                        },
+                    }
+                })
                 .ok_or_else(|| Error::InvalidActionArgument {
                     action: "phase".to_string(),
                     message: "invalid phase".to_string(),
@@ -433,9 +498,10 @@ fn parse_action(input: &str) -> Result<Action> {
             Ok(Action::Metadata(MetadataAction::Ver(ver.to_string())))
         }
         "maturity" => {
+            // v3 takes `maturity:'9'` (CRS 3 wrote it so), as `accuracy`.
             let mat: u8 = argument
                 .as_ref()
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| single_quoted(s).parse().ok())
                 .ok_or_else(|| Error::InvalidActionArgument {
                     action: "maturity".to_string(),
                     message: "invalid maturity".to_string(),
@@ -445,7 +511,7 @@ fn parse_action(input: &str) -> Result<Action> {
         "accuracy" => {
             let acc: u8 = argument
                 .as_ref()
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| single_quoted(s).parse().ok())
                 .ok_or_else(|| Error::InvalidActionArgument {
                     action: "accuracy".to_string(),
                     message: "invalid accuracy".to_string(),
@@ -508,6 +574,7 @@ fn parse_action(input: &str) -> Result<Action> {
                 action: "initcol".to_string(),
                 message: "missing collection specification".to_string(),
             })?;
+            let spec = single_quoted(&spec).to_string();
             let (collection, key) = if let Some(pos) = spec.find('=') {
                 (spec[..pos].to_string(), spec[pos + 1..].to_string())
             } else {
@@ -516,12 +583,25 @@ fn parse_action(input: &str) -> Result<Action> {
             Ok(Action::Data(DataAction::InitCol { collection, key }))
         }
 
+        "setenv" => {
+            let text = argument.ok_or_else(|| Error::InvalidActionArgument {
+                action: "setenv".to_string(),
+                message: "missing name=value".to_string(),
+            })?;
+            Ok(Action::Data(DataAction::SetEnv(
+                single_quoted(&text).to_string(),
+            )))
+        }
+
         // setsid/setuid - set session/user ID (acknowledged, not executed)
         "setsid" => Ok(Action::Data(DataAction::SetSid(
-            argument.unwrap_or_default(),
+            single_quoted(&argument.unwrap_or_default()).to_string(),
         ))),
         "setuid" => Ok(Action::Data(DataAction::SetUid(
-            argument.unwrap_or_default(),
+            single_quoted(&argument.unwrap_or_default()).to_string(),
+        ))),
+        "setrsc" => Ok(Action::Data(DataAction::SetRsc(
+            single_quoted(&argument.unwrap_or_default()).to_string(),
         ))),
 
         // deprecatevar - deprecated variable handling (acknowledged)
@@ -532,14 +612,12 @@ fn parse_action(input: &str) -> Result<Action> {
         // expirevar - set variable expiration
         "expirevar" => {
             let spec = argument.unwrap_or_default();
-            let (var, seconds) = if let Some(pos) = spec.find('=') {
-                let var = spec[..pos].to_string();
-                let secs: u64 = spec[pos + 1..].parse().unwrap_or(0);
-                (var, secs)
-            } else {
-                (spec, 0)
-            };
-            Ok(Action::Data(DataAction::ExpireVar { var, seconds }))
+            let spec = single_quoted(&spec);
+            let (var, seconds) = spec.split_once('=').unwrap_or((spec, "0"));
+            Ok(Action::Data(DataAction::ExpireVar {
+                var: var.to_string(),
+                seconds: seconds.to_string(),
+            }))
         }
 
         // multimatch - run operator multiple times for each value

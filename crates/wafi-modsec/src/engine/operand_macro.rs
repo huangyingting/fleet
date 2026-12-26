@@ -4,12 +4,12 @@
 //! expands with [`expand`], and the ruleset asks [`unresolvable`] at load time
 //! which macros that expansion cannot give the value libmodsecurity would.
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
-static PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"%\{([^}]+)\}").expect("static macro regex is valid"));
+static PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"%\{([^}]+)\}").expect("static macro regex is valid"));
 
 /// A macro the engine can resolve against a transaction.
 pub(super) enum OperandMacro<'a> {
@@ -28,7 +28,7 @@ pub(super) enum OperandMacro<'a> {
     /// `%{request_headers.<name>}` (CRS 943110: `!@endsWith
     /// %{request_headers.host}`).
     RequestHeader(&'a str),
-    /// `%{<collection>.<key>}` of any other collection the engine resolves: that
+    /// `%{<collection>.<key>}` (or `:<key>`) of any other collection the engine resolves: that
     /// member, as libmodsecurity expands any variable (CRS 920650:
     /// `%{ARGS._method}`).
     Member(&'a str, &'a str),
@@ -44,9 +44,19 @@ impl<'a> OperandMacro<'a> {
         if inner.eq_ignore_ascii_case("matched_var_name") {
             return Some(Self::MatchedVarName);
         }
-        let Some((collection, name)) = inner.split_once('.') else {
+        // `%{ARGS.patt}` (v2) or `%{ARGS:patt}` (a rule target's form,
+        // which v3 reads too): the collection ends at the first of them.
+        let Some((collection, name)) = inner
+            .find(['.', ':'])
+            .map(|at| (&inner[..at], &inner[at + 1..]))
+        else {
             return Some(Self::Bare(inner));
         };
+        // A key selected by regex (`%{TX:/^name/}`) is read as the rule
+        // target it is written as.
+        if name.starts_with('/') {
+            return Some(Self::Bare(inner));
+        }
         if collection.eq_ignore_ascii_case("tx") {
             Some(Self::Tx(name))
         } else if collection.eq_ignore_ascii_case("request_headers") {

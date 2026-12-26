@@ -1,0 +1,95 @@
+# Known failures of tests/ext_modsec_regression.rs (a ratchet), triaged 2026-12-25
+# (see ~/wafi-work/reports/test-suites.md, "ModSecurity regression triage"):
+#   suite<TAB>file<TAB>count<TAB>severity<TAB>reason
+# severity: high, medium or low for a bug (reported), deviation for a deliberate
+# or log-only difference. More failures than listed fail the test; fewer are
+# printed, so the count can come down.
+modsecurity	action-block.json	1	low	configuration errors v3 reports are not reported (or valid ones refused)
+modsecurity	action-ctl_rule_remove_target_by_id.json	2	deviation	an exclusion's argument key is matched exactly (v3 ignores case), so an exclusion never widens past what was written
+modsecurity	action-ctl_rule_remove_target_by_tag.json	1	deviation	an exclusion's argument key is matched exactly (v3 ignores case), so an exclusion never widens past what was written
+modsecurity	action-disruptive.json	1	deviation	drop reports 444 (nginx's close-the-connection status) where v3 reports 403
+modsecurity	action-expirevar.json	2	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	action-msg.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	action-multimatch-message-limit.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	action-multimatch.json	1	deviation	multiMatch: setvar and logging run once, for the first stage that matches; v3 runs them for every matching stage (v3-compatibility.md)
+modsecurity	action-xmlns.json	4	low	configuration errors v3 reports are not reported (or valid ones refused)
+modsecurity	actions.json	2	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	collection-case-insensitive.json	1	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
+modsecurity	collection-resource.json	1	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
+modsecurity	collection-tx-with-macro.json	4	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
+modsecurity	collection-tx.json	3	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
+modsecurity	config-body_limits.json	5	low	response bodies: the default SecResponseBodyLimit (512 KiB) and its action, and buffering with SecResponseBodyAccess or the MIME types off
+modsecurity	config-include.json	2	low	JSON depth directive, empty XML, response body access, nested Include paths, non-UTF-8 phrase files, XPath
+modsecurity	config-response_body_phase4.json	2	low	JSON depth directive, empty XML, response body access, nested Include paths, non-UTF-8 phrase files, XPath
+modsecurity	config-secdefaultaction.json	3	low	configuration errors v3 reports are not reported (or valid ones refused)
+modsecurity	config-update-action-by-id.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	config-update-target-by-tag.json	1	deviation	key regexes are RE2 syntax, as CRS 4 is: no lookahead or lookbehind (v3 uses PCRE)
+modsecurity	issue-1528.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
+modsecurity	issue-1831.json	3	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection; a quoted string the rule file never closes is refused at load (v3 reads to the end)
+modsecurity	issue-1960.json	1	deviation	a quoted string the rule file never closes is refused at load (v3 reads to the end)
+modsecurity	issue-1941.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	issue-1943.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
+modsecurity	issue-2099.json	3	deviation	drop answers 444 (v3.0.14 runner expected 403)
+modsecurity	misc-escaped-quote-after-macro-expansion.json	3	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	operator-negation-blank.json	3	low	configuration errors v3 reports are not reported (or valid ones refused)
+modsecurity	operator-rx.json	6	deviation	@rx: regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_* stay 0; macro-expanded patterns; block without SecDefaultAction
+modsecurity	operator-rxGlobal.json	2	deviation	regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_LIMITS_EXCEEDED stays 0; PCRE-only syntax (\K, look-around, backreferences) is refused at load
+modsecurity	operator-verify-pcre-limits.json	9	deviation	regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_LIMITS_EXCEEDED stays 0; PCRE-only syntax (\K, look-around, backreferences) is refused at load
+modsecurity	request-body-parser-argument-budget.json	1	low	XML namespace declarations are not ARGS here (SecParseXmlIntoArgs), so they are not charged
+modsecurity	request-body-parser-multipart-arguments-limit.json	2	low	SecArgumentsLimit / NoFilesLimit not applied to multipart fields, JSON or part headers; deviation: urlencoded arguments over SecArgumentsLimit are a body error (REQBODY_ERROR, as Coraza), where v3 drops them unreported
+modsecurity	request-body-parser-multipart-part-header-error.json	2	deviation	the parts read before a multipart error stay in ARGS (v3 drops them; REQBODY_ERROR is set either way)
+modsecurity	request-body-parser-without-library.json	1	deviation	an empty XML body is not an error here (as an empty JSON body is not in v3); v3 refuses it as libxml2 does
+modsecurity	request-body-parser-xml-args-attributes.json	7	low	XML (SecParseXmlIntoArgs On/OnlyArgs): attributes, namespace declarations and mixed text not in ARGS; SecArgumentsLimit; parse-error message text
+modsecurity	request-body-parser-xml-args-entities.json	1	low	XML (SecParseXmlIntoArgs On/OnlyArgs): attributes, namespace declarations and mixed text not in ARGS; SecArgumentsLimit; parse-error message text
+modsecurity	request-body-parser-xml-internal-subset.json	2	deviation	an undeclared entity with an external DTD identifier is a body error with SecParseXmlIntoArgs Off too (v3 drops its text silently)
+modsecurity	rule-920120.json	1	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
+modsecurity	transformation-normalise-path.json	4	deviation	multiMatch: setvar and logging run once, for the first stage that matches; v3 runs them for every matching stage (v3-compatibility.md)
+modsecurity	variable-MULTIPART_INVALID_HEADER_FOLDING.json	1	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
+modsecurity	variable-REQUEST_HEADERS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	variable-REQUEST_HEADERS_NAMES.json	6	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	variable-RESPONSE_HEADERS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	variable-RESPONSE_HEADERS_NAMES.json	3	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	variable-STATUS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	variable-UNIQUE_ID.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity	variable-XML.json	1	low	JSON depth directive, empty XML, response body access, nested Include paths, non-UTF-8 phrase files, XPath
+modsecurity	variable-key-selectors.json	3	deviation	key regexes are RE2 syntax, as CRS 4 is: no lookahead or lookbehind (v3 uses PCRE); XPath predicates in XML: keys
+modsecurity-v3.0.14	action-block.json	1	low	configuration errors v3 reports are not reported (or valid ones refused)
+modsecurity-v3.0.14	action-disruptive.json	1	deviation	drop reports 444 (nginx's close-the-connection status) where v3 reports 403
+modsecurity-v3.0.14	action-expirevar.json	2	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	action-xmlns.json	4	low	configuration errors v3 reports are not reported (or valid ones refused)
+modsecurity-v3.0.14	config-include.json	2	low	JSON depth directive, empty XML, response body access, nested Include paths, non-UTF-8 phrase files, XPath
+modsecurity-v3.0.14	config-secdefaultaction.json	3	low	configuration errors v3 reports are not reported (or valid ones refused)
+modsecurity-v3.0.14	config-update-action-by-id.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	config-update-target-by-id.json	1	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
+modsecurity-v3.0.14	config-update-target-by-tag.json	1	deviation	key regexes are RE2 syntax, as CRS 4 is: no lookahead or lookbehind (v3 uses PCRE)
+modsecurity-v3.0.14	config-xml_external_entity.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	issue-1528.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
+modsecurity-v3.0.14	issue-1831.json	3	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection; a quoted string the rule file never closes is refused at load (v3 reads to the end)
+modsecurity-v3.0.14	issue-1960.json	1	deviation	a quoted string the rule file never closes is refused at load (v3 reads to the end)
+modsecurity-v3.0.14	issue-1941.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	issue-1943.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
+modsecurity-v3.0.14	issue-2099.json	3	deviation	drop answers 444 (v3.0.14 runner expected 403)
+modsecurity-v3.0.14	operator-rx.json	4	deviation	@rx: regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_* stay 0; macro-expanded patterns; block without SecDefaultAction
+modsecurity-v3.0.14	request-body-parser-multipart.json	2	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
+modsecurity-v3.0.14	rule-920120.json	1	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
+modsecurity-v3.0.14	variable-FULL_REQUEST_LENGTH.json	1	deviation	FULL_REQUEST is laid out as v3.0.19 lays it out (a blank line after the request line), so v3.0.14's length differs
+modsecurity-v3.0.14	variable-MULTIPART_INVALID_HEADER_FOLDING.json	1	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
+modsecurity-v3.0.14	variable-REQUEST_HEADERS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	variable-REQUEST_HEADERS_NAMES.json	6	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	variable-RESPONSE_HEADERS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	variable-RESPONSE_HEADERS_NAMES.json	3	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	variable-STATUS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	variable-UNIQUE_ID.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	variable-XML.json	1	low	JSON depth directive, empty XML, response body access, nested Include paths, non-UTF-8 phrase files, XPath
+modsecurity-v3.0.14	variable-INBOUND_DATA_ERROR.json	1	deviation	an unset SecRequestBodyLimitAction or SecResponseBodyLimitAction rejects a body over the limit, as v3.0.19 does; v3.0.14 inspected it without rejecting
+modsecurity-v3.0.14	variable-OUTBOUND_DATA_ERROR.json	1	deviation	an unset SecRequestBodyLimitAction or SecResponseBodyLimitAction rejects a body over the limit, as v3.0.19 does; v3.0.14 inspected it without rejecting
+modsecurity	issue-1844.json	6	deviation	`block` with no SecDefaultAction denies (fails closed); v3 and Coraza let it pass
+modsecurity	variable-SESSIONID.json	1	deviation	a lone `%` in an action's text is kept; v3's scanner drops it (`setsid:%{...}%`)
+modsecurity	variable-USERID.json	1	deviation	a lone `%` in an action's text is kept; v3's scanner drops it (`setsid:%{...}%`)
+modsecurity-v3.0.14	issue-1844.json	6	deviation	`block` with no SecDefaultAction denies (fails closed); v3 and Coraza let it pass
+modsecurity-v3.0.14	variable-SESSIONID.json	1	deviation	a lone `%` in an action's text is kept; v3's scanner drops it (`setsid:%{...}%`)
+modsecurity-v3.0.14	variable-USERID.json	1	deviation	a lone `%` in an action's text is kept; v3's scanner drops it (`setsid:%{...}%`)
+modsecurity	variable-RESPONSE_CONTENT_TYPE-whitespace.json	1	deviation	a malformed response Content-Type (a media type of only blanks) has its body inspected (fails closed); v3 leaves it uninspected
+modsecurity	request-body-parser-multipart-unquoted-boundary.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING
+modsecurity	variable-MULTIPART_STRICT_ERROR.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING
+modsecurity-v3.0.14	variable-MULTIPART_STRICT_ERROR.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING

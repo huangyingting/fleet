@@ -6,11 +6,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use futures_util::StreamExt;
+use http::{HeaderValue, StatusCode, header};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -21,7 +19,9 @@ use wafi_core::guard::{WafDetected, context, denial_error, http_version, waf_ver
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::Denial;
 use wafi_core::security::audit::SecurityEvent;
-use wafi_core::waf::{RequestHead, WafMode};
+use wafi_core::waf::{PendingHead, RequestHead, WafMode};
+use wafi_http::Body;
+use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, State};
 
 use crate::Llm;
 use crate::error::{openai_error, with_retry_after};
@@ -98,6 +98,8 @@ struct Finalizer {
     started: Instant,
     model_label: String,
     admission: Option<Admission>,
+    est_prompt_tokens: u64,
+    refund_precharge: bool,
     usage: Option<Usage>,
     ttfb: Option<std::time::Duration>,
     /// The request's trace, continued by upstream requests.
@@ -114,11 +116,59 @@ impl Finalizer {
             started,
             model_label: "unknown".into(),
             admission: None,
+            est_prompt_tokens: 0,
+            refund_precharge: false,
             usage: None,
             ttfb: None,
             trace: None,
         }
     }
+}
+
+fn sum_json_string_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(sum_json_string_bytes).sum(),
+        Value::Object(map) => map.values().map(sum_json_string_bytes).sum(),
+        _ => 0,
+    }
+}
+
+fn count_token_id_elements(value: &Value) -> u64 {
+    match value {
+        Value::Number(_) => 1,
+        Value::Array(items) => items
+            .iter()
+            .map(count_token_id_elements)
+            .fold(0u64, u64::saturating_add),
+        _ => 0,
+    }
+}
+
+fn estimate_prompt_tokens(json: &Value) -> u64 {
+    let Some(map) = json.as_object() else {
+        return 1;
+    };
+    let mut bytes = 0usize;
+    for key in [
+        "messages",
+        "prompt",
+        "suffix",
+        "tools",
+        "functions",
+        "prediction",
+    ] {
+        if let Some(v) = map.get(key) {
+            bytes = bytes.saturating_add(sum_json_string_bytes(v));
+        }
+    }
+    let mut token_ids = 0u64;
+    for key in ["prompt", "prompt_token_ids"] {
+        if let Some(v) = map.get(key) {
+            token_ids = token_ids.saturating_add(count_token_id_elements(v));
+        }
+    }
+    (bytes as u64).div_ceil(4).saturating_add(token_ids).max(1)
 }
 
 impl Drop for Finalizer {
@@ -159,6 +209,10 @@ impl Drop for Finalizer {
             }
             self.fields.prompt_tokens = Some(usage.prompt_tokens);
             self.fields.completion_tokens = Some(usage.completion_tokens);
+        } else if self.refund_precharge
+            && let Some(admission) = &self.admission
+        {
+            admission.charge_tokens(0);
         }
         self.record.duration_ms = elapsed.as_millis() as u64;
         self.fields.write(&mut self.record);
@@ -223,7 +277,7 @@ pub async fn list_models(
         .filter(|m| key.allows_model(m))
         .map(|m| json!({"id": m, "object": "model", "owned_by": "wafi"}))
         .collect();
-    axum::Json(json!({"object": "list", "data": data})).into_response()
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
 pub async fn completions(
@@ -310,10 +364,11 @@ pub async fn completions(
     let method = req.method().as_str().to_owned();
     let version = http_version(req.version());
     let authority = req.uri().authority().map(|a| a.as_str().to_owned());
+    let pending_head = req.extensions().get::<PendingHead>().cloned();
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
     let body = match timeout(
         body_timeout,
-        axum::body::to_bytes(req.into_body(), app.config.max_body_bytes),
+        wafi_http::body::to_bytes(req.into_body(), app.config.max_body_bytes),
     )
     .await
     {
@@ -350,7 +405,7 @@ pub async fn completions(
             authority: authority.as_deref(),
             peer: SocketAddr::new(ip, peer.port()),
         };
-        if let Some(verdict) = waf.check_body(&head, &body) {
+        if let Some(verdict) = waf.check_body_after(&head, &body, pending_head.as_ref()) {
             let (tag, denial) = waf_verdict(
                 &app,
                 &ctx,
@@ -423,8 +478,10 @@ pub async fn completions(
     fin.fields.model = Some(model.clone());
     let stream = json.get("stream").and_then(Value::as_bool).unwrap_or(false);
     fin.fields.stream = stream;
+    let est_prompt_tokens = estimate_prompt_tokens(&json);
+    fin.est_prompt_tokens = est_prompt_tokens;
 
-    match llm.limiter.admit(&key) {
+    match llm.limiter.admit_with_estimate(&key, est_prompt_tokens) {
         Ok(admission) => fin.admission = Some(admission),
         Err(rejection) => {
             let (status, reason, message, retry) = match rejection {
@@ -477,6 +534,7 @@ pub async fn completions(
             }
             Ok(_) => {}
             Err(blocked) => {
+                fin.refund_precharge = true;
                 let detail = format!("{}; {}", blocked.reason, blocked.report.summary());
                 audit_llm(&app, &fin.record, "llm_input", "block", &detail);
                 note_security(
@@ -497,6 +555,13 @@ pub async fn completions(
                 );
             }
         }
+    }
+
+    // Log probabilities would repeat what output protection takes out.
+    if let Some(guard) = &guard
+        && guard.strip_logprob_params(&mut json)
+    {
+        note_security(&mut fin.record, "output:logprobs_removed".into());
     }
 
     // Always ask streams for usage so tokens are accounted; remember whether
@@ -735,6 +800,7 @@ async fn forward(
         "upstream_error".into()
     };
     if attempts == 0 {
+        fin.refund_precharge = true;
         app.metrics
             .rejected
             .with_label_values(&["no_capacity"])
@@ -769,7 +835,7 @@ async fn attempt(
         .header("x-request-id", fin.record.request_id.as_str())
         .body(payload);
     if let Some(trace) = &fin.trace {
-        let mut headers = axum::http::HeaderMap::new();
+        let mut headers = http::HeaderMap::new();
         trace.propagate(&mut headers, None);
         builder = builder.headers(headers);
     }
@@ -840,7 +906,36 @@ async fn attempt(
         return Ok(out.body(Body::from(body)).unwrap());
     }
 
-    if !stream {
+    // When output guardrails are active on a streaming request, verify the
+    // upstream actually responded with `text/event-stream`. If the backend
+    // returned a non-streaming JSON completion (`application/json`), route it
+    // through the buffered `inspect_completion` path; otherwise fail closed so
+    // non-SSE or duplicate-Content-Type payloads cannot bypass `SseProcessor`.
+    let output_guarded = guard.is_some_and(|g| g.inspects_output());
+    let upstream_kind = classify_upstream_stream_content_type(response.headers());
+    if stream && output_guarded && upstream_kind == UpstreamStreamContentType::Other {
+        audit_llm(
+            app,
+            &fin.record,
+            "llm_output",
+            "block",
+            "block:uninspectable_output",
+        );
+        note_security(&mut fin.record, "output:block:uninspectable_output".into());
+        fin.record.status = StatusCode::BAD_GATEWAY.as_u16();
+        fin.record.outcome = "content_filter".into();
+        drop(upstream);
+        return Ok(openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "uninspectable_output",
+            "the model backend returned an uninspectable response",
+        ));
+    }
+    let effective_stream =
+        stream && (!output_guarded || upstream_kind == UpstreamStreamContentType::Sse);
+
+    if !effective_stream {
         let remaining = timeouts.total().saturating_sub(fin.started.elapsed());
         let body = match timeout(remaining, read_limited(response, MAX_NON_STREAM_RESPONSE)).await {
             Ok(Ok(body)) => body,
@@ -853,13 +948,20 @@ async fn attempt(
             .with_label_values(&[label.as_str(), "ok"])
             .inc();
         fin.ttfb = Some(fin.started.elapsed());
-        fin.usage = serde_json::from_slice::<Value>(&body)
-            .ok()
+        let parsed_body = serde_json::from_slice::<Value>(&body);
+        fin.usage = parsed_body
             .as_ref()
-            .and_then(Usage::from_value);
+            .ok()
+            .and_then(Usage::from_value)
+            .or_else(|| {
+                Some(Usage {
+                    prompt_tokens: fin.est_prompt_tokens,
+                    completion_tokens: (body.len() as u64).div_ceil(4).max(1),
+                })
+            });
         let body = match guard.filter(|g| g.inspects_output()) {
-            Some(guard) => match serde_json::from_slice::<Value>(&body) {
-                Ok(mut value) => {
+            Some(guard) => match parsed_body {
+                Ok(mut value @ Value::Object(_)) => {
                     let report = guard.inspect_completion(&mut value, &app.imds).await;
                     if !report.is_empty() {
                         let action = if report.findings.iter().any(|f| f.starts_with("block:")) {
@@ -872,7 +974,27 @@ async fn attempt(
                     }
                     Bytes::from(serde_json::to_vec(&value).unwrap_or_default())
                 }
-                Err(_) => body,
+                _ => {
+                    // Fail closed when output guardrails are active and the
+                    // backend returned non-JSON or a non-object JSON payload.
+                    audit_llm(
+                        app,
+                        &fin.record,
+                        "llm_output",
+                        "block",
+                        "block:unparseable_output",
+                    );
+                    note_security(&mut fin.record, "output:block:unparseable_output".into());
+                    fin.record.status = StatusCode::BAD_GATEWAY.as_u16();
+                    fin.record.outcome = "content_filter".into();
+                    drop(upstream);
+                    return Ok(openai_error(
+                        StatusCode::BAD_GATEWAY,
+                        "server_error",
+                        "uninspectable_output",
+                        "the model backend returned an uninspectable response",
+                    ));
+                }
             },
             None => body,
         };
@@ -917,10 +1039,11 @@ async fn attempt(
         let mut fin = fin;
         let mut sse = SseProcessor::new(client_wants_usage);
         sse.filter = filter;
-        let mut client_gone = false;
-        if let Some(out) = sse.push(&first) {
-            client_gone = tx.send(Ok(out)).await.is_err();
-        }
+        let imds = &task_llm.app.imds;
+        // Output waiting for Content Safety (when it checks streams).
+        let mut held = bytes::BytesMut::new();
+        let out = sse.push(&first);
+        let mut client_gone = !deliver(&mut sse, &mut held, out, false, &tx, imds).await;
         let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         while !client_gone {
@@ -937,17 +1060,21 @@ async fn attempt(
                 next = timeout(idle, chunks.next()) => match next {
                     Err(_) => { fin.record.outcome = "timeout".into(); break; }
                     Ok(None) => {
-                        if let Some(rest) = sse.finish() {
-                            let _ = tx.send(Ok(rest)).await;
+                        let rest = sse.finish();
+                        deliver(&mut sse, &mut held, rest, true, &tx, imds).await;
+                        fin.record.outcome = if sse.stopped() {
+                            let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                            "content_filter"
+                        } else {
+                            "completed"
                         }
-                        fin.record.outcome = "completed".into();
+                        .into();
                         break;
                     }
                     Ok(Some(Err(_))) => { fin.record.outcome = "upstream_error".into(); break; }
                     Ok(Some(Ok(bytes))) => {
-                        if let Some(out) = sse.push(&bytes) {
-                            client_gone = tx.send(Ok(out)).await.is_err();
-                        }
+                        let out = sse.push(&bytes);
+                        client_gone = !deliver(&mut sse, &mut held, out, false, &tx, imds).await;
                     }
                 },
             }
@@ -980,7 +1107,12 @@ async fn attempt(
             );
             let _ = tx.send(Ok(Bytes::from(event))).await;
         }
-        fin.usage = sse.usage;
+        fin.usage = sse.usage.or_else(|| {
+            Some(Usage {
+                prompt_tokens: fin.est_prompt_tokens,
+                completion_tokens: sse.estimated_completion_tokens(),
+            })
+        });
         // Dropping `chunks` here closes the backend connection, which makes
         // vLLM abort the generation when the client disconnected.
     });
@@ -993,11 +1125,51 @@ async fn attempt(
     if let Some(id) = request_id {
         out = out.header("x-request-id", id);
     }
-    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let body = Body::from_channel(rx);
     Ok(out.body(body).unwrap())
 }
 
-async fn read_limited(response: reqwest::Response, limit: usize) -> anyhow::Result<Bytes> {
+/// Pass filtered stream output to the client: at once, or, when Content
+/// Safety checks the stream, once the text in it has been analyzed (a
+/// window at a time, and whatever is left at the end). Output that fails
+/// the check is never sent: the client gets a `content_filter` chunk
+/// instead. False when the client is gone.
+async fn deliver(
+    sse: &mut SseProcessor,
+    held: &mut bytes::BytesMut,
+    out: Option<Bytes>,
+    last: bool,
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    imds: &wafi_http::client::Client,
+) -> bool {
+    if let Some(out) = out {
+        held.extend_from_slice(&out);
+    }
+    if let Some(filter) = sse.filter.as_mut().filter(|f| f.checks_harm()) {
+        let last = last || filter.stopped || held.windows(12).any(|w| w == b"data: [DONE]");
+        match filter.harm_window(last) {
+            Some(text) => {
+                if let Err(stop) = filter.check_harm(imds, &text).await {
+                    held.clear();
+                    let end = format!("data: {stop}\n\n");
+                    return tx.send(Ok(Bytes::from(end))).await.is_ok();
+                }
+            }
+            // Not a window's worth yet: hold on.
+            None if !last => return true,
+            None => {}
+        }
+    }
+    if held.is_empty() {
+        return true;
+    }
+    tx.send(Ok(held.split().freeze())).await.is_ok()
+}
+
+async fn read_limited(
+    response: wafi_http::client::Response,
+    limit: usize,
+) -> anyhow::Result<Bytes> {
     let mut stream = response.bytes_stream();
     let mut out = bytes::BytesMut::new();
     while let Some(chunk) = stream.next().await {
@@ -1009,4 +1181,162 @@ async fn read_limited(response: reqwest::Response, limit: usize) -> anyhow::Resu
         out.extend_from_slice(&chunk);
     }
     Ok(out.freeze())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamStreamContentType {
+    Sse,
+    Json,
+    Other,
+}
+
+fn classify_upstream_stream_content_type(headers: &http::HeaderMap) -> UpstreamStreamContentType {
+    let mut iter = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(first) = iter.next() else {
+        return UpstreamStreamContentType::Other;
+    };
+    // Duplicate Content-Type headers are ambiguous (response-splitting / parser
+    // differential); fail closed.
+    if iter.next().is_some() {
+        return UpstreamStreamContentType::Other;
+    }
+    let Ok(raw) = first.to_str() else {
+        return UpstreamStreamContentType::Other;
+    };
+    // Comma-folded Content-Type headers (RFC 9110 §5.3, e.g.
+    // `text/event-stream, text/html`) are ambiguous; fail closed.
+    if has_unquoted_comma(raw) {
+        return UpstreamStreamContentType::Other;
+    }
+    let media = raw.split(';').next().map(str::trim).unwrap_or("");
+    if media.eq_ignore_ascii_case("text/event-stream") {
+        UpstreamStreamContentType::Sse
+    } else if media.eq_ignore_ascii_case("application/json")
+        || (media.len() > 5
+            && media[..media.len() - 5].contains('/')
+            && media[media.len() - 5..].eq_ignore_ascii_case("+json"))
+    {
+        UpstreamStreamContentType::Json
+    } else {
+        UpstreamStreamContentType::Other
+    }
+}
+
+fn has_unquoted_comma(value: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for b in value.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+    use serde_json::json;
+
+    #[test]
+    fn estimate_prompt_tokens_counts_token_id_arrays() {
+        let single_ids = json!({ "prompt": [101, 202, 303, 404, 505] });
+        assert_eq!(estimate_prompt_tokens(&single_ids), 5);
+
+        let batch_ids = json!({ "prompt": [[1, 2, 3], [4, 5, 6, 7]] });
+        assert_eq!(estimate_prompt_tokens(&batch_ids), 7);
+
+        let vllm_ids = json!({ "prompt_token_ids": [10, 20, 30, 40] });
+        assert_eq!(estimate_prompt_tokens(&vllm_ids), 4);
+    }
+
+    #[test]
+    fn upstream_stream_content_type_rejects_ambiguous_or_non_sse_headers() {
+        let mut h = http::HeaderMap::new();
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Sse
+        );
+
+        // Duplicate Content-Type (even if first is text/event-stream) must fail closed.
+        h.append(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        // Comma-folded Content-Type (RFC 9110 §5.3) must also fail closed.
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream, text/html"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        // Quoted comma inside parameter is still a single Content-Type.
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; note=\"a,b\""),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Sse
+        );
+
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Json
+        );
+
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Json
+        );
+
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        // Non-UTF-8 Content-Type fails closed.
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_bytes(b"text/event-stream\xff").unwrap(),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+    }
 }

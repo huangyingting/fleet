@@ -7,10 +7,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use http::{HeaderValue, StatusCode, header};
+use wafi_http::Body;
+use wafi_http::router::Request;
+use wafi_http::router::{IntoResponse, Response};
 
 use crate::App;
 use crate::ext::{Filter, FilterContext, Principal};
@@ -51,11 +52,14 @@ where
 
     // Request phase.
     let (mut parts, mut body) = req.into_parts();
+    let has_body = crate::guard::declares_body(&parts.headers, &body);
     let wants_body = filters.iter().any(|f| f.wants_request_body());
     let mut buffered = if wants_body {
         let body = std::mem::take(&mut body);
         let limit = Duration::from_millis(app.config.edge.body_read_timeout_ms);
-        match tokio::time::timeout(limit, axum::body::to_bytes(body, site.max_body_bytes)).await {
+        match tokio::time::timeout(limit, wafi_http::body::to_bytes(body, site.max_body_bytes))
+            .await
+        {
             Ok(Ok(bytes)) => Some(bytes),
             Ok(Err(_)) => {
                 return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
@@ -72,6 +76,9 @@ where
         None
     };
     let mut body = Some(body);
+    parts
+        .extensions
+        .insert(crate::ext::RequestHasBody(has_body));
     for (filter, stream) in filters.iter().zip(streams.iter_mut()) {
         let view = if filter.wants_request_body() {
             buffered.as_mut()
@@ -84,6 +91,7 @@ where
             Err(e) => return failed(filter.name(), &ctx.request_id, e),
         }
     }
+    parts.extensions.remove::<crate::ext::RequestHasBody>();
     let body = match buffered {
         Some(bytes) => {
             set_length(&mut parts.headers, bytes.len());
@@ -131,7 +139,7 @@ where
 /// A response body on its way through the filters. Dropped (and the
 /// filters' views of the request with it) when the body ends.
 struct BodyState {
-    inner: axum::body::BodyDataStream,
+    inner: wafi_http::body::BodyDataStream,
     streams: Vec<(Box<dyn crate::ext::FilterStream>, bool, String)>,
     request_id: String,
     done: bool,
@@ -174,7 +182,7 @@ async fn next_chunk(mut st: BodyState) -> Option<(Result<Bytes, std::io::Error>,
         }
     }
 }
-fn set_length(headers: &mut axum::http::HeaderMap, len: usize) {
+fn set_length(headers: &mut http::HeaderMap, len: usize) {
     headers.remove(header::TRANSFER_ENCODING);
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
 }

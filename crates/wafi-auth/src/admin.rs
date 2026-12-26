@@ -12,16 +12,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wafi_core::App;
 use wafi_core::admin_auth::{AdminAuthenticator, COOKIE, Operator, Role};
+use wafi_http::router::{IntoResponse, Query, Response, Router, State, get, post};
 
 use crate::oauth::{Provider, Validator};
 
@@ -94,23 +91,48 @@ fn default_security_admin() -> Vec<String> {
 }
 
 impl AdminAuthConfig {
+    fn cookie_secure(&self) -> &'static str {
+        let is_http_loopback = self
+            .redirect_url
+            .as_deref()
+            .and_then(|u| wafi_http::url::Url::parse(u).ok())
+            .is_some_and(|p| p.scheme() == "http");
+        if is_http_loopback { "" } else { "; Secure" }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.entra_tenant.is_some() != self.issuer.is_some(),
             "admin_auth: entra_tenant or issuer, one of them"
         );
+        if let Some(tenant) = &self.entra_tenant {
+            anyhow::ensure!(
+                !tenant.is_empty()
+                    && tenant
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
+                "admin_auth.entra_tenant has invalid characters"
+            );
+        }
         anyhow::ensure!(!self.client_id.is_empty(), "admin_auth.client_id is empty");
         anyhow::ensure!(
             (1..=24 * 7).contains(&self.session_hours),
             "admin_auth.session_hours must be 1-168"
         );
+        if let Some(url) = &self.issuer {
+            crate::config::validate_auth_url(url, "admin_auth.issuer")?;
+        }
+        if let Some(url) = &self.authorization_endpoint {
+            crate::config::validate_auth_url(url, "admin_auth.authorization_endpoint")?;
+        }
+        if let Some(url) = &self.token_endpoint {
+            crate::config::validate_auth_url(url, "admin_auth.token_endpoint")?;
+        }
+        if let Some(url) = &self.jwks_url {
+            crate::config::validate_auth_url(url, "admin_auth.jwks_url")?;
+        }
         if let Some(url) = &self.redirect_url {
-            anyhow::ensure!(
-                url.starts_with("https://")
-                    || url.starts_with("http://localhost")
-                    || url.starts_with("http://127.0.0.1"),
-                "admin_auth.redirect_url must be https (or http on localhost)"
-            );
+            crate::config::validate_auth_url(url, "admin_auth.redirect_url")?;
         }
         Ok(())
     }
@@ -257,11 +279,17 @@ impl AdminAuth {
             .error_for_status()?
             .json()
             .await?;
-        let field = |name: &str| {
-            doc[name]
+        anyhow::ensure!(
+            doc.get("issuer").and_then(serde_json::Value::as_str) == Some(issuer),
+            "{issuer}: discovery document issuer {:?} does not match configured issuer",
+            doc.get("issuer")
+        );
+        let field = |name: &str| -> anyhow::Result<String> {
+            let value = doc[name]
                 .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("{issuer}: no {name}"))
+                .ok_or_else(|| anyhow::anyhow!("{issuer}: no {name}"))?;
+            crate::config::validate_auth_url(value, &format!("discovered {name}"))?;
+            Ok(value.to_string())
         };
         Ok((
             self.config
@@ -276,16 +304,7 @@ impl AdminAuth {
     }
 
     fn secure(&self) -> &'static str {
-        if self
-            .config
-            .redirect_url
-            .as_deref()
-            .is_some_and(|u| u.starts_with("https://"))
-        {
-            "; Secure"
-        } else {
-            ""
-        }
+        self.config.cookie_secure()
     }
 }
 
@@ -296,13 +315,13 @@ impl AdminAuthenticator for Authenticator {
         Box::pin(self.0.operator(token))
     }
 
-    fn login_routes(&self) -> Option<axum::Router> {
+    fn login_routes(&self) -> Option<Router> {
         self.0.config.redirect_url.as_ref()?;
         Some(
-            axum::Router::new()
-                .route("/admin/ui/login", axum::routing::get(login))
-                .route("/admin/ui/callback", axum::routing::get(callback))
-                .route("/admin/ui/logout", axum::routing::post(logout))
+            Router::new()
+                .route("/admin/ui/login", get(login))
+                .route("/admin/ui/callback", get(callback))
+                .route("/admin/ui/logout", post(logout))
                 .with_state(self.0.clone()),
         )
     }
@@ -325,7 +344,7 @@ const LOGIN_COOKIE: &str = "wafi_login";
 fn random(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("random bytes");
-    URL_SAFE_NO_PAD.encode(buf)
+    wafi_common::base64::encode_url(buf)
 }
 
 fn redirect(to: &str) -> Response {
@@ -351,8 +370,8 @@ async fn login(State(auth): State<Arc<AdminAuth>>) -> Response {
         verifier: random(32),
         exp: wafi_common::util::unix_now() as u64 + 600,
     };
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(pending.verifier.as_bytes()));
-    let query = serde_urlencoded::to_string([
+    let challenge = wafi_common::base64::encode_url(Sha256::digest(pending.verifier.as_bytes()));
+    let query = wafi_common::form::to_string([
         ("client_id", auth.config.client_id.as_str()),
         ("response_type", "code"),
         (
@@ -392,7 +411,7 @@ struct Callback {
 /// operator, a session.
 async fn callback(
     State(auth): State<Arc<AdminAuth>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Query(back): Query<Callback>,
 ) -> Response {
     let refuse =
@@ -436,7 +455,7 @@ async fn callback(
     if let Some(secret) = &auth.secret {
         form.push(("client_secret", secret.clone()));
     }
-    let body = serde_urlencoded::to_string(&form).unwrap_or_default();
+    let body = wafi_common::form::to_string(&form).unwrap_or_default();
     let tokens: Result<serde_json::Value, _> = async {
         auth.app
             .client
@@ -493,8 +512,24 @@ async fn callback(
     response
 }
 
-/// `POST /admin/ui/logout`.
-async fn logout(State(auth): State<Arc<AdminAuth>>) -> Response {
+/// `POST /admin/ui/logout`: the session is revoked, not just forgotten by
+/// this browser.
+async fn logout(State(auth): State<Arc<AdminAuth>>, headers: HeaderMap) -> Response {
+    if let Some(operator) = wafi_core::admin_auth::cookie(&headers, COOKIE)
+        .and_then(|c| auth.app.admin_sessions.revoke(c))
+    {
+        auth.app
+            .security
+            .audit
+            .record(wafi_core::security::audit::SecurityEvent {
+                ts: wafi_common::util::unix_now(),
+                action: "sign_out".into(),
+                source: "admin".into(),
+                operator: Some(format!("{} ({})", operator.name, operator.id)),
+                detail: Some(operator.role.as_str().into()),
+                ..Default::default()
+            });
+    }
     let mut response = StatusCode::NO_CONTENT.into_response();
     if let Ok(v) = HeaderValue::from_str(&format!(
         "{COOKIE}=; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=0{}",
@@ -536,6 +571,21 @@ mod tests {
                 .validate()
                 .is_err()
         );
+        assert!(
+            config("entra_tenant = \"t\"\nclient_id = \"c\"\nredirect_url = \"http://localhost.evil.com/cb\"")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            config("entra_tenant = \"bad/tenant\"\nclient_id = \"c\"")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            config("issuer = \"https://169.254.169.254\"\nclient_id = \"c\"")
+                .validate()
+                .is_err()
+        );
         let entra = config("entra_tenant = \"t1\"\nclient_id = \"c1\"").provider();
         assert_eq!(
             entra.issuers[0],
@@ -543,5 +593,16 @@ mod tests {
         );
         assert_eq!(entra.subject_claim, "oid");
         assert_eq!(entra.audiences, ["c1", "api://c1"]);
+
+        // Cookie defaults to `; Secure` when redirect_url is unset or https.
+        assert_eq!(
+            config("entra_tenant = \"t1\"\nclient_id = \"c1\"").cookie_secure(),
+            "; Secure"
+        );
+        assert_eq!(
+            config("entra_tenant = \"t1\"\nclient_id = \"c1\"\nredirect_url = \"http://127.0.0.1:8080/cb\"")
+                .cookie_secure(),
+            ""
+        );
     }
 }

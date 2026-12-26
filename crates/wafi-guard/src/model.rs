@@ -15,10 +15,10 @@
 
 use std::path::Path;
 
+use crate::safetensors::Tensors;
 use anyhow::{Context, bail, ensure};
 use memmap2::Mmap;
 use rayon::prelude::*;
-use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
 
 use crate::ops;
@@ -230,9 +230,11 @@ fn read_f32(bytes: &[u8]) -> Vec<f32> {
 
 impl Model {
     /// Load `config.json` and `model.safetensors` from `dir`.
-    /// Encoder weights are kept in `precision`; the pooler, the classifier
-    /// and the positional projections stay f32.
+    /// Encoder weights are kept in `precision` (or the one
+    /// `WAFI_GUARD_PRECISION` names, see [`crate::cpu::precision`]); the
+    /// pooler, the classifier and the positional projections stay f32.
     pub fn load(dir: &Path, precision: Precision) -> anyhow::Result<Self> {
+        let precision = crate::cpu::precision(precision);
         let config_text = std::fs::read_to_string(dir.join("config.json"))
             .with_context(|| format!("reading {}", dir.join("config.json").display()))?;
         let config = Config::from_json(&serde_json::from_str(&config_text)?)?;
@@ -241,23 +243,20 @@ impl Model {
             std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: the file is read-only model data; it is not modified while mapped.
         let file = unsafe { Mmap::map(&file)? };
-        let tensors = SafeTensors::deserialize(&file).context("not a safetensors file")?;
+        let tensors = Tensors::parse(&file).context("model.safetensors")?;
         let h = config.hidden;
 
         let get = |name: &str, shape: &[usize]| -> anyhow::Result<Vec<f32>> {
             let t = tensors
                 .tensor(name)
                 .with_context(|| format!("tensor {name} missing"))?;
+            ensure!(t.dtype == "F32", "{name}: only f32 weights are supported");
             ensure!(
-                t.dtype() == Dtype::F32,
-                "{name}: only f32 weights are supported"
-            );
-            ensure!(
-                t.shape() == shape,
+                t.shape == shape,
                 "{name}: shape {:?}, expected {shape:?}",
-                t.shape()
+                t.shape
             );
-            Ok(read_f32(t.data()))
+            Ok(read_f32(t.data))
         };
         // (out × in weight, bias)
         let raw =
@@ -289,9 +288,9 @@ impl Model {
         let words = tensors
             .tensor("deberta.embeddings.word_embeddings.weight")
             .context("word embeddings missing")?;
-        ensure!(words.dtype() == Dtype::F32 && words.shape().len() == 2 && words.shape()[1] == h);
-        let vocab = words.shape()[0];
-        let embeddings_at = words.data().as_ptr() as usize - file.as_ptr() as usize;
+        ensure!(words.dtype == "F32" && words.shape.len() == 2 && words.shape[1] == h);
+        let vocab = words.shape[0];
+        let embeddings_at = words.data.as_ptr() as usize - file.as_ptr() as usize;
         let embed_norm = norm("deberta.embeddings.LayerNorm")?;
 
         let span = config.span();
@@ -370,6 +369,28 @@ impl Model {
             pooler,
             classifier,
         })
+    }
+
+    /// How the encoder's weights are held: the precision asked for, or f16
+    /// where the CPU has no instructions for it (int8 keeps its
+    /// feed-forward output layers in f16 either way).
+    pub fn precision(&self) -> Precision {
+        self.layers
+            .first()
+            .map_or(Precision::F32, |l| l.qkv.weight.precision())
+    }
+
+    /// Start measuring how the products of the precisions in use run (once
+    /// each; in the background unless waited for, see
+    /// [`crate::cpu::prepare`]).
+    pub fn prepare(&self) {
+        for linear in self
+            .layers
+            .iter()
+            .flat_map(|l| [&l.qkv, &l.attn_out, &l.intermediate, &l.output])
+        {
+            crate::cpu::prepare(linear.weight.precision());
+        }
     }
 
     fn embedding(&self, id: u32, out: &mut [f32]) -> anyhow::Result<()> {
@@ -504,13 +525,23 @@ impl Model {
                             false,
                             1,
                         );
-                        for i in 0..rows {
-                            let row = &mut scores[i * s..(i + 1) * s];
-                            let idx = &seq.index[i * s..(i + 1) * s];
-                            let c2p_row = &c2p[i * u..(i + 1) * u];
-                            for j in 0..s {
-                                let p = idx[j] as usize;
-                                row[j] += c2p_row[p] + p2c[j * u + p];
+                        // In 64 × 64 blocks: a block's position index
+                        // depends on i - j only, so the rows of p2c it reads
+                        // (64 keys, a window of positions) stay in L1,
+                        // where row by row each read was a cache miss.
+                        const BLOCK: usize = 64;
+                        for i0 in (0..rows).step_by(BLOCK) {
+                            for j0 in (0..s).step_by(BLOCK) {
+                                for i in i0..(i0 + BLOCK).min(rows) {
+                                    let j1 = (j0 + BLOCK).min(s);
+                                    let row = &mut scores[i * s + j0..i * s + j1];
+                                    let idx = &seq.index[i * s + j0..i * s + j1];
+                                    let c2p_row = &c2p[i * u..(i + 1) * u];
+                                    for (jj, (r, p)) in row.iter_mut().zip(idx).enumerate() {
+                                        let p = *p as usize;
+                                        *r += c2p_row[p] + p2c[(j0 + jj) * u + p];
+                                    }
+                                }
                             }
                         }
                         ops::softmax_rows(scores, s);

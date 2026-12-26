@@ -21,8 +21,9 @@ tokio.workspace = true
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
-axum.workspace = true
+wafi-common.workspace = true
+wafi-http.workspace = true
+http.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-fastrand = "2"

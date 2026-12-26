@@ -184,6 +184,8 @@ pub struct State {
     counters: DashMap<String, Window>,
     /// Client bans, by client key.
     bans: DashMap<IpAddr, Ban>,
+    /// Number of entries in `bans` (checked on every request).
+    ban_count: AtomicUsize,
     /// Network bans, by network.
     net_bans: DashMap<IpNet, Ban>,
     /// Whether there are any network bans (checked on every request).
@@ -192,6 +194,7 @@ pub struct State {
     throttle_count: AtomicUsize,
     ja4_bans: DashMap<String, Ja4Ban>,
     asn_flags: DashMap<u32, AsnFlag>,
+    asn_flag_count: AtomicUsize,
     under_attack: ArcSwapOption<UnderAttack>,
     /// The SYN factor the under-attack mode applies in the driver.
     pub syn_factor: std::sync::Mutex<f64>,
@@ -241,12 +244,14 @@ impl State {
         let state = Self {
             counters: DashMap::new(),
             bans: DashMap::new(),
+            ban_count: AtomicUsize::new(0),
             net_bans: DashMap::new(),
             net_count: AtomicUsize::new(0),
             throttles: DashMap::new(),
             throttle_count: AtomicUsize::new(0),
             ja4_bans: DashMap::new(),
             asn_flags: DashMap::new(),
+            asn_flag_count: AtomicUsize::new(0),
             under_attack: ArcSwapOption::empty(),
             syn_factor: std::sync::Mutex::new(1.0),
             bans_file,
@@ -282,7 +287,9 @@ impl State {
                 state.ja4_bans.insert(b.ja4.clone(), b);
             }
             for f in saved.asn_flags.into_iter().filter(|f| f.until > now) {
-                state.asn_flags.insert(f.asn, f);
+                if state.asn_flags.insert(f.asn, f).is_none() {
+                    state.asn_flag_count.fetch_add(1, Ordering::Relaxed);
+                }
             }
             if let Some(mode) = saved.under_attack.filter(|m| m.until > now) {
                 state.under_attack.store(Some(std::sync::Arc::new(mode)));
@@ -351,7 +358,9 @@ impl State {
                 }
             }
             None => {
-                self.bans.insert(client_key(ban.ip), ban);
+                if self.bans.insert(client_key(ban.ip), ban).is_none() {
+                    self.ban_count.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -364,19 +373,29 @@ impl State {
             }
             removed
         } else {
-            self.bans.remove(&net.addr()).map(|(_, b)| b)
+            let removed = self.bans.remove(&net.addr()).map(|(_, b)| b);
+            if removed.is_some() {
+                self.ban_count.fetch_sub(1, Ordering::Relaxed);
+            }
+            removed
         }
     }
 
     /// The ban covering `ip`: its own, or its network's.
     pub fn banned(&self, ip: IpAddr) -> Option<Ban> {
+        let has_bans = self.ban_count.load(Ordering::Relaxed) != 0;
+        let has_nets = self.net_count.load(Ordering::Relaxed) != 0;
+        if !has_bans && !has_nets {
+            return None;
+        }
         let now = now();
-        if let Some(ban) = self.bans.get(&client_key(ip))
+        if has_bans
+            && let Some(ban) = self.bans.get(&client_key(ip))
             && ban.until > now
         {
             return Some(ban.clone());
         }
-        if self.net_count.load(Ordering::Relaxed) == 0 {
+        if !has_nets {
             return None;
         }
         let ip = ip.to_canonical();
@@ -603,10 +622,29 @@ impl State {
         list
     }
 
+    /// Fast lock-free check for whether any client throttle exists.
+    #[inline]
+    pub fn has_throttles(&self) -> bool {
+        self.throttle_count.load(Ordering::Relaxed) != 0
+    }
+
+    /// Fast lock-free check for whether any ASN flag exists.
+    #[inline]
+    pub fn has_asn_flags(&self) -> bool {
+        self.asn_flag_count.load(Ordering::Relaxed) != 0
+    }
+
+    /// Fast lock-free check for whether an under-attack record is loaded
+    /// (avoids cloning `Arc<UnderAttack>` and calling `SystemTime::now()` when off).
+    #[inline]
+    pub fn has_under_attack(&self) -> bool {
+        self.under_attack.load().is_some()
+    }
+
     // ----- flagged networks
 
     pub fn asn_flag(&self, asn: u32) -> Option<AsnFlag> {
-        if self.asn_flags.is_empty() {
+        if self.asn_flag_count.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let flag = self.asn_flags.get(&asn)?;
@@ -614,7 +652,9 @@ impl State {
     }
 
     pub async fn flag_asn(&self, flag: AsnFlag) -> AsnFlag {
-        self.asn_flags.insert(flag.asn, flag.clone());
+        if self.asn_flags.insert(flag.asn, flag.clone()).is_none() {
+            self.asn_flag_count.fetch_add(1, Ordering::Relaxed);
+        }
         self.dirty.store(true, Ordering::Relaxed);
         if let Some(shared) = &self.shared {
             super::shared::attempt(shared, "asn flag", shared.flag_asn(&flag)).await;
@@ -624,6 +664,9 @@ impl State {
 
     pub async fn clear_asn(&self, asn: u32) -> bool {
         let mut removed = self.asn_flags.remove(&asn).is_some();
+        if removed {
+            self.asn_flag_count.fetch_sub(1, Ordering::Relaxed);
+        }
         if let Some(shared) = &self.shared {
             removed |= super::shared::attempt(shared, "asn clear", shared.clear_asn(asn))
                 .await
@@ -740,10 +783,14 @@ impl State {
                 self.ja4_bans.remove(&ja4);
             }
             Message::Asn { flag } => {
-                self.asn_flags.insert(flag.asn, flag);
+                if self.asn_flags.insert(flag.asn, flag).is_none() {
+                    self.asn_flag_count.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Message::AsnClear { asn } => {
-                self.asn_flags.remove(&asn);
+                if self.asn_flags.remove(&asn).is_some() {
+                    self.asn_flag_count.fetch_sub(1, Ordering::Relaxed);
+                }
             }
             Message::UnderAttack { mode } => self.store_under_attack(mode),
             // Scores and policies are other modules'.
@@ -760,6 +807,7 @@ impl State {
         for ban in shared.bans {
             self.insert_ban(ban);
         }
+        self.ban_count.store(self.bans.len(), Ordering::Relaxed);
         self.net_count.store(self.net_bans.len(), Ordering::Relaxed);
         let keep: std::collections::HashSet<IpAddr> =
             shared.throttles.iter().map(|t| client_key(t.ip)).collect();
@@ -777,6 +825,8 @@ impl State {
         for flag in shared.asn_flags {
             self.asn_flags.insert(flag.asn, flag);
         }
+        self.asn_flag_count
+            .store(self.asn_flags.len(), Ordering::Relaxed);
         if self.under_attack.load_full().as_deref() != shared.under_attack.as_ref() {
             self.store_under_attack(shared.under_attack);
         }
@@ -818,6 +868,7 @@ impl State {
             }
             live
         });
+        self.ban_count.store(self.bans.len(), Ordering::Relaxed);
         self.net_count.store(self.net_bans.len(), Ordering::Relaxed);
         self.throttles.retain(|_, t| {
             let live = t.until > now;
@@ -833,6 +884,8 @@ impl State {
         let before = self.ja4_bans.len() + self.asn_flags.len();
         self.ja4_bans.retain(|_, b| b.until > now);
         self.asn_flags.retain(|_, f| f.until > now);
+        self.asn_flag_count
+            .store(self.asn_flags.len(), Ordering::Relaxed);
         if let Some(mode) = self.under_attack.load_full()
             && mode.until <= now
         {
@@ -922,7 +975,7 @@ mod tests {
 
     #[tokio::test]
     async fn bans_expire_and_persist() {
-        let dir = std::env::temp_dir().join(format!("wafi-state-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("wafi-state-{}", wafi_common::rand::u64(..)));
         let file = dir.join("bans.json");
         let state = State::new(Some(file.clone()));
         let ip: IpAddr = "198.51.100.4".parse().unwrap();
@@ -990,7 +1043,7 @@ mod tests {
 
     #[tokio::test]
     async fn throttles_flags_and_modes_persist_and_expire() {
-        let dir = std::env::temp_dir().join(format!("wafi-state-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("wafi-state-{}", wafi_common::rand::u64(..)));
         let file = dir.join("bans.json");
         let state = State::new(Some(file.clone()));
         let ip: IpAddr = "198.51.100.8".parse().unwrap();

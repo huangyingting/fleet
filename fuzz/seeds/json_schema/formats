@@ -1,0 +1,1 @@
+{"$schema":"http://json-schema.org/draft-07/schema#","items":[{"format":"idn-hostname"},{"format":"regex"},{"format":"email"},{"format":"date-time"}]}ÿ["bÃ¼cher.example","(a|b)*","x@y.z","2026-12-25T00:00:00Z"]

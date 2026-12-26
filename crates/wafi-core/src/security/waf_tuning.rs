@@ -211,24 +211,43 @@ impl Gen {
                 continue;
             };
             ensure!(
-                path.starts_with('/') && !path.contains(['"', '\\', ' ']),
+                path.starts_with('/') && !path.contains(['"', '\\', ' ', ';', '\r', '\n', '\0']),
                 "exclusion path {path:?} is invalid"
             );
+            let trimmed = path.trim_end_matches('/');
+            let pat = if trimmed.is_empty() {
+                "^/".to_string()
+            } else {
+                format!("^{}(?:/|$)", regex::escape(trimmed))
+            };
             let ctls = exclusion_ctls(exclusion)?;
             let id = self.next();
             match hosts {
                 None => {
+                    // `REQUEST_FILENAME` is already single-decoded by
+                    // `wafi-modsec`'s `RequestData::set_uri`; do NOT run
+                    // `t:urlDecodeUni` a second time, which would turn double-
+                    // encoded `%252e%252e` or IIS `%u002e%u002e` into `..`
+                    // and match the exclusion while upstream routes elsewhere.
                     let _ = writeln!(
                         self.before,
-                        "SecRule REQUEST_FILENAME \"@beginsWith {path}\" \"id:{id},phase:1,pass,nolog,t:none,{}\"",
+                        "SecRule REQUEST_FILENAME \"!@contains ;\" \"id:{id},phase:1,pass,nolog,t:none,chain,{}\"",
                         ctls.join(",")
+                    );
+                    let _ = writeln!(
+                        self.before,
+                        "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
                     );
                 }
                 Some(_) => {
                     let _ = writeln!(self.before, "{},chain,{}\"", scope(id, ""), ctls.join(","));
                     let _ = writeln!(
                         self.before,
-                        "  SecRule REQUEST_FILENAME \"@beginsWith {path}\" \"t:none\""
+                        "  SecRule REQUEST_FILENAME \"!@contains ;\" \"t:none,chain\""
+                    );
+                    let _ = writeln!(
+                        self.before,
+                        "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
                     );
                 }
             }
@@ -333,7 +352,7 @@ mod tests {
     use super::*;
     use crate::config::Site;
     use crate::waf::{RequestHead, Waf, WafConfig, WafMode};
-    use axum::http::HeaderMap;
+    use http::HeaderMap;
     use std::path::PathBuf;
 
     fn site(hosts: &[&str], kind: SiteKind) -> Site {
@@ -466,7 +485,16 @@ mod tests {
             None,
             b""
         ));
-        // The XSS exclusion is scoped to /editor on app.
+        // The XSS exclusion is scoped to /editor on app — exact segment
+        // boundary, normalized paths, and semicolon-free only.
+        assert!(!check(
+            &waf,
+            "app.example.com",
+            "POST",
+            "/editor",
+            form,
+            xss
+        ));
         assert!(!check(
             &waf,
             "app.example.com",
@@ -475,6 +503,25 @@ mod tests {
             form,
             xss
         ));
+        // Sibling prefix, dot-segment traversal, encoded traversal, backslash
+        // traversal, and path parameters (`;` / `%3b`) must NOT inherit /editor exclusion!
+        for bypass_path in [
+            "/editor2",
+            "/editor-admin/save",
+            "/editor/../admin",
+            "/editor/%2e%2e/admin",
+            "/editor/..%2fadmin",
+            "/editor/..%5cadmin",
+            "/editor;v=1/admin",
+            "/editor%3bv=1/admin",
+            "/api/%252e%252e/editor",
+            "/api/%u002e%u002e/editor",
+        ] {
+            assert!(
+                check(&waf, "app.example.com", "POST", bypass_path, form, xss),
+                "path exclusion for /editor must NOT apply to {bypass_path}"
+            );
+        }
         assert!(check(
             &waf,
             "app.example.com",

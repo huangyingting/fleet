@@ -1,0 +1,11 @@
+{
+	admin off
+	auto_https off
+	log default {
+		output discard
+	}
+}
+:3900 {
+	header Content-Type application/json
+	respond `{"ok":true,"items":[1,2,3],"message":"hello from upstream"}` 200
+}

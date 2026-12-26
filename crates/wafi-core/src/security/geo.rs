@@ -1,12 +1,20 @@
 //! Country and network (ASN) lookups from MaxMind-format databases:
 //! MaxMind GeoLite2/GeoIP2 Country and ASN, or the free DB-IP "lite"
 //! databases, which use the same layout.
+//!
+//! Every network of a country (or of an AS) points at one data record, so
+//! an answer is kept by record ([`Memo`]): a lookup walks the tree, and
+//! decodes the record only the first time (a country database has a few
+//! hundred records for millions of networks).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use anyhow::Context;
-use maxminddb::{Reader, path};
+
+use wafi_common::mmdb::Reader;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GeoInfo {
@@ -17,13 +25,68 @@ pub struct GeoInfo {
 
 #[derive(Default)]
 pub struct Geo {
-    country: Option<Reader<Vec<u8>>>,
-    asn: Option<Reader<Vec<u8>>>,
+    country: Option<Reader>,
+    asn: Option<Reader>,
+    /// Country codes by record of the country database.
+    countries: Memo,
+    /// ASNs by record of the database they come from.
+    asns: Memo,
 }
 
-fn open(path: &Path) -> anyhow::Result<Reader<Vec<u8>>> {
+/// Answers by data record: a direct-mapped table of words, each the
+/// record's offset (plus one) and its answer, read and written without a
+/// lock. A record that lost its slot to another is decoded again.
+struct Memo(Box<[AtomicU64]>);
+
+const MEMO_SLOTS: usize = 4096;
+
+impl Default for Memo {
+    fn default() -> Self {
+        Self((0..MEMO_SLOTS).map(|_| AtomicU64::new(0)).collect())
+    }
+}
+
+impl Memo {
+    fn slot(&self, key: u32) -> &AtomicU64 {
+        &self.0[(key.wrapping_mul(0x9E37_79B1) >> 20) as usize % MEMO_SLOTS]
+    }
+
+    fn get(&self, record: usize) -> Option<u32> {
+        let key = u32::try_from(record + 1).ok()?;
+        let word = self.slot(key).load(Relaxed);
+        (word >> 32 == u64::from(key)).then_some(word as u32)
+    }
+
+    fn put(&self, record: usize, value: u32) {
+        if let Ok(key) = u32::try_from(record + 1) {
+            self.slot(key)
+                .store(u64::from(key) << 32 | u64::from(value), Relaxed);
+        }
+    }
+}
+
+/// A country code as a memo answer: two letters, and a bit set so that no
+/// code is 0 (which is no code).
+fn code_word(code: &str) -> Option<u32> {
+    match code.as_bytes() {
+        &[a, b] if a.is_ascii() && b.is_ascii() => Some(
+            1 << 16 | u32::from(a.to_ascii_uppercase()) << 8 | u32::from(b.to_ascii_uppercase()),
+        ),
+        _ => None,
+    }
+}
+
+/// The networks a reader lists, as `IpNet`s.
+fn net(networks: Vec<(IpAddr, u8)>) -> anyhow::Result<Vec<ipnet::IpNet>> {
+    networks
+        .into_iter()
+        .map(|(addr, prefix)| Ok(ipnet::IpNet::new(addr, prefix)?))
+        .collect()
+}
+
+fn open(path: &Path) -> anyhow::Result<Reader> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    Reader::from_source(bytes)
+    Reader::from_bytes(bytes)
         .with_context(|| format!("{} is not a MaxMind database", path.display()))
 }
 
@@ -32,13 +95,15 @@ impl Geo {
         Ok(Self {
             country: country.map(open).transpose()?,
             asn: asn.map(open).transpose()?,
+            ..Self::default()
         })
     }
 
     pub fn from_bytes(country: Option<Vec<u8>>, asn: Option<Vec<u8>>) -> anyhow::Result<Self> {
         Ok(Self {
-            country: country.map(Reader::from_source).transpose()?,
-            asn: asn.map(Reader::from_source).transpose()?,
+            country: country.map(Reader::from_bytes).transpose()?,
+            asn: asn.map(Reader::from_bytes).transpose()?,
+            ..Self::default()
         })
     }
 
@@ -47,30 +112,31 @@ impl Geo {
     }
 
     /// The networks of `countries` and `asns` (aggregated), for dropping
-    /// them before the network stack (the XDP guard).
+    /// them before the network stack (the XDP guard). Each database's tree
+    /// is walked once, keeping only the matching networks; a record's
+    /// answer is decoded once, however many networks share it.
     pub fn networks(
         &self,
         countries: &[String],
         asns: &[u32],
     ) -> anyhow::Result<Vec<ipnet::IpNet>> {
         let mut out = Vec::new();
-        let convert = |n: maxminddb::LookupResult<'_, Vec<u8>>| -> anyhow::Result<ipnet::IpNet> {
-            let network = n.network()?;
-            Ok(ipnet::IpNet::new(network.ip(), network.prefix())?)
-        };
         if !countries.is_empty() {
             let db = self
                 .country
                 .as_ref()
                 .context("no country database ([geo] country_database)")?;
             let wanted: Vec<String> = countries.iter().map(|c| c.to_ascii_uppercase()).collect();
-            for item in db.networks(Default::default())? {
-                let item = item?;
-                let code: Option<&str> = item.decode_path(&path!["country", "iso_code"])?;
-                if code.is_some_and(|c| wanted.iter().any(|w| w.eq_ignore_ascii_case(c))) {
-                    out.push(convert(item)?);
+            let mut answers: HashMap<usize, bool> = HashMap::new();
+            out.extend(net(db.networks(|record| {
+                if let Some(&keep) = answers.get(&record) {
+                    return Ok(keep);
                 }
-            }
+                let code: Option<String> = db.get(record, &["country", "iso_code"])?;
+                let keep = code.is_some_and(|c| wanted.iter().any(|w| w.eq_ignore_ascii_case(&c)));
+                answers.insert(record, keep);
+                Ok(keep)
+            })?)?);
         }
         if !asns.is_empty() {
             let db = self
@@ -78,13 +144,16 @@ impl Geo {
                 .as_ref()
                 .or(self.country.as_ref())
                 .context("no ASN database ([geo] asn_database)")?;
-            for item in db.networks(Default::default())? {
-                let item = item?;
-                let asn: Option<u32> = item.decode_path(&path!["autonomous_system_number"])?;
-                if asn.is_some_and(|a| asns.contains(&a)) {
-                    out.push(convert(item)?);
+            let mut answers: HashMap<usize, bool> = HashMap::new();
+            out.extend(net(db.networks(|record| {
+                if let Some(&keep) = answers.get(&record) {
+                    return Ok(keep);
                 }
-            }
+                let asn: Option<u32> = db.get(record, &["autonomous_system_number"])?;
+                let keep = asn.is_some_and(|a| asns.contains(&a));
+                answers.insert(record, keep);
+                Ok(keep)
+            })?)?);
         }
         Ok(ipnet::IpNet::aggregate(&out))
     }
@@ -92,16 +161,40 @@ impl Geo {
     pub fn lookup(&self, ip: IpAddr) -> GeoInfo {
         let ip = ip.to_canonical();
         let country = self.country.as_ref().and_then(|db| {
-            let found = db.lookup(ip).ok()?;
-            let code: Option<&str> = found.decode_path(&path!["country", "iso_code"]).ok()?;
-            code.map(|c| c.to_ascii_uppercase())
+            let record = db.record_of(ip).ok()??;
+            match self.countries.get(record) {
+                Some(0) => return None,
+                Some(word) => {
+                    return Some(
+                        String::from_utf8_lossy(&[(word >> 8) as u8, word as u8]).into_owned(),
+                    );
+                }
+                None => {}
+            }
+            match db.get::<String>(record, &["country", "iso_code"]) {
+                Ok(Some(mut code)) => {
+                    if let Some(word) = code_word(&code) {
+                        self.countries.put(record, word);
+                    }
+                    code.make_ascii_uppercase();
+                    Some(code)
+                }
+                Ok(None) => {
+                    self.countries.put(record, 0);
+                    None
+                }
+                Err(_) => None,
+            }
         });
         // The ASN database, or the country database if it also carries ASNs.
         let asn = self.asn.as_ref().or(self.country.as_ref()).and_then(|db| {
-            db.lookup(ip)
-                .ok()?
-                .decode_path::<u32>(&path!["autonomous_system_number"])
-                .ok()?
+            let record = db.record_of(ip).ok()??;
+            if let Some(asn) = self.asns.get(record) {
+                return Some(asn);
+            }
+            let asn: u32 = db.get(record, &["autonomous_system_number"]).ok()??;
+            self.asns.put(record, asn);
+            Some(asn)
         });
         GeoInfo { country, asn }
     }
@@ -244,6 +337,35 @@ mod tests {
             GeoInfo::default()
         );
         assert!(Geo::from_bytes(Some(b"garbage".to_vec()), None).is_err());
+    }
+
+    /// Answers from the memo are the decoder's: every address twice, and
+    /// many networks sharing records, codes of other lengths included.
+    #[test]
+    fn memo_answers_as_the_decoder_does() {
+        let entries: Vec<(String, &str, u32)> = (0..64u32)
+            .map(|i| {
+                let code = ["jp", "US", "KP", "XYZ", "q"][i as usize % 5];
+                (format!("10.{i}.0.0/16"), code, 64_500 + i % 7)
+            })
+            .collect();
+        let refs: Vec<(&str, &str, u32)> = entries
+            .iter()
+            .map(|(n, c, a)| (n.as_str(), *c, *a))
+            .collect();
+        let geo = Geo::from_bytes(Some(testdb::build(&refs)), None).unwrap();
+        for round in 0..3 {
+            for i in 0..70u32 {
+                let ip: IpAddr = format!("10.{i}.1.{round}").parse().unwrap();
+                let want = entries
+                    .get(i as usize)
+                    .map_or(GeoInfo::default(), |(_, c, a)| GeoInfo {
+                        country: Some(c.to_ascii_uppercase()),
+                        asn: Some(*a),
+                    });
+                assert_eq!(geo.lookup(ip), want, "{ip} in round {round}");
+            }
+        }
     }
 
     #[test]

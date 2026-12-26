@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use arc_swap::{ArcSwap, ArcSwapOption};
-use axum::http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName};
 
 use self::audit::{AuditLog, SecurityEvent};
 use self::bots::{Dns, DnsChecks};
@@ -153,18 +153,21 @@ impl ClientIp {
 
     /// The client address: the peer, or for trusted peers the right-most
     /// untrusted address in the client IP header (proxies append to it).
+    /// Walks strictly right-to-left so client-injected garbage on the left
+    /// (`X-Forwarded-For: invalid, 203.0.113.50`) never causes a fallback to
+    /// the trusted proxy's internal IP.
     pub fn resolve(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
         let peer_ip = peer.ip().to_canonical();
         if !self.trusted.contains(peer_ip) {
             return peer_ip;
         }
-        // Every proxy appends the address it saw; walk back past our own.
-        let mut chain: Vec<IpAddr> = Vec::new();
-        for value in headers.get_all(&self.header) {
+        let values: Vec<&http::HeaderValue> = headers.get_all(&self.header).iter().collect();
+        let mut last_valid: Option<IpAddr> = None;
+        'walk: for value in values.into_iter().rev() {
             let Ok(text) = value.to_str() else {
-                return peer_ip;
+                break 'walk;
             };
-            for entry in text.split(',') {
+            for entry in text.rsplit(',') {
                 let entry = entry.trim();
                 // Tolerate "ip:port" and "[v6]:port".
                 let ip = entry
@@ -172,18 +175,18 @@ impl ClientIp {
                     .ok()
                     .or_else(|| entry.parse::<SocketAddr>().ok().map(|s| s.ip()));
                 match ip {
-                    Some(ip) => chain.push(ip.to_canonical()),
-                    None => return peer_ip,
+                    Some(ip) => {
+                        let ip = ip.to_canonical();
+                        if !self.trusted.contains(ip) {
+                            return ip;
+                        }
+                        last_valid = Some(ip);
+                    }
+                    None => break 'walk,
                 }
             }
         }
-        chain
-            .iter()
-            .rev()
-            .find(|ip| !self.trusted.contains(**ip))
-            .or(chain.first())
-            .copied()
-            .unwrap_or(peer_ip)
+        last_valid.unwrap_or(peer_ip)
     }
 
     /// False when `require_header` is configured and the request lacks it.
@@ -220,6 +223,53 @@ struct Loaded {
     tuning: String,
     waf: Option<Option<Waf>>,
     fingerprint: Fingerprint,
+    trusted_refs: Option<policy::TrustedPolicyRefs>,
+    from_api: bool,
+}
+
+/// Persisted provenance of an API-distributed policy written over `policy_file`,
+/// preserving the original disk-trusted references and the API-written SHA-256
+/// across process restarts so API-submitted policies are never promoted into
+/// host-trusted references upon restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PolicyProvenance {
+    api_policy_sha256: [u8; 32],
+    trusted_refs: policy::TrustedPolicyRefs,
+}
+
+fn provenance_path(config: &Config) -> Option<PathBuf> {
+    let policy_file = config.security.policy_file.as_ref()?;
+    match &config.security.state_dir {
+        Some(dir) => Some(dir.join("policy-provenance.json")),
+        None => Some(PathBuf::from(format!(
+            "{}.provenance.json",
+            policy_file.display()
+        ))),
+    }
+}
+
+fn load_provenance(path: Option<&PathBuf>) -> Option<PolicyProvenance> {
+    let path = path?;
+    let raw = std::fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn save_provenance(path: Option<&PathBuf>, prov: &PolicyProvenance) -> anyhow::Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bytes = serde_json::to_vec(prov)?;
+    wafi_common::util::atomic_write(path, &bytes, 0o640)
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+fn clear_provenance(path: Option<&PathBuf>) {
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub struct Security {
@@ -228,6 +278,14 @@ pub struct Security {
     waf: ArcSwapOption<Waf>,
     tuning: Mutex<String>,
     fingerprint: Mutex<Fingerprint>,
+    /// Host-trusted local file paths, secret-bearing feeds, and endpoints
+    /// loaded from local disk (never expanded by HTTP policy APIs).
+    trusted_refs: Mutex<policy::TrustedPolicyRefs>,
+    /// SHA-256 of the last policy text written by `apply_version()` so the
+    /// subsequent reload/file-watch (and process restarts via `provenance_file`)
+    /// do not treat API-written URLs as host-local.
+    last_api_policy_hash: Mutex<Option<[u8; 32]>>,
+    provenance_file: Option<PathBuf>,
     reload_lock: tokio::sync::Mutex<()>,
     pub feeds: Feeds,
     pub state: State,
@@ -279,18 +337,18 @@ pub fn is_browser_navigation(headers: &HeaderMap) -> bool {
 
 #[derive(Clone)]
 struct SecurityMetrics {
-    decisions: prometheus::IntCounterVec,
-    rule_matches: prometheus::IntCounterVec,
-    reloads: prometheus::IntCounterVec,
-    signals: prometheus::IntCounterVec,
-    clients: prometheus::IntGauge,
-    enforcement: prometheus::IntCounterVec,
-    entries: prometheus::IntGaugeVec,
-    under_attack: prometheus::IntGauge,
-    nic_rx_bits: prometheus::IntGauge,
-    nic_rx_packets: prometheus::IntGauge,
-    nic_rx_dropped: prometheus::IntGauge,
-    nic_utilization: prometheus::IntGauge,
+    decisions: wafi_common::metrics::IntCounterVec,
+    rule_matches: wafi_common::metrics::IntCounterVec,
+    reloads: wafi_common::metrics::IntCounterVec,
+    signals: wafi_common::metrics::IntCounterVec,
+    clients: wafi_common::metrics::IntGauge,
+    enforcement: wafi_common::metrics::IntCounterVec,
+    entries: wafi_common::metrics::IntGaugeVec,
+    under_attack: wafi_common::metrics::IntGauge,
+    nic_rx_bits: wafi_common::metrics::IntGauge,
+    nic_rx_packets: wafi_common::metrics::IntGauge,
+    nic_rx_dropped: wafi_common::metrics::IntGauge,
+    nic_utilization: wafi_common::metrics::IntGauge,
 }
 
 impl Security {
@@ -309,7 +367,26 @@ impl Security {
                 .unwrap_or_default(),
         };
         let patch_set = patches::PatchSet::compile(local_patches, &config, state::now())?;
-        let loaded = Self::load(&config, &feeds, None, true, &patch_set.seclang)?;
+        let provenance_file = provenance_path(&config);
+        let saved_prov = load_provenance(provenance_file.as_ref());
+        let loaded = Self::load(
+            &config,
+            &feeds,
+            None,
+            true,
+            &patch_set.seclang,
+            saved_prov.as_ref().map(|p| &p.trusted_refs),
+            saved_prov.as_ref().map(|p| p.api_policy_sha256),
+        )?;
+        let (initial_trusted_refs, initial_api_hash) = if loaded.from_api {
+            let prov = saved_prov.expect("from_api requires matching saved provenance");
+            (prov.trusted_refs, Some(prov.api_policy_sha256))
+        } else {
+            if saved_prov.is_some() {
+                clear_provenance(provenance_file.as_ref());
+            }
+            (loaded.trusted_refs.unwrap_or_default(), None)
+        };
         let shared = config
             .security
             .redis
@@ -349,6 +426,9 @@ impl Security {
             waf: ArcSwapOption::new(loaded.waf.flatten().map(Arc::new)),
             tuning: Mutex::new(loaded.tuning),
             fingerprint: Mutex::new(loaded.fingerprint),
+            trusted_refs: Mutex::new(initial_trusted_refs),
+            last_api_policy_hash: Mutex::new(initial_api_hash),
+            provenance_file,
             reload_lock: tokio::sync::Mutex::new(()),
             feeds,
             state: State::with_shared(state_dir.map(|d| d.join("bans.json")), shared.clone()),
@@ -381,18 +461,36 @@ impl Security {
         previous: Option<&str>,
         force_waf: bool,
         patches: &str,
+        trusted_refs: Option<&policy::TrustedPolicyRefs>,
+        last_api_hash: Option<[u8; 32]>,
     ) -> anyhow::Result<Loaded> {
+        use sha2::Digest;
+
         let mut paths = Vec::new();
-        let file = match &config.security.policy_file {
+        let (file, from_api) = match &config.security.policy_file {
             Some(path) => {
                 paths.push(path.clone());
                 let text = std::fs::read_to_string(path)
                     .with_context(|| format!("reading {}", path.display()))?;
-                Policy::parse(&text).with_context(|| format!("parsing {}", path.display()))?
+                let digest: [u8; 32] = sha2::Sha256::digest(text.as_bytes()).into();
+                let from_api = last_api_hash == Some(digest);
+                let parsed =
+                    Policy::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+                (parsed, from_api)
             }
-            None => PolicyFile::default(),
+            None => (PolicyFile::default(), false),
         };
-        let policy = Policy::compile(file, feeds, config)?;
+        let new_trusted_refs = if from_api {
+            None
+        } else {
+            Some(file.extract_trusted_refs())
+        };
+        let trusted_feed_urls = if from_api {
+            trusted_refs.map(|r| &r.feed_urls)
+        } else {
+            None
+        };
+        let policy = Policy::compile_with_trusted_feeds(file, feeds, config, trusted_feed_urls)?;
         let mut tuning = waf_tuning::generate(config, &policy.waf)?;
         tuning.push_str(&waf_tuning::response_directives(&policy));
         tuning.push_str(patches);
@@ -408,6 +506,8 @@ impl Security {
             policy,
             tuning,
             waf,
+            trusted_refs: new_trusted_refs,
+            from_api,
         })
     }
 
@@ -415,7 +515,7 @@ impl Security {
     /// (`wafi-gateway check`).
     pub fn check(config: &Config) -> anyhow::Result<(Policy, Option<Waf>)> {
         let feeds = Feeds::new(None);
-        let loaded = Self::load(config, &feeds, None, true, "")?;
+        let loaded = Self::load(config, &feeds, None, true, "", None, None)?;
         Ok((loaded.policy, loaded.waf.flatten()))
     }
 
@@ -423,8 +523,15 @@ impl Security {
     /// On error everything stays as it was.
     pub async fn reload(self: &Arc<Self>, force_waf: bool) -> anyhow::Result<()> {
         let _guard = self.reload_lock.lock().await;
+        self.reload_locked(force_waf).await
+    }
+
+    /// Internal reload helper; caller MUST hold `self.reload_lock`.
+    async fn reload_locked(self: &Arc<Self>, force_waf: bool) -> anyhow::Result<()> {
         let this = self.clone();
         let previous = self.tuning.lock().unwrap().clone();
+        let trusted_snapshot = self.trusted_refs.lock().unwrap().clone();
+        let last_api_hash = *self.last_api_policy_hash.lock().unwrap();
         let result = tokio::task::spawn_blocking(move || {
             let patches = this.patches.load().seclang.clone();
             Self::load(
@@ -433,6 +540,8 @@ impl Security {
                 Some(&previous),
                 force_waf,
                 &patches,
+                Some(&trusted_snapshot),
+                last_api_hash,
             )
         })
         .await
@@ -446,6 +555,13 @@ impl Security {
                 if let Some(waf) = loaded.waf {
                     self.waf.store(waf.map(Arc::new));
                     tracing::info!("WAF rules reloaded");
+                }
+                if let Some(refs) = loaded.trusted_refs {
+                    *self.trusted_refs.lock().unwrap() = refs;
+                }
+                if !loaded.from_api {
+                    *self.last_api_policy_hash.lock().unwrap() = None;
+                    clear_provenance(self.provenance_file.as_ref());
                 }
                 *self.tuning.lock().unwrap() = loaded.tuning;
                 *self.fingerprint.lock().unwrap() = loaded.fingerprint;
@@ -482,7 +598,7 @@ impl Security {
 
     /// Background work: reload on file changes, refresh feeds, expire state,
     /// persist enforcement, watch for attacks.
-    pub fn spawn_tasks(self: &Arc<Self>, client: reqwest::Client) {
+    pub fn spawn_tasks(self: &Arc<Self>, client: wafi_http::client::Client) {
         if self.state.shared.is_some() {
             self.spawn_sync();
         }
@@ -595,14 +711,23 @@ impl Security {
         Ok(())
     }
 
-    /// Check a policy text the way a reload would (rules, IP lists, geo
-    /// databases, the WAF with its tuning), without touching anything.
+    /// Check a policy text submitted via HTTP API the way a reload would
+    /// (rules, IP lists, geo databases, the WAF with its tuning), without
+    /// touching anything — rejecting any new/altered host filesystem paths,
+    /// redirected token files, or private/internal SSRF feed URLs.
     pub async fn validate_policy(&self, text: &str) -> anyhow::Result<()> {
         let config = self.config.clone();
         let text = text.to_string();
+        let trusted = self.trusted_refs.lock().unwrap().clone();
         tokio::task::spawn_blocking(move || {
             let file = Policy::parse(&text)?;
-            let policy = Policy::compile(file, &Feeds::new(None), &config)?;
+            file.validate_remote_submission(&trusted)?;
+            let policy = Policy::compile_with_trusted_feeds(
+                file,
+                &Feeds::new(None),
+                &config,
+                Some(&trusted.feed_urls),
+            )?;
             let mut tuning = waf_tuning::generate(&config, &policy.waf)?;
             tuning.push_str(&waf_tuning::response_directives(&policy));
             if let Some(waf) = &config.waf {
@@ -614,9 +739,11 @@ impl Security {
         .context("validation task failed")?
     }
 
-    /// Apply a published version here: validated, written over the policy
-    /// file, reloaded; reported either way.
+    /// Apply a published version here: validated, provenance persisted, written
+    /// over the policy file, and reloaded under `reload_lock`; reported either way.
     pub async fn apply_version(self: &Arc<Self>, version: u64) -> anyhow::Result<()> {
+        use sha2::Digest;
+
         let distribution = self
             .distribution
             .as_ref()
@@ -627,9 +754,22 @@ impl Security {
                 .await?
                 .with_context(|| format!("no policy version {version}"))?;
             let text = found.text.context("the version has no text")?;
+            let _guard = self.reload_lock.lock().await;
             self.validate_policy(&text).await?;
-            distribution.write(&text)?;
-            self.reload(false).await
+            let digest: [u8; 32] = sha2::Sha256::digest(text.as_bytes()).into();
+            let trusted_snapshot = self.trusted_refs.lock().unwrap().clone();
+            let prov = PolicyProvenance {
+                api_policy_sha256: digest,
+                trusted_refs: trusted_snapshot,
+            };
+            save_provenance(self.provenance_file.as_ref(), &prov)?;
+            let prev_hash = *self.last_api_policy_hash.lock().unwrap();
+            *self.last_api_policy_hash.lock().unwrap() = Some(digest);
+            if let Err(e) = distribution.write(&text) {
+                *self.last_api_policy_hash.lock().unwrap() = prev_hash;
+                return Err(e);
+            }
+            self.reload_locked(false).await
         }
         .await;
         match &result {
@@ -839,7 +979,6 @@ impl Security {
         });
         let this = self.clone();
         tokio::spawn(async move {
-            use futures_util::StreamExt;
             let shared = this.state.shared.clone().expect("checked");
             loop {
                 match shared.subscribe().await {
@@ -851,20 +990,17 @@ impl Security {
                             this.state.replace(snapshot);
                         }
                         let renew = tokio::time::Instant::now() + Duration::from_secs(45 * 60);
-                        let mut messages = pubsub.on_message();
                         loop {
                             let next = if shared.renews() {
-                                match tokio::time::timeout_at(renew, messages.next()).await {
+                                match tokio::time::timeout_at(renew, pubsub.next()).await {
                                     Ok(next) => next,
                                     Err(_) => break, // renew credentials
                                 }
                             } else {
-                                messages.next().await
+                                pubsub.next().await
                             };
                             let Some(message) = next else { break };
-                            match serde_json::from_slice::<shared::Message>(
-                                message.get_payload_bytes(),
-                            ) {
+                            match serde_json::from_slice::<shared::Message>(&message) {
                                 Ok(shared::Message::Score { ip, value, at }) => {
                                     this.reputation.set(ip, value, at)
                                 }
@@ -1390,33 +1526,70 @@ impl Security {
     /// client's per-second budget, a flagged network, the under-attack
     /// mode, the client's step on the reputation ladder.
     pub fn enforce(&self, client: &Client<'_>) -> Option<Decision> {
-        let ip = client.ip;
+        let policy = self.policy.load();
+        self.enforce_inner(
+            client.ip,
+            client.asn,
+            client.headers,
+            Some(client.browser),
+            &policy,
+        )
+    }
+
+    /// Hot-path variant of [`enforce`](Self::enforce) that reuses an already
+    /// loaded [`Policy`] and defers `is_browser_navigation` header lookups
+    /// until dynamic enforcement is actually active.
+    pub fn enforce_with_policy(
+        &self,
+        ip: IpAddr,
+        asn: Option<u32>,
+        headers: &HeaderMap,
+        policy: &Policy,
+    ) -> Option<Decision> {
+        self.enforce_inner(ip, asn, headers, None, policy)
+    }
+
+    fn enforce_inner(
+        &self,
+        ip: IpAddr,
+        asn: Option<u32>,
+        headers: &HeaderMap,
+        browser: Option<bool>,
+        policy: &Policy,
+    ) -> Option<Decision> {
+        let has_throttles = self.state.has_throttles();
+        let has_asn = asn.is_some() && self.state.has_asn_flags();
+        let has_ua = self.state.has_under_attack();
+        if !has_throttles && !has_asn && !has_ua && policy.reputation.is_none() {
+            return None;
+        }
         if self.client_ip.is_trusted(ip) {
             return None;
         }
         let key = ipset::client_key(ip);
-        if let Some(throttle) = self.state.throttled(ip) {
+        if has_throttles && let Some(throttle) = self.state.throttled(ip) {
             let hit = self.state.hit_local(&format!("thr|{key}"), 1);
             if hit.count > u64::from(throttle.requests_per_second) {
                 return Some(self.limited("throttle", throttle.reason, hit.retry_after));
             }
         }
+        let is_browser = || browser.unwrap_or_else(|| is_browser_navigation(headers));
         let cleared = || {
-            challenge::cookie_value(client.headers).is_some_and(|cookie| {
-                let ua = client
-                    .headers
-                    .get(axum::http::header::USER_AGENT)
+            challenge::cookie_value(headers).is_some_and(|cookie| {
+                let ua = headers
+                    .get(http::header::USER_AGENT)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
                 self.challenger.cleared(cookie, ip, ua, state::now())
             })
         };
-        if let Some(asn) = client.asn
+        if has_asn
+            && let Some(asn) = asn
             && let Some(flag) = self.state.asn_flag(asn)
         {
             let challenge = flag.action == state::FlagAction::Challenge;
             if !(challenge && cleared()) {
-                if challenge && client.browser {
+                if challenge && is_browser() {
                     return Some(self.challenged("asn"));
                 }
                 let hit = self.state.hit_local(&format!("asn|{key}"), 60);
@@ -1425,9 +1598,8 @@ impl Security {
                 }
             }
         }
-        let policy = self.policy.load();
-        if self.state.under_attack().is_some() && !cleared() {
-            if client.browser {
+        if has_ua && self.state.under_attack().is_some() && !cleared() {
+            if is_browser() {
                 return Some(self.challenged("under_attack"));
             }
             let hit = self.state.hit_local(&format!("ua|{key}"), 60);
@@ -1459,7 +1631,7 @@ impl Security {
         };
         match step.action {
             reputation::StepAction::Challenge if cleared() => None,
-            reputation::StepAction::Challenge if client.browser => {
+            reputation::StepAction::Challenge if is_browser() => {
                 Some(self.challenged("reputation"))
             }
             reputation::StepAction::Challenge | reputation::StepAction::RateLimit => {
@@ -1662,5 +1834,129 @@ mod tests {
         assert!(r.origin_ok(&headers(&[("x-azure-fdid", "fd-1")])));
         assert!(!r.origin_ok(&headers(&[("x-azure-fdid", "fd-2")])));
         assert!(!r.origin_ok(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn pass3_alert6_xff_walks_right_to_left_immune_to_attacker_left_poisoning() {
+        let r = resolver(&["10.0.0.0/8", "147.243.0.0/16"], "x-forwarded-for");
+        let proxy: SocketAddr = "10.1.2.3:5000".parse().unwrap();
+
+        // Attacker prepends garbage token before the real IP appended by the trusted proxy.
+        let poisoned = headers(&[(
+            "x-forwarded-for",
+            "garbage-not-an-ip, 198.51.100.42, 147.243.1.1",
+        )]);
+        assert_eq!(
+            r.resolve(proxy, &poisoned),
+            "198.51.100.42".parse::<IpAddr>().unwrap(),
+            "right-to-left walk must extract attacker IP without falling back to trusted peer"
+        );
+
+        // Attacker sends a separate header line with invalid UTF-8 / garbage before the proxy's header.
+        let mut multi = HeaderMap::new();
+        multi.append(
+            HeaderName::from_static("x-forwarded-for"),
+            http::HeaderValue::from_bytes(b"\xff\xfe, spoof").unwrap(),
+        );
+        multi.append(
+            HeaderName::from_static("x-forwarded-for"),
+            http::HeaderValue::from_static("203.0.113.55, 10.9.9.9"),
+        );
+        assert_eq!(
+            r.resolve(proxy, &multi),
+            "203.0.113.55".parse::<IpAddr>().unwrap()
+        );
+
+        // If every right-side entry is trusted and then an attacker's garbage appears
+        // directly to the left of the trusted hop, preserve the leftmost valid trusted IP
+        // rather than blindly collapsing to an empty state.
+        let only_trusted_right = headers(&[("x-forwarded-for", "not-an-ip, 147.243.1.1")]);
+        assert_eq!(
+            r.resolve(proxy, &only_trusted_right),
+            "147.243.1.1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn pass6_alert13_api_policy_provenance_survives_restart() {
+        use sha2::Digest;
+
+        let dir = std::env::temp_dir().join(format!("wafi-prov-{}", wafi_common::rand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("policy.toml");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let token_path = dir.join("partner.token");
+        std::fs::write(&token_path, "secret-partner-token\n").unwrap();
+
+        let disk_policy = format!(
+            r#"
+[ip_sets.partner]
+url = "https://partner.internal/feed"
+bearer_token_file = "{}"
+"#,
+            token_path.display()
+        );
+        std::fs::write(&policy_path, &disk_policy).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.security.policy_file = Some(policy_path.clone());
+        cfg.security.state_dir = Some(state_dir.clone());
+        let cfg = Arc::new(cfg);
+
+        // Simulate an API-submitted policy that was validated and written to
+        // `policy.toml` alongside its persisted provenance sidecar.
+        let api_policy = r#"
+[[rules]]
+name = "api-rule"
+action = "block"
+when = { path = ["/api-added"] }
+"#;
+        let orig = Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap();
+        let orig_trusted = orig.trusted_refs.lock().unwrap().clone();
+        assert!(
+            orig_trusted
+                .feed_urls
+                .contains("https://partner.internal/feed")
+        );
+        let prov = PolicyProvenance {
+            api_policy_sha256: sha2::Sha256::digest(api_policy.as_bytes()).into(),
+            trusted_refs: orig_trusted.clone(),
+        };
+        save_provenance(orig.provenance_file.as_ref(), &prov).unwrap();
+        std::fs::write(&policy_path, api_policy).unwrap();
+        drop(orig);
+
+        // Restarting Security::new with the API-written policy on disk MUST
+        // preserve the original disk-trusted refs (not drop or promote the API text)
+        // and continue enforcing remote submission checks.
+        let restarted = Arc::new(Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap());
+        assert_eq!(
+            *restarted.last_api_policy_hash.lock().unwrap(),
+            Some(prov.api_policy_sha256)
+        );
+        assert_eq!(*restarted.trusted_refs.lock().unwrap(), orig_trusted);
+        assert!(
+            restarted
+                .validate_policy("[ip_sets.evil]\nfile = \"/etc/passwd\"")
+                .await
+                .is_err()
+        );
+
+        // If an operator subsequently edits `policy.toml` on disk (hash mismatch),
+        // reload clears the stale provenance sidecar and promotes the operator edit.
+        let op_policy = r#"
+[[rules]]
+name = "op-rule"
+action = "block"
+when = { path = ["/operator"] }
+"#;
+        std::fs::write(&policy_path, op_policy).unwrap();
+        restarted.reload(false).await.unwrap();
+        assert_eq!(*restarted.last_api_policy_hash.lock().unwrap(), None);
+        assert!(!restarted.provenance_file.as_ref().unwrap().exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

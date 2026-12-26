@@ -55,11 +55,13 @@ pub mod operators;
 pub mod parser;
 pub mod transformations;
 pub mod variables;
+pub mod xml;
 
 // Re-export main types at crate root
 pub use engine::ruleset::{CompiledRuleset, Rules};
 pub use engine::{Intervention, ModSecurity, Transaction};
 pub use error::{Error, Result};
+pub use parser::validate_inline_secrule;
 
 /// Protocol version for compatibility tracking
 pub const PROTOCOL_VERSION: u32 = 1;

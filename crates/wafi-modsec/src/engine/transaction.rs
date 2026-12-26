@@ -8,7 +8,7 @@ mod initial;
 mod record;
 
 pub(super) use initial::InitialState;
-use record::{MatchDataLog, MessageRecord, Records, RuleAt};
+use record::{DataRecord, MatchDataLog, MessageRecord, Records, RuleAt};
 
 use super::chain::ChainState;
 use super::control::{CtlDirective, TransactionControls};
@@ -18,18 +18,341 @@ use super::phase::Phase;
 use super::plan::{RulePlan, TargetPlan, Widths};
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
 use super::scoring::ANOMALY_SCORE;
+use super::values::ValueCache;
 use crate::actions::{
     named_status, DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation,
 };
 use crate::error::Result;
 use crate::operators::{compile_operator, Operator};
-use crate::parser::{
-    Action, ControlAction, DataAction, DisruptiveAction, OperatorSpec, VariableSpec,
-};
+use crate::parser::{Action, DataAction, DisruptiveAction, OperatorSpec, VariableSpec};
+use crate::transformations::TransformationPipeline;
 use crate::variables::{
     since_epoch, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
-    TxCollection, VariableResolver, CAPTURE_KEYS,
+    RuleContext, TransactionVars, TxCollection, VariableResolver, CAPTURE_KEYS,
 };
+
+fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Skip RFC 2045 CFWS (linear whitespace and possibly nested `(...)` comments
+/// with backslash escapes) starting at `i`. Returns the next byte offset.
+fn skip_rfc2045_cfws(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'(' {
+            let mut depth = 1usize;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() && depth > 0 {
+                if esc {
+                    esc = false;
+                } else {
+                    match bytes[i] {
+                        b'\\' => esc = true,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Extract the trimmed, lowercased leading media-type token (`type/subtype`,
+/// tolerating RFC 2045 comments and whitespace before `type` and around `/`,
+/// and stopping at the first non-tchar after `subtype`) from a `Content-Type`
+/// header value so malformed headers like `application/xml ";charset=utf-7;"`,
+/// `(x)application/xml; charset=utf-7`, `application(x)/xml; charset=utf-7`,
+/// `application / xml; charset=utf-7`, or `application/json, text/plain` still
+/// route to the corresponding processor (where strict RFC 9110 validation fails
+/// closed) rather than falling through.
+fn media_type_essence(ct: &str) -> String {
+    let bytes = ct.as_bytes();
+    let mut i = skip_rfc2045_cfws(bytes, 0);
+    let type_start = i;
+    while i < bytes.len() && is_rfc9110_tchar(bytes[i]) {
+        i += 1;
+    }
+    let ty = &ct[type_start..i];
+    if ty.is_empty() {
+        return String::new();
+    }
+    let after_type = skip_rfc2045_cfws(bytes, i);
+    if after_type < bytes.len() && bytes[after_type] == b'/' {
+        let sub_start = skip_rfc2045_cfws(bytes, after_type + 1);
+        let mut sub_end = sub_start;
+        while sub_end < bytes.len() && is_rfc9110_tchar(bytes[sub_end]) {
+            sub_end += 1;
+        }
+        let sub = &ct[sub_start..sub_end];
+        let mut out = String::with_capacity(ty.len() + 1 + sub.len());
+        out.push_str(&ty.to_ascii_lowercase());
+        out.push('/');
+        out.push_str(&sub.to_ascii_lowercase());
+        out
+    } else {
+        ty.to_ascii_lowercase()
+    }
+}
+
+/// Whether `text` starts with a media type, `type/subtype` (both parts
+/// present).
+fn is_media_type(text: &str) -> bool {
+    media_type_essence(text)
+        .split_once('/')
+        .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty())
+}
+
+/// Printable non-delimiter bytes permitted in an unquoted parameter value by
+/// `split_unquoted_commas` without entering quoted-string mode or flagging a
+/// quoting/comment syntax error. Excludes `"`, `(`, `)`, `,`, `;`, `\`,
+/// whitespace, and non-ASCII/control bytes so stray quotes and RFC 2045
+/// comments can never hide a folded comma, while preserving ModSecurity v3's
+/// `MULTIPART_INVALID_QUOTING` (non-fatal) handling for unquoted RFC 2046
+/// multipart boundaries containing `=` / `:` / `/` (e.g. `boundary=----=_Part_1`)
+/// and keeping strict RFC 9110 `tchar` validation in JSON/XML body processors.
+fn is_unquoted_param_value_byte(b: u8) -> bool {
+    b.is_ascii_graphic() && !matches!(b, b'"' | b'(' | b')' | b',' | b';' | b'\\')
+}
+
+/// Split a `Content-Type` header value on unquoted commas (RFC 9110 §5.3 header
+/// folding) while enforcing RFC 9110 §5.6.6 parameter-quoting boundaries so
+/// stray or comment-embedded `"` characters (such as
+/// `text/plain; ("a), application/json; ("b)` or `image/png; "a, text/html; "b`)
+/// can never toggle quote mode to hide a folded media type.
+///
+/// Returns `(parts, malformed_params)`. A `"` only enters quoted-string mode
+/// immediately after `=` of a valid parameter name; any stray/unclosed quote,
+/// RFC 2045 comment `(`/`)`, backslash outside quotes, bare parameter without
+/// `=`, or trailing junk after a quoted value sets `malformed_params = true`.
+/// Unquoted commas inside token values (e.g. RFC 2046
+/// `multipart/form-data; boundary=ab,cd`) split without setting
+/// `malformed_params = true`, leaving the caller to distinguish folded media
+/// types (`is_media_type(p)`) from unquoted boundary commas.
+fn split_unquoted_commas(value: &str) -> (Vec<&str>, bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        MediaType,
+        ExpectParamName,
+        InParamName,
+        ExpectParamValue,
+        InTokenValue,
+        InQuotedValue,
+        AfterParamValue,
+        InvalidAfterParam,
+    }
+
+    let mut parts = Vec::new();
+    let mut state = State::MediaType;
+    let mut escaped = false;
+    let mut malformed = false;
+    let mut start = 0usize;
+
+    for (i, &b) in value.as_bytes().iter().enumerate() {
+        if state == State::InQuotedValue {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' => escaped = true,
+                b'"' => state = State::AfterParamValue,
+                _ => {}
+            }
+            continue;
+        }
+        match state {
+            State::MediaType => match b {
+                b';' => state = State::ExpectParamName,
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                }
+                b'"' | b'(' | b')' => malformed = true,
+                _ => {}
+            },
+            State::ExpectParamName => match b {
+                b' ' | b'\t' | b';' => {}
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                b if is_rfc9110_tchar(b) => state = State::InParamName,
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::InParamName => match b {
+                b if is_rfc9110_tchar(b) => {}
+                b'=' => state = State::ExpectParamValue,
+                b',' => {
+                    malformed = true;
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                b';' => {
+                    malformed = true;
+                    state = State::ExpectParamName;
+                }
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::ExpectParamValue => match b {
+                b'"' => state = State::InQuotedValue,
+                b if is_unquoted_param_value_byte(b) => state = State::InTokenValue,
+                b',' => {
+                    malformed = true;
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                b';' => {
+                    malformed = true;
+                    state = State::ExpectParamName;
+                }
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::InTokenValue => match b {
+                b if is_unquoted_param_value_byte(b) => {}
+                b';' => state = State::ExpectParamName,
+                b' ' | b'\t' => state = State::AfterParamValue,
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::AfterParamValue => match b {
+                b' ' | b'\t' => {}
+                b';' => state = State::ExpectParamName,
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                _ => {
+                    malformed = true;
+                    state = State::InvalidAfterParam;
+                }
+            },
+            State::InvalidAfterParam => match b {
+                b',' => {
+                    parts.push(&value[start..i]);
+                    start = i + 1;
+                    state = State::MediaType;
+                }
+                b';' => state = State::ExpectParamName,
+                _ => {}
+            },
+            State::InQuotedValue => unreachable!(),
+        }
+    }
+
+    let unclosed_quote = state == State::InQuotedValue || escaped;
+    if unclosed_quote || matches!(state, State::InParamName | State::ExpectParamValue) {
+        malformed = true;
+    }
+    if unclosed_quote {
+        for piece in value[start..].split(',') {
+            parts.push(piece);
+        }
+    } else {
+        parts.push(&value[start..]);
+    }
+    (parts, malformed)
+}
+
+/// Returns `true` if the leading media-type prefix before `;` is not strict
+/// RFC 9110 `token/token` (e.g. RFC 2045 comments `(x)application/xml`,
+/// whitespace around `/`, or stray quotes before `;`).
+fn has_malformed_media_type_prefix(value: &str) -> bool {
+    let media_part = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches([' ', '\t']);
+    match media_part.split_once('/') {
+        Some((ty, sub)) => {
+            ty.is_empty()
+                || sub.is_empty()
+                || !ty.bytes().all(is_rfc9110_tchar)
+                || !sub.bytes().all(is_rfc9110_tchar)
+        }
+        None => true,
+    }
+}
+
+/// Returns `true` if a response `Content-Type` header contains an unquoted
+/// comma, malformed RFC 9110 parameters (stray/unclosed quotes, RFC 2045
+/// comments, missing `=`), or a non-RFC-9110 leading media type (such as
+/// `(x)text/html` or `text / html`), so Phase 4 fails closed and inspects the
+/// response body.
+fn has_ambiguous_or_malformed_response_content_type(value: &str) -> bool {
+    let (parts, malformed) = split_unquoted_commas(value);
+    parts.len() > 1 || malformed || has_malformed_media_type_prefix(value)
+}
+
+/// Whether `Content-Type` denotes `multipart/form-data`, matching both the v3
+/// case-insensitive prefix compare (`Transaction::addRequestHeader`) and
+/// RFC 2045 CFWS variants (`(x)multipart/form-data`, `multipart / form-data`)
+/// so malformed headers reach the multipart parser and raise
+/// `MULTIPART_STRICT_ERROR` rather than falling through.
+fn is_multipart_content_type(ct: &str) -> bool {
+    const MIME: &str = "multipart/form-data";
+    let trimmed = ct.trim_start();
+    trimmed
+        .get(..MIME.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(MIME))
+        || media_type_essence(ct) == MIME
+}
+
+/// Whether `Content-Type` denotes `application/x-www-form-urlencoded`,
+/// matching both the v3 prefix compare and RFC 2045 CFWS variants so
+/// `SecRequestBodyNoFilesLimit` applies to them.
+pub(crate) fn is_urlencoded_content_type(ct: &str) -> bool {
+    const MIME: &str = "application/x-www-form-urlencoded";
+    ct.trim_start()
+        .get(..MIME.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(MIME))
+        || media_type_essence(ct) == MIME
+}
 
 /// Whether a lowercased Content-Type denotes a JSON body.
 ///
@@ -78,6 +401,21 @@ pub struct Transaction {
     messages: Records<MessageRecord>,
     /// Regex captures from last match.
     captures: Vec<String>,
+    /// What `@restpath` and `@geoLookup` found while a rule ran, stored
+    /// once it is over (the rule reads the request, so it cannot store
+    /// into it).
+    pending_effects: std::cell::RefCell<Vec<Effect>>,
+    /// ENV (what `setenv` set), HIGHEST_SEVERITY and the persistent
+    /// collections named.
+    vars: TransactionVars,
+    /// Where the persistent collections are kept: the engine's.
+    store: Option<Arc<super::persistent::CollectionStore>>,
+    /// The rule being evaluated, or acting for its chain (`RULE`,
+    /// `%{rule.id}`).
+    running_rule: Option<RuleAt>,
+    /// A rule's `msg` or `logdata` is being expanded for `%{rule.msg}`:
+    /// a macro in it naming them again expands to the text as written.
+    expanding_rule_text: std::cell::Cell<bool>,
     /// Per-transaction `ctl:` overrides.
     controls: TransactionControls,
     /// Every variable that caused a rule to match, in order.
@@ -107,6 +445,15 @@ struct MatchedVariable {
     portion: Option<String>,
 }
 
+/// What an operator that stores into the transaction found, kept until
+/// its rule is over.
+enum Effect {
+    /// An `ARGS_PATH` argument (`@restpath`).
+    PathArgument(String, String),
+    /// A `GEO` key (`@geoLookup`).
+    Geo(&'static str, String),
+}
+
 /// The name of a value a rule tests, rendered only when the value matches.
 enum TargetName<'a> {
     /// A resolved variable value.
@@ -130,13 +477,15 @@ struct RuleMatch {
     matched_variable: Option<MatchedVariable>,
 }
 
-/// Where the record of the rule that matched last is while its variable and
-/// value are still only in `matched_vars`: the last entry of the transaction's
-/// records, or of those held for a chain that has not completed.
+/// Where the record of the rule (or chain starter) that matched last is while
+/// its variable and value are still only in `matched_vars`, the rule's first
+/// match: an entry of the transaction's records, or of those held for a chain
+/// that has not completed. It takes them when the rule is over
+/// (`Transaction::close_rule`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenRecord {
-    Recorded,
-    Held,
+    Recorded(usize),
+    Held(usize),
 }
 
 /// The scope of an `allow`, as ModSecurity v3 names it
@@ -235,6 +584,11 @@ pub struct SetVarEffect {
 }
 
 impl Transaction {
+    /// The rules this transaction runs.
+    pub fn ruleset(&self) -> &CompiledRuleset {
+        &self.ruleset
+    }
+
     /// The audit mode selected by the last `ctl:auditEngine` action, if any.
     /// The embedding application is responsible for writing the audit log.
     pub fn audit_engine_override(&self) -> Option<super::control::AuditEngineMode> {
@@ -256,6 +610,13 @@ impl Transaction {
         // when no processor ran: CRS 901340 (`!@rx`) relies on it to force
         // REQUEST_BODY for unknown content types.
         request.body_processor_empty_present = !ruleset.body_config().request_body_variable_always;
+        request.limits = ruleset.body_config().limits;
+        let uploads = &ruleset.body_config().uploads;
+        if uploads.writes_files() {
+            request.uploads = Some(Box::new(crate::variables::uploads::Uploads::new(
+                Arc::clone(uploads),
+            )));
+        }
         Self {
             ruleset,
             request,
@@ -269,6 +630,11 @@ impl Transaction {
             matched_vars: Vec::new(),
             messages: Records::default(),
             captures: Vec::new(),
+            pending_effects: Default::default(),
+            vars: TransactionVars::default(),
+            store: None,
+            running_rule: None,
+            expanding_rule_text: std::cell::Cell::new(false),
             controls: TransactionControls::default(),
             matched_data: MatchDataLog::default(),
             setvar_effects: Vec::new(),
@@ -374,9 +740,10 @@ impl Transaction {
     /// (`Transaction::processURI`, `src/transaction.cc`); CRS 920430 checks
     /// the result against `tx.allowed_http_versions`.
     pub fn process_uri(&mut self, uri: &str, method: &str, protocol: &str) -> Result<()> {
-        self.request.set_uri(uri);
-        self.request.set_method(method);
-        self.request.set_protocol(protocol);
+        // The request's own text (crate::bytes)
+        self.request.set_method(&crate::bytes::text_str(method));
+        self.request.set_uri(&crate::bytes::text_str(uri));
+        self.request.set_protocol(&crate::bytes::text_str(protocol));
         Ok(())
     }
 
@@ -389,16 +756,20 @@ impl Transaction {
     /// so byte-aware operators inspect it without replacement characters, as
     /// with [`add_request_header_bytes`](Self::add_request_header_bytes).
     pub fn process_uri_bytes(&mut self, uri: &[u8], method: &[u8], protocol: &[u8]) -> Result<()> {
-        self.process_uri(
-            &crate::bytes::text_cow(uri),
-            &crate::bytes::text_cow(method),
-            &crate::bytes::text_cow(protocol),
-        )
+        // Made text once: process_uri would escape the stand-ins again
+        self.request.set_method(&crate::bytes::text_cow(method));
+        self.request.set_uri(&crate::bytes::text_cow(uri));
+        self.request.set_protocol(&crate::bytes::text_cow(protocol));
+        Ok(())
     }
 
     /// Add a request header.
     pub fn add_request_header(&mut self, name: &str, value: &str) -> Result<()> {
-        self.request.add_header(name, value);
+        // The request's own text (crate::bytes)
+        self.request.add_header(
+            &crate::bytes::text_str(name),
+            &crate::bytes::text_str(value),
+        );
         Ok(())
     }
 
@@ -409,10 +780,12 @@ impl Transaction {
     /// has the same matching semantics and limitations as body byte input; it
     /// does not change the engine's internal string-based collections.
     pub fn add_request_header_bytes(&mut self, name: &[u8], value: &[u8]) -> Result<()> {
-        self.add_request_header(
+        // Made text once: add_request_header would escape the stand-ins again
+        self.request.add_header(
             &crate::bytes::text_cow(name),
             &crate::bytes::text_cow(value),
-        )
+        );
+        Ok(())
     }
 
     /// Process request headers (Phase 1).
@@ -426,15 +799,14 @@ impl Transaction {
             .controls
             .request_body_access_with_default(self.ruleset.body_config().request_access)
         {
-            let content_type = self
-                .request
-                .headers
-                .get("content-type")
-                .and_then(|v| v.first().map(|ct| ct.to_ascii_lowercase()))
-                .unwrap_or_default();
-            if content_type.contains("multipart/form-data") {
+            let all_cts = self.request.headers.values("content-type");
+            let ct_parts: Vec<&str> = all_cts
+                .iter()
+                .flat_map(|ct| split_unquoted_commas(ct).0)
+                .collect();
+            if ct_parts.iter().any(|p| is_multipart_content_type(p)) {
                 self.request.body_processor = "MULTIPART".to_string();
-            } else if content_type.contains("application/x-www-form-urlencoded") {
+            } else if ct_parts.iter().any(|p| is_urlencoded_content_type(p)) {
                 self.request.body_processor = "URLENCODED".to_string();
             }
         }
@@ -452,23 +824,34 @@ impl Transaction {
     pub fn process_request_body(&mut self) -> Result<()> {
         self.phase = Phase::RequestBody;
 
-        let content_type = self
-            .request
-            .headers
-            .get("content-type")
-            .and_then(|v| v.first().map(|s| s.to_string()));
-        let ct_lower = content_type
-            .as_deref()
-            .map(|ct| ct.trim_start().to_ascii_lowercase())
-            .unwrap_or_default();
+        let all_cts: Vec<String> = self.request.headers.values("content-type").to_vec();
+        let content_type = all_cts.first().cloned();
+        let mut ct_parts: Vec<&str> = Vec::new();
+        let mut has_malformed_quotes = false;
+        let mut has_folded_media_type = false;
+        for ct in &all_cts {
+            let (parts, malformed) = split_unquoted_commas(ct);
+            has_malformed_quotes |= malformed;
+            has_folded_media_type |= parts.iter().skip(1).any(|p| is_media_type(p));
+            ct_parts.extend(parts);
+        }
+        let has_malformed_media_prefix =
+            all_cts.iter().any(|ct| has_malformed_media_type_prefix(ct));
+        // Ambiguous: several Content-Type headers, unclosed quotes, or one
+        // folding a second media type in after a comma. A comma inside a
+        // parameter, such as an unquoted multipart boundary (RFC 2046 allows
+        // it there), is not folding: the multipart parser flags its quoting,
+        // and v3 reports no request body error for it.
+        let has_ambiguous_ct = all_cts.len() > 1 || has_folded_media_type || has_malformed_quotes;
 
         // ctl:requestBodyAccess=Off, typically set in phase 1, suppresses body
         // parsing entirely. Phase 2 rules still run; they just find no ARGS_POST
         // or FILES, which is what disabling body access means.
-        if !self
+        let body_access = self
             .controls
-            .request_body_access_with_default(self.ruleset.body_config().request_access)
-        {
+            .request_body_access_with_default(self.ruleset.body_config().request_access);
+        self.request.full_request = Some(body_access);
+        if !body_access {
             self.decide_body_variable();
             self.run_phase(Phase::RequestBody)?;
             return Ok(());
@@ -478,9 +861,21 @@ impl Transaction {
         // on this to force a processor when the header is absent or lying.
         if let Some(forced) = self.controls.request_body_processor() {
             match forced {
-                "MULTIPART" => self.process_multipart_body(content_type.as_deref()),
+                "MULTIPART" => {
+                    let mp_ct = if all_cts.len() == 1 && !has_ambiguous_ct {
+                        content_type.as_deref()
+                    } else {
+                        ct_parts
+                            .iter()
+                            .copied()
+                            .find(|p| is_multipart_content_type(p))
+                            .map(str::trim)
+                            .or(content_type.as_deref())
+                    };
+                    self.process_multipart_body(mp_ct);
+                }
                 "URLENCODED" => {
-                    self.request.parse_form_body();
+                    self.request.parse_form_body_with_limit(true);
                     self.request.body_processor = "URLENCODED".to_string();
                 }
                 "JSON" => self.process_json_body(),
@@ -488,31 +883,77 @@ impl Transaction {
                 // CtlDirective::parse admits no other value.
                 other => debug_assert!(false, "unsupported forced body processor: {other}"),
             }
+            if !all_cts.is_empty()
+                && (has_ambiguous_ct || has_malformed_media_prefix)
+                && !self.request.body.is_empty()
+            {
+                self.request.body_error.get_or_insert_with(|| {
+                    "Request body error: ambiguous or malformed Content-Type header.".to_string()
+                });
+                if let Some(flags) = self.request.multipart.as_mut() {
+                    flags.fatal = true;
+                }
+            }
             self.decide_body_variable();
             self.run_phase(Phase::RequestBody)?;
             return Ok(());
         }
 
-        if ct_lower.starts_with("multipart/form-data") {
+        if let Some(&mp_part) = ct_parts.iter().find(|p| is_multipart_content_type(p)) {
             // Multipart body processor: populates ARGS_POST, FILES,
             // MULTIPART_PART_HEADERS and the MULTIPART_* flags. Never fall
             // back to the urlencoded parser for multipart payloads — that
             // would produce bogus ARGS.
-            self.process_multipart_body(content_type.as_deref());
-        } else if is_xml_content_type(&ct_lower) {
+            // One header: the parser gets all of it, so a comma in an
+            // unquoted boundary is its to flag (MULTIPART_INVALID_QUOTING,
+            // as v3); a folded media type or malformed header still raises
+            // REQBODY_ERROR below.
+            let mp_ct = if all_cts.len() == 1 && !has_ambiguous_ct {
+                content_type.as_deref()
+            } else {
+                Some(mp_part.trim())
+            };
+            self.process_multipart_body(mp_ct);
+            if has_ambiguous_ct || has_malformed_media_prefix {
+                self.request.body_error.get_or_insert_with(|| {
+                    "Multipart parsing error: ambiguous or malformed Content-Type header."
+                        .to_string()
+                });
+                if let Some(flags) = self.request.multipart.as_mut() {
+                    flags.fatal = true;
+                }
+            }
+        } else if ct_parts
+            .iter()
+            .any(|p| is_xml_content_type(&media_type_essence(p)))
+        {
             self.process_xml_body();
-        } else if is_json_content_type(&ct_lower) {
+        } else if ct_parts
+            .iter()
+            .any(|p| is_json_content_type(&media_type_essence(p)))
+        {
             // JSON bodies previously fell through to the urlencoded parser,
             // which extracts nothing usable from them -- so ARGS was empty and
             // rules like CRS 942100 (`SecRule ARGS "@detectSQLi"`) had nothing
             // to inspect. An injection payload was blocked in a form body and
             // passed unexamined in a JSON body.
             self.process_json_body();
+        } else if ct_parts.iter().any(|p| is_urlencoded_content_type(p)) {
+            self.request.parse_form_body_with_limit(true);
+            self.request.body_processor = "URLENCODED".to_string();
         } else {
-            self.request.parse_form_body();
-            if ct_lower.starts_with("application/x-www-form-urlencoded") {
-                self.request.body_processor = "URLENCODED".to_string();
-            }
+            self.request.body_processor.clear();
+            self.request.parse_form_body_with_limit(false);
+        }
+
+        // Enforce REQBODY_ERROR uniformly across all non-multipart branches
+        // (XML, JSON, URLENCODED, and fallback) when an ambiguous or malformed
+        // Content-Type header accompanies a non-empty body so comma-folding or
+        // CFWS/stray-quote parser differentials never pass with REQBODY_ERROR=0.
+        if (has_ambiguous_ct || has_malformed_media_prefix) && !self.request.body.is_empty() {
+            self.request.body_error.get_or_insert_with(|| {
+                "Request body error: ambiguous or malformed Content-Type header.".to_string()
+            });
         }
 
         self.decide_body_variable();
@@ -547,6 +988,10 @@ impl Transaction {
                 error = ?self.request.body_error,
                 "multipart body could not be processed; REQBODY_ERROR is set"
             );
+        }
+        if self.request.multipart_filename_mismatch {
+            self.tx
+                .set("MSC_MULTIPART_FILENAME_MISMATCH".to_owned(), "1".to_owned());
         }
     }
 
@@ -591,7 +1036,11 @@ impl Transaction {
 
     /// Add a response header.
     pub fn add_response_header(&mut self, name: &str, value: &str) -> Result<()> {
-        self.response.add_header(name, value);
+        // The response's own text (crate::bytes)
+        self.response.add_header(
+            &crate::bytes::text_str(name),
+            &crate::bytes::text_str(value),
+        );
         Ok(())
     }
 
@@ -602,10 +1051,14 @@ impl Transaction {
     /// has the same matching semantics and limitations as body byte input; it
     /// does not change the engine's internal string-based collections.
     pub fn add_response_header_bytes(&mut self, name: &[u8], value: &[u8]) -> Result<()> {
-        self.add_response_header(
+        // Made text once: add_response_header would escape the stand-ins again
+        let invalid_utf8 = std::str::from_utf8(value).is_err();
+        self.response.add_header_raw(
             &crate::bytes::text_cow(name),
             &crate::bytes::text_cow(value),
-        )
+            invalid_utf8,
+        );
+        Ok(())
     }
 
     /// Process response headers (Phase 3).
@@ -621,6 +1074,39 @@ impl Transaction {
         Ok(())
     }
 
+    /// Whether the response body is inspected: SecResponseBodyAccess, and
+    /// a media type SecResponseBodyMimeType lists (or none listed, or one
+    /// that cannot be told: several Content-Types, or one not UTF-8).
+    fn inspects_response_body(&self) -> bool {
+        let config = self.ruleset.body_config();
+        let mime_allowed = config.response_mime_types.is_empty()
+            || self.response.has_invalid_content_type
+            || self.response.content_types.len() > 1
+            || self.response.content_types.iter().any(|ct| {
+                if has_ambiguous_or_malformed_response_content_type(ct) {
+                    return true;
+                }
+                let media = media_type_essence(ct);
+                config
+                    .response_mime_types
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&media))
+            })
+            || (self.response.content_types.is_empty()
+                && !self.response.content_type.is_empty()
+                && (has_ambiguous_or_malformed_response_content_type(&self.response.content_type)
+                    || {
+                        let media = media_type_essence(&self.response.content_type);
+                        config
+                            .response_mime_types
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(&media))
+                    }));
+        self.controls
+            .response_body_access_with_default(config.response_access)
+            && (mime_allowed || self.controls.force_response_body_variable())
+    }
+
     fn append_limited_body(&mut self, data: &[u8], request: bool) {
         use super::body::BodyLimitAction;
         let config = self.ruleset.body_config();
@@ -634,31 +1120,22 @@ impl Transaction {
             (
                 &mut self.request.body,
                 &mut self.request.inbound_data_error,
-                config.request_limit,
+                self.controls
+                    .request_body_limit()
+                    .unwrap_or(config.request_limit),
                 config.request_limit_action,
                 Phase::RequestBody,
             )
         } else {
-            let media = self
-                .response
-                .content_type
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !config.response_access
-                || (!config.response_mime_types.is_empty()
-                    && !config
-                        .response_mime_types
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(media)))
-            {
+            if !self.inspects_response_body() {
                 return;
             }
             (
                 &mut self.response.body,
                 &mut self.response.outbound_data_error,
-                config.response_limit,
+                self.controls
+                    .response_body_limit()
+                    .unwrap_or(config.response_limit),
                 config.response_limit_action,
                 Phase::ResponseBody,
             )
@@ -670,9 +1147,10 @@ impl Transaction {
         };
         if data.len() > remaining {
             *flag = true;
-            if action == Some(BodyLimitAction::ProcessPartial) {
-                body.extend_from_slice(&data[..remaining]);
-            } else if action == Some(BodyLimitAction::Reject)
+            // The body up to the limit is inspected whatever the action;
+            // without one, v3 rejects (`RulesSetProperties`).
+            body.extend_from_slice(&data[..remaining]);
+            if action.unwrap_or(BodyLimitAction::Reject) == BodyLimitAction::Reject
                 && self.engine_mode() == RuleEngineMode::On
                 && self.intervention.is_none()
             {
@@ -695,6 +1173,19 @@ impl Transaction {
     /// Process response body (Phase 4).
     pub fn process_response_body(&mut self) -> Result<()> {
         self.phase = Phase::ResponseBody;
+        // RESPONSE_CONTENT_LENGTH is the inspected body's, as v3 sets it.
+        self.response.inspected_length = self
+            .inspects_response_body()
+            .then_some(self.response.body.len());
+        // The response body processor (Coraza's), on an inspected body: its
+        // arguments have SecArgumentsLimit to themselves.
+        if self.response.inspected_length.is_some() {
+            let limits = &self.ruleset.body_config().limits;
+            let room = limits.arguments.unwrap_or(usize::MAX);
+            if self.response.process_body(room, limits.response_json_depth) {
+                self.request.arguments_limit_reached = true;
+            }
+        }
         self.run_phase(Phase::ResponseBody)?;
         Ok(())
     }
@@ -714,6 +1205,12 @@ impl Transaction {
     /// Check if there's an intervention.
     pub fn has_intervention(&self) -> bool {
         self.intervention.is_some()
+    }
+
+    /// Clear any pending intervention (used when replaying an already-admitted
+    /// request through Phases 1-2 before inspecting response Phases 3-4).
+    pub fn clear_intervention(&mut self) {
+        self.intervention = None;
     }
 
     /// The messages of the rules that matched, in order, as ModSecurity logs
@@ -768,18 +1265,25 @@ impl Transaction {
     fn run_phase(&mut self, phase: Phase) -> Result<()> {
         let mut open_record = None;
         let result = self.run_rules(phase, &mut open_record);
-        // The phase is over and its last match stays `MATCHED_VAR` for the
-        // next one, so this one record gets a copy.
-        if open_record == Some(OpenRecord::Recorded) {
-            if let (Some(record), Some((name, value))) = (
-                self.matched_data.records_mut().last_mut(),
-                self.matched_vars.first(),
-            ) {
-                record.variable.clone_from(name);
-                record.value.clone_from(value);
-            }
-        }
+        self.close_rule(&mut open_record);
         result
+    }
+
+    /// A rule (or a chain, links and all) is over: as ModSecurity v3 clears
+    /// MATCHED_VAR, MATCHED_VARS and their names after each rule
+    /// (`RulesSet::cleanMatchedVars`), the rule's record takes its first
+    /// match's variable and value from them, and they are emptied.
+    fn close_rule(&mut self, open_record: &mut Option<OpenRecord>) {
+        if let Some(OpenRecord::Recorded(at)) = *open_record {
+            if let (Some((variable, value)), Some((name, matched))) =
+                (self.matched_data.get_mut(at), self.matched_vars.first_mut())
+            {
+                *variable = std::mem::take(name);
+                *value = std::mem::take(matched);
+            }
+            *open_record = None;
+        }
+        self.matched_vars.clear();
     }
 
     /// Run the rules of a phase. `open_record` is set while the last record
@@ -827,7 +1331,10 @@ impl Transaction {
             }
             _ => 0,
         };
-        self.run_rules_from(rules, plans, start, phase, open_record)
+        let mut values = ValueCache::take();
+        let result = self.run_rules_from(rules, plans, start, phase, open_record, &mut values);
+        values.give_back();
+        result
     }
 
     /// Run `rules`, the rules of `phase`, from the one at `start`. `plans`
@@ -839,16 +1346,18 @@ impl Transaction {
         start: usize,
         phase: Phase,
         open_record: &mut Option<OpenRecord>,
+        values: &mut ValueCache,
     ) -> Result<()> {
         let mut chain_state = ChainState::new();
         // A chain is one logical rule: the starter's actions fire only when
-        // every link matches, so they are held here until the chain completes.
-        // Held as the starter itself, whose disruptive action, flow and
-        // metadata the chain takes, with the `ctl:` of every link so far.
-        let mut pending_chain_actions: Option<(usize, Vec<&ControlAction>)> = None;
+        // every link matches, so matched link indices are held here until the
+        // chain completes. The starter provides the disruptive action, flow and
+        // metadata, while `setenv`, `expirevar`, and `ctl:` run for every link
+        // in chain order.
+        let mut pending_chain_links: Vec<usize> = Vec::new();
         // What each link matched, held with the starter's id: a chain that
         // fails part-way did not match, so it leaves nothing in matched_data.
-        let mut pending_chain_data: Vec<MatchedData> = Vec::new();
+        let mut pending_chain_data: Vec<DataRecord> = Vec::new();
         let mut skip_count: u32 = 0;
         // Set by a matched `skipAfter`: where to resume, which is `None` when
         // the marker does not exist. Resolved at load time
@@ -860,6 +1369,12 @@ impl Transaction {
         let mut matches = Vec::new();
         let mut idx = start;
         while idx < rules.len() {
+            // Each rule starts with no MATCHED_VARS but its own; a chain's
+            // links add theirs to the starter's.
+            if !chain_state.in_chain {
+                self.close_rule(open_record);
+            }
+
             // Handle skip. A chain is one rule, as in ModSecurity v3, whose
             // links are children of their starter: its links are passed over
             // with it.
@@ -904,14 +1419,19 @@ impl Transaction {
             // starter. A removal selects a chain by its starter: the id or a
             // tag of a link takes nothing out of a chain that is running.
             if !chain_state.in_chain
-                && (self.controls.is_rule_removed(rule.id.as_deref())
-                    || self.controls.is_rule_removed_by_tag(rule.tags()))
+                && self.controls.removes_rules()
+                && self.controls.removes_rule(
+                    rule.id_number,
+                    rule.tag_bloom,
+                    rule.tags(),
+                    rule.metadata.msg.as_deref(),
+                )
             {
                 if rule.is_chain {
                     chain_state.reset();
-                    pending_chain_actions = None;
+                    pending_chain_links.clear();
                     pending_chain_data.clear();
-                    open_record.take_if(|open| *open == OpenRecord::Held);
+                    open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     idx += 1;
                     while idx < rules.len() && rules[idx - 1].is_chain {
                         idx += 1;
@@ -927,6 +1447,7 @@ impl Transaction {
                 // End of chain, check if previous rules in chain matched
                 if !chain_state.chain_matched {
                     chain_state.reset();
+                    pending_chain_links.clear();
                     idx += 1;
                     continue;
                 }
@@ -941,11 +1462,35 @@ impl Transaction {
                         && self.ruleset.initial_state().is_some_and(|initial| {
                             self.tx.uses_default(initial.tx(), comparison.position)
                         })
-                        && !self.controls.has_target_removals(rule.id.as_deref())
-                        && !self.controls.has_tag_target_removals(rule.tags())
+                        && !(self.controls.removes_targets()
+                            && (self.controls.has_target_removals(rule.id.as_deref())
+                                || self.controls.may_remove_targets_by_tag(rule.tag_bloom)
+                                    && self.controls.has_tag_target_removals(rule.tags())
+                                || self
+                                    .controls
+                                    .has_msg_target_removals(rule.metadata.msg.as_deref())))
                 });
             if comparison.is_none() && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths)) {
-                self.evaluate_rule(rule, plan, &mut matches)?;
+                // `%{rule.*}` in the operator's argument names this rule; a
+                // match records the acting rule itself (below).
+                if rule.operand_has_macro {
+                    self.running_rule = Some(RuleAt { phase, index: idx });
+                }
+                // A link's exclusions are its starter's.
+                let owner = match chain_state.chain_start {
+                    Some(start) if chain_state.in_chain => &rules[start],
+                    _ => rule,
+                };
+                self.evaluate_rule(rule, owner, plan, &mut matches, values)?;
+                if matches!(
+                    rule.operator_spec.name,
+                    crate::parser::OperatorName::RestPath | crate::parser::OperatorName::GeoLookup
+                ) {
+                    self.store_effects(values);
+                }
+                if rule.operand_has_macro && self.vars.regex_error.get() {
+                    self.tx.set_str("MSC_PCRE_ERROR", "1".to_string());
+                }
             }
             let prepared = comparison.and_then(|comparison| comparison.record.as_ref());
             let matched = prepared.is_some() || !matches.is_empty();
@@ -953,36 +1498,14 @@ impl Transaction {
             let mut captures = Vec::new();
 
             if matched {
-                // MATCHED_VARS is scoped to the current rule in ModSecurity,
-                // so this replaces rather than appends -- otherwise a later
-                // rule would read the previous rule's matches. The record of
-                // the rule before takes its variable and value from there
-                // now that no rule reads them any more.
-                if let Some(open) = open_record.take() {
-                    let record = match open {
-                        OpenRecord::Recorded => self.matched_data.records_mut().last_mut(),
-                        OpenRecord::Held => pending_chain_data.last_mut(),
-                    };
-                    if let (Some(record), Some((name, value))) =
-                        (record, self.matched_vars.first_mut())
-                    {
-                        record.variable = std::mem::take(name);
-                        record.value = std::mem::take(value);
-                    }
-                }
+                // MATCHED_VARS hold the matches of this rule, and of the
+                // links before it in a chain (`close_rule` empties them when
+                // a rule is over).
                 if let Some(record) = prepared {
                     self.matched_data
                         .push_prepared(RuleAt { phase, index: idx }, &self.ruleset);
-                    self.matched_vars.truncate(1);
-                    if let Some((name, value)) = self.matched_vars.first_mut() {
-                        name.clone_from(&record.variable);
-                        value.clone_from(&record.value);
-                    } else {
-                        self.matched_vars
-                            .push((record.variable.clone(), record.value.clone()));
-                    }
-                } else {
-                    self.matched_vars.clear();
+                    self.matched_vars
+                        .push((record.variable.clone(), record.value.clone()));
                 }
 
                 // What a match does was worked out when the rules loaded.
@@ -992,10 +1515,23 @@ impl Transaction {
                     .iter()
                     .any(|a| matches!(a, Action::Data(DataAction::Capture)));
                 let link_rule_id = rule.id.as_deref().or_else(|| {
-                    pending_chain_actions
-                        .as_ref()
-                        .and_then(|(start, _)| rules[*start].id.as_deref())
+                    pending_chain_links
+                        .first()
+                        .and_then(|&start| rules[start].id.as_deref())
                 });
+                // The rule whose id that is, for the records.
+                let link_rule = if rule.id.is_some() {
+                    Some(RuleAt { phase, index: idx })
+                } else {
+                    pending_chain_links
+                        .first()
+                        .copied()
+                        .filter(|&start| rules[start].id.is_some())
+                        .map(|start| RuleAt {
+                            phase,
+                            index: start,
+                        })
+                };
 
                 // `capture` and `setvar` run once for each variable the
                 // operator matched, in order, as libmodsecurity does
@@ -1014,23 +1550,36 @@ impl Transaction {
                     if let Some(var) = m.matched_variable {
                         whole = var.portion;
                         // The audit record keeps the first match only: one
-                        // entry per rule, however many values it hit. Its
-                        // variable and value stay in `matched_vars` until the
-                        // next match replaces them (`OpenRecord`).
+                        // entry per rule, however many values it hit. A rule's
+                        // or a chain starter's variable and value stay in
+                        // `matched_vars` until the rule is over
+                        // (`OpenRecord`); a later link's are copied.
                         // A chain link's entry waits for the chain to complete.
                         if n == 0 {
-                            let entry = MatchedData {
-                                rule_id: link_rule_id.map(str::to_string),
-                                variable: String::new(),
-                                value: String::new(),
+                            let link = chain_state.in_chain;
+                            let entry = DataRecord {
+                                rule: link_rule,
+                                variable: if link {
+                                    var.name.clone()
+                                } else {
+                                    String::new()
+                                },
+                                value: if link {
+                                    var.value.clone()
+                                } else {
+                                    String::new()
+                                },
                                 matched_portion: if capture { whole.clone() } else { whole.take() },
                             };
-                            if rule.is_chain || chain_state.in_chain {
+                            if link {
                                 pending_chain_data.push(entry);
-                                *open_record = Some(OpenRecord::Held);
+                            } else if rule.is_chain {
+                                pending_chain_data.push(entry);
+                                *open_record = Some(OpenRecord::Held(pending_chain_data.len() - 1));
                             } else {
-                                self.matched_data.records_mut().push(entry);
-                                *open_record = Some(OpenRecord::Recorded);
+                                let at = self.matched_data.len();
+                                self.matched_data.push(entry, &self.ruleset);
+                                *open_record = Some(OpenRecord::Recorded(at));
                             }
                         }
                         self.matched_vars.push((var.name, var.value));
@@ -1039,6 +1588,15 @@ impl Transaction {
                     // reads `%{tx.N}`.
                     if capture {
                         self.store_captures(whole, &m.captures);
+                    }
+                    if !on_match.setvar_ops.is_empty() {
+                        // `%{rule.*}` in a setvar names this rule.
+                        self.running_rule = Some(RuleAt { phase, index: idx });
+                    }
+                    // A rule's initcol and setsid name the records its own
+                    // setvars write to.
+                    if !on_match.collection_ops.is_empty() {
+                        self.name_collections(&on_match.collection_ops);
                     }
                     for op in &on_match.setvar_ops {
                         self.apply_setvar(op, link_rule_id);
@@ -1054,11 +1612,9 @@ impl Transaction {
                     // a match.
                     if !chain_state.in_chain {
                         chain_state.start_chain(idx);
-                        pending_chain_actions = Some((idx, on_match.control_ops.iter().collect()));
-                    } else if let Some((_, held_controls)) = pending_chain_actions.as_mut() {
-                        // A middle link: its ctl runs with the chain.
-                        held_controls.extend(&on_match.control_ops);
+                        pending_chain_links.clear();
                     }
+                    pending_chain_links.push(idx);
                     chain_state.continue_chain(true, &captures);
                     idx += 1;
                     continue;
@@ -1067,19 +1623,20 @@ impl Transaction {
                 // Either a standalone rule, or the final link of a chain that
                 // has now matched in full. A completed chain keeps the
                 // starter's disruptive action, flow and metadata, and runs the
-                // ctl of every link.
-                let record_id = !chain_state.in_chain || pending_chain_actions.is_some();
-                let (acting_index, held_controls) = if chain_state.in_chain {
+                // `setenv`, `expirevar`, and `ctl:` of every link.
+                let record_id = !chain_state.in_chain || !pending_chain_links.is_empty();
+                let acting_index = if chain_state.in_chain {
                     chain_state.reset();
+                    let base = self.matched_data.len();
                     self.matched_data
-                        .records_mut()
-                        .append(&mut pending_chain_data);
-                    if *open_record == Some(OpenRecord::Held) {
-                        *open_record = Some(OpenRecord::Recorded);
+                        .append(&mut pending_chain_data, &self.ruleset);
+                    if let Some(OpenRecord::Held(at)) = *open_record {
+                        *open_record = Some(OpenRecord::Recorded(base + at));
                     }
-                    pending_chain_actions.take().unwrap_or((idx, Vec::new()))
+                    pending_chain_links.push(idx);
+                    pending_chain_links[0]
                 } else {
-                    (idx, Vec::new())
+                    idx
                 };
                 let acting_rule = &rules[acting_index];
                 let acting_at = RuleAt {
@@ -1088,6 +1645,12 @@ impl Transaction {
                 };
                 if record_id && acting_rule.id.is_some() {
                     self.matched_rules.push(acting_at, &self.ruleset);
+                }
+                self.after_full_match(acting_at, acting_rule);
+                if !pending_chain_links.is_empty() {
+                    for &link_idx in &pending_chain_links[1..] {
+                        self.after_full_match_link(&rules[link_idx]);
+                    }
                 }
                 // An update's setvar runs once the rule has matched, before
                 // its message is expanded (`executeActionsAfterFullMatch`,
@@ -1140,16 +1703,18 @@ impl Transaction {
 
                 // Apply ctl: overrides before the disruptive action below, so
                 // that ctl:ruleEngine=DetectionOnly on the same rule governs
-                // whether that rule blocks. The links' ctl held so far, then
-                // this rule's own.
-                for ctl in held_controls.into_iter().chain(&on_match.control_ops) {
-                    let directive = CtlDirective::parse(ctl);
-                    // v3's ctl:requestBodyProcessor sets REQBODY_PROCESSOR at
-                    // once, so later phase-1 rules see the choice.
-                    if let CtlDirective::RequestBodyProcessor(processor) = &directive {
-                        self.request.body_processor = processor.to_string();
+                // whether that rule blocks. For a chain, run every link's ctl
+                // in chain order.
+                if pending_chain_links.is_empty() {
+                    for ctl in &on_match.control_ops {
+                        self.apply_control(CtlDirective::parse(ctl));
                     }
-                    self.controls.apply(directive);
+                } else {
+                    for link_idx in pending_chain_links.drain(..) {
+                        for ctl in &rules[link_idx].on_match.control_ops {
+                            self.apply_control(CtlDirective::parse(ctl));
+                        }
+                    }
                 }
 
                 // Handle flow control
@@ -1248,9 +1813,9 @@ impl Transaction {
                 // their own.
                 if chain_state.in_chain || rule.is_chain {
                     chain_state.reset();
-                    pending_chain_actions = None;
+                    pending_chain_links.clear();
                     pending_chain_data.clear();
-                    open_record.take_if(|open| *open == OpenRecord::Held);
+                    open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     while idx < rules.len() && rules[idx].is_chain {
                         idx += 1;
                     }
@@ -1279,9 +1844,16 @@ impl Transaction {
     fn evaluate_rule(
         &self,
         rule: &CompiledRule,
+        owner: &CompiledRule,
         plan: Option<&RulePlan>,
         matches: &mut Vec<RuleMatch>,
+        values: &mut ValueCache,
     ) -> Result<()> {
+        let context = RuleContext {
+            vars: &self.vars,
+            rule: Some(&rule.metadata),
+            web_app: self.ruleset.web_app_id(),
+        };
         let resolver = VariableResolver::new(
             &self.request,
             &self.response,
@@ -1292,7 +1864,8 @@ impl Transaction {
             self.matched_vars.last().map(|(_, value)| value.as_str()),
             &self.matched_vars,
             &self.captures,
-        );
+        )
+        .with_context(&context);
 
         // A rule with no variable specs at all (i.e. SecAction) runs its
         // operator unconditionally — this is how CRS sets up TX thresholds.
@@ -1324,6 +1897,8 @@ impl Transaction {
         let expands_operand = !rule.operand_unresolvable && rule.operand_has_macro;
         let mut within_list = None;
         let mut dynamic_operator: Option<Option<Arc<dyn Operator>>> = None;
+        // A numeric comparison is built in place rather than compiled.
+        let mut numeric_operator: Option<Option<crate::operators::comparison::Numeric>> = None;
 
         // Apply transformations and match every value, as the resolver
         // produces it: no target's values are gathered first.
@@ -1339,7 +1914,18 @@ impl Transaction {
         // always has a value, the count. The same holds for a rule whose
         // targets `ctl:` exclusions removed entirely.
         let too_short = plan.and_then(|plan| plan.too_short.as_ref());
-        let mut test = |name: TargetName<'_>, value: Cow<'_, str>| {
+        let chain = rule.transformations.id();
+        let literal_slot = plan
+            .and_then(|plan| plan.literal_slot)
+            .and_then(|(group, slot)| Some((self.ruleset.chain_literals(group)?, slot)));
+        // The last value (by where the request holds it) the rule did not
+        // match.
+        let mut last_miss: Option<(usize, usize)> = None;
+        let mut test = |name: TargetName<'_>,
+                        variable: crate::parser::VariableName,
+                        value: Cow<'_, str>,
+                        cacheable: bool,
+                        values: &mut ValueCache| {
             let operator: &dyn Operator = if !expands_operand {
                 rule.operator.as_ref()
             } else if let Some(key) = plan.and_then(|p| p.within_tx_key.as_deref()) {
@@ -1347,6 +1933,19 @@ impl Transaction {
                     let list = self.tx.values(key).first().map_or("", String::as_str);
                     crate::operators::WithinList::new(list)
                 })
+            } else if let Some(numeric) = numeric_operator.get_or_insert_with(|| {
+                use crate::parser::OperatorName::{Eq, Ge, Gt, Le, Lt};
+                matches!(rule.operator_spec.name, Eq | Gt | Lt | Ge | Le)
+                    .then(|| {
+                        let expanded = self.expand_operator_macros(&rule.operator_spec.argument);
+                        crate::operators::comparison::Numeric::new(
+                            rule.operator_spec.name,
+                            &expanded,
+                        )
+                    })
+                    .flatten()
+            }) {
+                numeric.as_operator()
             } else {
                 let compiled = dynamic_operator.get_or_insert_with(|| {
                     let expanded = self.expand_operator_macros(&rule.operator_spec.argument);
@@ -1365,6 +1964,9 @@ impl Transaction {
                     // this one, the blocking evaluation among them, would
                     // never run.
                     .map_err(|err| {
+                        // MSC_PCRE_ERROR, and TX:MSC_PCRE_ERROR after the
+                        // rule (v3's reportRegexCompileError).
+                        self.vars.regex_error.set(true);
                         tracing::debug!(
                             rule_id = rule.id.as_deref().unwrap_or("-"),
                             error = %err,
@@ -1378,6 +1980,182 @@ impl Transaction {
                     None => return,
                 }
             };
+
+            // What the operator made of the value, transformed: the match is
+            // recorded with the variable's name and that text.
+            // Whether the value matched (and was recorded).
+            let mut record = |transformed: &str, result: crate::operators::OperatorResult| {
+                let hit = result.matched != rule.operator_negated;
+                if hit {
+                    let matched = MatchedVariable {
+                        name: name.rendered(),
+                        // ModSecurity's MATCHED_VAR is the *variable's* value,
+                        // not the portion the operator hit. The portion is
+                        // reported separately, since an audit log wants both:
+                        // the value to judge the match, the portion to see
+                        // what triggered it.
+                        value: transformed.to_owned(),
+                        portion: result.matched_value,
+                    };
+                    matches.push(RuleMatch {
+                        captures: result.captures,
+                        matched_variable: Some(matched),
+                    });
+                }
+                hit
+            };
+
+            // `@restpath` reads the variable's value with the request's raw
+            // target and stores what its placeholders took (ARGS_PATH).
+            if let Some(rest_path) = (rule.operator_spec.name
+                == crate::parser::OperatorName::RestPath)
+                .then(|| operator.as_rest_path())
+                .flatten()
+            {
+                let transformed = rule.transformations.apply(&value);
+                let found = rest_path.evaluate(
+                    variable,
+                    &transformed,
+                    &self.request.uri_raw,
+                    &self.request.method,
+                );
+                let result = match found {
+                    Some(args) => {
+                        self.pending_effects
+                            .borrow_mut()
+                            .extend(args.into_iter().map(|(k, v)| Effect::PathArgument(k, v)));
+                        crate::operators::OperatorResult::matched(transformed.to_string())
+                    }
+                    None => crate::operators::OperatorResult::no_match(),
+                };
+                record(&transformed, result);
+                return;
+            }
+
+            // `@rbl` asks the engine's resolver whether the value is listed
+            // (as v3: no answer, no match; TX:0 the value with `capture`).
+            if let Some(rbl) = (rule.operator_spec.name == crate::parser::OperatorName::Rbl)
+                .then(|| operator.as_rbl())
+                .flatten()
+            {
+                let transformed = rule.transformations.apply(&value);
+                let listed = rbl
+                    .query(&transformed, self.ruleset.httpbl_key())
+                    .zip(self.ruleset.dns())
+                    .is_some_and(|(name, dns)| dns.resolve_ipv4(&name).is_some());
+                let result = if listed {
+                    crate::operators::OperatorResult::matched(transformed.to_string())
+                } else {
+                    crate::operators::OperatorResult::no_match()
+                };
+                record(&transformed, result);
+                return;
+            }
+
+            // `@geoLookup` finds the value, an address, in the
+            // SecGeoLookupDb database and fills GEO (as v3: no database, no
+            // match).
+            if rule.operator_spec.name == crate::parser::OperatorName::GeoLookup {
+                let transformed = rule.transformations.apply(&value);
+                let found = self
+                    .ruleset
+                    .geo_db()
+                    .and_then(|db| crate::operators::geo_lookup(db, &transformed));
+                let result = match found {
+                    Some(fields) => {
+                        self.pending_effects
+                            .borrow_mut()
+                            .extend(fields.into_iter().map(|(k, v)| Effect::Geo(k, v)));
+                        crate::operators::OperatorResult::matched(transformed.to_string())
+                    }
+                    None => crate::operators::OperatorResult::no_match(),
+                };
+                record(&transformed, result);
+                return;
+            }
+
+            // A value the request holds is transformed once per chain in a
+            // phase, and the profile of what that made of it answers the
+            // operator's checks for every rule with the chain
+            // (super::values).
+            // A value the request holds that this rule found no match in
+            // before (the same string, as a repeated argument name is) is
+            // not tested again: its result is the same.
+            let held = match &value {
+                Cow::Borrowed(value) if cacheable => Some((value.as_ptr() as usize, value.len())),
+                _ => None,
+            };
+            if held.is_some() && held == last_miss {
+                return;
+            }
+
+            // multiMatch: see `match_stages`.
+            if let (Cow::Borrowed(value), true) = (&value, cacheable && rule.multi_match) {
+                match match_stages(values, value, rule, operator, too_short) {
+                    Ok(Some((stage, result))) => {
+                        record(values.get(stage, value).0, result);
+                        return;
+                    }
+                    Ok(None) => {
+                        last_miss = held;
+                        return;
+                    }
+                    // The cache is full: every stage again, uncached.
+                    Err(()) => {}
+                }
+            }
+
+            if let (Cow::Borrowed(value), true) = (&value, cacheable && !rule.multi_match) {
+                let entry = match values.find(value, chain) {
+                    Some(entry) => entry,
+                    None => {
+                        // A value the rule's regex cannot match whatever the
+                        // transformations make of it is not transformed.
+                        if let Some(bounds) = too_short {
+                            let ruled_out = match values.untransformed(value) {
+                                Some(profile) => bounds.rules_out_profile(profile),
+                                None => bounds.rules_out(value.as_bytes()),
+                            };
+                            if ruled_out {
+                                last_miss = held;
+                                return;
+                            }
+                        }
+                        match values.insert(value, chain, rule.transformations.apply(value)) {
+                            Ok(entry) => entry,
+                            Err(transformed) => {
+                                let result =
+                                    operator.execute_for_rule(&transformed, rule.operator_negated);
+                                if !record(&transformed, result) {
+                                    last_miss = held;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                };
+                // A rule whose regex needs a string the value does not hold
+                // does not match (super::literals). The strings are looked
+                // for once a rule's own checks leave the value in question.
+                let profile = *values.get(entry, value).1;
+                let ruled_out = operator.rules_out_profile(&profile)
+                    || literal_slot.is_some_and(|(literals, slot)| {
+                        !values.has_literal(entry, value, literals, slot)
+                    });
+                let (transformed, profile) = values.get(entry, value);
+                let hit = record(
+                    transformed,
+                    if ruled_out {
+                        crate::operators::OperatorResult::no_match()
+                    } else {
+                        operator.execute_profiled(transformed, rule.operator_negated, profile)
+                    },
+                );
+                if !hit {
+                    last_miss = held;
+                }
+                return;
+            }
 
             // A value the rule's regex cannot match whatever the
             // transformations make of it is not transformed.
@@ -1401,28 +2179,7 @@ impl Transaction {
                 let result = operator.execute_for_rule(&transformed, rule.operator_negated);
                 (transformed, result)
             };
-
-            let final_match = if rule.operator_negated {
-                !result.matched
-            } else {
-                result.matched
-            };
-
-            if final_match {
-                let matched = MatchedVariable {
-                    name: name.rendered(),
-                    // ModSecurity's MATCHED_VAR is the *variable's* value, not
-                    // the portion the operator hit. The portion is reported
-                    // separately, since an audit log wants both: the value to
-                    // judge the match, the portion to see what triggered it.
-                    value: transformed.into_owned(),
-                    portion: result.matched_value,
-                };
-                matches.push(RuleMatch {
-                    captures: result.captures,
-                    matched_variable: Some(matched),
-                });
-            }
+            record(&transformed, result);
         };
 
         // A spec in count mode (`&VAR`) contributes the *number* of matching
@@ -1431,13 +2188,19 @@ impl Transaction {
         // semantics and is what CRS's `SecRule &TX:x "@eq 0"` initialization
         // relies on.
         //
-        // ctl:ruleRemoveTargetById and ctl:ruleRemoveTargetByTag drop
-        // individual targets from this rule for this transaction. Both checks
-        // are hoisted so rules with no exclusion -- effectively all of them --
-        // pay one comparison rather than a scan per variable.
-        let filter_by_id = self.controls.has_target_removals(rule.id.as_deref());
-        let filter_by_tag = self.controls.has_tag_target_removals(rule.tags());
-        let rule_has_removals = filter_by_id || filter_by_tag;
+        // ctl:ruleRemoveTargetById, ByTag and ByMsg drop individual targets
+        // from this rule for this transaction; a chain's links are named by
+        // its starter (`owner`), as Coraza names them. The checks are hoisted
+        // so rules with no exclusion -- effectively all of them -- pay one
+        // comparison rather than a scan per variable.
+        let owner_msg = owner.metadata.msg.as_deref();
+        let removes = self.controls.removes_targets();
+        let filter_by_id = removes && self.controls.has_target_removals(owner.id.as_deref());
+        let filter_by_tag = removes
+            && self.controls.may_remove_targets_by_tag(owner.tag_bloom)
+            && self.controls.has_tag_target_removals(owner.tags());
+        let filter_by_msg = removes && self.controls.has_msg_target_removals(owner_msg);
+        let rule_has_removals = filter_by_id || filter_by_tag || filter_by_msg;
 
         for (position, spec) in rule.variables.iter().enumerate() {
             // An exclusion reduces the count, which is what a rule like
@@ -1449,29 +2212,49 @@ impl Transaction {
             // An exclusion names one variable, so it can only take values of
             // a target with that variable: the others are not filtered.
             let filter_targets = rule_has_removals
-                && self
-                    .controls
-                    .removes_from_variable(rule.id.as_deref(), rule.tags(), spec);
+                && self.controls.removes_from_variable(
+                    owner.id.as_deref(),
+                    owner.tags(),
+                    owner_msg,
+                    spec,
+                );
+            let cacheable = chain != 0 && super::values::holds_request_data(spec.name);
+            // A rule that no value of the target can match, by what the
+            // values hold together, passes over the whole target: its
+            // operator's checks of the values' profiles, and the strings its
+            // regex needs (super::literals). A negated one would match every
+            // value, and a count counts them.
+            if cacheable
+                && spec.selection.is_none()
+                && !spec.count_mode
+                && !rule.operator_negated
+                && !rule.multi_match
+                && !expands_operand
+            {
+                let summary = values.summary(
+                    spec.name,
+                    &rule.transformations,
+                    literal_slot.map(|(literals, _)| literals),
+                    |visit| resolver.visit_all(spec.name, |_, value| visit(value)),
+                );
+                if summary.is_some_and(|summary| {
+                    summary
+                        .profile
+                        .is_some_and(|profile| rule.operator.rules_out_profile(profile))
+                        || literal_slot.is_some_and(|(_, slot)| !summary.holds(slot))
+                }) {
+                    continue;
+                }
+            }
             let each = |name: ResolvedName<'_>, value: Cow<'_, str>| {
-                if filter_targets {
-                    // Rendered only for a target a `ctl:` exclusion can concern.
-                    let name = &name.rendered();
-                    let removed_by_id = filter_by_id
-                        && self
-                            .controls
-                            .is_target_removed(rule.id.as_deref(), spec, name);
-                    let removed_by_tag = filter_by_tag
-                        && self
-                            .controls
-                            .is_target_removed_by_tag(rule.tags(), spec, name);
-                    if removed_by_id || removed_by_tag {
-                        return;
-                    }
+                // Rendered only for a target a `ctl:` exclusion can concern.
+                if filter_targets && self.removes_value(owner, spec, &name.rendered()) {
+                    return;
                 }
                 if spec.count_mode {
                     count += 1;
                 } else {
-                    test(TargetName::Value(name), value);
+                    test(TargetName::Value(name), spec.name, value, cacheable, values);
                 }
             };
             // A target the plan prepared is read where the plan says; the
@@ -1495,11 +2278,81 @@ impl Transaction {
                 Some(TargetPlan::Resolver) | None => resolver.visit(spec, each),
             }
             if spec.count_mode {
-                test(TargetName::Count(spec), Cow::Owned(count.to_string()));
+                let mut digits = [0u8; 20];
+                test(
+                    TargetName::Count(spec),
+                    spec.name,
+                    Cow::Borrowed(decimal(count, &mut digits)),
+                    false,
+                    values,
+                );
             }
         }
 
         Ok(())
+    }
+
+    /// Whether a `ctl:` target removal by the id, a tag or the message of
+    /// `owner` (a rule, or the starter of the chain a link is in) takes the
+    /// value named `name` of target `spec`.
+    #[inline(never)]
+    fn removes_value(&self, owner: &CompiledRule, spec: &VariableSpec, name: &str) -> bool {
+        let controls = &self.controls;
+        controls.is_target_removed(owner.id.as_deref(), spec, name)
+            || controls.may_remove_targets_by_tag(owner.tag_bloom)
+                && controls.is_target_removed_by_tag(owner.tags(), spec, name)
+            || controls.is_target_removed_by_msg(owner.metadata.msg.as_deref(), spec, name)
+    }
+
+    /// Apply a `ctl:` action. v3's `ctl:requestBodyProcessor` sets
+    /// REQBODY_PROCESSOR at once, so later phase-1 rules see the choice. A
+    /// body setting changes only before its body is read, as Coraza takes
+    /// it: the request's in phase 1, the response's up to phase 3.
+    fn apply_control(&mut self, directive: CtlDirective) {
+        let too_late = match directive {
+            CtlDirective::RequestBodyLimit(_) => self.phase > Phase::RequestHeaders,
+            CtlDirective::ResponseBodyAccess(_)
+            | CtlDirective::ResponseBodyLimit(_)
+            | CtlDirective::ResponseBodyProcessor(_) => self.phase > Phase::ResponseHeaders,
+            _ => false,
+        };
+        if too_late {
+            tracing::debug!(?directive, "a body ctl: after its body was read is ignored");
+            return;
+        }
+        if let CtlDirective::RequestBodyProcessor(processor) = &directive {
+            self.request.body_processor = processor.to_string();
+        }
+        if let CtlDirective::ResponseBodyProcessor(processor) = &directive {
+            self.response.processor.get_or_insert_default().name = processor.to_string();
+        }
+        self.controls.apply(directive);
+    }
+
+    /// Store what `@restpath` and `@geoLookup` found in the rule just run:
+    /// `ARGS_PATH` and `GEO` (a key at a time, as v3 sets them). When the
+    /// request's arguments changed, their widths are taken again and the
+    /// values transformed so far are forgotten: both describe `ARGS`.
+    fn store_effects(&mut self, values: &mut ValueCache) {
+        let found = std::mem::take(&mut *self.pending_effects.borrow_mut());
+        if found.is_empty() {
+            return;
+        }
+        let mut added = false;
+        for effect in found {
+            match effect {
+                Effect::PathArgument(name, value) => {
+                    added |= self.request.add_path_argument(&name, &value);
+                }
+                Effect::Geo(key, value) => {
+                    self.request.geo.get_or_insert_default().set_ref(key, value);
+                }
+            }
+        }
+        if added {
+            self.widths = Widths::of(&self.request);
+            values.clear();
+        }
     }
 
     /// Expand `%{...}` macros in an operator argument, or a rule's message,
@@ -1533,6 +2386,9 @@ impl Transaction {
                     .first()
                     .map_or("", String::as_str),
             ),
+            OperandMacro::Member(collection, name) if collection.eq_ignore_ascii_case("rule") => {
+                Cow::Owned(self.rule_field(name))
+            }
             OperandMacro::Member(collection, name) => Cow::Owned(
                 self.macro_variable(&format!("{}:{}", collection.to_ascii_uppercase(), name))
                     .unwrap_or_default(),
@@ -1548,6 +2404,11 @@ impl Transaction {
         if !spec.name.is_implemented() {
             return None;
         }
+        let context = RuleContext {
+            vars: &self.vars,
+            rule: self.running_metadata(),
+            web_app: self.ruleset.web_app_id(),
+        };
         let resolver = VariableResolver::new(
             &self.request,
             &self.response,
@@ -1555,7 +2416,8 @@ impl Transaction {
             self.matched_vars.last().map(|(_, value)| value.as_str()),
             &self.matched_vars,
             &self.captures,
-        );
+        )
+        .with_context(&context);
         Some(
             resolver
                 .resolve(&spec)
@@ -1586,6 +2448,220 @@ impl Transaction {
         }
         for (i, g) in groups.iter().take(9).enumerate() {
             self.tx.set(CAPTURE_KEYS[i + 1].to_owned(), g.clone());
+        }
+    }
+
+    /// v3's actions after a full match that this engine keeps on the
+    /// transaction: the running rule (for `%{rule.*}`), the severity (so
+    /// the rule's own message sees HIGHEST_SEVERITY with it), then
+    /// `setenv`. Out of line: the rule loop stays as small as it was.
+    #[inline(never)]
+    fn after_full_match(&mut self, at: RuleAt, rule: &CompiledRule) {
+        self.running_rule = Some(at);
+        if let Some(severity) = rule.metadata.severity {
+            self.vars.highest_severity = self.vars.highest_severity.min(severity);
+        }
+        self.after_full_match_link(rule);
+    }
+
+    #[inline(never)]
+    fn after_full_match_link(&mut self, rule: &CompiledRule) {
+        for text in &rule.on_match.env_ops {
+            self.apply_setenv(text);
+        }
+        if !rule.on_match.collection_ops.is_empty() {
+            self.name_collections(&rule.on_match.collection_ops);
+            self.expire_variables(&rule.on_match.collection_ops);
+        }
+    }
+
+    /// Give the transaction the engine's store of persistent collections.
+    pub(crate) fn set_collection_store(&mut self, store: Arc<super::persistent::CollectionStore>) {
+        self.store = Some(store);
+    }
+
+    /// `initcol`, `setsid`, `setuid`, `setrsc`: the record each collection
+    /// uses from now on, its variables loaded. Naming the record it already
+    /// uses does nothing.
+    fn name_collections(&mut self, ops: &[crate::actions::CollectionOp]) {
+        use crate::actions::CollectionOp;
+        for op in ops {
+            let CollectionOp::Name(collection, raw) = op else {
+                continue;
+            };
+            let key = if raw.contains("%{") {
+                self.expand_operator_macros(raw).into_owned()
+            } else {
+                raw.clone()
+            };
+            let persistent = self.vars.persistent.get_or_insert_default();
+            let slot = collection.index();
+            if persistent.keys[slot].as_deref() == Some(key.as_str()) {
+                continue;
+            }
+            let mut values = crate::variables::HashMapCollection::default();
+            if let Some(store) = &self.store {
+                for (name, value) in store.load(*collection, self.ruleset.web_app_id(), &key) {
+                    values.add(name, value);
+                }
+            }
+            let persistent = self.vars.persistent.get_or_insert_default();
+            persistent.keys[slot] = Some(key);
+            persistent.values[slot] = values;
+        }
+    }
+
+    /// `expirevar:ip.hits=60`: in a collection this transaction named.
+    fn expire_variables(&mut self, ops: &[crate::actions::CollectionOp]) {
+        use crate::actions::CollectionOp;
+        for op in ops {
+            let CollectionOp::Expire(var, seconds) = op else {
+                continue;
+            };
+            let expand = |text: &str| {
+                if text.contains("%{") {
+                    self.expand_operator_macros(text).into_owned()
+                } else {
+                    text.to_string()
+                }
+            };
+            let (var, seconds) = (expand(var), expand(seconds));
+            let Some((collection, name)) = var.split_once('.') else {
+                continue;
+            };
+            let Some(collection) = super::persistent::Persistent::named(collection) else {
+                continue;
+            };
+            let seconds = leading_int(&seconds).max(0) as u64;
+            let (Some(store), Some(key)) = (
+                &self.store,
+                self.vars
+                    .persistent
+                    .as_deref()
+                    .and_then(|p| p.keys[collection.index()].as_deref()),
+            ) else {
+                continue;
+            };
+            store.expire(
+                collection,
+                self.ruleset.web_app_id(),
+                key,
+                &name.to_ascii_lowercase(),
+                seconds,
+            );
+        }
+    }
+
+    /// A setvar on a persistent collection: applied to its record in the
+    /// store, under the record's lock, and to this transaction's copy. A
+    /// collection no rule named takes nothing (as ModSecurity v2; v3 would
+    /// write to one record every request shares).
+    fn apply_persistent_setvar(
+        &mut self,
+        collection: super::persistent::Persistent,
+        name: &str,
+        change: SetVarChange,
+    ) {
+        use super::persistent::Change;
+        let slot = collection.index();
+        let Some(key) = self
+            .vars
+            .persistent
+            .as_deref()
+            .and_then(|p| p.keys[slot].clone())
+        else {
+            tracing::debug!(
+                collection = collection.name(),
+                variable = name,
+                "setvar on a collection no rule named (initcol, setsid, setuid); skipped"
+            );
+            return;
+        };
+        let name = name.to_ascii_lowercase();
+        let change = match change {
+            SetVarChange::Set(value) => Change::Set(value),
+            SetVarChange::Increment(n) => Change::Add(n),
+            SetVarChange::Decrement(n) => Change::Add(n.saturating_neg()),
+            SetVarChange::Delete => Change::Delete,
+        };
+        let value = match &self.store {
+            Some(store) => store.apply(collection, self.ruleset.web_app_id(), &key, &name, change),
+            // A transaction made without an engine: kept in the
+            // transaction.
+            None => {
+                let current = self
+                    .vars
+                    .persistent
+                    .as_deref()
+                    .and_then(|p| p.values[slot].values(&name).first().cloned());
+                match change {
+                    Change::Set(value) => Some(value),
+                    Change::Add(n) => Some(
+                        current
+                            .as_deref()
+                            .map_or(0, leading_int)
+                            .saturating_add(n)
+                            .to_string(),
+                    ),
+                    Change::Delete => None,
+                }
+            }
+        };
+        let Some(persistent) = self.vars.persistent.as_deref_mut() else {
+            return;
+        };
+        let values = &mut persistent.values[slot];
+        match value {
+            Some(value) => values.set(name, value),
+            None => values.delete(&name),
+        }
+    }
+
+    /// The running rule's metadata, if a rule is running.
+    fn running_metadata(&self) -> Option<&crate::actions::RuleMetadata> {
+        let at = self.running_rule?;
+        self.ruleset
+            .rules_for_phase(at.phase)
+            .get(at.index)
+            .map(|rule| &rule.metadata)
+    }
+
+    /// `%{rule.<name>}`: the running rule's `id`, `rev`, `severity`, and its
+    /// `msg` and `logdata` with their own macros expanded, as v3 gives them.
+    fn rule_field(&self, name: &str) -> String {
+        let Some(meta) = self.running_metadata() else {
+            return String::new();
+        };
+        let text = match name.to_ascii_lowercase().as_str() {
+            "id" => return meta.id.clone().unwrap_or_default(),
+            "rev" => return meta.rev.clone().unwrap_or_default(),
+            "severity" => return meta.severity.map(|s| s.to_string()).unwrap_or_default(),
+            "msg" => meta.msg.as_deref(),
+            "logdata" => meta.logdata.as_deref(),
+            _ => return String::new(),
+        };
+        let text = text.unwrap_or_default();
+        if !text.contains("%{") || self.expanding_rule_text.replace(true) {
+            return text.to_string();
+        }
+        let expanded = self.expand_operator_macros(text).into_owned();
+        self.expanding_rule_text.set(false);
+        expanded
+    }
+
+    /// `setenv:name=value`: `ENV:name` for the rest of the transaction.
+    /// Without a `=` nothing is set (v3 returns early too).
+    fn apply_setenv(&mut self, text: &str) {
+        let text = if text.contains("%{") {
+            self.expand_operator_macros(text).into_owned()
+        } else {
+            text.to_string()
+        };
+        if let Some((name, value)) = text.split_once('=') {
+            self.vars
+                .env
+                .get_or_insert_default()
+                .set(name.to_string(), value.to_string());
         }
     }
 
@@ -1627,13 +2703,93 @@ impl Transaction {
             });
         }
 
+        // Collection names are lower case from the parser.
+        if op.collection != "tx" {
+            if let Some(collection) = super::persistent::Persistent::named(&op.collection) {
+                self.apply_persistent_setvar(collection, &name, change);
+            }
+            return;
+        }
         // The rule's own text is copied only where TX has to own it.
         match change {
-            SetVarChange::Set(value) => self.tx.set(name.into_owned(), value),
+            SetVarChange::Set(value) => self.tx.set_str(&name, value),
             SetVarChange::Increment(n) => self.tx.increment(&name, n),
             SetVarChange::Decrement(n) => self.tx.decrement(&name, n),
             SetVarChange::Delete => self.tx.delete(&name),
         }
+    }
+}
+
+/// `n` in decimal, written into `digits`.
+fn decimal(mut n: usize, digits: &mut [u8; 20]) -> &str {
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&digits[at..]).expect("ASCII digits")
+}
+
+/// The first stage of `value` at which `rule`'s `operator` (with the rule's
+/// negation) matches, a `multiMatch` rule's match, as
+/// `TransformationPipeline::find_stage` finds it: the value before any
+/// transformation, then after each transformation that changed it. Each
+/// stage is the entry of the chain of the transformations so far
+/// (`CompiledRule::stage_pipelines`), made from the stage before and kept for
+/// the other rules with that chain. The entry of the stage that matched and
+/// the operator's result; `Err` when the cache is full.
+#[inline(never)]
+fn match_stages(
+    values: &mut ValueCache,
+    value: &str,
+    rule: &CompiledRule,
+    operator: &dyn Operator,
+    too_short: Option<&super::plan::TooShort>,
+) -> std::result::Result<Option<(usize, crate::operators::OperatorResult)>, ()> {
+    if too_short.is_some_and(|bounds| {
+        values
+            .untransformed(value)
+            .is_some_and(|profile| bounds.rules_out_profile(profile))
+    }) {
+        return Ok(None);
+    }
+    let mut stage = values.untransformed_entry(value).ok_or(())?;
+    let mut changed = true;
+    let mut stages = rule
+        .stage_pipelines
+        .get(1..)
+        .unwrap_or_default()
+        .iter()
+        .map(TransformationPipeline::id)
+        .zip(rule.transformations.transformations());
+    loop {
+        if changed {
+            let (text, profile) = values.get(stage, value);
+            // A stage holding none of the strings the operator needs is
+            // not searched.
+            let result = if operator.rules_out_profile(profile)
+                || operator.rules_out_bytes(&profile.bytes(text))
+            {
+                crate::operators::OperatorResult::no_match()
+            } else {
+                operator.execute_profiled(text, rule.operator_negated, profile)
+            };
+            if result.matched != rule.operator_negated {
+                return Ok(Some((stage, result)));
+            }
+        }
+        let Some((chain, transformation)) = stages.next() else {
+            return Ok(None);
+        };
+        let (next, stage_changed) = values
+            .derive(value, stage, chain, transformation)
+            .ok_or(())?;
+        changed = stage_changed;
+        stage = next;
     }
 }
 
@@ -1674,7 +2830,7 @@ fn split_setvar_rhs(raw: &str) -> (SetVarKind, &str) {
 /// and a sign belongs to the number: `=+%{tx.0}` with `TX:0` = `-7` adds -7.
 /// (Not identical to `stoi`: that is 32-bit, this is 64-bit, and `trim_start`
 /// skips Unicode whitespace where `stoi` skips the C locale's `isspace`.)
-fn leading_int(s: &str) -> i64 {
+pub(crate) fn leading_int(s: &str) -> i64 {
     let s = s.trim_start();
     let digits = s
         .strip_prefix(['+', '-'])
@@ -1732,6 +2888,13 @@ fn generate_unique_id(now: std::time::Duration) -> String {
 mod tests {
     use super::*;
     use crate::variables::Collection;
+
+    #[test]
+    fn counts_are_written_in_decimal() {
+        for n in [0, 7, 10, 4096, usize::MAX] {
+            assert_eq!(super::decimal(n, &mut [0; 20]), n.to_string());
+        }
+    }
 
     fn make_ruleset(rules: &str) -> Arc<CompiledRuleset> {
         Arc::new(CompiledRuleset::from_string(rules).unwrap())

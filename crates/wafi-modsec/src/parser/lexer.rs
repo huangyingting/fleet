@@ -23,6 +23,8 @@ pub enum TokenKind {
     Word(String),
     /// A quoted string (single or double quotes).
     QuotedString(String),
+    /// An unterminated quoted string (reached EOF before matching quote).
+    UnterminatedString(char),
     /// A comment (starting with #).
     Comment,
     /// A newline.
@@ -46,6 +48,9 @@ fn is_modsecurity_separator(c: char) -> bool {
 
 /// Lexer for ModSecurity configuration.
 pub struct Lexer<'a> {
+    source: &'a str,
+    /// Bytes of `source` consumed.
+    offset: usize,
     input: Peekable<Chars<'a>>,
     line: usize,
     column: usize,
@@ -59,6 +64,8 @@ impl<'a> Lexer<'a> {
     /// Create a new lexer for the given input.
     pub fn new(input: &'a str) -> Self {
         Self {
+            source: input,
+            offset: 0,
             input: input.chars().peekable(),
             line: 1,
             column: 1,
@@ -102,6 +109,65 @@ impl<'a> Lexer<'a> {
             .to_owned()
     }
 
+    /// Read a `SecDataset` argument as Coraza reads it (`internal/seclang`):
+    /// a name, then the entries. A line ending in a backtick opens a block
+    /// that the next line starting with one closes; the lines between, blank
+    /// ones and `#` comments left out, are the entries, each trimmed of ASCII
+    /// white space. Without a block the rest of the line is the one entry.
+    /// `None` for a block left open; an empty name when there is no entry
+    /// part at all.
+    pub(super) fn dataset_argument(&mut self) -> Option<(String, Vec<String>)> {
+        let mut line = String::new();
+        while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
+            line.push(self.advance().unwrap());
+        }
+        let mut text = line.trim().to_owned();
+        if text.ends_with('`') {
+            let mut closed = false;
+            while self.advance().is_some() {
+                let mut raw = String::new();
+                while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
+                    raw.push(self.advance().unwrap());
+                }
+                let inner = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+                if inner.starts_with('`') {
+                    text.push_str(raw.trim());
+                    closed = true;
+                    break;
+                }
+                if !inner.is_empty() && !inner.starts_with('#') {
+                    text.push_str(inner);
+                    text.push('\n');
+                }
+            }
+            if !closed {
+                return None;
+            }
+        }
+        let Some((name, data)) = text.split_once(' ') else {
+            return Some((String::new(), Vec::new()));
+        };
+        let entries = data
+            .trim_matches(|c: char| c.is_ascii_whitespace())
+            .trim_matches('`')
+            .split('\n')
+            .map(|entry| entry.trim_matches(|c: char| c.is_ascii_whitespace()))
+            .filter(|entry| !entry.is_empty() && !entry.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        Some((name.to_owned(), entries))
+    }
+
+    /// How many bytes of the input have been read.
+    pub(super) fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The input read from `start` (an [`offset`](Self::offset)) on.
+    pub(super) fn read_since(&self, start: usize) -> &'a str {
+        &self.source[start..self.offset]
+    }
+
     /// Peek at the next character without consuming it.
     pub fn peek(&mut self) -> Option<char> {
         self.input.peek().copied()
@@ -111,6 +177,7 @@ impl<'a> Lexer<'a> {
     fn advance(&mut self) -> Option<char> {
         let c = self.input.next();
         if let Some(ch) = c {
+            self.offset += ch.len_utf8();
             if is_line_terminator(ch) {
                 self.line += 1;
                 self.column = 1;
@@ -229,12 +296,11 @@ impl<'a> Lexer<'a> {
             }
             '"' | '\'' => {
                 let quote = self.advance().unwrap();
-                let s = self.read_quoted_string(quote);
-                Some(Token {
-                    kind: TokenKind::QuotedString(s),
-                    line,
-                    column,
-                })
+                let kind = match self.read_quoted_string(quote) {
+                    Some(s) => TokenKind::QuotedString(s),
+                    None => TokenKind::UnterminatedString(quote),
+                };
+                Some(Token { kind, line, column })
             }
             '\\' if !self.backslash_starts_word() => {
                 // skip_whitespace has consumed every line continuation, so
@@ -287,10 +353,12 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Read a quoted string, handling line continuation.
-    fn read_quoted_string(&mut self, quote: char) -> String {
+    /// Read a quoted string, handling line continuation. Returns `None` if EOF
+    /// is reached before the matching closing quote.
+    fn read_quoted_string(&mut self, quote: char) -> Option<String> {
         let mut s = String::new();
         let mut escaped = false;
+        let mut closed = false;
 
         while let Some(c) = self.advance() {
             if escaped {
@@ -326,13 +394,14 @@ impl<'a> Lexer<'a> {
             } else if c == '\\' {
                 escaped = true;
             } else if c == quote {
+                closed = true;
                 break;
             } else {
                 s.push(c);
             }
         }
 
-        s
+        closed.then_some(s)
     }
 
     /// Read an unquoted word, handling backslash-newline continuation.
@@ -354,6 +423,25 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
             }
+            if c == '\'' && s.contains(':') {
+                // A quoted collection key (`ARGS:'/^(a|b)$/'`, or the quotes
+                // of an XPath key) is part of the variable, quotes and all,
+                // as v3's scanner reads it. It ends at the line's end if the
+                // quote is not closed, which the variable parser refuses.
+                s.push(c);
+                self.advance();
+                while let Some(&c) = self.input.peek() {
+                    if is_line_terminator(c) {
+                        break;
+                    }
+                    s.push(c);
+                    self.advance();
+                    if c == '\'' {
+                        break;
+                    }
+                }
+                continue;
+            }
             if c.is_whitespace() || c == '"' || c == '\'' || c == '#' {
                 break;
             }
@@ -374,6 +462,20 @@ mod tests {
         let mut lexer = Lexer::new("SecRule");
         let token = lexer.next_token().unwrap();
         assert!(matches!(token.kind, TokenKind::Directive(s) if s == "SecRule"));
+    }
+
+    #[test]
+    fn a_quoted_collection_key_is_part_of_the_word() {
+        let mut lexer = Lexer::new("SecRule ARGS:'/a b|c/'|XML:/r/a[@b='c'] \"@rx x\"");
+        lexer.next_token();
+        let words: Vec<_> = std::iter::from_fn(|| lexer.next_token())
+            .map(|token| token.kind)
+            .collect();
+        assert!(
+            matches!(&words[..], [TokenKind::Word(w), TokenKind::QuotedString(op)]
+                if w == "ARGS:'/a b|c/'|XML:/r/a[@b='c']" && op == "@rx x"),
+            "{words:?}"
+        );
     }
 
     #[test]

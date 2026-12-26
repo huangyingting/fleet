@@ -5,6 +5,7 @@
 use serde_json::{Map, Value};
 
 use crate::config::RequestLimits;
+use crate::guard::MAX_CONTENT_PARTS_PER_MESSAGE;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Invalid(pub String);
@@ -82,7 +83,19 @@ fn validate_messages(messages: Option<&Value>, limits: &RequestLimits) -> Result
             _ => return fail(format!("messages[{i}].role is invalid")),
         }
         match message.get("content") {
-            None | Some(Value::Null) | Some(Value::String(_)) | Some(Value::Array(_)) => {}
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            Some(Value::Array(parts)) => {
+                if parts.len() > MAX_CONTENT_PARTS_PER_MESSAGE {
+                    return fail(format!(
+                        "messages[{i}].content allows at most {MAX_CONTENT_PARTS_PER_MESSAGE} parts"
+                    ));
+                }
+                for (j, part) in parts.iter().enumerate() {
+                    if !part.is_object() {
+                        return fail(format!("messages[{i}].content[{j}] must be an object"));
+                    }
+                }
+            }
             Some(_) => {
                 return fail(format!(
                     "messages[{i}].content must be a string or an array"
@@ -235,6 +248,14 @@ mod tests {
             (
                 Endpoint::Completion,
                 json!({"model": "m", "prompt": "x", "logprobs": 100}),
+            ),
+            (
+                Endpoint::Chat,
+                json!({"model": "m", "messages": [{"role": "user", "content": ["not-an-object"]}]}),
+            ),
+            (
+                Endpoint::Chat,
+                json!({"model": "m", "messages": [{"role": "user", "content": vec![json!({"type": "text", "text": "x"}); MAX_CONTENT_PARTS_PER_MESSAGE + 1]}]}),
             ),
         ];
         for (endpoint, body) in bad {

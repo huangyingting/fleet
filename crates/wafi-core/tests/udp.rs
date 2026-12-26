@@ -175,11 +175,40 @@ async fn idle_sessions_close() {
 }
 
 #[tokio::test]
+async fn sources_hold_a_limited_number_of_sessions() {
+    let (addr, gw) = proxy("max_sessions_per_source = 2").await;
+    let (a, b, c) = (client().await, client().await, client().await);
+    assert!(ask(&a, addr, b"one").await.is_some());
+    assert!(ask(&b, addr, b"two").await.is_some());
+    // A third port of the same address gets no session.
+    assert!(ask(&c, addr, b"three").await.is_none());
+    assert!(
+        metric(
+            &gw,
+            "wafi_gateway_udp_packets_total{listener=\"u\",result=\"full\"}"
+        ) >= 1
+    );
+    // Sessions already open go on.
+    assert_eq!(ask(&a, addr, b"again").await.unwrap(), b"echo:again");
+}
+
+#[tokio::test]
+async fn sessions_free_their_source_slot_when_idle() {
+    let (addr, _gw) = proxy("max_sessions_per_source = 1\nidle_timeout_secs = 1").await;
+    let (a, b) = (client().await, client().await);
+    assert!(ask(&a, addr, b"one").await.is_some());
+    assert!(ask(&b, addr, b"two").await.is_none());
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(ask(&b, addr, b"two").await.unwrap(), b"echo:two");
+}
+
+#[tokio::test]
 async fn bad_configurations_are_refused() {
     for udp in [
         "name = \"u\"\nlisten = \"127.0.0.1:5353\"\nupstreams = []",
         "name = \"u u\"\nlisten = \"127.0.0.1:5353\"\nupstreams = [\"10.0.0.1:53\"]",
         "name = \"u\"\nlisten = \"127.0.0.1:5353\"\nupstreams = [\"nonsense\"]",
+        "name = \"u\"\nlisten = \"127.0.0.1:5353\"\nupstreams = [\"10.0.0.1:53\"]\nmax_sessions_per_source = 0",
     ] {
         let udp: UdpProxy = toml::from_str(udp).unwrap();
         let config = Config {

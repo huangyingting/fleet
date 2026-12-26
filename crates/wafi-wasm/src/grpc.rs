@@ -5,8 +5,9 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::anyhow;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use http_body_util::BodyExt;
 use tokio::sync::mpsc;
 
 use crate::abi::Pairs;
@@ -40,8 +41,11 @@ pub mod code {
     pub const UNAVAILABLE: u32 = 14;
 }
 
-/// Largest message accepted from an upstream.
-const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+/// Largest message accepted from an upstream or sent by a plugin.
+pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+/// Maximum framed messages buffered inside the forwarder while HTTP/2 flow
+/// control is stalled.
+const MAX_PENDING_SENDS: usize = 64;
 
 pub struct Request {
     pub base: String,
@@ -49,24 +53,25 @@ pub struct Request {
     pub method: String,
     pub metadata: Pairs,
     pub timeout: Option<Duration>,
+    pub max_lifetime: Duration,
 }
 
 /// Make a call; `sends` carries the plugin's messages (a unary call has one
-/// message and an `End`). Events go to `events`, always ending with
-/// `Close`.
+/// message and an `End`), and `cancel` signals immediate cancellation even when
+/// `sends` is full. Events go to `events`, always ending with `Close`.
 pub async fn call(
     request: Request,
-    sends: mpsc::UnboundedReceiver<StreamSend>,
+    sends: mpsc::Receiver<StreamSend>,
+    cancel: tokio::sync::oneshot::Receiver<()>,
     events: impl Fn(GrpcEvent) + Send + 'static,
 ) {
-    let deadline = request.timeout;
-    let run = run(request, sends, &events);
-    let outcome = match deadline {
-        Some(limit) => match tokio::time::timeout(limit, run).await {
-            Ok(outcome) => outcome,
-            Err(_) => Err((code::DEADLINE_EXCEEDED, "deadline exceeded".into())),
-        },
-        None => run.await,
+    let deadline = request
+        .timeout
+        .map_or(request.max_lifetime, |t| t.min(request.max_lifetime));
+    let run = run(request, sends, cancel, &events);
+    let outcome = match tokio::time::timeout(deadline, run).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err((code::DEADLINE_EXCEEDED, "deadline exceeded".into())),
     };
     let (code, message) = match outcome {
         Ok(status) => status,
@@ -79,19 +84,39 @@ type Status = (u32, String);
 
 async fn run(
     request: Request,
-    mut sends: mpsc::UnboundedReceiver<StreamSend>,
+    mut sends: mpsc::Receiver<StreamSend>,
+    external_cancel: tokio::sync::oneshot::Receiver<()>,
     events: &(impl Fn(GrpcEvent) + Send),
 ) -> Result<Status, Status> {
     let unavailable = |e: anyhow::Error| (code::UNAVAILABLE, format!("{e:#}"));
-    let mut sender = connect(&request.base).await.map_err(unavailable)?;
+    let client = h2_client().map_err(unavailable)?;
+    let valid_service = !request.service.is_empty()
+        && !request.service.contains("..")
+        && request
+            .service
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let valid_method = !request.method.is_empty()
+        && request
+            .method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if !valid_service || !valid_method {
+        return Err((code::INTERNAL, "invalid gRPC service or method name".into()));
+    }
+    let base_url = crate::validate_upstream_url(&request.base)
+        .map_err(|e| (code::INTERNAL, format!("upstream URL: {e}")))?;
     let path = format!("/{}/{}", request.service, request.method);
-    let base: http::Uri = request
-        .base
+    let origin = base_url.origin();
+    let base: http::Uri = origin
         .parse()
         .map_err(|e| (code::INTERNAL, format!("upstream URL: {e}")))?;
+    let authority = base
+        .authority()
+        .ok_or_else(|| (code::INTERNAL, "upstream URL missing authority".into()))?;
     let uri = http::Uri::builder()
-        .scheme(base.scheme_str().unwrap_or("http"))
-        .authority(base.authority().map(|a| a.as_str()).unwrap_or("localhost"))
+        .scheme(base_url.scheme())
+        .authority(authority.as_str())
         .path_and_query(path.as_str())
         .build()
         .map_err(|e| (code::INTERNAL, format!("method path: {e}")))?;
@@ -105,42 +130,127 @@ async fn run(
         if let (Ok(name), Ok(value)) = (
             http::HeaderName::from_bytes(k.as_bytes()),
             http::HeaderValue::from_bytes(v),
-        ) {
+        ) && !crate::is_forbidden_plugin_call_header(&name)
+            && name != http::header::CONTENT_TYPE
+        {
             builder = builder.header(name, value);
         }
     }
-    let req = builder
-        .body(())
-        .map_err(|e| (code::INTERNAL, e.to_string()))?;
-    sender = sender.ready().await.map_err(|e| unavailable(anyhow!(e)))?;
-    let (response, mut send) = sender
-        .send_request(req, false)
-        .map_err(|e| unavailable(anyhow!(e)))?;
-
-    // The plugin's messages, as it sends them.
-    let forward = async move {
-        while let Some(item) = sends.recv().await {
-            match item {
-                StreamSend::Message(m) => {
-                    if send.send_data(frame(&m), false).is_err() {
+    let (data_tx, mut data_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    // Drive plugin sends independently of HTTP/2 body polling so `Cancel` is
+    // observed immediately even when outbound flow control is stalled or after
+    // `End` (half-close) while waiting on a slow upstream response.
+    let forwarder = tokio::spawn(async move {
+        let mut data_tx = Some(data_tx);
+        let mut pending = std::collections::VecDeque::<Bytes>::new();
+        let mut eof = false;
+        let mut sends_closed = false;
+        let mut cancel_tx = Some(cancel_tx);
+        loop {
+            if !pending.is_empty() {
+                let Some(tx) = data_tx.as_ref() else { return };
+                tokio::select! {
+                    biased;
+                    item = sends.recv(), if !sends_closed && pending.len() < MAX_PENDING_SENDS => match item {
+                        Some(StreamSend::Message(m)) if !eof => pending.push_back(frame(&m)),
+                        Some(StreamSend::Message(_)) | Some(StreamSend::End) => eof = true,
+                        Some(StreamSend::Cancel) => {
+                            let _ = tx.try_send(Err(std::io::Error::other("cancelled")));
+                            if let Some(ctx) = cancel_tx.take() {
+                                let _ = ctx.send(());
+                            }
+                            return;
+                        }
+                        None if !eof => {
+                            let _ = tx.try_send(Err(std::io::Error::other("cancelled")));
+                            if let Some(ctx) = cancel_tx.take() {
+                                let _ = ctx.send(());
+                            }
+                            return;
+                        }
+                        None => sends_closed = true,
+                    },
+                    permit = tx.reserve() => {
+                        let Ok(permit) = permit else { return };
+                        if let Some(bytes) = pending.pop_front() {
+                            permit.send(Ok(bytes));
+                        }
+                    }
+                }
+            } else if eof {
+                // Clean half-close: drop `data_tx` so H2 emits END_STREAM, then
+                // stay alive listening only for an explicit `StreamSend::Cancel`
+                // (ignore `None`, since unary calls drop their sender right after `End`).
+                drop(data_tx.take());
+                if sends_closed {
+                    return;
+                }
+                while let Some(item) = sends.recv().await {
+                    if matches!(item, StreamSend::Cancel) {
+                        if let Some(ctx) = cancel_tx.take() {
+                            let _ = ctx.send(());
+                        }
                         return;
                     }
                 }
-                StreamSend::End => {
-                    let _ = send.send_data(Bytes::new(), true);
-                    return;
-                }
-                StreamSend::Cancel => {
-                    send.send_reset(h2::Reason::CANCEL);
-                    return;
+                return;
+            } else {
+                match sends.recv().await {
+                    Some(StreamSend::Message(m)) => pending.push_back(frame(&m)),
+                    Some(StreamSend::End) => eof = true,
+                    Some(StreamSend::Cancel) | None => {
+                        if let Some(tx) = data_tx.as_ref() {
+                            let _ = tx.try_send(Err(std::io::Error::other("cancelled")));
+                        }
+                        if let Some(ctx) = cancel_tx.take() {
+                            let _ = ctx.send(());
+                        }
+                        return;
+                    }
                 }
             }
         }
-        // The plugin went away: end the call.
-        send.send_reset(h2::Reason::CANCEL);
+    });
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _forwarder_guard = AbortOnDrop(forwarder.abort_handle());
+
+    let body_stream = futures_util::stream::poll_fn(move |cx| data_rx.poll_recv(cx));
+    let req = builder
+        .body(wafi_http::Body::from_stream(body_stream))
+        .map_err(|e| (code::INTERNAL, e.to_string()))?;
+
+    let cancelled = async move {
+        // Only an explicit `Ok(())` on either channel signals cancellation;
+        // dropping the sender after a normal `StreamSend::End` waits for `receive`.
+        let inner = async {
+            if cancel_rx.await.is_ok() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        let outer = async {
+            if external_cancel.await.is_ok() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = inner => {}
+            () = outer => {}
+        }
     };
+
     let receive = async {
-        let response = response.await.map_err(|e| unavailable(anyhow!(e)))?;
+        let response = client
+            .request(req)
+            .await
+            .map_err(|e| unavailable(anyhow!(e)))?;
         let (parts, mut body) = response.into_parts();
         if parts.status != http::StatusCode::OK {
             return Err((
@@ -154,24 +264,39 @@ async fn run(
         }
         events(GrpcEvent::InitialMetadata(pairs(&parts.headers)));
         let mut buffer = BytesMut::new();
-        while let Some(data) = body.data().await {
-            let data = data.map_err(|e| unavailable(anyhow!(e)))?;
-            let _ = body.flow_control().release_capacity(data.len());
-            buffer.extend_from_slice(&data);
-            while let Some(message) = unframe(&mut buffer)? {
-                events(GrpcEvent::Message(message));
+        let mut trailers = http::HeaderMap::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| unavailable(anyhow!(e)))?;
+            match frame.into_data() {
+                Ok(data) => {
+                    buffer.extend_from_slice(&data);
+                    while let Some(message) = unframe(&mut buffer)? {
+                        events(GrpcEvent::Message(message));
+                    }
+                }
+                Err(frame) => {
+                    if let Ok(tr) = frame.into_trailers() {
+                        trailers = tr;
+                    }
+                }
             }
         }
-        let trailers = body
-            .trailers()
-            .await
-            .map_err(|e| unavailable(anyhow!(e)))?
-            .unwrap_or_default();
         events(GrpcEvent::TrailingMetadata(pairs(&trailers)));
         Ok(status_of(&trailers).unwrap_or((code::UNKNOWN, "no grpc-status".into())))
     };
-    let (_, outcome) = tokio::join!(forward, receive);
-    outcome
+    let timed_receive = async {
+        match request.timeout {
+            Some(limit) => match tokio::time::timeout(limit, receive).await {
+                Ok(res) => res,
+                Err(_) => Err((code::DEADLINE_EXCEEDED, "deadline exceeded".into())),
+            },
+            None => receive.await,
+        }
+    };
+    tokio::select! {
+        outcome = timed_receive => outcome,
+        () = cancelled => Err((code::UNKNOWN, "cancelled".into())),
+    }
 }
 
 fn frame(message: &[u8]) -> Bytes {
@@ -221,56 +346,32 @@ fn pairs(headers: &http::HeaderMap) -> Pairs {
         .collect()
 }
 
-/// An HTTP/2 connection to `base` (`http://host:port` or `https://...`).
-async fn connect(base: &str) -> anyhow::Result<h2::client::SendRequest<Bytes>> {
-    let uri: http::Uri = base.parse().context("upstream URL")?;
-    let host = uri.host().context("upstream host")?.to_string();
-    let tls = match uri.scheme_str() {
-        Some("https") => true,
-        Some("http") => false,
-        other => bail!("upstream scheme {other:?}"),
-    };
-    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    .context("connecting timed out")??;
-    tcp.set_nodelay(true)?;
-    if tls {
-        let connector = tokio_rustls::TlsConnector::from(tls_config()?);
-        let name = rustls::pki_types::ServerName::try_from(host).context("upstream name")?;
-        let stream = connector.connect(name, tcp).await.context("TLS")?;
-        let (sender, connection) = h2::client::handshake(stream).await?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        Ok(sender)
-    } else {
-        let (sender, connection) = h2::client::handshake(tcp).await?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        Ok(sender)
-    }
-}
-
-fn tls_config() -> anyhow::Result<std::sync::Arc<rustls::ClientConfig>> {
-    static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+/// Shared pooled HTTP/2 client for plugin gRPC calls (`http://` h2c and
+/// `https://` TLS ALPN h2).
+fn h2_client() -> anyhow::Result<wafi_http::h2::client::H2Client> {
+    static CLIENT: std::sync::OnceLock<wafi_http::h2::client::H2Client> =
         std::sync::OnceLock::new();
-    if let Some(config) = CONFIG.get() {
-        return Ok(config.clone());
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
     }
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    Ok(CONFIG.get_or_init(|| std::sync::Arc::new(config)).clone())
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let cfg = wafi_http::h2::client::H2ClientConfig {
+        connect_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let client = wafi_http::h2::client::H2Client::with_dns_resolver(
+        tls,
+        cfg,
+        std::sync::Arc::new(wafi_core::SafeBackendDnsResolver),
+    );
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 #[cfg(test)]

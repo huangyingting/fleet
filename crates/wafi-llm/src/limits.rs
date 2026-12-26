@@ -1,6 +1,7 @@
 //! Per-key quotas (requests and tokens per minute, concurrency) and a global
 //! concurrency cap.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -49,14 +50,21 @@ pub struct Admission {
     _key: OwnedSemaphorePermit,
     _global: OwnedSemaphorePermit,
     runtime: Arc<KeyRuntime>,
+    /// Tokens reserved at admission time and reconciled once final usage is known.
+    precharged: AtomicU64,
 }
 
 impl Admission {
-    /// Charge actual token usage once known.
+    /// Reconcile final token usage against any admission-time precharge.
     pub fn charge_tokens(&self, tokens: u64) {
+        let precharged = self.precharged.swap(0, Ordering::AcqRel);
+        let delta = tokens as f64 - precharged as f64;
+        if delta == 0.0 {
+            return;
+        }
         let mut bucket = self.runtime.tokens.lock().unwrap();
         bucket.refill(Instant::now());
-        bucket.balance -= tokens as f64;
+        bucket.balance = (bucket.balance - delta).min(bucket.capacity);
     }
 }
 
@@ -86,18 +94,20 @@ impl Limiter {
     }
 
     pub fn admit(&self, key: &KeyEntry) -> Result<Admission, Rejection> {
+        self.admit_with_estimate(key, 0)
+    }
+
+    /// Admit a request while pre-charging `estimated_tokens` from the key's
+    /// TPM bucket so concurrent bursts and prefill/mid-stream disconnects
+    /// cannot bypass token quotas.
+    pub fn admit_with_estimate(
+        &self,
+        key: &KeyEntry,
+        estimated_tokens: u64,
+    ) -> Result<Admission, Rejection> {
         let runtime = self.runtime(key);
         let rt = &runtime;
         let now = Instant::now();
-        {
-            let mut tokens = rt.tokens.lock().unwrap();
-            tokens.refill(now);
-            if tokens.balance <= 0.0 {
-                return Err(Rejection::TokenRate {
-                    retry_after: tokens.wait_secs(),
-                });
-            }
-        }
         let key_permit = rt
             .concurrency
             .clone()
@@ -108,7 +118,22 @@ impl Limiter {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Rejection::Overloaded)?;
+        // Check and deduct both TPM and RPM atomically (always locking tokens
+        // before requests) so concurrent bursts cannot overdraw either bucket
+        // and a rejected request never consumes quota from the other bucket.
         {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.refill(now);
+            let needed = (estimated_tokens as f64).min(tokens.capacity);
+            if tokens.balance <= 0.0 || (estimated_tokens > 0 && tokens.balance < needed) {
+                let retry_after = if needed > 0.0 {
+                    let missing = needed - tokens.balance;
+                    (missing * 60.0 / tokens.capacity.max(1.0)).ceil().max(1.0) as u64
+                } else {
+                    tokens.wait_secs()
+                };
+                return Err(Rejection::TokenRate { retry_after });
+            }
             let mut requests = rt.requests.lock().unwrap();
             requests.refill(now);
             if requests.balance < 1.0 {
@@ -119,11 +144,15 @@ impl Limiter {
                 return Err(Rejection::RequestRate { retry_after });
             }
             requests.balance -= 1.0;
+            if estimated_tokens > 0 {
+                tokens.balance -= estimated_tokens as f64;
+            }
         }
         Ok(Admission {
             _key: key_permit,
             _global: global_permit,
             runtime,
+            precharged: AtomicU64::new(estimated_tokens),
         })
     }
 }
@@ -175,5 +204,22 @@ mod tests {
             Err(Rejection::TokenRate { retry_after }) => assert!(retry_after >= 200),
             other => panic!("unexpected {:?}", other.err()),
         }
+    }
+
+    #[test]
+    fn admit_with_estimate_prevents_concurrent_burst_and_reconciles() {
+        // Capacity = 100 tokens. Precharging 80 on admission #1 leaves 20, so
+        // concurrent admission #2 requesting 80 is rejected immediately.
+        let (key, _) = new_key("a", 1000, 100, 10, None);
+        let limiter = Limiter::new(100);
+        let a1 = limiter.admit_with_estimate(&key, 80).unwrap();
+        assert!(matches!(
+            limiter.admit_with_estimate(&key, 80),
+            Err(Rejection::TokenRate { .. })
+        ));
+        // Reconciling down to 10 refunds 70 so a subsequent 60-token request fits.
+        a1.charge_tokens(10);
+        drop(a1);
+        assert!(limiter.admit_with_estimate(&key, 60).is_ok());
     }
 }

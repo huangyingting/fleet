@@ -114,26 +114,27 @@ impl ExporterConfig {
                 stream,
                 ..
             } => {
+                validate_exporter_url(endpoint, "exporter endpoint")?;
                 anyhow::ensure!(
-                    endpoint.starts_with("https://") || endpoint.starts_with("http://"),
-                    "exporter endpoint must be a URL"
+                    dcr_immutable_id.starts_with("dcr-")
+                        && dcr_immutable_id.len() > 4
+                        && dcr_immutable_id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+                    "dcr_immutable_id must look like dcr-<id> using only [A-Za-z0-9._-]"
                 );
                 anyhow::ensure!(
-                    dcr_immutable_id.starts_with("dcr-"),
-                    "dcr_immutable_id looks like dcr-<hex>"
-                );
-                anyhow::ensure!(
-                    stream.starts_with("Custom-") || stream.starts_with("Microsoft-"),
-                    "stream looks like Custom-<Table>_CL"
+                    (stream.starts_with("Custom-") || stream.starts_with("Microsoft-"))
+                        && stream
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+                    "stream must look like Custom-<Table>_CL using only [A-Za-z0-9._-]"
                 );
             }
             ExporterConfig::Http {
                 url, token_file, ..
             } => {
-                anyhow::ensure!(
-                    url.starts_with("https://") || url.starts_with("http://"),
-                    "exporter url must be http(s)"
-                );
+                validate_exporter_url(url, "exporter url")?;
                 if let Some(file) = token_file {
                     wafi_common::util::read_secret(file)?;
                 }
@@ -141,6 +142,44 @@ impl ExporterConfig {
         }
         Ok(())
     }
+}
+
+fn validate_exporter_url(raw: &str, label: &str) -> anyhow::Result<()> {
+    let parsed =
+        wafi_http::url::Url::parse(raw).map_err(|e| anyhow::anyhow!("{label} is invalid: {e}"))?;
+    anyhow::ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "{label} must not contain userinfo"
+    );
+    anyhow::ensure!(parsed.port() != Some(0), "{label} has invalid port 0");
+    let is_loopback = match parsed.host() {
+        wafi_http::url::Host::Domain(d) => {
+            anyhow::ensure!(
+                !crate::is_forbidden_metadata_host(d),
+                "{label} cannot target metadata host {d}"
+            );
+            d == "localhost"
+        }
+        wafi_http::url::Host::Ipv4(v4) => {
+            anyhow::ensure!(
+                !crate::is_forbidden_backend_ip(std::net::IpAddr::V4(*v4)),
+                "{label} cannot target forbidden IP {v4}"
+            );
+            v4.is_loopback()
+        }
+        wafi_http::url::Host::Ipv6(v6) => {
+            anyhow::ensure!(
+                !crate::is_forbidden_backend_ip(std::net::IpAddr::V6(*v6)),
+                "{label} cannot target forbidden IP {v6}"
+            );
+            v6.is_loopback()
+        }
+    };
+    anyhow::ensure!(
+        parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback),
+        "{label} must use https:// (plain http:// is allowed only for loopback)"
+    );
+    Ok(())
 }
 
 /// An event as Azure Monitor and Sentinel see it: TimeGenerated plus the
@@ -181,11 +220,11 @@ fn chrono_like(seconds: i64, nanos: u32) -> String {
 struct Exporter {
     config: ExporterConfig,
     name: String,
-    client: reqwest::Client,
-    imds: reqwest::Client,
+    client: wafi_http::client::Client,
+    imds: wafi_http::client::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     bearer: Option<String>,
-    sent: prometheus::IntCounterVec,
+    sent: wafi_common::metrics::IntCounterVec,
 }
 
 impl Exporter {
@@ -375,7 +414,7 @@ type Queue = (Option<Vec<String>>, mpsc::Sender<Arc<SecurityEvent>>);
 /// Senders feeding each exporter's task.
 pub struct Exporters {
     queues: Vec<Queue>,
-    dropped: prometheus::IntCounter,
+    dropped: wafi_common::metrics::IntCounter,
 }
 
 impl Exporters {
@@ -396,10 +435,16 @@ impl Exporters {
             let exporter = Exporter {
                 name: config.name(),
                 config: config.clone(),
-                client: reqwest::Client::builder()
+                client: wafi_http::client::Client::builder()
+                    .redirect(wafi_http::client::Redirect::none())
+                    .no_proxy()
+                    .dns_resolver(Arc::new(crate::SafeBackendDnsResolver))
                     .timeout(Duration::from_secs(30))
                     .build()?,
-                imds: reqwest::Client::builder().no_proxy().build()?,
+                imds: wafi_http::client::Client::builder()
+                    .redirect(wafi_http::client::Redirect::none())
+                    .no_proxy()
+                    .build()?,
                 token: tokio::sync::Mutex::new(None),
                 bearer,
                 sent: metrics.security_exported.clone(),
@@ -445,5 +490,43 @@ mod tests {
             "2026-12-23T04:26:40.123Z"
         );
         assert_eq!(chrono_like(951_782_400, 0), "2000-02-29T00:00:00.000Z");
+    }
+
+    #[test]
+    fn export_urls_and_sentinel_ids_are_validated() {
+        assert!(validate_exporter_url("https://logs.example.com/ingest", "webhook").is_ok());
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://metadata.google.internal/v1",
+            "https://user:pass@logs.example.com/ingest",
+            "https://logs.example.com:0/ingest",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_exporter_url(bad, "webhook").is_err(),
+                "expected rejection for export URL: {bad}"
+            );
+        }
+        let azure = |dcr: &str, stream: &str| ExporterConfig::AzureMonitor {
+            name: None,
+            endpoint: "https://dce.eastus-1.ingest.monitor.azure.com".into(),
+            dcr_immutable_id: dcr.into(),
+            stream: stream.into(),
+            client_id: None,
+            actions: None,
+            flush_secs: None,
+        };
+        assert!(azure("dcr-abc_123", "Custom-Wafi_CL").validate().is_ok());
+        for (dcr, stream) in [
+            ("dcr-../evil", "Custom-Wafi_CL"),
+            ("dcr-a/b", "Custom-Wafi_CL"),
+            ("dcr-abc", "Custom-Wafi?x=1"),
+            ("dcr-abc", "Custom-Wafi#frag"),
+        ] {
+            assert!(
+                azure(dcr, stream).validate().is_err(),
+                "expected rejection for dcr={dcr} stream={stream}"
+            );
+        }
     }
 }

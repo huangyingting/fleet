@@ -86,7 +86,7 @@ pub struct ControlLoop {
     shared: Arc<Shared>,
     actuators: HashMap<String, Arc<ActuatorClient>>,
     fast_poll: HashMap<String, Arc<AtomicBool>>,
-    gateway: reqwest::Client,
+    gateway: wafi_http::client::Client,
     gateway_token: String,
     state_path: PathBuf,
     persisted: Persisted,
@@ -102,6 +102,10 @@ impl ControlLoop {
         state_path: PathBuf,
         persisted: Persisted,
     ) -> anyhow::Result<Self> {
+        let is_loopback = crate::config::validate_service_url(
+            "gateway_admin_url",
+            &shared.config.gateway_admin_url,
+        )?;
         let fast_poll = actuators
             .iter()
             .map(|a| (a.name.clone(), Arc::new(AtomicBool::new(true))))
@@ -109,7 +113,9 @@ impl ControlLoop {
         Ok(Self {
             actuators: actuators.into_iter().map(|a| (a.name.clone(), a)).collect(),
             fast_poll,
-            gateway: reqwest::Client::builder()
+            gateway: wafi_http::client::Client::builder()
+                .https_only(!is_loopback)
+                .redirect(wafi_http::client::Redirect::none())
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
                 .build()?,
@@ -172,7 +178,7 @@ impl ControlLoop {
                 &obs,
                 &mut self.persisted.planner,
                 now,
-                &mut || fastrand::f64(),
+                &mut || wafi_common::rand::f64(),
             );
             self.record_events(&plan);
 

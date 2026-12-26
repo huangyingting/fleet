@@ -11,10 +11,9 @@ pub struct Base64Encode;
 
 impl Transformation for Base64Encode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        use base64::Engine;
-        Cow::Owned(
-            base64::engine::general_purpose::STANDARD.encode(crate::bytes::request_bytes(input)),
-        )
+        Cow::Owned(wafi_common::base64::encode(crate::bytes::request_bytes(
+            input,
+        )))
     }
 
     fn name(&self) -> &'static str {
@@ -27,7 +26,7 @@ pub struct HexEncode;
 
 impl Transformation for HexEncode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let encoded = hex::encode(crate::bytes::request_bytes(input));
+        let encoded = wafi_common::hex::encode(crate::bytes::request_bytes(input));
         Cow::Owned(encoded)
     }
 
@@ -90,11 +89,8 @@ pub struct Md5;
 
 impl Transformation for Md5 {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        use md5::{Digest, Md5 as Md5Hasher};
-        let mut hasher = Md5Hasher::new();
-        hasher.update(crate::bytes::request_bytes(input));
-        let result = hasher.finalize();
-        Cow::Owned(crate::bytes::text(&result))
+        let digest = super::digest::md5(&crate::bytes::request_bytes(input));
+        Cow::Owned(crate::bytes::text(&digest))
     }
 
     fn name(&self) -> &'static str {
@@ -108,11 +104,8 @@ pub struct Sha1;
 
 impl Transformation for Sha1 {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        use sha1::{Digest, Sha1 as Sha1Hasher};
-        let mut hasher = Sha1Hasher::new();
-        hasher.update(crate::bytes::request_bytes(input));
-        let result = hasher.finalize();
-        Cow::Owned(crate::bytes::text(&result))
+        let digest = super::digest::sha1(&crate::bytes::request_bytes(input));
+        Cow::Owned(crate::bytes::text(&digest))
     }
 
     fn name(&self) -> &'static str {
@@ -154,7 +147,7 @@ mod tests {
         let md5 = Md5.transform("hello");
         assert_eq!(
             &*crate::bytes::request_bytes(&md5),
-            hex::decode("5d41402abc4b2a76b9719d911017c592").unwrap()
+            wafi_common::hex::decode("5d41402abc4b2a76b9719d911017c592").unwrap()
         );
         assert_eq!(
             HexEncode.transform(&md5),

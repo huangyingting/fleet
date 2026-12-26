@@ -1,8 +1,11 @@
 //! Compiled ruleset for efficient rule matching.
 
+use super::control::tag_bloom;
+use super::literals::ChainLiterals;
+use super::values::UNTRANSFORMED;
 use crate::actions::{
-    apply_logging, execute_actions_without_metadata, rule_metadata, rule_metadata_after_defaults,
-    ActionResult, RuleMetadata, SetVarOp,
+    apply_logging, execute_actions_without_metadata, named_status, rule_metadata,
+    rule_metadata_after_defaults, ActionResult, DisruptiveOutcome, RuleMetadata, SetVarOp,
 };
 use crate::error::{Error, Result};
 use crate::operators::{
@@ -54,6 +57,16 @@ pub struct CompiledRule {
     /// Collected at load time: once a `ctl:ruleRemoveTargetByTag` has fired,
     /// every rule evaluated after it is asked for its tags.
     pub tags: Vec<String>,
+    /// The tags hashed into one word ([`tag_bloom`]): a transaction whose
+    /// `ctl:` removed rules or targets by tag compares the strings only of a
+    /// rule whose word shares a bit with the removed tags'.
+    pub(crate) tag_bloom: u64,
+    /// The id as a number, as `ctl:ruleRemoveById` ranges compare it.
+    pub(crate) id_number: Option<u64>,
+    /// For a `multiMatch` rule, the chain of each stage of its
+    /// transformations, numbered: none, the first transformation, the first
+    /// two, and so on (super::values). Empty for any other rule.
+    pub(crate) stage_pipelines: Box<[TransformationPipeline]>,
     /// Whether the operator runs at every stage of the transformation
     /// pipeline (`multiMatch`), not only on the transformed value. Collected
     /// at load time with the tags.
@@ -160,6 +173,10 @@ impl Rules {
     /// before running its parent's `executeActionsAfterFullMatch`
     /// (`src/rule_with_operator.cc`).
     ///
+    /// The same order decides the status of the starter's `deny`: a link's
+    /// `status` sets it (`Status::evaluate`) unless one run after it, nearer
+    /// the starter, does.
+    ///
     /// Called once the rules' actions are final, after the action updates.
     fn apply_chain_logging(&mut self) {
         for rules in self.by_phase.values_mut() {
@@ -179,9 +196,24 @@ impl Rules {
                     apply_logging(&rules[link].actions, &mut flags);
                 }
                 apply_logging(&rules[start].actions, &mut flags);
-                let metadata = &mut rules[start].metadata;
-                metadata.nolog = flags.nolog;
-                metadata.no_audit_log = flags.no_audit_log;
+                let link_status = chain
+                    .iter()
+                    .find_map(|&link| named_status(&rules[link].actions));
+                let starter = &mut rules[start];
+                starter.metadata.nolog = flags.nolog;
+                starter.metadata.no_audit_log = flags.no_audit_log;
+                if let Some(status) =
+                    link_status.filter(|_| named_status(&starter.actions).is_none())
+                {
+                    starter
+                        .actions
+                        .insert(0, Action::Metadata(MetadataAction::Status(status)));
+                    if let Some(DisruptiveOutcome::Deny(_) | DisruptiveOutcome::Block) =
+                        starter.on_match.disruptive
+                    {
+                        starter.on_match.disruptive = Some(DisruptiveOutcome::Deny(status));
+                    }
+                }
             }
         }
     }
@@ -192,14 +224,69 @@ impl Rules {
     /// Called once the whole ruleset is compiled: a marker is declared after
     /// the rules that jump to it, and a name declared twice resolves to its
     /// last declaration, as [`marker`](Self::marker) answers at request time.
-    fn resolve_skip_targets(&mut self) {
+    ///
+    /// A name that is no marker but a rule's id (`rule_starts`, where each
+    /// rule starts in every phase) resumes with what follows that rule, as
+    /// Coraza reads it: in its phase after the rule and its chain, in
+    /// another phase where it would be, and where it was for a rule removed
+    /// at load. v3 knows markers only, and skips the rest of the phase for
+    /// any other name, so this runs more rules, never fewer.
+    fn resolve_skip_targets(&mut self, rule_starts: &HashMap<String, [usize; 5]>) {
         let Self { by_phase, markers } = self;
-        for (phase, rules) in by_phase {
+        for (phase, rules) in by_phase.iter_mut() {
+            let slot = Phase::ALL.iter().position(|p| p == phase).unwrap_or(0);
+            let mut targets = Vec::with_capacity(rules.len());
+            for rule in rules.iter() {
+                let target =
+                    skip_after_marker(&rule.actions).and_then(|name| match markers.get(name) {
+                        Some(positions) => positions.get(phase).copied(),
+                        None => {
+                            let start = rule_starts.get(name.trim())?[slot];
+                            Some(rule_end(rules, start, name.trim()))
+                        }
+                    });
+                targets.push(target);
+            }
+            for (rule, target) in rules.iter_mut().zip(targets) {
+                rule.skip_after_index = target;
+            }
+        }
+    }
+
+    /// Number every rule's transformation chain, the same chains alike and
+    /// no transformation as [`UNTRANSFORMED`], so that a phase can keep what
+    /// a chain made of a value for every rule with that chain
+    /// (super::values).
+    ///
+    /// Called once the rules' actions are final, after the action updates.
+    fn number_chains(&mut self) {
+        let mut numbers = HashMap::new();
+        let mut number = |identity| {
+            let next = UNTRANSFORMED + 1 + numbers.len() as u32;
+            *numbers.entry(identity).or_insert(next)
+        };
+        for rules in self.by_phase.values_mut() {
             for rule in rules {
-                rule.skip_after_index = skip_after_marker(&rule.actions)
-                    .and_then(|name| markers.get(name))
-                    .and_then(|positions| positions.get(phase))
-                    .copied();
+                let pipeline = &rule.transformations;
+                let id = if pipeline.is_empty() {
+                    UNTRANSFORMED
+                } else {
+                    number(pipeline.identity())
+                };
+                if rule.multi_match {
+                    rule.stage_pipelines = (0..=pipeline.len())
+                        .map(|len| {
+                            let mut stage = pipeline.prefix(len);
+                            stage.set_id(if len == 0 {
+                                UNTRANSFORMED
+                            } else {
+                                number(pipeline.prefix_identity(len))
+                            });
+                            stage
+                        })
+                        .collect();
+                }
+                rule.transformations.set_id(id);
             }
         }
     }
@@ -223,8 +310,21 @@ pub struct CompiledRuleset {
     initial_state: Option<InitialState>,
     /// A plan for every rule, by phase and position.
     plans: HashMap<Phase, Vec<RulePlan>>,
+    /// The strings the operators of each group of rules need, a group being
+    /// the rules of a phase with one transformation chain (super::literals).
+    chain_literals: Vec<Option<ChainLiterals>>,
     /// The `SecComponentSignature` names, in the order written.
     components: Vec<String>,
+    /// `SecWebAppId` (empty unless set, as in v3).
+    web_app_id: Arc<str>,
+    /// `SecCollectionTimeout`, if set.
+    collection_timeout: Option<u64>,
+    /// The MaxMind DB `SecGeoLookupDb` names, read when the rules load.
+    geo_db: Option<Arc<wafi_common::mmdb::Reader>>,
+    /// `SecHttpBlKey`: the key httpbl.org's blocklist demands (`@rbl`).
+    httpbl_key: Option<String>,
+    /// What answers `@rbl`, set by the host (`ModSecurity::with_dns_resolver`).
+    pub(crate) dns: std::sync::OnceLock<Arc<dyn super::dns::DnsResolver>>,
 }
 
 /// Rule engine operating mode.
@@ -253,7 +353,13 @@ impl CompiledRuleset {
             body_config: super::body::BodyConfig::default(),
             initial_state: None,
             plans: HashMap::new(),
+            chain_literals: Vec::new(),
             components: Vec::new(),
+            web_app_id: Arc::from(""),
+            geo_db: None,
+            httpbl_key: None,
+            dns: std::sync::OnceLock::new(),
+            collection_timeout: None,
         }
     }
 
@@ -310,7 +416,27 @@ impl CompiledRuleset {
         let mut defaults: HashMap<Phase, Vec<Action>> = HashMap::new();
         let mut updated_rules: Vec<UpdatedRule> = Vec::new();
 
+        // Where each rule (by id) starts in every phase's list, for a
+        // `skipAfter` that names a rule (Coraza): kept for a rule removed at
+        // load too, whose place still ends the skip.
+        let mut rule_starts: HashMap<String, [usize; 5]> = HashMap::new();
+        let mut in_chain = false;
         for (directive, excluded) in directives.into_iter().zip(excluded) {
+            let actions = match &directive {
+                Directive::SecRule(rule) => Some(&rule.actions),
+                Directive::SecAction(action) => Some(&action.actions),
+                _ => None,
+            };
+            if let Some(actions) = actions {
+                if !in_chain {
+                    if let Some(id) = extract_id(actions) {
+                        let starts = Phase::ALL
+                            .map(|phase| ruleset.rules.by_phase.get(&phase).map_or(0, Vec::len));
+                        rule_starts.insert(id.trim().to_owned(), starts);
+                    }
+                }
+                in_chain = matches!(&directive, Directive::SecRule(_)) && has_chain(actions);
+            }
             if excluded {
                 continue;
             }
@@ -323,6 +449,40 @@ impl CompiledRuleset {
                     };
                 }
                 Directive::SecComponentSignature(name) => ruleset.components.push(name),
+                Directive::SecWebAppId(name) => ruleset.web_app_id = Arc::from(name),
+                Directive::SecHttpBlKey(key) => ruleset.httpbl_key = Some(key),
+                Directive::SecUploadDir(dir) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).dir = Some(dir)
+                }
+                Directive::SecUploadKeepFiles(keep) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).keep = keep
+                }
+                Directive::SecTmpSaveUploadedFiles(on) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).tmp_save = on
+                }
+                Directive::SecUploadFileLimit(limit) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).file_limit = limit
+                }
+                Directive::SecUploadFileMode(mode) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).mode = Some(mode)
+                }
+                // v3 refuses a configuration whose database does not open.
+                Directive::SecGeoLookupDb(path) => {
+                    let bytes = std::fs::read(&path).map_err(|source| Error::RuleFileLoad {
+                        path: path.clone(),
+                        source,
+                    })?;
+                    let reader = wafi_common::mmdb::Reader::from_bytes(bytes).map_err(|e| {
+                        Error::parse(
+                            format!("SecGeoLookupDb {}: {e}", path.display()),
+                            String::new(),
+                        )
+                    })?;
+                    ruleset.geo_db = Some(Arc::new(reader));
+                }
+                Directive::SecCollectionTimeout(seconds) => {
+                    ruleset.collection_timeout = Some(seconds)
+                }
                 Directive::SecRequestBodyAccess(value) => {
                     ruleset.body_config.request_access = value
                 }
@@ -330,6 +490,21 @@ impl CompiledRuleset {
                     ruleset.body_config.response_access = value
                 }
                 Directive::SecRequestBodyLimit(value) => ruleset.body_config.request_limit = value,
+                Directive::SecRequestBodyNoFilesLimit(value) => {
+                    ruleset.body_config.limits.no_files = Some(value)
+                }
+                Directive::SecArgumentsLimit(value) => {
+                    ruleset.body_config.limits.arguments = Some(value)
+                }
+                Directive::SecArgumentSeparator(value) => {
+                    ruleset.body_config.limits.argument_separator = Some(value)
+                }
+                Directive::SecResponseBodyJsonDepthLimit(value) => {
+                    ruleset.body_config.limits.response_json_depth = Some(value)
+                }
+                Directive::SecRequestBodyJsonDepthLimit(value) => {
+                    ruleset.body_config.limits.json_depth = Some(value)
+                }
                 Directive::SecResponseBodyLimit(value) => {
                     ruleset.body_config.response_limit = value
                 }
@@ -397,17 +572,21 @@ impl CompiledRuleset {
                         compile_operator_reporting(&rule.operator, &id)?
                     };
 
+                    let tags = extract_tags(&rule.actions);
                     let compiled = CompiledRule {
+                        id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
+                        stage_pipelines: Box::default(),
                         id,
                         phase,
                         variables: rule.variables,
                         operator,
                         operator_negated,
                         operand_unresolvable,
-                        operand_has_macro: operator_spec.argument.contains("%{"),
+                        operand_has_macro: operator_spec.expands_macros(),
                         operator_spec,
                         transformations,
-                        tags: extract_tags(&rule.actions),
+                        tag_bloom: tags.iter().map(|tag| tag_bloom(tag)).fold(0, |a, b| a | b),
+                        tags,
                         multi_match: has_multi_match(&rule.actions),
                         skip_after_index: None,
                         on_match: execute_actions_without_metadata(&rule.actions, None),
@@ -448,9 +627,31 @@ impl CompiledRuleset {
                         pending_chain = Some((phase, idx));
                     }
                 }
-                Directive::SecAction(sec_action) => {
+                Directive::SecAction(mut sec_action) => {
                     // SecAction is like a rule that always matches
                     let phase = extract_phase(&sec_action.actions);
+                    // It runs the phase's `SecDefaultAction` first: a
+                    // `status` there is the status of its own `deny`, and its
+                    // `block` runs the defaults' disruptive action
+                    // (`Block::evaluate`, `src/actions/block.cc`), as the
+                    // parser resolves a rule's.
+                    let phase_defaults = defaults.get(&phase).map_or(&[][..], Vec::as_slice);
+                    if named_status(&sec_action.actions).is_none() {
+                        if let Some(status) = named_status(phase_defaults) {
+                            sec_action
+                                .actions
+                                .insert(0, Action::Metadata(MetadataAction::Status(status)));
+                        }
+                    }
+                    if let Some(inherited) = phase_defaults.iter().find(|a| {
+                        matches!(a, Action::Disruptive(d) if !matches!(d, DisruptiveAction::Block))
+                    }) {
+                        for action in &mut sec_action.actions {
+                            if *action == Action::Disruptive(DisruptiveAction::Block) {
+                                *action = inherited.clone();
+                            }
+                        }
+                    }
                     let id = extract_id(&sec_action.actions);
                     let transformations =
                         extract_transformations(&sec_action.actions, unicode_map.as_ref())?;
@@ -463,17 +664,21 @@ impl CompiledRuleset {
                     };
                     let operator = compile_operator(&operator_spec)?;
 
+                    let tags = extract_tags(&sec_action.actions);
                     let compiled = CompiledRule {
+                        id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
+                        stage_pipelines: Box::default(),
                         id,
                         phase,
                         variables: vec![],
                         operator,
                         operator_negated: false,
                         operand_unresolvable: false,
-                        operand_has_macro: operator_spec.argument.contains("%{"),
+                        operand_has_macro: operator_spec.expands_macros(),
                         operator_spec,
                         transformations,
-                        tags: extract_tags(&sec_action.actions),
+                        tag_bloom: tags.iter().map(|tag| tag_bloom(tag)).fold(0, |a, b| a | b),
+                        tags,
                         multi_match: has_multi_match(&sec_action.actions),
                         skip_after_index: None,
                         on_match: execute_actions_without_metadata(&sec_action.actions, None),
@@ -532,7 +737,8 @@ impl CompiledRuleset {
         // message only (`containsTag`, `containsMsg`), not by an update's.
         apply_action_updates(&mut ruleset, updated_rules, unicode_map.as_ref());
         ruleset.rules.apply_chain_logging();
-        ruleset.rules.resolve_skip_targets();
+        ruleset.rules.resolve_skip_targets(&rule_starts);
+        ruleset.rules.number_chains();
         report_unresolvable_operands(&unresolvable_operands);
 
         // The rules are final now. An engine that is off runs none of them.
@@ -553,6 +759,13 @@ impl CompiledRuleset {
                 (*phase, plans)
             })
             .collect();
+        let rules = &ruleset.rules;
+        ruleset.chain_literals = super::literals::prepare(
+            ruleset
+                .plans
+                .iter_mut()
+                .map(|(phase, plans)| (rules.for_phase(*phase), plans.as_mut_slice())),
+        );
 
         Ok(ruleset)
     }
@@ -565,6 +778,12 @@ impl CompiledRuleset {
     /// The plans of a phase's rules, by position.
     pub(super) fn plans_for_phase(&self, phase: Phase) -> &[RulePlan] {
         self.plans.get(&phase).map_or(&[], Vec::as_slice)
+    }
+
+    /// The strings the operators of the rules of group `group` need.
+    #[inline]
+    pub(super) fn chain_literals(&self, group: u32) -> Option<&ChainLiterals> {
+        self.chain_literals.get(group as usize)?.as_ref()
     }
 
     /// This ruleset with no plans, so that every rule resolves its targets
@@ -590,6 +809,31 @@ impl CompiledRuleset {
     /// it (`Transaction::toJSON` in `src/transaction.cc`).
     pub fn components(&self) -> &[String] {
         &self.components
+    }
+
+    /// `SecWebAppId`: what persistent collections are kept under.
+    pub fn web_app_id(&self) -> &Arc<str> {
+        &self.web_app_id
+    }
+
+    /// `SecHttpBlKey`, if set.
+    pub(crate) fn httpbl_key(&self) -> Option<&str> {
+        self.httpbl_key.as_deref()
+    }
+
+    /// What answers `@rbl`, if the host gave one.
+    pub(crate) fn dns(&self) -> Option<&dyn super::dns::DnsResolver> {
+        self.dns.get().map(|resolver| &**resolver)
+    }
+
+    /// The database `@geoLookup` reads (`SecGeoLookupDb`), if any.
+    pub(crate) fn geo_db(&self) -> Option<&wafi_common::mmdb::Reader> {
+        self.geo_db.as_deref()
+    }
+
+    /// `SecCollectionTimeout`, if set.
+    pub fn collection_timeout(&self) -> Option<u64> {
+        self.collection_timeout
     }
 
     /// Get a marker's position within one phase.
@@ -633,6 +877,24 @@ fn extract_tags(actions: &[Action]) -> Vec<String> {
 /// The last flow action of a rule decides what a match does next (see
 /// `execute_actions_without_metadata`), so an earlier `skipAfter` followed by
 /// `skip` or `chain` names no marker.
+/// Where the rule `id` that starts at `start` of a phase's `rules` ends,
+/// with its chain; `start` when it is not there (another phase's rule, or
+/// one removed at load).
+fn rule_end(rules: &[CompiledRule], start: usize, id: &str) -> usize {
+    let here = rules
+        .get(start)
+        .and_then(|rule| rule.id.as_deref())
+        .is_some_and(|own| own.trim() == id);
+    if !here {
+        return start;
+    }
+    let mut end = start + 1;
+    while end < rules.len() && rules[end - 1].is_chain {
+        end += 1;
+    }
+    end
+}
+
 fn skip_after_marker(actions: &[Action]) -> Option<&str> {
     let last_flow = actions.iter().rev().find_map(|action| match action {
         Action::Flow(flow) => Some(flow),
@@ -1233,15 +1495,15 @@ fn report_invalid_exclusion(exclusion: &crate::parser::TargetExclusion, rule_id:
     }
 }
 
-/// The `ctl:ruleRemoveTargetById` / `ctl:ruleRemoveTargetByTag` actions whose
-/// target can name no value of a rule, as `directive=selector;target` with the
-/// reason.
+/// The `ctl:ruleRemoveTarget{ById,ByTag,ByMsg}` actions whose target can name
+/// no value of a rule, as `directive=selector;target` with the reason.
 ///
 /// ModSecurity v3 compares the target as written with each value's
 /// `COLLECTION:key` (`RuleWithOperator::evaluate`, `src/rule_with_operator.cc`),
-/// so a target that is no variable, selects keys with a regular expression or
-/// lists several targets takes nothing out there either; here such a target is
-/// refused (`target_matches_resolved` in `src/engine/control.rs`).
+/// so a target that is no variable or lists several targets takes nothing out
+/// there either; here such a target is refused (`target_matches_resolved` in
+/// `src/engine/control.rs`). A key regex is taken, as Coraza takes it, unless
+/// it does not compile.
 fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String, String)> {
     use super::control::CtlDirective;
     let mut found = Vec::new();
@@ -1256,6 +1518,9 @@ fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String
             CtlDirective::RuleRemoveTargetByTag { tag, target } => {
                 ("ruleRemoveTargetByTag", tag, target)
             }
+            CtlDirective::RuleRemoveTargetByMsg { msg, target } => {
+                ("ruleRemoveTargetByMsg", msg, target)
+            }
             _ => continue,
         };
         let reason = match crate::parser::parse_single_variable(&target) {
@@ -1266,9 +1531,8 @@ fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String
                         "the target selects keys with a regular expression that \
                          does not compile: {error}"
                     ),
-                    None => "the target selects keys with a regular expression, \
-                             which a ctl: target exclusion does not take"
-                        .to_string(),
+                    // Taken as Coraza takes it (v3 takes no regex here).
+                    None => continue,
                 },
                 Some(Selection::Key(key)) if key.contains('|') => {
                     "the target is a list; a ctl: target exclusion names one target".to_string()
@@ -1290,7 +1554,7 @@ fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String
 /// worth saying at load time rather than leaving to be inferred from traffic.
 fn report_unsupported_xml_selectors(variables: &[VariableSpec], rule_id: &Option<String>) {
     for var in variables {
-        if var.name != VariableName::Xml {
+        if !matches!(var.name, VariableName::Xml | VariableName::RequestXml) {
             continue;
         }
         if XmlTarget::from_selection(var.selection.as_ref()).is_some() {
@@ -1494,7 +1758,10 @@ fn skip_unsupported_setvars(directives: &mut [Directive]) {
             _ => continue,
         };
         actions.retain(|action| match action {
-            Action::Data(DataAction::SetVar(spec)) if spec.collection != "tx" => {
+            Action::Data(DataAction::SetVar(spec))
+                if spec.collection != "tx"
+                    && super::persistent::Persistent::named(&spec.collection).is_none() =>
+            {
                 *skipped.entry(spec.collection.clone()).or_default() += 1;
                 false
             }
@@ -1507,7 +1774,7 @@ fn skip_unsupported_setvars(directives: &mut [Directive]) {
             collection = %collection,
             setvars_skipped = count,
             "setvar writes to a collection this engine does not implement and \
-             was skipped; only TX is supported"
+             was skipped; setvar writes TX, IP, SESSION, USER, GLOBAL and RESOURCE"
         );
     }
 }

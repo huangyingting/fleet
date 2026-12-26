@@ -1,12 +1,67 @@
 //! Routable nodes and backend selection.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
+pub(crate) use wafi_core::{is_forbidden_backend_ip, is_forbidden_metadata_host};
+
+fn validate_backend_url_common(raw: &str) -> Result<wafi_http::url::Url, String> {
+    let url = wafi_http::url::Url::parse(raw).map_err(|e| {
+        if e.starts_with("unsupported scheme") {
+            "base_url scheme must be http or https".to_string()
+        } else {
+            format!("invalid base_url: {e}")
+        }
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("base_url must not contain userinfo".into());
+    }
+    if url.port() == Some(0) {
+        return Err("base_url has invalid port 0".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("base_url must not contain query or fragment".into());
+    }
+    let host_str = url.host_str();
+    let host_str = host_str.as_str();
+    let unbracketed = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_forbidden_backend_ip(ip) {
+            return Err("base_url targets a forbidden IP range".into());
+        }
+    } else if is_forbidden_metadata_host(unbracketed) {
+        return Err("base_url targets a forbidden metadata host".into());
+    }
+    Ok(url)
+}
+
+/// Validate a node backend `base_url` as a strict `http://` or `https://`
+/// origin-only URL (no userinfo, path, query, or fragment) and reject
+/// unspecified, multicast, broadcast, link-local, or cloud-metadata targets.
+/// Returns the canonical origin (`scheme://host[:port]`).
+pub fn validate_node_base_url(raw: &str) -> Result<String, String> {
+    let url = validate_backend_url_common(raw)?;
+    if !matches!(url.path(), "" | "/") {
+        return Err("base_url must be origin-only with no path".into());
+    }
+    Ok(url.origin())
+}
+
+/// Validate an external provider `base_url` (which may include a version or
+/// deployment path prefix such as `/v1` or `/openai/v1`) against SSRF,
+/// userinfo smuggling, query/fragment injection, and forbidden hosts/IPs.
+pub fn validate_provider_base_url(raw: &str) -> Result<String, String> {
+    let url = validate_backend_url_common(raw)?;
+    Ok(url.to_string().trim_end_matches('/').to_string())
+}
 
 pub struct NodeRuntime {
     pub id: String,
@@ -91,6 +146,7 @@ struct Table {
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateError {
     Stale { current: u64 },
+    InvalidNode { id: String, reason: String },
 }
 
 pub struct NodeRegistry {
@@ -160,26 +216,41 @@ impl NodeRegistry {
                 current: current.version,
             });
         }
+        let mut validated: Vec<(&GatewayNode, String)> = Vec::with_capacity(incoming.nodes.len());
+        for node in incoming
+            .nodes
+            .iter()
+            .filter(|n| !n.id.starts_with("static:"))
+        {
+            if node.id.is_empty() || node.model.is_empty() {
+                return Err(UpdateError::InvalidNode {
+                    id: node.id.clone(),
+                    reason: "node id and model must be non-empty".into(),
+                });
+            }
+            let canonical_url = validate_node_base_url(&node.base_url).map_err(|reason| {
+                UpdateError::InvalidNode {
+                    id: node.id.clone(),
+                    reason,
+                }
+            })?;
+            validated.push((node, canonical_url));
+        }
         let existing: HashMap<&str, &Arc<NodeRuntime>> = current
             .nodes
             .iter()
             .filter(|n| !n.id.starts_with("static:"))
             .map(|n| (n.id.as_str(), n))
             .collect();
-        let mut nodes = Vec::with_capacity(incoming.nodes.len());
-        for node in incoming
-            .nodes
-            .iter()
-            .filter(|n| !n.id.starts_with("static:"))
-        {
+        let mut nodes = Vec::with_capacity(validated.len() + self.static_nodes.len());
+        for (node, canonical_url) in validated {
             let runtime = match existing.get(node.id.as_str()) {
-                Some(rt)
-                    if rt.base_url == node.base_url.trim_end_matches('/')
-                        && rt.model == node.model =>
-                {
-                    (*rt).clone()
+                Some(rt) if rt.base_url == canonical_url && rt.model == node.model => (*rt).clone(),
+                _ => {
+                    let mut normalized = node.clone();
+                    normalized.base_url = canonical_url;
+                    Arc::new(NodeRuntime::new(&normalized))
                 }
-                _ => Arc::new(NodeRuntime::new(node)),
             };
             runtime
                 .ready
@@ -236,8 +307,8 @@ impl NodeRegistry {
             0 => None,
             1 => Some(pool[0].clone()),
             len => {
-                let a = fastrand::usize(..len);
-                let mut b = fastrand::usize(..len - 1);
+                let a = wafi_common::rand::usize(..len);
+                let mut b = wafi_common::rand::usize(..len - 1);
                 if b >= a {
                     b += 1;
                 }
@@ -366,5 +437,82 @@ mod tests {
         assert!(Arc::ptr_eq(&before, &after));
         assert_eq!(after.inflight(), 1);
         assert!(!after.is_ready());
+    }
+
+    #[test]
+    fn pass8_wave8c_validates_node_base_urls_against_ssrf_and_smuggling() {
+        for ok in [
+            ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+            ("https://10.0.0.5:8443/", "https://10.0.0.5:8443"),
+            (
+                "http://vllm-0.internal:8000/",
+                "http://vllm-0.internal:8000",
+            ),
+            ("http://[::1]:8000", "http://[::1]:8000"),
+        ] {
+            assert_eq!(validate_node_base_url(ok.0).unwrap(), ok.1);
+        }
+        for bad in [
+            "http://169.254.169.254",
+            "http://[::ffff:169.254.169.254]",
+            "http://[::169.254.169.254]",
+            "http://100.100.100.200",
+            "http://metadata.google.internal",
+            "http://metadata.goog.",
+            "http://0.0.0.0:8000",
+            "http://[fe80::1]:8000",
+            "file:///etc/passwd",
+            "ftp://10.0.0.5:21",
+            "http://user:pass@10.0.0.5:8000",
+            "http://10.0.0.5:8000/v1/extra",
+            "http://10.0.0.5:8000/?foo=bar",
+            "http://10.0.0.5:8000/#frag",
+        ] {
+            assert!(
+                validate_node_base_url(bad).is_err(),
+                "expected invalid node URL to be rejected: {bad}"
+            );
+        }
+
+        let reg = NodeRegistry::default();
+        let err = reg
+            .update(NodeTable {
+                version: 1,
+                nodes: vec![GatewayNode {
+                    id: "bad".into(),
+                    region: "r".into(),
+                    model: "m".into(),
+                    base_url: "http://169.254.169.254".into(),
+                    state: RouteState::Ready,
+                }],
+            })
+            .unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidNode { id, .. } if id == "bad"));
+
+        // Provider URLs allow version path prefixes while rejecting SSRF targets.
+        for ok in [
+            "https://api.openai.com/v1",
+            "https://my-res.openai.azure.com/openai/v1/",
+            "http://10.0.0.5:8000/v1",
+        ] {
+            assert!(
+                validate_provider_base_url(ok).is_ok(),
+                "expected valid provider URL: {ok}"
+            );
+        }
+        for bad in [
+            "http://169.254.169.254/v1",
+            "https://metadata.google.internal/v1",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com:0/v1",
+            "https://api.openai.com/v1?x=1",
+            "https://api.openai.com/v1#frag",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_provider_base_url(bad).is_err(),
+                "expected invalid provider URL: {bad}"
+            );
+        }
     }
 }

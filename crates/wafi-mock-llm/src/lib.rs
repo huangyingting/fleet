@@ -8,43 +8,103 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use bytes::Bytes;
-use clap::Parser;
+use http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
+use wafi_common::cli::{Arg, Command, Matches};
+use wafi_http::Body;
+use wafi_http::router::{IntoResponse, Json, Response, Router, State, get, post};
 
-#[derive(Parser, Debug, Clone)]
-#[command(about = "OpenAI-compatible LLM simulator")]
+#[derive(Debug, Clone)]
 pub struct Args {
-    #[arg(long, env = "MOCK_LISTEN", default_value = "127.0.0.1:8000")]
     pub listen: SocketAddr,
     /// Served model name (vLLM `--served-model-name`).
-    #[arg(long, env = "MOCK_MODEL", default_value = "mock-small")]
     pub model: String,
     /// File containing the API key callers must present (vLLM `--api-key`).
-    #[arg(long, env = "MOCK_API_KEY_FILE")]
     pub api_key_file: Option<std::path::PathBuf>,
     /// Delay before the first token.
-    #[arg(long, env = "MOCK_TTFT_MS", default_value_t = 150)]
     pub ttft_ms: u64,
     /// Generation speed.
-    #[arg(long, env = "MOCK_TOKENS_PER_SECOND", default_value_t = 50)]
     pub tokens_per_second: u64,
     /// Output length when the request sets no `max_tokens`.
-    #[arg(long, env = "MOCK_DEFAULT_MAX_TOKENS", default_value_t = 32)]
     pub default_max_tokens: u64,
     /// Requests generated concurrently; the rest wait (vLLM's waiting queue).
-    #[arg(long, env = "MOCK_MAX_RUNNING", default_value_t = 32)]
     pub max_running: usize,
     /// Identifier included in responses so tests can see which node answered.
-    #[arg(long, env = "MOCK_NODE_ID", default_value = "local")]
     pub node_id: String,
+}
+
+impl Args {
+    /// The command line; every option can be set by a `MOCK_*` variable.
+    pub fn command() -> Command {
+        Command::new("wafi-mock-llm")
+            .about("OpenAI-compatible LLM simulator")
+            .arg(
+                Arg::option("listen")
+                    .env("MOCK_LISTEN")
+                    .default("127.0.0.1:8000"),
+            )
+            .arg(
+                Arg::option("model")
+                    .env("MOCK_MODEL")
+                    .default("mock-small")
+                    .help("Served model name (vLLM `--served-model-name`)"),
+            )
+            .arg(
+                Arg::option("api-key-file")
+                    .env("MOCK_API_KEY_FILE")
+                    .help("File containing the API key callers must present (vLLM `--api-key`)"),
+            )
+            .arg(
+                Arg::option("ttft-ms")
+                    .env("MOCK_TTFT_MS")
+                    .default("150")
+                    .help("Delay before the first token"),
+            )
+            .arg(
+                Arg::option("tokens-per-second")
+                    .env("MOCK_TOKENS_PER_SECOND")
+                    .default("50")
+                    .help("Generation speed"),
+            )
+            .arg(
+                Arg::option("default-max-tokens")
+                    .env("MOCK_DEFAULT_MAX_TOKENS")
+                    .default("32")
+                    .help("Output length when the request sets no `max_tokens`"),
+            )
+            .arg(
+                Arg::option("max-running")
+                    .env("MOCK_MAX_RUNNING")
+                    .default("32")
+                    .help("Requests generated concurrently; the rest wait (vLLM's waiting queue)"),
+            )
+            .arg(
+                Arg::option("node-id")
+                    .env("MOCK_NODE_ID")
+                    .default("local")
+                    .help("Identifier included in responses so tests can see which node answered"),
+            )
+    }
+
+    pub fn from_matches(m: &Matches) -> Self {
+        Self {
+            listen: m.required("listen"),
+            model: m.required("model"),
+            api_key_file: m.get("api-key-file"),
+            ttft_ms: m.required("ttft-ms"),
+            tokens_per_second: m.required("tokens-per-second"),
+            default_max_tokens: m.required("default-max-tokens"),
+            max_running: m.required("max-running"),
+            node_id: m.required("node-id"),
+        }
+    }
+
+    /// The process's command line (exits on a usage error or help).
+    pub fn parse() -> Self {
+        Self::from_matches(&Self::command().parse())
+    }
 }
 
 #[derive(Default)]
@@ -301,7 +361,7 @@ async fn generate(state: Shared, headers: HeaderMap, body: Value, kind: Kind) ->
                 json!({"index": 0, "text": piece, "finish_reason": if i + 1 == max_tokens { json!("length") } else { Value::Null }})
             };
             let chunk = json!({"id": id, "object": chunk_object, "created": created, "model": model, "choices": [choice]});
-            if tx.send(sse(&chunk)).await.is_err() {
+            if tx.send(Ok(sse(&chunk))).await.is_err() {
                 return;
             }
             if i + 1 < max_tokens {
@@ -310,12 +370,12 @@ async fn generate(state: Shared, headers: HeaderMap, body: Value, kind: Kind) ->
         }
         if include_usage {
             let chunk = json!({"id": id, "object": chunk_object, "created": created, "model": model, "choices": [], "usage": usage});
-            if tx.send(sse(&chunk)).await.is_err() {
+            if tx.send(Ok(sse(&chunk))).await.is_err() {
                 return;
             }
         }
         if tx
-            .send(Bytes::from_static(b"data: [DONE]\n\n"))
+            .send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
             .await
             .is_err()
         {
@@ -326,7 +386,7 @@ async fn generate(state: Shared, headers: HeaderMap, body: Value, kind: Kind) ->
     Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(events))
+        .body(events)
         .unwrap()
 }
 
@@ -338,17 +398,15 @@ fn sse(value: &Value) -> Bytes {
     Bytes::from(format!("data: {value}\n\n"))
 }
 
-/// Run `producer` in a task and expose what it sends as a body stream. When
-/// the client disconnects the receiver is dropped, `send` fails, and the
+/// Run `producer` in a task and expose what it sends as a body. When the
+/// client disconnects the receiver is dropped, `send` fails, and the
 /// producer stops — the same abort behaviour vLLM implements.
-fn async_stream<F, Fut>(
-    producer: F,
-) -> impl futures_util::Stream<Item = Result<Bytes, std::convert::Infallible>>
+fn async_stream<F, Fut>(producer: F) -> Body
 where
-    F: FnOnce(tokio::sync::mpsc::Sender<Bytes>) -> Fut,
+    F: FnOnce(tokio::sync::mpsc::Sender<Result<Bytes, std::convert::Infallible>>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(producer(tx));
-    futures_util::StreamExt::map(tokio_stream::wrappers::ReceiverStream::new(rx), Ok)
+    Body::from_channel(rx)
 }

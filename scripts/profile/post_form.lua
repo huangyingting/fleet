@@ -1,0 +1,5 @@
+wrk.method = "POST"
+wrk.headers["Content-Type"] = "application/x-www-form-urlencoded"
+wrk.headers["Host"] = "app.test"
+wrk.body = "username=alice&password=correct-horse-battery-staple&remember=1&redirect=%2Fdashboard%3Ftab%3Dorders"
+wrk.path = "/login"

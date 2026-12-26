@@ -44,6 +44,52 @@ pub enum Directive {
     SecResponseBodyAccess(bool),
     /// SecRequestBodyLimit directive.
     SecRequestBodyLimit(usize),
+    /// SecRequestBodyNoFilesLimit: most request body bytes other than the
+    /// files of a multipart body.
+    SecRequestBodyNoFilesLimit(usize),
+    /// SecArgumentsLimit: most arguments, query and body together.
+    SecArgumentsLimit(usize),
+    /// SecWebAppId: the application name persistent collections are kept
+    /// under (`WEBAPPID`).
+    SecWebAppId(String),
+    /// SecUploadDir: where uploaded files are written.
+    SecUploadDir(std::path::PathBuf),
+    /// SecUploadKeepFiles On|Off|RelevantOnly.
+    SecUploadKeepFiles(crate::variables::uploads::KeepFiles),
+    /// SecTmpSaveUploadedFiles On|Off: write uploads for `@inspectFile`.
+    SecTmpSaveUploadedFiles(bool),
+    /// SecUploadFileLimit: most files written a request (0: no limit).
+    SecUploadFileLimit(usize),
+    /// SecUploadFileMode: the octal mode of the files written.
+    SecUploadFileMode(u32),
+    /// SecHttpBlKey: the access key httpbl.org's blocklist demands (`@rbl`).
+    SecHttpBlKey(String),
+    /// SecGeoLookupDb: the MaxMind DB file `@geoLookup` reads, resolved as
+    /// a `@pmFromFile` file is.
+    SecGeoLookupDb(std::path::PathBuf),
+    /// SecIgnoreRuleCompilationErrors (Coraza): a rule that does not load
+    /// is left out instead of failing the load. The parser acts on it.
+    SecIgnoreRuleCompilationErrors(bool),
+    /// SecDataset (Coraza): a named list of entries in the configuration,
+    /// for `@pmFromDataset` and `@ipMatchFromDataset`. The parser resolves
+    /// the operators; the directive itself does nothing.
+    SecDataset {
+        /// The list's name.
+        name: String,
+        /// Its entries, trimmed, blanks and comments left out.
+        entries: Vec<String>,
+    },
+    /// SecCollectionTimeout: seconds a persistent collection's record lives
+    /// after it was last written.
+    SecCollectionTimeout(u64),
+    /// SecArgumentSeparator: the byte between arguments of a query string
+    /// or a urlencoded body (`&` unless set).
+    SecArgumentSeparator(u8),
+    /// SecRequestBodyJsonDepthLimit: most nested JSON arrays and objects.
+    SecRequestBodyJsonDepthLimit(usize),
+    /// SecResponseBodyJsonDepthLimit (Coraza): the same for a JSON response
+    /// body.
+    SecResponseBodyJsonDepthLimit(usize),
     /// SecResponseBodyLimit directive.
     SecResponseBodyLimit(usize),
     /// Action when the request body exceeds its limit.

@@ -13,27 +13,20 @@ publish.workspace = true
 wafi-core = { path = "../wafi-core" }
 wafi-auth = { path = "../wafi-auth" }
 wafi-guard = { path = "../wafi-guard" }
+wafi-http.workspace = true
+http.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true
-axum.workspace = true
 bytes.workspace = true
-clap.workspace = true
 dashmap.workspace = true
 wafi-common.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
-hex.workspace = true
-prometheus.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 toml.workspace = true
 tracing.workspace = true
-fastrand = "2"
 regex = "1"
 http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
-base64 = "0.22"

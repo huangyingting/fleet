@@ -1,0 +1,5 @@
+GET /search?q=1%27%20OR%201=1--&x=<script> HTTP/1.1
+Host: localhost
+User-Agent: fuzz
+Accept: */*
+

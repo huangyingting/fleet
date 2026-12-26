@@ -21,11 +21,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, ensure};
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
-use clap::{Args, FromArgMatches, Subcommand};
 use futures_util::future::BoxFuture;
+use http::{HeaderValue, StatusCode};
+use wafi_common::cli::{Arg, Command, Matches};
 use wafi_core::App;
 use wafi_core::config::Config;
 use wafi_core::ext::{
@@ -35,6 +33,7 @@ use wafi_core::ext::{
 use wafi_core::security::RequestContext;
 use wafi_core::security::policy::Policy;
 use wafi_core::sites::Site;
+use wafi_http::router::{IntoResponse, Request, Response, Router, State, post};
 
 use crate::authenticate::{AuthError, Methods};
 use crate::config::{AuthConfig, CONFIG_KEYS, SiteAuth};
@@ -126,20 +125,33 @@ impl Module for AuthModule {
         Ok(Auth::new(app.clone(), config, keys, sites)?)
     }
 
-    fn command(&self) -> Option<clap::Command> {
-        Some(KeysArgs::augment_args(clap::Command::new("keys").about(
-            "Manage API keys in the keys file (the running gateway reloads it)",
-        )))
+    fn command(&self) -> Option<Command> {
+        let id = || Arg::positional("id").required();
+        Some(
+            Command::new("keys")
+                .about("Manage API keys in the keys file (the running gateway reloads it)")
+                .arg(Arg::option("file").default("/var/lib/wafi/gateway/keys.json"))
+                .subcommand(
+                    Command::new("create")
+                        .about("Create a key and print its secret once")
+                        .arg(Arg::option("name").required())
+                        .arg(Arg::option("rpm").default("600"))
+                        .arg(Arg::option("tpm").default("1000000"))
+                        .arg(Arg::option("max-concurrency").default("32"))
+                        .arg(
+                            Arg::option("models")
+                                .delimiter(',')
+                                .help("Comma-separated model allow-list; omit for all models"),
+                        ),
+                )
+                .subcommand(Command::new("list"))
+                .subcommand(Command::new("revoke").arg(id()))
+                .subcommand(Command::new("enable").arg(id())),
+        )
     }
 
-    fn run_command<'a>(
-        &'a self,
-        matches: &'a clap::ArgMatches,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            let args = KeysArgs::from_arg_matches(matches)?;
-            keys_command(args.file, args.action)
-        })
+    fn run_command<'a>(&'a self, matches: &'a Matches) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move { keys_command(matches) })
     }
 }
 
@@ -221,10 +233,10 @@ impl Extension for Auth {
         self.admin.as_ref().map(admin::authenticator)
     }
 
-    fn admin_routes(&self) -> Option<axum::Router> {
+    fn admin_routes(&self) -> Option<Router> {
         Some(
-            axum::Router::new()
-                .route("/admin/v1/keys/reload", axum::routing::post(reload_keys))
+            Router::new()
+                .route("/admin/v1/keys/reload", post(reload_keys))
                 .with_state(self.self_arc()),
         )
     }
@@ -359,57 +371,26 @@ impl Authenticator for Authenticate {
     }
 }
 
-#[derive(Args)]
-struct KeysArgs {
-    #[arg(long, default_value = "/var/lib/wafi/gateway/keys.json")]
-    file: PathBuf,
-    #[command(subcommand)]
-    action: KeyAction,
-}
-
-#[derive(Subcommand)]
-enum KeyAction {
-    /// Create a key and print its secret once.
-    Create {
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value_t = 600)]
-        rpm: u32,
-        #[arg(long, default_value_t = 1_000_000)]
-        tpm: u64,
-        #[arg(long, default_value_t = 32)]
-        max_concurrency: u32,
-        /// Comma-separated model allow-list; omit for all models.
-        #[arg(long, value_delimiter = ',')]
-        models: Option<Vec<String>>,
-    },
-    List,
-    Revoke {
-        id: String,
-    },
-    Enable {
-        id: String,
-    },
-}
-
-fn keys_command(file: PathBuf, action: KeyAction) -> anyhow::Result<()> {
+fn keys_command(matches: &Matches) -> anyhow::Result<()> {
+    let file: PathBuf = matches.required("file");
+    let (action, m) = matches.subcommand().expect("a subcommand is required");
     let mut keys = KeyFile::read(&file)?;
     match action {
-        KeyAction::Create {
-            name,
-            rpm,
-            tpm,
-            max_concurrency,
-            models,
-        } => {
-            let (entry, secret) = new_key(&name, rpm, tpm, max_concurrency, models);
+        "create" => {
+            let (entry, secret) = new_key(
+                &m.required::<String>("name"),
+                m.required("rpm"),
+                m.required("tpm"),
+                m.required("max-concurrency"),
+                m.values("models"),
+            );
             println!(
                 "id:     {}\nsecret: {secret}\n(the secret is not stored and cannot be shown again)",
                 entry.id
             );
             keys.keys.push(entry);
         }
-        KeyAction::List => {
+        "list" => {
             for k in &keys.keys {
                 println!(
                     "{}\t{}\tenabled={}\trpm={}\ttpm={}\tconcurrency={}\tmodels={}",
@@ -427,21 +408,15 @@ fn keys_command(file: PathBuf, action: KeyAction) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        KeyAction::Revoke { id } | KeyAction::Enable { id }
-            if !keys.keys.iter().any(|k| k.id == id) =>
-        {
-            anyhow::bail!("no key with id {id}");
+        _ => {
+            let id: String = m.required("id");
+            ensure!(keys.keys.iter().any(|k| k.id == id), "no key with id {id}");
+            let enabled = action == "enable";
+            keys.keys
+                .iter_mut()
+                .filter(|k| k.id == id)
+                .for_each(|k| k.enabled = enabled);
         }
-        KeyAction::Revoke { id } => keys
-            .keys
-            .iter_mut()
-            .filter(|k| k.id == id)
-            .for_each(|k| k.enabled = false),
-        KeyAction::Enable { id } => keys
-            .keys
-            .iter_mut()
-            .filter(|k| k.id == id)
-            .for_each(|k| k.enabled = true),
     }
     keys.write(&file).context("writing the keys file")
 }

@@ -9,6 +9,11 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct TransformationPipeline {
     transformations: Vec<Arc<dyn Transformation>>,
+    /// The unicode map `t:urlDecodeUni` consults, by address; 0 for none.
+    unicode_map: usize,
+    /// The number the ruleset gave the chain: equal for equal chains, 0 for
+    /// one no ruleset numbered.
+    id: u32,
 }
 
 impl TransformationPipeline {
@@ -16,7 +21,52 @@ impl TransformationPipeline {
     pub fn new() -> Self {
         Self {
             transformations: Vec::new(),
+            unicode_map: 0,
+            id: 0,
         }
+    }
+
+    /// The number the ruleset gave this chain, the same for every rule with
+    /// the same transformations; 0 if it has none.
+    #[inline]
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub(crate) fn set_id(&mut self, id: u32) {
+        self.id = id;
+    }
+
+    /// What tells this chain from another: the transformations' names, and
+    /// the unicode map `t:urlDecodeUni` consults.
+    pub(crate) fn identity(&self) -> (Vec<&'static str>, usize) {
+        self.prefix_identity(self.transformations.len())
+    }
+
+    /// [`identity`](Self::identity) of the chain of the first `len`
+    /// transformations.
+    pub(crate) fn prefix_identity(&self, len: usize) -> (Vec<&'static str>, usize) {
+        (
+            self.transformations[..len]
+                .iter()
+                .map(|t| t.name())
+                .collect(),
+            self.unicode_map,
+        )
+    }
+
+    /// The chain of the first `len` transformations, unnumbered.
+    pub(crate) fn prefix(&self, len: usize) -> Self {
+        Self {
+            transformations: self.transformations[..len].to_vec(),
+            unicode_map: self.unicode_map,
+            id: 0,
+        }
+    }
+
+    /// The transformations, in order.
+    pub(crate) fn transformations(&self) -> impl Iterator<Item = &dyn Transformation> {
+        self.transformations.iter().map(|t| &**t)
     }
 
     /// The names of the transformations, in order.
@@ -36,6 +86,7 @@ impl TransformationPipeline {
         unicode_map: Option<&Arc<UnicodeMap>>,
     ) -> Result<Self> {
         let mut transformations = Vec::new();
+        let mut uses_map = false;
 
         for name in names {
             // Handle "none" specially - it clears the pipeline
@@ -44,16 +95,25 @@ impl TransformationPipeline {
                 continue;
             }
 
+            uses_map |= name.eq_ignore_ascii_case("urlDecodeUni");
             let t = create_transformation_with_unicode_map(name, unicode_map)?;
             transformations.push(t);
         }
 
-        Ok(Self { transformations })
+        Ok(Self {
+            transformations,
+            unicode_map: unicode_map
+                .filter(|_| uses_map)
+                .map_or(0, |map| Arc::as_ptr(map) as usize),
+            id: 0,
+        })
     }
 
     /// Add a transformation to the pipeline.
     pub fn add(&mut self, transformation: Arc<dyn Transformation>) {
         self.transformations.push(transformation);
+        // Another chain now, which no ruleset numbered.
+        self.id = 0;
     }
 
     /// Apply all transformations in sequence.

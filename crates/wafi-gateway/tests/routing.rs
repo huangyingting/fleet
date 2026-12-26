@@ -6,16 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::{KeyPair, RsaKeyPair};
-use axum::Json;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use wafi_auth::config::{AuthConfig, Entra, OAuth};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
+use wafi_http::router::Json;
 use wafi_llm::config::{
     LlmConfig, ModelRoute, Provider, ProviderAuth, StaticPool, Strategy, Target,
 };
@@ -34,17 +32,10 @@ struct Config {
 const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 const AUDIENCE: &str = "https://cognitiveservices.azure.com";
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -60,7 +51,11 @@ async fn mock_backend(model: &str, node: &str) -> SocketAddr {
         max_running: 16,
         node_id: node.into(),
     };
-    serve(wafi_mock_llm::router(MockState::new(args, None))).await
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = wafi_mock_llm::router(MockState::new(args, None));
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
+    addr
 }
 
 /// An external OpenAI-compatible provider. Requires `api-key: pk`; answers
@@ -90,7 +85,11 @@ async fn mock_provider(log: Arc<Mutex<ProviderLog>>) -> SocketAddr {
             .into_response()
         }
     };
-    serve(axum::Router::new().route("/v1/chat/completions", axum::routing::post(handler))).await
+    serve(
+        wafi_http::router::Router::new()
+            .route("/v1/chat/completions", wafi_http::router::post(handler)),
+    )
+    .await
 }
 
 struct Issuer {
@@ -106,9 +105,9 @@ impl Issuer {
 
     async fn jwks_url(&self) -> String {
         let jwks = self.jwks();
-        let addr = serve(axum::Router::new().route(
+        let addr = serve(wafi_http::router::Router::new().route(
             "/keys",
-            axum::routing::get(move || async move { Json(jwks) }),
+            wafi_http::router::get(move || async move { Json(jwks) }),
         ))
         .await;
         format!("http://{addr}/keys")
@@ -125,14 +124,16 @@ impl Issuer {
     fn jwks(&self) -> Value {
         let public = aws_lc_rs::rsa::PublicKeyComponents::<Vec<u8>>::from(self.key.public_key());
         json!({"keys": [{"kty": "RSA", "kid": "k1",
-            "n": URL_SAFE_NO_PAD.encode(&public.n), "e": URL_SAFE_NO_PAD.encode(&public.e)}]})
+            "n": wafi_common::base64::encode_url(&public.n), "e": wafi_common::base64::encode_url(&public.e)}]})
     }
 
     fn sign(&self, claims: &Value) -> String {
         let input = format!(
             "{}.{}",
-            URL_SAFE_NO_PAD.encode(json!({"alg": "RS256", "kid": "k1", "typ": "JWT"}).to_string()),
-            URL_SAFE_NO_PAD.encode(claims.to_string())
+            wafi_common::base64::encode_url(
+                json!({"alg": "RS256", "kid": "k1", "typ": "JWT"}).to_string()
+            ),
+            wafi_common::base64::encode_url(claims.to_string())
         );
         let mut sig = vec![0; self.key.public_modulus_len()];
         self.key
@@ -143,7 +144,7 @@ impl Issuer {
                 &mut sig,
             )
             .unwrap();
-        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
+        format!("{input}.{}", wafi_common::base64::encode_url(sig))
     }
 }
 
@@ -485,9 +486,9 @@ async fn managed_identity_tokens_are_fetched_once_and_sent() {
     // Fake instance metadata service: counts token requests.
     let imds_calls = Arc::new(AtomicUsize::new(0));
     let calls = imds_calls.clone();
-    let imds = serve(axum::Router::new().route(
+    let imds = serve(wafi_http::router::Router::new().route(
         "/token",
-        axum::routing::get(move |headers: HeaderMap| {
+        wafi_http::router::get(move |headers: HeaderMap| {
             let calls = calls.clone();
             async move {
                 assert_eq!(headers.get("metadata").unwrap(), "true");
@@ -503,9 +504,9 @@ async fn managed_identity_tokens_are_fetched_once_and_sent() {
     // Provider that only accepts the managed identity token.
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen2 = seen.clone();
-    let provider_addr = serve(axum::Router::new().route(
+    let provider_addr = serve(wafi_http::router::Router::new().route(
         "/v1/chat/completions",
-        axum::routing::post(move |headers: HeaderMap| {
+        wafi_http::router::post(move |headers: HeaderMap| {
             let seen = seen2.clone();
             async move {
                 let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -563,18 +564,18 @@ async fn any_oauth_provider_authenticates_by_jwt_or_introspection() {
         json!({"issuer": base, "jwks_uri": format!("{base}/keys")}),
         issuer.jwks(),
     );
-    let idp = axum::Router::new()
+    let idp = wafi_http::router::Router::new()
         .route(
             "/.well-known/openid-configuration",
-            axum::routing::get(move || async move { Json(discovery) }),
+            wafi_http::router::get(move || async move { Json(discovery) }),
         )
         .route(
             "/keys",
-            axum::routing::get(move || async move { Json(jwks) }),
+            wafi_http::router::get(move || async move { Json(jwks) }),
         )
         .route(
             "/introspect",
-            axum::routing::post(|body: String| async move {
+            wafi_http::router::post(|body: String| async move {
                 Json(if body.contains("token=opaque-good") {
                     json!({"active": true, "sub": "svc-7", "aud": "api://wafi"})
                 } else {
@@ -582,7 +583,7 @@ async fn any_oauth_provider_authenticates_by_jwt_or_introspection() {
                 })
             }),
         );
-    tokio::spawn(async move { axum::serve(listener, idp).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, idp).await.unwrap() });
     let secret = std::env::temp_dir().join(format!("wafi-oauth-secret-{}", fastrand_id()));
     std::fs::write(&secret, "s3cret").unwrap();
     let oauth = |text: String| -> OAuth { toml::from_str(&text).unwrap() };

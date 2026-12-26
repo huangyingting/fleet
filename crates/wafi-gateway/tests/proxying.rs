@@ -9,29 +9,22 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::Path as UrlPath;
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
-use axum::response::IntoResponse;
-use axum::routing::{any, post};
-use axum::{Json, Router};
+use http::{HeaderMap, Method, StatusCode, Uri};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_core::config::Config;
 use wafi_core::{admin_router, public_router};
 use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
+use wafi_http::router::Path as UrlPath;
+use wafi_http::router::{Json, Router};
+use wafi_http::router::{any, post};
 
 async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -101,8 +94,9 @@ async fn gateway(sites: &str) -> Gw {
     let config = Config::parse(&text).unwrap();
     config.validate().unwrap();
     let (entry, secret) = new_key("caller", 1_000, 1_000_000, 64, None);
-    let gw =
-        build(Settings::from_config(config, KeyStore::from_entries(vec![entry])).unwrap()).unwrap();
+    let mut settings = Settings::from_config(config, KeyStore::from_entries(vec![entry])).unwrap();
+    settings.admin_token = "admin".into();
+    let gw = build(settings).unwrap();
     gw.app.spawn_maintenance();
     let admin = serve(admin_router(gw.clone())).await;
     let addr = serve(public_router(gw)).await;
@@ -818,7 +812,7 @@ fn pki() -> Pki {
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };
-    let dir = std::env::temp_dir().join(format!("wafi-mtls-{}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("wafi-mtls-{}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let write = |name: &str, content: &str| {
         let path = dir.join(name);
@@ -1019,14 +1013,10 @@ upstreams = ["http://{up}"]
     assert_eq!(status, 200);
     assert!(!alt_svc, "no HTTP/3 for sites with client certificates");
     let leaf = {
-        use base64::Engine;
         use rustls::pki_types::CertificateDer;
         use rustls::pki_types::pem::PemObject;
         let der = CertificateDer::from_pem_slice(pki.client.0.as_bytes()).unwrap();
-        format!(
-            ":{}:",
-            base64::engine::general_purpose::STANDARD.encode(&der)
-        )
+        format!(":{}:", wafi_common::base64::encode(&der))
     };
     assert_eq!(body["headers"]["client-cert"], json!([leaf]));
     // Without one: refused; with one from no known CA: no handshake.
@@ -1063,4 +1053,66 @@ upstreams = ["http://{up}"]
         (false, 421)
     );
     std::fs::remove_dir_all(&pki.dir).unwrap();
+}
+
+#[tokio::test]
+async fn pass6_response_header_rules_apply_before_cache_and_mtls_not_shared() {
+    wafi_gateway::install();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let up = serve(Router::new().fallback(move || {
+        let hits = hits_clone.clone();
+        async move {
+            let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
+            (
+                [(http::header::CACHE_CONTROL, "public, max-age=60")],
+                format!("resp-{n}"),
+            )
+        }
+    }))
+    .await;
+
+    let text = format!(
+        r#"
+admin_token_file = "/unused"
+keys_file = "/unused"
+
+[[sites]]
+hosts = ["priv-rule.test"]
+kind = "proxy"
+upstreams = ["http://{up}"]
+cache = {{ max_bytes = 1048576, max_entry_bytes = 65536, default_ttl_secs = 60 }}
+[sites.headers.response]
+set = {{ "Cache-Control" = "private, no-store" }}
+"#
+    );
+    let config = Config::parse(&text).unwrap();
+    config.validate().unwrap();
+    let gw = build(Settings::from_config(config, KeyStore::from_entries(vec![])).unwrap()).unwrap();
+    let addr = serve(public_router(gw)).await;
+    let client = reqwest::Client::new();
+
+    let r1 = client
+        .get(format!("http://{addr}/account"))
+        .header("host", "priv-rule.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.headers()["cache-control"], "private, no-store");
+    let b1 = r1.text().await.unwrap();
+
+    let r2 = client
+        .get(format!("http://{addr}/account"))
+        .header("host", "priv-rule.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let b2 = r2.text().await.unwrap();
+    assert_ne!(
+        b1, b2,
+        "site response Cache-Control: private, no-store must prevent caching"
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
 }

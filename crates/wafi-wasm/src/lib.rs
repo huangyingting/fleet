@@ -25,12 +25,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use axum::body::{Body, Bytes};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
-use axum::response::Response;
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use wafi_common::metrics::{
+    HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
+};
 use wafi_core::App;
 use wafi_core::config::Config;
 use wafi_core::ext::{
@@ -39,6 +41,8 @@ use wafi_core::ext::{
 };
 use wafi_core::security::policy::Policy;
 use wafi_core::sites::Site;
+use wafi_http::Body;
+use wafi_http::router::Response;
 use wasmtime::{Engine, InstancePre};
 
 use crate::abi::Pairs;
@@ -119,11 +123,8 @@ impl PluginConfig {
             self.name
         );
         for (name, url) in &self.upstreams {
-            ensure!(
-                url.starts_with("http://") || url.starts_with("https://"),
-                "plugin {}: upstream {name} must be an http(s) URL",
-                self.name
-            );
+            validate_upstream_url(url)
+                .map_err(|e| anyhow!("plugin {}: upstream {name} invalid URL: {e}", self.name))?;
         }
         ensure!(
             (1..=4096).contains(&self.max_memory_mb),
@@ -148,7 +149,7 @@ impl PluginConfig {
         let bytes = std::fs::read(&self.file)
             .with_context(|| format!("plugin {}: reading {}", self.name, self.file.display()))?;
         if let Some(expected) = &self.sha256 {
-            let actual = hex::encode(Sha256::digest(&bytes));
+            let actual = wafi_common::hex::encode(Sha256::digest(&bytes));
             ensure!(
                 actual.eq_ignore_ascii_case(expected.trim()),
                 "plugin {}: {} has SHA-256 {actual}, not {expected}",
@@ -278,24 +279,24 @@ fn engine() -> anyhow::Result<Engine> {
 }
 
 fn metrics_for_check() -> vm::PluginMetrics {
-    plugin_metrics(&prometheus::Registry::new())
+    plugin_metrics(&Registry::new())
 }
 
-fn plugin_metrics(registry: &prometheus::Registry) -> vm::PluginMetrics {
+fn plugin_metrics(registry: &Registry) -> vm::PluginMetrics {
     let labels = &["plugin", "name"];
     let metrics = vm::PluginMetrics {
-        counters: prometheus::IntCounterVec::new(
-            prometheus::Opts::new("plugin_counter_total", "Counters defined by plugins"),
+        counters: IntCounterVec::new(
+            Opts::new("plugin_counter_total", "Counters defined by plugins"),
             labels,
         )
         .unwrap(),
-        gauges: prometheus::IntGaugeVec::new(
-            prometheus::Opts::new("plugin_gauge", "Gauges defined by plugins"),
+        gauges: IntGaugeVec::new(
+            Opts::new("plugin_gauge", "Gauges defined by plugins"),
             labels,
         )
         .unwrap(),
-        histograms: prometheus::HistogramVec::new(
-            prometheus::HistogramOpts::new("plugin_histogram", "Histograms defined by plugins"),
+        histograms: HistogramVec::new(
+            HistogramOpts::new("plugin_histogram", "Histograms defined by plugins"),
             labels,
         )
         .unwrap(),
@@ -388,11 +389,10 @@ impl Extension for Wasm {
             tokio::spawn(async move {
                 while let Some((slot, generation, event)) = events.recv().await {
                     let sink = plugin.root_sink(slot, generation);
-                    let delivered = plugin.with(slot, generation, |vm| {
+                    let delivered = plugin.with_root(slot, generation, |vm| {
                         let root = vm.root;
                         deliver(vm, root, event)?;
-                        start_ops(vm, root, &plugin.client, &sink);
-                        Ok(())
+                        Ok(start_ops(vm, root, &plugin.client, &sink))
                     });
                     if let Err(e) = delivered {
                         tracing::debug!(plugin = %plugin.shared.name, error = %format!("{e:#}"), "answer for a replaced instance dropped");
@@ -422,7 +422,8 @@ impl Extension for Wasm {
                             }
                             let root = slot.vm.root;
                             let sink = plugin.root_sink(i, slot.generation);
-                            start_ops(&mut slot.vm, root, &plugin.client, &sink);
+                            let handles = start_ops(&mut slot.vm, root, &plugin.client, &sink);
+                            slot.track_root_ops(handles);
                         }
                     }
                 }
@@ -436,6 +437,26 @@ impl Extension for Wasm {
 struct Slot {
     vm: Vm,
     generation: u64,
+    root_tasks: Vec<AbortHandle>,
+}
+
+impl Slot {
+    fn track_root_ops(&mut self, handles: Vec<AbortHandle>) {
+        self.root_tasks.retain(|h| !h.is_finished());
+        self.root_tasks.extend(handles);
+    }
+
+    fn abort_root_ops(&mut self) {
+        for h in self.root_tasks.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.abort_root_ops();
+    }
 }
 
 pub struct Plugin {
@@ -445,7 +466,7 @@ pub struct Plugin {
     slots: Vec<Mutex<Slot>>,
     next: AtomicUsize,
     generations: AtomicU64,
-    client: reqwest::Client,
+    client: wafi_http::client::Client,
     size: usize,
     /// Answers for root contexts, tagged with their instance.
     root_tx: mpsc::UnboundedSender<(usize, u64, Event)>,
@@ -479,6 +500,10 @@ impl Plugin {
             .instantiate_pre(&module)
             .map_err(|e| anyhow!("{e:#}"))
             .with_context(|| format!("plugin {}", config.name))?;
+        for (name, url) in &config.upstreams {
+            validate_upstream_url(url)
+                .map_err(|e| anyhow!("plugin {}: upstream {name} invalid URL: {e}", config.name))?;
+        }
         let shared = Shared::new(
             config.name.clone(),
             PluginConfig::bytes(&config.configuration),
@@ -488,9 +513,10 @@ impl Plugin {
             Duration::from_millis(config.timeout_ms),
             metrics,
         );
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = wafi_http::client::Client::builder()
+            .redirect(wafi_http::client::Redirect::none())
             .no_proxy()
+            .dns_resolver(Arc::new(wafi_core::SafeBackendDnsResolver))
             .build()?;
         let (root_tx, root_events) = mpsc::unbounded_channel();
         let mut slots = Vec::with_capacity(instances);
@@ -498,8 +524,12 @@ impl Plugin {
             let mut vm = Vm::new(&pre, shared.clone())
                 .with_context(|| format!("plugin {}: starting", config.name))?;
             let root = vm.root;
-            start_ops(&mut vm, root, &client, &tagged(&root_tx, i, 0));
-            slots.push(Mutex::new(Slot { vm, generation: 0 }));
+            let root_tasks = start_ops(&mut vm, root, &client, &tagged(&root_tx, i, 0));
+            slots.push(Mutex::new(Slot {
+                vm,
+                generation: 0,
+                root_tasks,
+            }));
         }
         Ok(Self {
             config: config.clone(),
@@ -521,15 +551,17 @@ impl Plugin {
 
     /// A fresh instance for a poisoned one.
     fn replace(&self, i: usize, slot: &mut Slot) -> anyhow::Result<()> {
+        slot.abort_root_ops();
         slot.vm = Vm::new(&self.pre, self.shared.clone())?;
         slot.generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         let root = slot.vm.root;
-        start_ops(
+        let handles = start_ops(
             &mut slot.vm,
             root,
             &self.client,
             &self.root_sink(i, slot.generation),
         );
+        slot.track_root_ops(handles);
         tracing::warn!(plugin = %self.shared.name, "plugin instance replaced after a failure");
         Ok(())
     }
@@ -551,6 +583,27 @@ impl Plugin {
             "the plugin instance serving this request failed"
         );
         f(&mut slot.vm)
+    }
+
+    /// Run a root-context callback and retain any newly spawned background
+    /// task handles on the slot so `replace()`/`Drop` aborts them.
+    fn with_root(
+        &self,
+        i: usize,
+        generation: u64,
+        f: impl FnOnce(&mut Vm) -> anyhow::Result<Vec<AbortHandle>>,
+    ) -> anyhow::Result<()> {
+        let mut slot = self.slots[i].lock().unwrap_or_else(|e| e.into_inner());
+        if slot.vm.poisoned {
+            self.replace(i, &mut slot)?;
+        }
+        ensure!(
+            slot.generation == generation,
+            "the plugin instance serving this request failed"
+        );
+        let handles = f(&mut slot.vm)?;
+        slot.track_root_ops(handles);
+        Ok(())
     }
 }
 
@@ -748,7 +801,7 @@ impl WasmStream {
 impl FilterStream for WasmStream {
     fn request<'a>(
         &'a mut self,
-        parts: &'a mut axum::http::request::Parts,
+        parts: &'a mut http::request::Parts,
         body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
         Box::pin(async move {
@@ -764,7 +817,7 @@ impl FilterStream for WasmStream {
 
     fn response<'a>(
         &'a mut self,
-        parts: &'a mut axum::http::response::Parts,
+        parts: &'a mut http::response::Parts,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
         Box::pin(async move {
             if self.failed {
@@ -802,13 +855,17 @@ impl FilterStream for WasmStream {
 impl WasmStream {
     async fn request_phases(
         &mut self,
-        parts: &mut axum::http::request::Parts,
+        parts: &mut http::request::Parts,
         body: Option<&mut Bytes>,
     ) -> anyhow::Result<Option<Response>> {
         let pairs = request_pairs(parts, self.scheme);
         let count = pairs.len() as i32;
         let has_body = body.as_ref().is_some_and(|b| !b.is_empty())
-            || (body.is_none() && declares_body(&parts.headers));
+            || (body.is_none()
+                && parts
+                    .extensions
+                    .get::<wafi_core::ext::RequestHasBody>()
+                    .map_or_else(|| declares_body(&parts.headers), |r| r.0));
         let protocol = format!("{:?}", parts.version);
         self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
@@ -858,7 +915,7 @@ impl WasmStream {
 
     async fn response_headers(
         &mut self,
-        parts: &mut axum::http::response::Parts,
+        parts: &mut http::response::Parts,
     ) -> anyhow::Result<Option<Response>> {
         let mut pairs: Pairs = vec![(":status".into(), parts.status.as_str().as_bytes().to_vec())];
         pairs.extend(header_pairs(&parts.headers));
@@ -867,7 +924,7 @@ impl WasmStream {
         let end_of_stream = !self.d.plugin.config.response_body
             && parts
                 .headers
-                .get(axum::http::header::CONTENT_LENGTH)
+                .get(http::header::CONTENT_LENGTH)
                 .is_some_and(|v| v.as_bytes() == b"0");
         self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
@@ -1147,7 +1204,12 @@ fn tagged(tx: &mpsc::UnboundedSender<(usize, u64, Event)>, slot: usize, generati
 
 /// Start the calls a callback of `ctx` asked for; their answers go to
 /// `sink`.
-fn start_ops(vm: &mut Vm, ctx: u32, client: &reqwest::Client, sink: &Sink) -> Vec<AbortHandle> {
+fn start_ops(
+    vm: &mut Vm,
+    ctx: u32,
+    client: &wafi_http::client::Client,
+    sink: &Sink,
+) -> Vec<AbortHandle> {
     let ops = vm
         .ctx(ctx)
         .map(|c| std::mem::take(&mut c.ops))
@@ -1163,11 +1225,12 @@ fn start_ops(vm: &mut Vm, ctx: u32, client: &reqwest::Client, sink: &Sink) -> Ve
         .map(|op| {
             let sink = sink.clone();
             match op {
-                Op::Http(call) => {
+                Op::Http { call, guard } => {
                     let client = client.clone();
                     let token = call.token;
                     runtime
                         .spawn(async move {
+                            let _guard = guard;
                             let response = execute(&client, call).await;
                             sink(Event::Http { token, response });
                         })
@@ -1177,10 +1240,16 @@ fn start_ops(vm: &mut Vm, ctx: u32, client: &reqwest::Client, sink: &Sink) -> Ve
                     token,
                     request,
                     sends,
+                    cancel,
+                    guard,
                 } => runtime
-                    .spawn(grpc::call(request, sends, move |event| {
-                        sink(Event::Grpc { token, event })
-                    }))
+                    .spawn(async move {
+                        let _guard = guard;
+                        grpc::call(request, sends, cancel, move |event| {
+                            sink(Event::Grpc { token, event })
+                        })
+                        .await;
+                    })
                     .abort_handle(),
             }
         })
@@ -1247,6 +1316,7 @@ fn deliver(vm: &mut Vm, ctx: u32, event: Event) -> anyhow::Result<()> {
                     c.open.remove(&token);
                     let received = c.unary.remove(&token).flatten();
                     vm.store.data_mut().grpc_streams.remove(&token);
+                    vm.store.data_mut().unary_cancels.remove(&token);
                     let c = vm.ctx(ctx).expect("checked");
                     match received {
                         Some(body) if code == 0 => {
@@ -1271,9 +1341,9 @@ fn deliver(vm: &mut Vm, ctx: u32, event: Event) -> anyhow::Result<()> {
 }
 
 fn declares_body(headers: &HeaderMap) -> bool {
-    headers.contains_key(axum::http::header::TRANSFER_ENCODING)
+    headers.contains_key(http::header::TRANSFER_ENCODING)
         || headers
-            .get(axum::http::header::CONTENT_LENGTH)
+            .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .is_some_and(|n| n > 0)
@@ -1287,7 +1357,7 @@ fn header_pairs(headers: &HeaderMap) -> Pairs {
 }
 
 /// Headers as plugins expect them: pseudo-headers first.
-fn request_pairs(parts: &axum::http::request::Parts, scheme: &str) -> Pairs {
+fn request_pairs(parts: &http::request::Parts, scheme: &str) -> Pairs {
     let path = parts
         .uri
         .path_and_query()
@@ -1301,7 +1371,7 @@ fn request_pairs(parts: &axum::http::request::Parts, scheme: &str) -> Pairs {
         .or_else(|| {
             parts
                 .headers
-                .get(axum::http::header::HOST)
+                .get(http::header::HOST)
                 .map(|h| h.as_bytes().to_vec())
         })
         .unwrap_or_default();
@@ -1334,7 +1404,7 @@ fn pseudo<'a>(pairs: &'a Pairs, name: &str) -> Option<&'a [u8]> {
         .map(|(_, v)| v.as_slice())
 }
 
-fn apply_request(parts: &mut axum::http::request::Parts, pairs: &Pairs) -> anyhow::Result<()> {
+fn apply_request(parts: &mut http::request::Parts, pairs: &Pairs) -> anyhow::Result<()> {
     if let Some(method) = pseudo(pairs, ":method") {
         parts.method = Method::from_bytes(method).context("the plugin set an invalid :method")?;
     }
@@ -1350,10 +1420,10 @@ fn apply_request(parts: &mut axum::http::request::Parts, pairs: &Pairs) -> anyho
     let mut headers = build_headers(pairs)?;
     if let Some(authority) = pseudo(pairs, ":authority")
         && !authority.is_empty()
-        && !headers.contains_key(axum::http::header::HOST)
+        && !headers.contains_key(http::header::HOST)
     {
         headers.insert(
-            axum::http::header::HOST,
+            http::header::HOST,
             HeaderValue::from_bytes(authority).context(":authority")?,
         );
     }
@@ -1368,7 +1438,7 @@ fn bail_if_not_origin_form(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn apply_response(parts: &mut axum::http::response::Parts, pairs: &Pairs) -> anyhow::Result<()> {
+fn apply_response(parts: &mut http::response::Parts, pairs: &Pairs) -> anyhow::Result<()> {
     if let Some(code) = pseudo(pairs, ":status") {
         let code: u16 = std::str::from_utf8(code)
             .ok()
@@ -1395,31 +1465,168 @@ fn local_response(local: vm::Local) -> Response {
     response
 }
 
+/// Validate a configured plugin upstream base URL using WHATWG URL parsing,
+/// rejecting userinfo, port 0, query/fragment, cloud metadata hosts, and
+/// forbidden backend IP ranges.
+pub(crate) fn validate_upstream_url(raw: &str) -> anyhow::Result<wafi_http::url::Url> {
+    let parsed =
+        wafi_http::url::Url::parse(raw).map_err(|e| anyhow!("invalid http(s) URL: {e}"))?;
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "upstream URL must not contain userinfo"
+    );
+    ensure!(parsed.port() != Some(0), "upstream URL has invalid port 0");
+    ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "upstream URL must not contain query or fragment"
+    );
+    match parsed.host() {
+        wafi_http::url::Host::Domain(d) => ensure!(
+            !wafi_core::is_forbidden_metadata_host(d),
+            "upstream URL cannot target metadata host {d}"
+        ),
+        wafi_http::url::Host::Ipv4(v4) => ensure!(
+            !wafi_core::is_forbidden_backend_ip(std::net::IpAddr::V4(*v4)),
+            "upstream URL cannot target forbidden IP {v4}"
+        ),
+        wafi_http::url::Host::Ipv6(v6) => ensure!(
+            !wafi_core::is_forbidden_backend_ip(std::net::IpAddr::V6(*v6)),
+            "upstream URL cannot target forbidden IP {v6}"
+        ),
+    }
+    Ok(parsed)
+}
+
+fn percent_decode_segment(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_unsafe_path_segments(path: &str) -> bool {
+    let path_only = path.split('?').next().unwrap_or(path);
+    if path_only.contains(';') {
+        return true;
+    }
+    // Check raw segments and up to 4 iterative percent-decoding passes so
+    // double-encoded traversal (`%252e%252e`), matrix params (`..;`, `%3b`),
+    // slashes (`%2f`, `%5c`), and control bytes cannot escape the upstream
+    // base path prefix.
+    let mut current = path_only.to_string();
+    for _ in 0..4 {
+        for seg in current.split('/') {
+            if seg == ".."
+                || seg == "."
+                || seg.contains('\\')
+                || seg.contains(';')
+                || seg.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return true;
+            }
+            let decoded_seg = percent_decode_segment(seg);
+            if decoded_seg == ".."
+                || decoded_seg == "."
+                || decoded_seg.contains('\\')
+                || decoded_seg.contains('/')
+                || decoded_seg.contains(';')
+                || decoded_seg.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return true;
+            }
+        }
+        let next = percent_decode_segment(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    false
+}
+
+fn is_forbidden_plugin_call_header(name: &HeaderName) -> bool {
+    *name == http::header::HOST
+        || *name == http::header::CONTENT_LENGTH
+        || *name == http::header::TRANSFER_ENCODING
+        || *name == http::header::CONNECTION
+        || *name == http::header::TE
+        || *name == http::header::TRAILER
+        || *name == http::header::UPGRADE
+        || *name == http::header::PROXY_AUTHENTICATE
+        || *name == http::header::PROXY_AUTHORIZATION
+        || name.as_str().eq_ignore_ascii_case("keep-alive")
+        || name.as_str().eq_ignore_ascii_case("proxy-connection")
+}
+
 /// Make a call a plugin dispatched. Its path must be a path: the plugin
 /// chooses the path, never the host.
-async fn execute(client: &reqwest::Client, call: Call) -> CallResponse {
+async fn execute(client: &wafi_http::client::Client, call: Call) -> CallResponse {
     let method = pseudo(&call.headers, ":method").unwrap_or(b"GET").to_vec();
     let path = pseudo(&call.headers, ":path").unwrap_or(b"/").to_vec();
     let Ok(path) = String::from_utf8(path) else {
         return CallResponse::default();
     };
-    if !path.starts_with('/') || path.starts_with("//") {
-        tracing::warn!(%path, "plugin call refused: not a path");
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.contains('#')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || has_unsafe_path_segments(&path)
+    {
+        tracing::warn!(%path, "plugin call refused: unsafe path");
         return CallResponse::default();
     }
     let Ok(method) = Method::from_bytes(&method) else {
         return CallResponse::default();
     };
-    let url = format!("{}{path}", call.base.trim_end_matches('/'));
+    let Ok(base_url) = validate_upstream_url(&call.base) else {
+        tracing::warn!("plugin call refused: invalid upstream base URL");
+        return CallResponse::default();
+    };
+    let joined = format!("{}{path}", base_url.to_string().trim_end_matches('/'));
+    let Ok(final_url) = wafi_http::url::Url::parse(&joined) else {
+        tracing::warn!(%path, "plugin call refused: malformed final URL");
+        return CallResponse::default();
+    };
+    let base_prefix = base_url.path().trim_end_matches('/');
+    let prefix_ok = base_prefix.is_empty()
+        || final_url.path() == base_prefix
+        || final_url.path().starts_with(&format!("{base_prefix}/"));
+    if final_url.scheme() != base_url.scheme()
+        || final_url.host() != base_url.host()
+        || final_url.port_or_known_default() != base_url.port_or_known_default()
+        || !final_url.username().is_empty()
+        || final_url.password().is_some()
+        || !prefix_ok
+    {
+        tracing::warn!(%path, "plugin call refused: escaped configured upstream scope");
+        return CallResponse::default();
+    }
     let mut request = client
-        .request(method, url)
+        .request(method, final_url.to_string())
         .timeout(call.timeout)
         .body(call.body);
     for (k, v) in call.headers.iter().filter(|(k, _)| !k.starts_with(':')) {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_bytes(v),
-        ) {
+        ) && !is_forbidden_plugin_call_header(&name)
+        {
             request = request.header(name, value);
         }
     }
@@ -1448,4 +1655,65 @@ async fn execute(client: &reqwest::Client, call: Call) -> CallResponse {
 pub fn load_for_check(config: &PluginConfig) -> anyhow::Result<()> {
     config.validate()?;
     Plugin::load(&engine()?, config, metrics_for_check(), 1).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_url_validation_rejects_ssrf_and_smuggling() {
+        assert!(validate_upstream_url("https://api.example.com/v1").is_ok());
+        assert!(validate_upstream_url("http://10.0.0.10:8080/auth").is_ok());
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com:0/v1",
+            "https://api.example.com/v1?x=1",
+            "https://api.example.com/v1#frag",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_upstream_url(bad).is_err(),
+                "expected upstream URL rejection: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_path_and_header_guards_block_escape_and_smuggling() {
+        assert!(!has_unsafe_path_segments("/v1/check?a=1"));
+        for bad in [
+            "/../admin",
+            "/v1/%2e%2e/admin",
+            "/v1/%2fadmin",
+            "/v1/%5cadmin",
+            "/v1/./admin",
+            "/v1/..;/admin",
+            "/v1/foo;bar/admin",
+            "/v1/%3b/admin",
+            "/v1/%252e%252e/admin",
+            "/v1/%25252e%25252e/admin",
+            "/v1/%252fadmin",
+            "/v1/a%09b",
+        ] {
+            assert!(
+                has_unsafe_path_segments(bad),
+                "expected unsafe path segment detection: {bad}"
+            );
+        }
+        assert!(is_forbidden_plugin_call_header(&HeaderName::from_static(
+            "host"
+        )));
+        assert!(is_forbidden_plugin_call_header(&HeaderName::from_static(
+            "transfer-encoding"
+        )));
+        assert!(is_forbidden_plugin_call_header(&HeaderName::from_static(
+            "content-length"
+        )));
+        assert!(!is_forbidden_plugin_call_header(&HeaderName::from_static(
+            "authorization"
+        )));
+    }
 }
