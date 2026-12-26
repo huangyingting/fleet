@@ -95,7 +95,7 @@ pub(crate) fn validate_auth_url(raw: &str, label: &str) -> anyhow::Result<wafi_h
         }
     };
     ensure!(
-        parsed.scheme() == "https" || is_loopback,
+        parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback),
         "{label} must be https (or http on loopback)"
     );
     Ok(parsed)

@@ -2792,3 +2792,307 @@ async fn pass22_partial_tool_numbers_multipart_input_quad_fail_closed_and_stream
         assert_eq!(out, "contact [REDACTED:email] done");
     }
 }
+
+/// 11. Generative combinatorial split-discovery & benign-stream property matrix:
+///     Systematically generates 2-, 3-, and 4-way secret splits across multiple
+///     secret classes, surface combinations (input + non-stream output +
+///     streaming output), arrival orders (forward/reverse), JSON/Unicode escapes,
+///     and >512B benign padding, verifying zero secret leakage AND zero false
+///     stops on benign single-bucket `Mode::Redact` streams across model names.
+#[tokio::test]
+async fn combinatorial_cross_surface_split_and_benign_stream_discovery_matrix() {
+    let guard = full_guard();
+    let imds = wafi_http::client::Client::new();
+
+    // Representative secrets spanning short, medium, long (>96B), multiline PEM,
+    // and numeric-bridged token formats.
+    let azure_key = format!("AccountKey={}A==", "Z".repeat(85)); // 99B (>96B)
+    let github_pat = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let aws_key = "AKIAIOSFODNN7EXAMPLE".to_string();
+    let anthropic_key = format!(
+        "sk-ant-api03-{}",
+        "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2yZ3aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX5yZ6aB7cD8eF9gH0iJ1kL2"
+    );
+
+    fn split_k(s: &str, k: usize) -> Vec<&str> {
+        let len = s.len();
+        let mut out = Vec::with_capacity(k);
+        let mut start = 0;
+        for i in 1..=k {
+            let end = if i == k { len } else { (len * i) / k };
+            out.push(&s[start..end]);
+            start = end;
+        }
+        out
+    }
+
+    // --- A. Streaming output surface-pair matrix: (secret × surface_a × surface_b × order) ---
+    #[derive(Clone, Copy, Debug)]
+    enum StreamSurface {
+        PinnedId,
+        PinnedModel,
+        Content,
+        Reasoning,
+        Thinking,
+        Refusal,
+        ToolArgsPlain,
+        ToolArgsEscaped,
+        CustomToolInput,
+        ExtraTopLevel,
+        SecondChoiceContent,
+    }
+
+    fn make_chunk(
+        surface: StreamSurface,
+        piece: &str,
+        pinned_id: &str,
+        pinned_model: &str,
+        finish: Option<&str>,
+    ) -> Value {
+        let mut chunk = json!({
+            "id": pinned_id,
+            "model": pinned_model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish
+            }]
+        });
+        match surface {
+            StreamSurface::PinnedId => {
+                chunk["id"] = Value::String(piece.to_string());
+            }
+            StreamSurface::PinnedModel => {
+                chunk["model"] = Value::String(piece.to_string());
+            }
+            StreamSurface::Content => {
+                chunk["choices"][0]["delta"]["content"] = Value::String(piece.to_string());
+            }
+            StreamSurface::Reasoning => {
+                chunk["choices"][0]["delta"]["reasoning_content"] =
+                    Value::String(piece.to_string());
+            }
+            StreamSurface::Thinking => {
+                chunk["choices"][0]["delta"]["thinking"] = Value::String(piece.to_string());
+            }
+            StreamSurface::Refusal => {
+                chunk["choices"][0]["delta"]["refusal"] = Value::String(piece.to_string());
+            }
+            StreamSurface::ToolArgsPlain => {
+                let args = serde_json::to_string(&json!({"v": piece})).unwrap();
+                chunk["choices"][0]["delta"]["tool_calls"] = json!([{
+                    "index": 0,
+                    "function": {"name": "fn", "arguments": args}
+                }]);
+            }
+            StreamSurface::ToolArgsEscaped => {
+                let escaped = escape_ascii_as_unicode_json(piece);
+                let args = format!(r#"{{"v":"{escaped}"}}"#);
+                chunk["choices"][0]["delta"]["tool_calls"] = json!([{
+                    "index": 0,
+                    "function": {"name": "fn", "arguments": args}
+                }]);
+            }
+            StreamSurface::CustomToolInput => {
+                let args = serde_json::to_string(&json!({"v": piece})).unwrap();
+                chunk["choices"][0]["delta"]["tool_calls"] = json!([{
+                    "index": 0,
+                    "type": "custom",
+                    "custom": {"name": "fn", "input": args}
+                }]);
+            }
+            StreamSurface::ExtraTopLevel => {
+                chunk["extra_trace"] = Value::String(piece.to_string());
+            }
+            StreamSurface::SecondChoiceContent => {
+                chunk["choices"][0]["index"] = json!(1);
+                chunk["choices"][0]["delta"]["content"] = Value::String(piece.to_string());
+            }
+        }
+        chunk
+    }
+
+    let surface_pairs = [
+        (StreamSurface::PinnedId, StreamSurface::Content),
+        (StreamSurface::PinnedModel, StreamSurface::Reasoning),
+        (StreamSurface::Content, StreamSurface::Reasoning),
+        (StreamSurface::Thinking, StreamSurface::Refusal),
+        (StreamSurface::ToolArgsPlain, StreamSurface::Content),
+        (StreamSurface::ToolArgsEscaped, StreamSurface::Reasoning),
+        (StreamSurface::CustomToolInput, StreamSurface::Content),
+        (StreamSurface::ExtraTopLevel, StreamSurface::ToolArgsPlain),
+        (StreamSurface::Content, StreamSurface::SecondChoiceContent),
+    ];
+
+    for (secret_name, secret) in [
+        ("aws", aws_key.as_str()),
+        ("github", github_pat.as_str()),
+        ("azure_99B", azure_key.as_str()),
+        ("anthropic", anthropic_key.as_str()),
+    ] {
+        let parts = split_k(secret, 2);
+        let tail_check = &parts[1][..parts[1].len().min(8)];
+        for &(s1, s2) in &surface_pairs {
+            for reverse in [false, true] {
+                let mut filter = guard.stream_filter(true).unwrap();
+                let (c1_spec, c2_spec) = if !reverse {
+                    ((s1, parts[0]), (s2, parts[1]))
+                } else {
+                    ((s2, parts[1]), (s1, parts[0]))
+                };
+                // Keep pinned `id`/`model` constant across both chunks so the test
+                // proves cross-segment detection rather than relying on `mutated_meta`.
+                let pinned_id = match (c1_spec.0, c2_spec.0) {
+                    (StreamSurface::PinnedId, _) => c1_spec.1,
+                    (_, StreamSurface::PinnedId) => c2_spec.1,
+                    _ => "chatcmpl-benign",
+                };
+                let pinned_model = match (c1_spec.0, c2_spec.0) {
+                    (StreamSurface::PinnedModel, _) => c1_spec.1,
+                    (_, StreamSurface::PinnedModel) => c2_spec.1,
+                    _ => "gpt-4o",
+                };
+                let mut c1 = make_chunk(c1_spec.0, c1_spec.1, pinned_id, pinned_model, None);
+                let mut c2 =
+                    make_chunk(c2_spec.0, c2_spec.1, pinned_id, pinned_model, Some("stop"));
+                let mut emitted = String::new();
+                if filter.chunk(&mut c1) {
+                    emitted.push_str(&c1.to_string());
+                }
+                if filter.chunk(&mut c2) {
+                    emitted.push_str(&c2.to_string());
+                }
+                if let Some(f) = filter.flush() {
+                    emitted.push_str(&f.to_string());
+                }
+                assert!(
+                    filter.stopped,
+                    "streaming 2-way split missed: secret={secret_name} surfaces=({s1:?},{s2:?}) reverse={reverse}"
+                );
+                // Ensure the full secret never appeared in emitted output.
+                assert!(
+                    !emitted.contains(secret),
+                    "streaming 2-way split leaked full secret: secret={secret_name} ({s1:?},{s2:?}) reverse={reverse}"
+                );
+                if !reverse && !matches!(s2, StreamSurface::ToolArgsEscaped) {
+                    assert!(
+                        !emitted.contains(tail_check),
+                        "streaming 2-way split leaked second piece: secret={secret_name} ({s1:?},{s2:?}) emitted={emitted}"
+                    );
+                }
+            }
+        }
+    }
+
+    // --- B. 3-way & 4-way non-streaming output + input split matrix (including >512B benign padding) ---
+    let pad = " ".repeat(600);
+    for (secret_name, secret) in [
+        ("aws", aws_key.as_str()),
+        ("github", github_pat.as_str()),
+        ("azure_99B", azure_key.as_str()),
+    ] {
+        // 3-way non-stream output split across content, reasoning, tool args
+        let p3 = split_k(secret, 3);
+        let mut resp3 = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": format!("{pad}{}", p3[0]),
+                    "reasoning_content": p3[1],
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": serde_json::to_string(&json!({"v": format!("{}{pad}", p3[2])})).unwrap()}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let report3 = guard.inspect_completion(&mut resp3, &imds).await;
+        assert!(
+            report3.findings.iter().any(|f| f.starts_with("block:")),
+            "non-stream 3-way padded split missed {secret_name}: {report3:?}"
+        );
+
+        // 4-way input split across multipart content[] + metadata + tool custom input
+        let p4 = split_k(secret, 4);
+        let mut req4 = json!({
+            "model": "gpt-4o",
+            "metadata": {"m": format!("{pad}{}", p4[0])},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": p4[1]},
+                        {"type": "text", "text": p4[2]}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "tc1",
+                        "type": "custom",
+                        "custom": {"name": "run", "input": serde_json::to_string(&json!({"x": format!("{}{pad}", p4[3])})).unwrap()}
+                    }]
+                }
+            ]
+        });
+        assert!(
+            guard.inspect_request(&mut req4, &imds).await.is_err(),
+            "input 4-way padded split missed {secret_name}"
+        );
+    }
+
+    // --- C. Benign single-bucket Mode::Redact false-positive sweep across realistic models & chunk sizes ---
+    let benign_models = [
+        "gpt-4o",
+        "gpt-4.1-mini",
+        "claude-3-5-sonnet",
+        "deepseek-r1",
+        "o3-mini",
+        "m",
+    ];
+    let benign_text = "Hello! Reach support at help@example.com or billing@example.org anytime.";
+    for model in benign_models {
+        for chunk_size in [1usize, 2, 3, 5, 7, 13, 64] {
+            let mut filter = guard.stream_filter(true).unwrap();
+            let bytes = benign_text.as_bytes();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                let end = (i + chunk_size).min(bytes.len());
+                let piece = std::str::from_utf8(&bytes[i..end]).unwrap();
+                let last = end == bytes.len();
+                let mut c = json!({
+                    "id": "chatcmpl-9f8e7d6c",
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": piece},
+                        "finish_reason": last.then_some("stop")
+                    }]
+                });
+                assert!(
+                    filter.chunk(&mut c),
+                    "benign redact stream false-stopped: model={model} chunk_size={chunk_size} at={i}"
+                );
+                out.push_str(c["choices"][0]["delta"]["content"].as_str().unwrap_or(""));
+                i = end;
+            }
+            if let Some(f) = filter.flush() {
+                out.push_str(f["choices"][0]["delta"]["content"].as_str().unwrap_or(""));
+            }
+            assert!(
+                !filter.stopped,
+                "benign redact stream stopped: model={model} chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                out, "Hello! Reach support at [REDACTED:email] or [REDACTED:email] anytime.",
+                "benign redact stream corrupted output: model={model} chunk_size={chunk_size}"
+            );
+        }
+    }
+}

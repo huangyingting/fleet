@@ -176,7 +176,7 @@ fn validate_exporter_url(raw: &str, label: &str) -> anyhow::Result<()> {
         }
     };
     anyhow::ensure!(
-        parsed.scheme() == "https" || is_loopback,
+        parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback),
         "{label} must use https:// (plain http:// is allowed only for loopback)"
     );
     Ok(())

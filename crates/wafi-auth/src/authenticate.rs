@@ -67,7 +67,14 @@ fn principal_entry(auth: &Auth, principal: &Principal) -> Arc<KeyEntry> {
 /// passed on. WaFi API keys never are (`api-key`, or a bearer token with
 /// the key prefix); an OAuth token only with `forward_token`.
 pub fn strip_credentials(headers: &mut HeaderMap, forward_token: bool) {
-    let key_in_header = headers.remove("api-key").is_some();
+    // Only a single valid UTF-8 `api-key` header causes `authenticate()` to
+    // authenticate via `api-key` instead of `Authorization`; non-UTF-8 or
+    // duplicate `api-key` headers must not prevent stripping `Authorization`.
+    let valid_single_api_key = {
+        let mut all = headers.get_all("api-key").iter();
+        matches!((all.next(), all.next()), (Some(v), None) if v.to_str().is_ok())
+    };
+    headers.remove("api-key");
     let mut has_any_bearer = false;
     let mut has_wafi_key_bearer = false;
     for value in headers.get_all(header::AUTHORIZATION) {
@@ -82,7 +89,7 @@ pub fn strip_credentials(headers: &mut HeaderMap, forward_token: bool) {
             }
         }
     }
-    let strip = has_wafi_key_bearer || (has_any_bearer && !key_in_header && !forward_token);
+    let strip = has_wafi_key_bearer || (has_any_bearer && !valid_single_api_key && !forward_token);
     if strip {
         headers.remove(header::AUTHORIZATION);
     }
@@ -93,18 +100,32 @@ pub async fn authenticate(
     headers: &HeaderMap,
     methods: Methods<'_>,
 ) -> Result<Arc<KeyEntry>, AuthError> {
-    if let Some(key) = headers.get("api-key").and_then(|v| v.to_str().ok()) {
-        if !methods.api_keys {
+    let mut api_keys = headers.get_all("api-key").iter();
+    if let Some(raw_key) = api_keys.next() {
+        // Never fall through to `Authorization` when `api-key` is present
+        // (even if non-UTF-8 or duplicated), so `authenticate()` and
+        // `strip_credentials()` never disagree about which header was checked.
+        if !methods.api_keys || api_keys.next().is_some() {
             return Err(AuthError::InvalidKey);
         }
+        let key = raw_key.to_str().map_err(|_| AuthError::InvalidKey)?;
         return auth
             .keys
             .authenticate(key.trim())
             .ok_or(AuthError::InvalidKey);
     }
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+    let mut auth_headers = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first_auth) = auth_headers.next() else {
+        return Err(AuthError::Missing);
+    };
+    // Reject duplicate `Authorization` headers to prevent smuggling an
+    // unchecked second credential past `forward_token = true`.
+    if auth_headers.next().is_some() {
+        return Err(AuthError::InvalidKey);
+    }
+    let token = first_auth
+        .to_str()
+        .ok()
         .and_then(wafi_common::util::bearer_token)
         .ok_or(AuthError::Missing)?;
     // WaFi keys are recognisable by their prefix; any other bearer token

@@ -135,6 +135,10 @@ WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-common --test '
 WAFI_TEST_JSON_SCHEMA=~/wafi-work/testdata/jsts/JSON-Schema-Test-Suite-main/validation \
   cargo test --release -p wafi-core --lib json_schema -- --nocapture
 
+# Security-invariant, adversarial-matrix & deterministic-fuzz audit suites (all crates)
+scripts/security-audit-tests.sh
+WAFI_TEST_DATA=~/wafi-work/testdata scripts/security-audit-tests.sh --with-ext
+
 # WAF: OWASP CRS regression corpus, exact count gate (5463 of 5463)
 scripts/crs-conformance.sh
 

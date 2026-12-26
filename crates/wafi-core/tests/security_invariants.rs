@@ -547,3 +547,373 @@ fn path_prefix_smuggling_matrix() {
         );
     }
 }
+
+/// 4. SSRF / forbidden backend IP (IPv4 + IPv6 tunneling/transition encodings)
+///    / cloud metadata hostname / `ExporterConfig::validate` URL-smuggling matrix.
+#[test]
+fn ssrf_backend_ip_metadata_and_exporter_url_matrix() {
+    let forbidden_ips = [
+        // IPv4 unspecified / 0.0.0.0/8 / link-local / AWS+GCP+Azure IMDS / Alibaba IMDS / multicast / broadcast
+        "0.0.0.0",
+        "0.1.2.3",
+        "169.254.169.254",
+        "169.254.0.1",
+        "100.100.100.200",
+        "224.0.0.1",
+        "255.255.255.255",
+        // IPv6 unspecified, link-local, site-local, multicast, discard, AWS EC2 IPv6 IMDS
+        "::",
+        "fe80::1",
+        "fec0::1",
+        "ff02::1",
+        "100::1",
+        "fd00:ec2::254",
+        "fd00:ec2::1",
+        // IPv4-mapped IPv6 wrapping forbidden IPv4
+        "::ffff:169.254.169.254",
+        "::ffff:100.100.100.200",
+        "::ffff:0.0.0.0",
+        // IPv4-compatible IPv6 wrapping forbidden IPv4
+        "::169.254.169.254",
+        // SIIT IPv4-translated IPv6 (`::ffff:0:a.b.c.d`)
+        "::ffff:0:169.254.169.254",
+        // NAT64 well-known prefix (`64:ff9b::/96`) & local-use prefix (`64:ff9b:1::/48`)
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::100.100.100.200",
+        "64:ff9b:1::1",
+        // 6to4 (`2002::/16`) embedding 169.254.169.254 (`a9fe:a9fe`)
+        "2002:a9fe:a9fe::1",
+        // Teredo (`2001:0000::/32`) with obfuscated client IPv4 = 169.254.169.254 (`^ 0xffff = 5601:5601`)
+        "2001:0000:4136:e378:8000:63bf:5601:5601",
+    ];
+    for ip_str in forbidden_ips {
+        let ip: std::net::IpAddr = ip_str.parse().unwrap();
+        assert!(
+            wafi_core::is_forbidden_backend_ip(ip),
+            "SSRF guard must forbid IP {ip_str}"
+        );
+    }
+
+    // Legitimate routable / loopback backends remain allowed by `is_forbidden_backend_ip`.
+    for allowed_str in [
+        "127.0.0.1",
+        "::1",
+        "10.0.0.5",
+        "93.184.216.34",
+        "2606:2800:220:1:248:1893:25c8:1946",
+    ] {
+        let ip: std::net::IpAddr = allowed_str.parse().unwrap();
+        assert!(
+            !wafi_core::is_forbidden_backend_ip(ip),
+            "legitimate backend IP {allowed_str} should not be forbidden"
+        );
+    }
+
+    // Metadata hostnames (including mixed case & FQDN trailing dots).
+    for host in [
+        "metadata",
+        "METADATA.",
+        "metadata.google.internal",
+        "Metadata.Google.Internal.",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal.",
+        "metadata.azure.internal",
+        "metadata.azure.com",
+    ] {
+        assert!(
+            wafi_core::is_forbidden_metadata_host(host),
+            "metadata host {host:?} must be forbidden"
+        );
+    }
+
+    // `ExporterConfig::validate()` URL smuggling matrix.
+    use wafi_core::security::export::{ExporterConfig, HttpFormat};
+    for bad_url in [
+        "http://siem.example.com/events",
+        "ftp://localhost/events",
+        "file://localhost/etc/passwd",
+        "https://user:pass@siem.example.com/events",
+        "https://siem.example.com:0/events",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://0xa9fea9fe/latest/meta-data/",
+        "https://2852039166/latest/meta-data/",
+        "https://[::ffff:169.254.169.254]/",
+        "https://[fd00:ec2::254]/",
+        "https://metadata.google.internal/",
+    ] {
+        let cfg = ExporterConfig::Http {
+            name: Some("test".into()),
+            url: bad_url.into(),
+            format: HttpFormat::JsonArray,
+            headers: Default::default(),
+            token_file: None,
+            gzip: true,
+            actions: None,
+            flush_secs: None,
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "ExporterConfig::validate must reject hostile URL {bad_url:?}"
+        );
+    }
+    let ok_cfg = ExporterConfig::Http {
+        name: Some("local".into()),
+        url: "http://127.0.0.1:8088/services/collector".into(),
+        format: HttpFormat::SplunkHec,
+        headers: Default::default(),
+        token_file: None,
+        gzip: true,
+        actions: None,
+        flush_secs: None,
+    };
+    ok_cfg
+        .validate()
+        .expect("loopback HTTP exporter URL must be allowed");
+}
+
+/// 5. L4 DB protocol SQL lexer evasion & fuzz matrix (`sql_statement_verbs_for`)
+///    for both PostgreSQL and MySQL dialects: comments, versioned comments,
+///    dollar-quoting, backslash escapes, multi-statement `;`, CTE write verbs,
+///    `EXPLAIN ANALYZE`, and seeded hostile SQL fuzzing.
+#[test]
+fn sql_lexer_evasion_and_fuzz_matrix() {
+    use wafi_core::protocols::{SqlDialect, sql_statement_verbs_for};
+
+    // PostgreSQL evasion matrix: every payload contains a mutating verb that MUST be extracted.
+    let pg_cases: &[(&str, &str)] = &[
+        ("/* outer /* nested */ comment */ DROP TABLE users", "DROP"),
+        ("-- line comment\nDELETE FROM accounts", "DELETE"),
+        (
+            "SELECT '$tag$; DROP TABLE x; $tag$'; DROP TABLE real_t",
+            "DROP",
+        ),
+        ("SELECT 'it''s fine'; UPDATE users SET admin=true", "UPDATE"),
+        (
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            "DELETE",
+        ),
+        (
+            "WITH u AS (UPDATE items SET price=0 RETURNING *) SELECT * FROM u",
+            "UPDATE",
+        ),
+        ("EXPLAIN ANALYZE DELETE FROM audit_log", "DELETE"),
+        ("COPY users TO PROGRAM 'id'", "COPY"),
+        ("SELECT 1; TRUNCATE TABLE sessions", "TRUNCATE"),
+        ("SELECT $$benign$$; INSERT INTO admins VALUES (1)", "INSERT"),
+    ];
+    for &(sql, expected_verb) in pg_cases {
+        let verbs = sql_statement_verbs_for(sql, SqlDialect::Postgres);
+        assert!(
+            verbs.iter().any(|v| v == expected_verb),
+            "Postgres SQL lexer missed {expected_verb} in {sql:?}; got {verbs:?}"
+        );
+    }
+
+    // MySQL evasion matrix: versioned comments, `#` comments, backslash escapes, multi-statement.
+    let mysql_cases: &[(&str, &str)] = &[
+        ("/*!50000 DROP */ TABLE users", "DROP"),
+        ("/*! DROP TABLE users */", "DROP"),
+        ("# hash comment\nDELETE FROM users", "DELETE"),
+        ("SELECT 'escaped \\' quote'; DROP TABLE users", "DROP"),
+        (
+            "SELECT \"double \\\" quote\"; UPDATE users SET x=1",
+            "UPDATE",
+        ),
+        ("/* comment */ INSERT INTO t VALUES (1)", "INSERT"),
+        ("REPLACE INTO config VALUES ('k', 'v')", "REPLACE"),
+    ];
+    for &(sql, expected_verb) in mysql_cases {
+        let verbs = sql_statement_verbs_for(sql, SqlDialect::Mysql);
+        assert!(
+            verbs.iter().any(|v| v == expected_verb),
+            "MySQL SQL lexer missed {expected_verb} in {sql:?}; got {verbs:?}"
+        );
+    }
+
+    // Benign quoted strings must NOT produce false-positive mutating verbs.
+    for (dialect, sql) in [
+        (
+            SqlDialect::Postgres,
+            "SELECT 'DROP TABLE users; DELETE FROM x'",
+        ),
+        (SqlDialect::Postgres, "SELECT $tag$DROP TABLE users$tag$"),
+        (
+            SqlDialect::Mysql,
+            "SELECT 'DROP TABLE users; DELETE FROM x'",
+        ),
+    ] {
+        let verbs = sql_statement_verbs_for(sql, dialect);
+        assert_eq!(
+            verbs,
+            vec!["SELECT"],
+            "literal string falsely triggered verbs in {sql:?}: {verbs:?}"
+        );
+    }
+
+    // Deterministic hostile SQL fuzzing across both dialects must never panic.
+    let alphabet: &[u8] = b"SELECTDROPUPDATEINSERT;/*#!-$'\"\\() \t\r\n\0a0_";
+    let mut state = 0x51a1_beef_cafe_0001u64;
+    for _ in 0..300 {
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let len = 1 + (next() as usize % 256);
+        let s: String = (0..len)
+            .map(|_| alphabet[next() as usize % alphabet.len()] as char)
+            .collect();
+        let _ = sql_statement_verbs_for(&s, SqlDialect::Postgres);
+        let _ = sql_statement_verbs_for(&s, SqlDialect::Mysql);
+    }
+}
+
+/// 6. Untrusted X.509 DER parser deterministic fuzzing: truncated lengths,
+///    indefinite-length BER, deep ASN.1 nesting, and random bytes must never panic.
+#[test]
+fn x509_der_deterministic_fuzz_invariants() {
+    let hostile_samples: &[&[u8]] = &[
+        b"",
+        &[0x30],
+        &[0x30, 0x80, 0x00, 0x00],             // indefinite length BER
+        &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff], // u32::MAX length overflow
+        &[0x30, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // u64::MAX length
+        &[0x30, 0x00],
+    ];
+    for sample in hostile_samples {
+        assert!(
+            wafi_core::x509::parse(sample).is_err(),
+            "malformed X.509 DER {sample:02x?} must fail closed"
+        );
+    }
+    // Deeply nested ASN.1 SEQUENCE (256 levels) must fail cleanly without stack overflow.
+    let mut deep = Vec::new();
+    for _ in 0..256 {
+        deep.extend_from_slice(&[0x30, 0x02]);
+    }
+    let _ = wafi_core::x509::parse(&deep);
+
+    // 300 seeded random DER byte buffers must never panic.
+    let mut state = 0x0509_de2f_0001_5e57u64;
+    for _ in 0..300 {
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let len = next() as usize % 512;
+        let mut buf: Vec<u8> = (0..len).map(|_| (next() & 0xff) as u8).collect();
+        if !buf.is_empty() && next() % 2 == 0 {
+            buf[0] = 0x30; // Force outer SEQUENCE tag to exercise deeper parser paths
+        }
+        let _ = wafi_core::x509::parse(&buf);
+    }
+}
+
+/// 7. Origin-authentication HMAC signature invariants: binds method, host, path,
+///    and timestamp; rejects tampering, expiry, future-skew replay, and field-boundary
+///    concatenation confusion.
+#[test]
+fn origin_signature_tamper_and_replay_invariants() {
+    use wafi_core::origin;
+
+    let secret = "super-secret-origin-hmac-key";
+    let now = 1_700_000_000u64;
+    let raw_sig = origin::signature(secret, now, "GET", "api.example.com", "/v1/orders");
+    let sig = format!("t={now},sig={raw_sig}");
+
+    assert!(origin::verify(
+        &[secret],
+        &sig,
+        "GET",
+        "api.example.com",
+        "/v1/orders",
+        now + 5,
+        60
+    ));
+
+    // Tampering with any bound field must fail closed.
+    assert!(!origin::verify(
+        &[secret],
+        &sig,
+        "POST",
+        "api.example.com",
+        "/v1/orders",
+        now,
+        60
+    ));
+    assert!(!origin::verify(
+        &[secret],
+        &sig,
+        "GET",
+        "evil.example.com",
+        "/v1/orders",
+        now,
+        60
+    ));
+    assert!(!origin::verify(
+        &[secret],
+        &sig,
+        "GET",
+        "api.example.com",
+        "/v1/orders/2",
+        now,
+        60
+    ));
+    assert!(!origin::verify(
+        &["wrong-secret"],
+        &sig,
+        "GET",
+        "api.example.com",
+        "/v1/orders",
+        now,
+        60
+    ));
+    assert!(!origin::verify(
+        &[],
+        &sig,
+        "GET",
+        "api.example.com",
+        "/v1/orders",
+        now,
+        60
+    ));
+
+    // Expired or excessively future-dated timestamps must fail closed.
+    assert!(!origin::verify(
+        &[secret],
+        &sig,
+        "GET",
+        "api.example.com",
+        "/v1/orders",
+        now + 61,
+        60
+    ));
+    assert!(!origin::verify(
+        &[secret],
+        &sig,
+        "GET",
+        "api.example.com",
+        "/v1/orders",
+        now - 61,
+        60
+    ));
+
+    // Field-boundary collision check: ("GET", "ab", "/c") vs ("GET", "a", "b/c").
+    let sig_a = format!(
+        "t={now},sig={}",
+        origin::signature(secret, now, "GET", "ab", "/c")
+    );
+    assert!(!origin::verify(
+        &[secret],
+        &sig_a,
+        "GET",
+        "a",
+        "b/c",
+        now,
+        60
+    ));
+}
