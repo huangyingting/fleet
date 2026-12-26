@@ -11,11 +11,14 @@
 //!
 //! - bytes are folded (ASCII case) and mapped to classes (one per byte the
 //!   strings use, one for all others), so a state's row is short;
-//! - transitions are premultiplied (a state's id is its row's offset, the
-//!   row a power of two long), so a step is two loads and an add;
+//! - transitions are premultiplied (a state's id is its row's offset), so
+//!   a step is two loads and an add;
+//! - rows are breadth first, so the shallow states, where most bytes of a
+//!   text leave the automaton, share a few cache lines;
 //! - the states where strings end come last, so whether a step found
-//!   something is one comparison; each such state has an output: the
-//!   strings ending there, its suffixes' included.
+//!   something is one comparison; each such state has an output (the
+//!   strings ending there, its suffixes' included) in a last column of its
+//!   row, next to the transition just read.
 //!
 //! A search reports each output it passes ([`MultiLiteral::scan`]); the
 //! caller maps an output to what it needs (the WAF: the rules its strings
@@ -49,14 +52,14 @@ enum Engine {
 
 #[derive(Clone, Debug)]
 struct Dfa {
-    /// `transitions[state + class]`: the next state, premultiplied.
+    /// `transitions[state + class]`: the next state, premultiplied (a row
+    /// is a column per class and one more); `transitions[state +
+    /// classes]`, that column, the output of a state with one.
     transitions: Vec<u32>,
-    /// log2 of a row's length.
-    shift: u32,
+    /// The column of a row's output: the number of classes.
+    output_column: u32,
     /// The first (premultiplied) state with an output.
     first_match: u32,
-    /// Output id of each state from `first_match` on, by row.
-    output_of: Vec<u32>,
 }
 
 /// An automaton too large for a DFA: its states breadth first, the first
@@ -264,10 +267,11 @@ impl MultiLiteral {
             output_starts.push(output_ids.len() as u32);
         }
 
-        let stride = class_count.next_power_of_two();
-        let engine = if n.saturating_mul(stride).saturating_mul(4) <= dfa_budget {
-            Engine::Dfa(Dfa::build(&trie, &output_of_node, class_count, stride))
+        // Premultiplied states must fit a u32.
+        let engine = if Dfa::size(n, class_count) <= dfa_budget.min(u32::MAX as usize) {
+            Engine::Dfa(Dfa::build(&trie, &output_of_node, class_count))
         } else {
+            let stride = class_count.next_power_of_two();
             let dense = (dfa_budget / (stride * 4)).clamp(1, n);
             Engine::Nfa(Nfa::build(
                 &trie,
@@ -310,7 +314,7 @@ impl MultiLiteral {
         let outputs = self.output_ids.len() * 4 + self.output_starts.len() * 4;
         outputs
             + match &self.engine {
-                Engine::Dfa(d) => d.transitions.len() * 4 + d.output_of.len() * 4,
+                Engine::Dfa(d) => d.transitions.len() * 4,
                 Engine::Nfa(n) => {
                     n.dense.len() * 4
                         + n.starts.len() * 4
@@ -367,7 +371,7 @@ impl MultiLiteral {
                 for &byte in haystack {
                     state = transitions[(state + u32::from(classes[byte as usize])) as usize];
                     if state >= dfa.first_match
-                        && found(dfa.output_of[((state - dfa.first_match) >> dfa.shift) as usize])
+                        && found(transitions[(state + dfa.output_column) as usize])
                     {
                         return true;
                     }
@@ -412,53 +416,51 @@ impl MultiLiteral {
 }
 
 impl Dfa {
-    fn build(trie: &Trie, output_of_node: &[u32], class_count: usize, stride: usize) -> Self {
+    /// The bytes the DFA of `n` states with `class_count` classes takes.
+    fn size(n: usize, class_count: usize) -> usize {
+        n.saturating_mul(class_count + 1).saturating_mul(4)
+    }
+
+    fn build(trie: &Trie, output_of_node: &[u32], class_count: usize) -> Self {
         let n = trie.first_child.len();
-        // Matching states last: the row of each node.
+        let stride = class_count + 1;
+        // The row of each node: breadth first, so the shallow states, where
+        // most bytes of a text leave the automaton, share a few cache lines;
+        // and the states with an output last, so a step finds whether it
+        // ended a string by one comparison. The root (no empty string is in
+        // the trie) is row 0.
         let mut renumber = vec![0u32; n];
         let mut next = 0u32;
-        for (node, out) in output_of_node.iter().enumerate() {
-            if *out == NONE {
-                renumber[node] = next;
-                next += 1;
+        for with_output in [false, true] {
+            for &node in &trie.order {
+                if (output_of_node[node as usize] != NONE) == with_output {
+                    renumber[node as usize] = next * stride as u32;
+                    next += 1;
+                }
             }
         }
-        let first_match_row = next;
-        for (node, out) in output_of_node.iter().enumerate() {
-            if *out != NONE {
-                renumber[node] = next;
-                next += 1;
-            }
-        }
-        // The root (node 0) has no output (no empty string in the trie), so
-        // it is row 0.
+        let first_match = (trie.order.len() - output_of_node.iter().filter(|&&o| o != NONE).count())
+            as u32
+            * stride as u32;
         debug_assert_eq!(renumber[0], 0);
-        let shift = stride.trailing_zeros();
         let mut transitions = vec![0u32; n * stride];
         // Rows breadth first, so a node's failure row is complete when it
         // is read.
         for &node in &trie.order {
-            let row = renumber[node as usize] as usize * stride;
+            let row = renumber[node as usize] as usize;
             if node != 0 {
-                let fail = renumber[trie.fail[node as usize] as usize] as usize * stride;
+                let fail = renumber[trie.fail[node as usize] as usize] as usize;
                 transitions.copy_within(fail..fail + class_count, row);
             }
             for child in trie.children(node) {
-                transitions[row + trie.class[child as usize] as usize] =
-                    renumber[child as usize] << shift;
+                transitions[row + trie.class[child as usize] as usize] = renumber[child as usize];
             }
-        }
-        let mut output_of = vec![NONE; n - first_match_row as usize];
-        for (node, &out) in output_of_node.iter().enumerate() {
-            if out != NONE {
-                output_of[(renumber[node] - first_match_row) as usize] = out;
-            }
+            transitions[row + class_count] = output_of_node[node as usize];
         }
         Self {
             transitions,
-            shift,
-            first_match: first_match_row << shift,
-            output_of,
+            output_column: class_count as u32,
+            first_match,
         }
     }
 }
