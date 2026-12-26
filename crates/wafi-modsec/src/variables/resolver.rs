@@ -452,6 +452,16 @@ impl<'a> VariableResolver<'a> {
             // This is why ctl:forceRequestBodyVariable is accepted as a no-op.
             // Coraza's, kept for compatibility: no data.
             VariableName::Json => {}
+            VariableName::FilesTmpnames | VariableName::FilesTmpContent => {
+                if let Some(uploads) = &request.uploads {
+                    let (collection, label) = if name == VariableName::FilesTmpnames {
+                        (&uploads.tmpnames, "FILES_TMPNAMES")
+                    } else {
+                        (&uploads.tmp_content, "FILES_TMP_CONTENT")
+                    };
+                    visit_collection(visit, collection, label, selection, false)
+                }
+            }
             VariableName::Geo => {
                 if let Some(geo) = &request.geo {
                     visit_collection(visit, geo, "GEO", selection, false)

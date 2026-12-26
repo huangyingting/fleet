@@ -20,10 +20,10 @@
 //!   names of each of its Content-Disposition headers in `FILES`: a backend
 //!   that reads the header its own way, or takes the other of two, would
 //!   store the file under one of them.
-//! - The file limit (`MULTIPART_FILE_LIMIT_EXCEEDED`) is never reached,
-//!   because v3 checks it only when it writes uploads to disk
-//!   (`SecUploadFileLimit` with `SecUploadKeepFiles`/`@inspectFile`), which
-//!   this engine never does.
+//! - The file limit (`MULTIPART_FILE_LIMIT_EXCEEDED`) is reached only when
+//!   uploads are written to disk (`SecUploadFileLimit` with
+//!   `SecUploadKeepFiles` or `SecTmpSaveUploadedFiles`), as in v3; the
+//!   request data sets it (`super::uploads`).
 //!
 //! Ported from the processor in PQCrypta/pqcrypta-proxy's vendored copy of
 //! this crate (Apache-2.0).
@@ -63,7 +63,8 @@ pub struct MultipartFlags {
     pub invalid_part: bool,
     /// A part header, or a Content-Disposition parameter, given twice.
     pub duplicate_part_header: bool,
-    /// `MULTIPART_FILE_LIMIT_EXCEEDED` (see the module note: never set).
+    /// `MULTIPART_FILE_LIMIT_EXCEEDED`: more files than SecUploadFileLimit
+    /// were to be written (see the module note).
     pub file_limit_exceeded: bool,
     /// A part declares a multipart media type: its body is not parsed, so
     /// the files in it reach no rule (GHSA-f2wv-xwh6-49f2). Part of the

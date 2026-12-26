@@ -43,7 +43,8 @@ Suites:
 | Coraza's `SecDataset` with `@pmFromDataset` and `@ipMatchFromDataset`; `@validateNid`; `@restpath` with ARGS_PATH (also in ARGS, ARGS_NAMES, ARGS_COMBINED_SIZE); blanks around an action's value (`id: 2`) as Coraza reads them | `befc4d2` |
 | Coraza's ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR and REQUEST_XML | `a5b946d` |
 | Coraza's `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg`, `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`; key regexes in `ctl:` target removals; target removals that reach a chain's links | `ed3be41` |
-| `@geoLookup`, GEO, SecGeoLookupDb (MaxMind DB); `@rbl`, SecHttpBlKey; the MaxMind reader moved to `wafi_common::mmdb` | this change |
+| `@geoLookup`, GEO, SecGeoLookupDb (MaxMind DB); `@rbl`, SecHttpBlKey; the MaxMind reader moved to `wafi_common::mmdb` | `f3b6d03` |
+| Uploads on disk: SecUploadDir, SecUploadKeepFiles, SecTmpSaveUploadedFiles, SecUploadFileLimit, SecUploadFileMode, FILES_TMPNAMES, FILES_TMP_CONTENT, MULTIPART_FILE_LIMIT_EXCEEDED; `@inspectFile` | this change |
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
@@ -68,9 +69,16 @@ gateway's `RblCache` never waits on DNS). Not done: v3's legacy GeoIP
 
 ### 3. File uploads (both) (#103)
 
-- **Missing:** FILES_TMPNAMES and FILES_TMP_CONTENT; SecUploadDir, SecUploadFileLimit, SecUploadFileMode, SecUploadKeepFiles, SecTmpSaveUploadedFiles and SecTmpDir; and `@inspectFile`.
-- **What they do:** multipart files are written to disk and can be handed to a program.
-- **Note:** `@inspectFile` runs an external program per file, so it should be opt-in and run under limits.
+Done: with SecUploadKeepFiles On or SecTmpSaveUploadedFiles On, file parts
+go to SecUploadDir under names of the engine's own (created new, mode
+SecUploadFileMode), up to SecUploadFileLimit (MULTIPART_FILE_LIMIT_EXCEEDED
+and REQBODY_ERROR past it), and are removed with the transaction unless
+kept; FILES_TMPNAMES and FILES_TMP_CONTENT name them. `@inspectFile` runs a
+program as v3 does (output starting with 1 approves the value; anything
+else, none, a NUL byte in the value, or a program that cannot run is a
+match), killed after 10 s, 4 KiB of its output read. Not done: Lua
+approvers (`.lua` is refused at load, as all Lua). SecTmpDir is accepted
+and unused (v3 uses it only for its own temporary files).
 
 ### 4. Validation and fuzzy hashing (#104)
 
@@ -128,6 +136,7 @@ Each is in the `.known` ratchets with its reason.
 | Exclusions match argument keys exactly | v3 ignores case | never widens past what was written |
 | Urlencoded body arguments over SecArgumentsLimit are a body error (REQBODY_ERROR) | v3 drops them unreported; Coraza as here | they would go uninspected |
 | SecArgumentsLimit counts the query's and the body's arguments together | Coraza counts each source apart | as v3; a long query leaves less room for the body, which then errs |
+| `@inspectFile` kills a program after 10 s (a match) | v3 waits for it | a request is not held forever |
 | A raw `#` ends the request target (URI_PARSE_ERROR is set) | Coraza keeps the query after it | rules written for v3 match the values without it; a rule can reject on the flag |
 | REQBODY_PROCESSOR_ERROR is REQBODY_ERROR | Coraza leaves it 0 for arguments over the limit | a rule blocking on it keeps blocking |
 | A `ctl:ruleEngine=On` after `Off` turns the engine back on | Coraza keeps it off for the transaction | the rules after it still run |

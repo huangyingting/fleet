@@ -24,7 +24,6 @@ modsecurity	config-response_body_phase4.json	2	low	JSON depth directive, empty X
 modsecurity	config-secdefaultaction.json	3	low	configuration errors v3 reports are not reported (or valid ones refused)
 modsecurity	config-update-action-by-id.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	config-update-target-by-tag.json	1	deviation	key regexes are RE2 syntax, as CRS 4 is: no lookahead or lookbehind (v3 uses PCRE)
-modsecurity	config-upload_file_mode.json	3	low	configuration errors v3 reports are not reported (or valid ones refused)
 modsecurity	issue-1528.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
 modsecurity	issue-1831.json	3	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection; a quoted string the rule file never closes is refused at load (v3 reads to the end)
 modsecurity	issue-1960.json	1	deviation	a quoted string the rule file never closes is refused at load (v3 reads to the end)
@@ -38,7 +37,7 @@ modsecurity	operator-rxGlobal.json	2	deviation	regexes run in linear time with n
 modsecurity	operator-verify-pcre-limits.json	9	deviation	regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_LIMITS_EXCEEDED stays 0; PCRE-only syntax (\K, look-around, backreferences) is refused at load
 modsecurity	request-body-parser-argument-budget.json	1	low	XML namespace declarations are not ARGS here (SecParseXmlIntoArgs), so they are not charged
 modsecurity	request-body-parser-multipart-arguments-limit.json	2	low	SecArgumentsLimit / NoFilesLimit not applied to multipart fields, JSON or part headers; deviation: urlencoded arguments over SecArgumentsLimit are a body error (REQBODY_ERROR, as Coraza), where v3 drops them unreported
-modsecurity	request-body-parser-multipart-files-tmpnames.json	6	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
+modsecurity	request-body-parser-multipart-files-tmpnames.json	1	low	a FILES_TMPNAMES key selector matches the field name exactly, as this engine's collection selectors do (v3 ignores case)
 modsecurity	request-body-parser-multipart-part-header-error.json	2	deviation	the parts read before a multipart error stay in ARGS (v3 drops them; REQBODY_ERROR is set either way)
 modsecurity	request-body-parser-without-library.json	1	deviation	an empty XML body is not an error here (as an empty JSON body is not in v3); v3 refuses it as libxml2 does
 modsecurity	request-body-parser-xml-args-attributes.json	7	low	XML (SecParseXmlIntoArgs On/OnlyArgs): attributes, namespace declarations and mixed text not in ARGS; SecArgumentsLimit; parse-error message text

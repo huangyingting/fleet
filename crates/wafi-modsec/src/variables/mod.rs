@@ -11,6 +11,7 @@ mod request;
 mod resolver;
 mod response;
 mod tx;
+pub mod uploads;
 
 pub use collection::{Collection, HashMapCollection, MutableCollection};
 pub use key_regex::KeyRegex;

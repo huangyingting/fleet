@@ -32,6 +32,9 @@ pub struct RequestData {
     /// `GEO`: what the last `@geoLookup` found, boxed (most transactions
     /// look nothing up).
     pub geo: Option<Box<HashMapCollection>>,
+    /// The uploaded files written to disk (`FILES_TMPNAMES`,
+    /// `FILES_TMP_CONTENT`), when the upload directives ask for it.
+    pub uploads: Option<Box<super::uploads::Uploads>>,
     /// Arguments were dropped because SecArgumentsLimit was reached
     /// (Coraza's `ARGUMENTS_LIMIT_REACHED`).
     pub arguments_limit_reached: bool,
@@ -494,11 +497,35 @@ impl RequestData {
         }
         let mut room = self.argument_room();
         let mut arguments_skipped = false;
+        let mut flags = mp.flags;
+        let mut upload_error = None;
         for part in mp.parts {
             if part.is_file() {
                 let size = part.value.len() as u64;
                 self.files_sizes.add(part.name.clone(), size.to_string());
                 self.files_combined_size += size;
+                // Written to disk when the upload directives ask (v3): past
+                // SecUploadFileLimit nothing more is written, an error.
+                if let Some(uploads) = self.uploads.as_deref_mut() {
+                    match uploads.store(&part.name, &part.value, &self.unique_id) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if !flags.file_limit_exceeded {
+                                flags.file_limit_exceeded = true;
+                                upload_error.get_or_insert_with(|| {
+                                    format!(
+                                        "Multipart: Upload file limit exceeded {}. Use \
+                                         SecUploadFileLimit to change the limit.",
+                                        uploads.count()
+                                    )
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            upload_error.get_or_insert(e);
+                        }
+                    }
+                }
                 for filename in part.filenames {
                     self.files.add(part.name.clone(), filename);
                 }
@@ -531,8 +558,11 @@ impl RequestData {
                 .get_or_insert_with(|| "SecArgumentsLimit exceeded".into());
         }
         self.arguments_limit_reached |= arguments_skipped;
-        let parsed = !mp.flags.fatal;
-        self.multipart = Some(mp.flags);
+        if let Some(e) = upload_error {
+            self.body_error.get_or_insert(e);
+        }
+        let parsed = !flags.fatal;
+        self.multipart = Some(flags);
         parsed
     }
 

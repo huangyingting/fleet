@@ -247,7 +247,6 @@ fn unsupported(case: &Case, rules: &str) -> Option<String> {
         ("secrulescript", "Lua (SecRuleScript)"),
         (".lua", "Lua"),
         ("secremoterules", "remote rules"),
-        ("@inspectfile", "@inspectFile"),
         ("@fuzzyhash", "@fuzzyHash (ssdeep)"),
         ("@rbl", "@rbl"),
         ("@gsblookup", "@gsbLookup"),
@@ -283,6 +282,19 @@ fn localise(rules: &str, suite: &Path) -> String {
             "test-cases/",
             &format!("{}/test-cases/", tests.to_string_lossy()),
         )
+        // Uploads the cases keep go to a directory of this run's, removed
+        // when the suite is over.
+        .replace(
+            "SecUploadDir /tmp",
+            &format!("SecUploadDir {}", upload_dir().display()),
+        )
+}
+
+/// Where the cases' uploads go: a directory of this process's.
+fn upload_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("wafi-v3-uploads-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 /// One directive's words, quotes and escapes kept as written.
@@ -751,6 +763,14 @@ fn run_suite(suite: &str) {
         eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
         return;
     };
+    // The uploads the cases kept, removed once the suite is over.
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(upload_dir());
+        }
+    }
+    let _cleanup = Cleanup;
     let dir = root.join(suite).join("test/test-cases/regression");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}: run scripts/testdata/fetch.sh", dir.display()))

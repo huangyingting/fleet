@@ -52,6 +52,16 @@ pub enum Directive {
     /// SecWebAppId: the application name persistent collections are kept
     /// under (`WEBAPPID`).
     SecWebAppId(String),
+    /// SecUploadDir: where uploaded files are written.
+    SecUploadDir(std::path::PathBuf),
+    /// SecUploadKeepFiles On|Off|RelevantOnly.
+    SecUploadKeepFiles(crate::variables::uploads::KeepFiles),
+    /// SecTmpSaveUploadedFiles On|Off: write uploads for `@inspectFile`.
+    SecTmpSaveUploadedFiles(bool),
+    /// SecUploadFileLimit: most files written a request (0: no limit).
+    SecUploadFileLimit(usize),
+    /// SecUploadFileMode: the octal mode of the files written.
+    SecUploadFileMode(u32),
     /// SecHttpBlKey: the access key httpbl.org's blocklist demands (`@rbl`).
     SecHttpBlKey(String),
     /// SecGeoLookupDb: the MaxMind DB file `@geoLookup` reads, resolved as

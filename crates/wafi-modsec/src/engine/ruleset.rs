@@ -414,6 +414,21 @@ impl CompiledRuleset {
                 Directive::SecComponentSignature(name) => ruleset.components.push(name),
                 Directive::SecWebAppId(name) => ruleset.web_app_id = Arc::from(name),
                 Directive::SecHttpBlKey(key) => ruleset.httpbl_key = Some(key),
+                Directive::SecUploadDir(dir) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).dir = Some(dir)
+                }
+                Directive::SecUploadKeepFiles(keep) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).keep = keep
+                }
+                Directive::SecTmpSaveUploadedFiles(on) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).tmp_save = on
+                }
+                Directive::SecUploadFileLimit(limit) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).file_limit = limit
+                }
+                Directive::SecUploadFileMode(mode) => {
+                    Arc::make_mut(&mut ruleset.body_config.uploads).mode = Some(mode)
+                }
                 // v3 refuses a configuration whose database does not open.
                 Directive::SecGeoLookupDb(path) => {
                     let bytes = std::fs::read(&path).map_err(|source| Error::RuleFileLoad {

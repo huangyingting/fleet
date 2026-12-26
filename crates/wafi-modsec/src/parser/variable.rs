@@ -284,6 +284,8 @@ pub enum VariableName {
     FilesSizes,
     /// `FILES_TMPNAMES`
     FilesTmpnames,
+    /// `FILES_TMP_CONTENT`: what was written of each uploaded file.
+    FilesTmpContent,
     /// `FILES_COMBINED_SIZE`
     FilesCombinedSize,
     /// `FILES_NAMES`
@@ -573,11 +575,11 @@ impl VariableName {
             | VariableName::SessionId
             | VariableName::UserId
             | VariableName::WebAppId
-            | VariableName::Geo => true,
+            | VariableName::Geo
+            | VariableName::FilesTmpnames
+            | VariableName::FilesTmpContent => true,
 
-            VariableName::FilesTmpnames
-            | VariableName::InboundAnomalyScore
-            | VariableName::OutboundAnomalyScore => false,
+            VariableName::InboundAnomalyScore | VariableName::OutboundAnomalyScore => false,
         }
     }
 }
@@ -683,6 +685,7 @@ variable_names! {
     "FILES" => VariableName::Files,
     "FILES_SIZES" => VariableName::FilesSizes,
     "FILES_TMPNAMES" => VariableName::FilesTmpnames,
+    "FILES_TMP_CONTENT" => VariableName::FilesTmpContent,
     "FILES_COMBINED_SIZE" => VariableName::FilesCombinedSize,
     "FILES_NAMES" => VariableName::FilesNames,
     "UNIQUE_ID" => VariableName::UniqueId,
@@ -788,6 +791,7 @@ impl VariableName {
                 | Self::Files
                 | Self::FilesSizes
                 | Self::FilesTmpnames
+                | Self::FilesTmpContent
                 | Self::FilesNames
                 | Self::MultipartPartHeaders
                 | Self::MultipartName

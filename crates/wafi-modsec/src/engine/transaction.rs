@@ -611,6 +611,12 @@ impl Transaction {
         // REQUEST_BODY for unknown content types.
         request.body_processor_empty_present = !ruleset.body_config().request_body_variable_always;
         request.limits = ruleset.body_config().limits;
+        let uploads = &ruleset.body_config().uploads;
+        if uploads.writes_files() {
+            request.uploads = Some(Box::new(crate::variables::uploads::Uploads::new(
+                Arc::clone(uploads),
+            )));
+        }
         Self {
             ruleset,
             request,

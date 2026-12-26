@@ -284,9 +284,11 @@ fn an_unimplemented_variable_is_classified_as_such() {
     assert!(VariableName::FilesSizes.is_implemented());
     assert!(VariableName::FilesCombinedSize.is_implemented());
     // Still unimplemented; a rule targeting only these is reported at load time.
-    assert!(!VariableName::FilesTmpnames.is_implemented());
-    // GEO is (`@geoLookup`, tests/geo_rbl.rs).
+    assert!(!VariableName::InboundAnomalyScore.is_implemented());
+    // GEO (`@geoLookup`, tests/geo_rbl.rs) and FILES_TMPNAMES (uploads on
+    // disk, tests/uploads.rs) are.
     assert!(VariableName::Geo.is_implemented());
+    assert!(VariableName::FilesTmpnames.is_implemented());
     // Persistent collections are (tests/persistent_collections.rs).
     assert!(VariableName::Session.is_implemented());
 }

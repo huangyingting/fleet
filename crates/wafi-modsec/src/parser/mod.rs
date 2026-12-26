@@ -653,6 +653,67 @@ impl Parser {
                     })
             }
             "secwebappid" => Ok(Directive::SecWebAppId(lexer.remaining_argument())),
+            "secuploaddir" => Ok(Directive::SecUploadDir(PathBuf::from(
+                lexer.remaining_argument(),
+            ))),
+            "secuploadkeepfiles" => {
+                use crate::variables::uploads::KeepFiles;
+                let value = lexer.remaining_argument();
+                Ok(Directive::SecUploadKeepFiles(
+                    match value.to_ascii_lowercase().as_str() {
+                        "on" => KeepFiles::On,
+                        "off" => KeepFiles::Off,
+                        "relevantonly" => KeepFiles::RelevantOnly,
+                        _ => {
+                            return Err(Error::parse(
+                                format!(
+                                "SecUploadKeepFiles takes On, Off or RelevantOnly, not '{value}'"
+                            ),
+                                self.location.to_string(),
+                            ))
+                        }
+                    },
+                ))
+            }
+            "sectmpsaveuploadedfiles" => {
+                let value = lexer.remaining_argument();
+                match value.to_ascii_lowercase().as_str() {
+                    "on" => Ok(Directive::SecTmpSaveUploadedFiles(true)),
+                    "off" => Ok(Directive::SecTmpSaveUploadedFiles(false)),
+                    _ => Err(Error::parse(
+                        format!("SecTmpSaveUploadedFiles takes On or Off, not '{value}'"),
+                        self.location.to_string(),
+                    )),
+                }
+            }
+            "secuploadfilelimit" => {
+                let value = lexer.remaining_argument();
+                value
+                    .parse::<usize>()
+                    .map(Directive::SecUploadFileLimit)
+                    .map_err(|_| {
+                        Error::parse(
+                            format!(
+                                "Failed to parse SecUploadFileLimit: '{value}' is not a number"
+                            ),
+                            self.location.to_string(),
+                        )
+                    })
+            }
+            // v3: an octal number (leading zeroes ignored), at most 07777.
+            "secuploadfilemode" => {
+                let value = lexer.remaining_argument();
+                u32::from_str_radix(&value, 8)
+                    .ok()
+                    .filter(|mode| *mode <= 0o7777 && !value.is_empty())
+                    .map(Directive::SecUploadFileMode)
+                    .ok_or_else(|| {
+                        Error::parse(
+                            "Failed to parse SecUploadFileMode: Invalid octal number",
+                            self.location.to_string(),
+                        )
+                    })
+            }
             "sechttpblkey" => Ok(Directive::SecHttpBlKey(lexer.remaining_argument())),
             "secgeolookupdb" => {
                 let file = lexer.remaining_argument();
@@ -823,6 +884,7 @@ impl Parser {
                 | OperatorName::Pmf
                 | OperatorName::IpMatchFromFile
                 | OperatorName::IpMatchF
+                | OperatorName::InspectFile
         ) {
             return Ok(());
         }

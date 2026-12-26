@@ -3,6 +3,7 @@
 pub(crate) mod comparison;
 mod detection;
 mod geo;
+mod inspect_file;
 mod network;
 mod pattern;
 pub(crate) mod requirements;
@@ -95,9 +96,10 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         // The engine runs @geoLookup (it fills GEO); @gsbLookup is not
         // implemented, as in v3.
         OperatorName::GeoLookup | OperatorName::GsbLookup => Ok(Arc::new(NoMatchOperator)),
-        OperatorName::InspectFile | OperatorName::FuzzyHash | OperatorName::Rsub => {
-            Ok(Arc::new(NoMatchOperator))
+        OperatorName::InspectFile => {
+            Ok(Arc::new(inspect_file::InspectFileOperator::new(argument)?))
         }
+        OperatorName::FuzzyHash | OperatorName::Rsub => Ok(Arc::new(NoMatchOperator)),
         OperatorName::ContainsWord => Ok(Arc::new(comparison::ContainsWordOperator::new(argument))),
         OperatorName::Within => Ok(Arc::new(WithinOperator::new(argument))),
         OperatorName::StrMatch => Ok(Arc::new(ContainsOperator::new(argument))),
