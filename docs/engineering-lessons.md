@@ -58,6 +58,15 @@ something that went wrong or nearly did.
    (`COMPARE_SEED`, `COMPARE_SCALE=10`). Several mismatches appeared only
    past the default count.
 7. **Check the oracle's configuration** and pin its version (#86, #94).
+8. **"It loads" is not "it is supported".** The feature inventory first
+   reported all 21 `ctl:` options as supported, because any `ctl:` name
+   loads; 11 do something. A claim of support needs a test that fails
+   without the feature. The same goes for hand-computed expectations: a
+   check digit worked out by hand was wrong, and the test caught the test.
+9. **Pin the reference and follow it.** The conformance target is a
+   release (ModSecurity v3.0.19, Coraza v3.9.0, CRS 4.32.0); both engines
+   ship about monthly. Re-run the suites and the head-to-head on each new
+   release rather than letting the pin age.
 
 ## 3. Several machines, one branch
 
@@ -78,7 +87,20 @@ something that went wrong or nearly did.
 5. **Clean up what you start.** Stale background wait loops piled up
    unnoticed, and debug builds filled the disk. Stop background jobs once
    their result is read, and keep one target directory per purpose.
-6. **Tests must remove what they create.** About forty test files make
+6. **Two machines on one function lose each other's work.** The WAF's
+   Content-Type handling was rewritten in four successive waves on one
+   machine while the other fixed what each wave broke in the ModSecurity
+   suite; each fix was rewritten away by the next wave. Give a module one
+   owner at a time, and make the gate symmetric: a machine that cannot run
+   a suite (no test data: `scripts/testdata/fetch.sh`) cannot see what it
+   breaks. The suites belong in CI for the same reason.
+7. **Decide the compatibility rule once.** Hardening and v3 compatibility
+   pull apart. The rule applied: a loss of detection is never accepted; a
+   deviation that fails closed (stricter than v3) is accepted when it is
+   recorded in the `.known` ratchet with its reason. Undecided cases are
+   listed for the owner (docs/waf-feature-parity.md), not settled
+   silently.
+8. **Tests must remove what they create.** About forty test files make
    directories under the system temp directory and do not all remove them,
    and 2,183 had piled up in `/tmp`. A test's scratch directory belongs to
    a guard that deletes it on drop, so it goes even when the test fails.
