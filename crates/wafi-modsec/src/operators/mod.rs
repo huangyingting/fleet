@@ -94,19 +94,33 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::ValidateSchema if schema::JsonSchemaOperator::takes(argument) => {
             Ok(Arc::new(schema::JsonSchemaOperator::new(argument)?))
         }
-        // v3's XML Schema and DTD validation is not implemented.
+        // v3's XML Schema and DTD validation is not implemented, nor
+        // `@validateHash` (neither v3 nor Coraza has it): such a rule never
+        // matches, which is said when it loads rather than passed over.
         OperatorName::ValidateHash | OperatorName::ValidateDtd | OperatorName::ValidateSchema => {
+            tracing::warn!(
+                operator = ?spec.name,
+                argument = %argument,
+                "operator not implemented: this rule never matches"
+            );
             Ok(Arc::new(NoMatchOperator))
         }
         OperatorName::Rbl => Ok(Arc::new(RblOperator::new(argument))),
-        // The engine runs @geoLookup (it fills GEO); @gsbLookup is not
-        // implemented, as in v3.
-        OperatorName::GeoLookup | OperatorName::GsbLookup => Ok(Arc::new(NoMatchOperator)),
+        // The engine runs @geoLookup (it fills GEO).
+        OperatorName::GeoLookup => Ok(Arc::new(NoMatchOperator)),
         OperatorName::InspectFile => {
             Ok(Arc::new(inspect_file::InspectFileOperator::new(argument)?))
         }
         OperatorName::FuzzyHash => Ok(Arc::new(fuzzy_hash::FuzzyHashOperator::new(argument)?)),
-        OperatorName::Rsub => Ok(Arc::new(NoMatchOperator)),
+        // Not implemented, as in v3.
+        OperatorName::Rsub | OperatorName::GsbLookup => {
+            tracing::warn!(
+                operator = ?spec.name,
+                argument = %argument,
+                "operator not implemented: this rule never matches"
+            );
+            Ok(Arc::new(NoMatchOperator))
+        }
         OperatorName::ContainsWord => Ok(Arc::new(comparison::ContainsWordOperator::new(argument))),
         OperatorName::Within => Ok(Arc::new(WithinOperator::new(argument))),
         OperatorName::StrMatch => Ok(Arc::new(ContainsOperator::new(argument))),

@@ -88,7 +88,7 @@ and unused (v3 uses it only for its own temporary files).
 ### 4. Validation and fuzzy hashing (#104)
 
 - **`@validateSchema`:** Coraza's JSON Schema form is done: a `.json` operand is a schema file, compiled at load by `wafi_common::json_schema` (drafts 4 to 2020-12, `$ref`s to files, none fetched); a value that is not JSON, repeats a member name, or violates the schema matches. v3's form, an XML Schema (`.xsd`), is not implemented (the operator does not match).
-- **`@validateDTD`:** v3 only.
+- **`@validateDTD`:** v3 only; not implemented. It, v3's XML Schema `@validateSchema`, `@validateHash`, `@gsbLookup` and `@rsub` never match, and say so in a warning when the rules load.
 - **`@fuzzyHash`:** done, as v3 (`<file of ssdeep digests> <threshold>`): the value's digest (`wafi_common::ssdeep`, written from the algorithm and checked against libfuzzy digest for digest and score for score, `scripts/testdata/ssdeep-ref.sh`) scores at least the threshold against one of the file's.
 - **SecXmlExternalEntity:** not planned. This engine never fetches external entities, and that stays so.
 
