@@ -857,13 +857,69 @@ const XML_VERSION_REFUSED: &str = "XML: Unsupported XML version (only 1.0 is acc
 
 /// Validate `charset` parameters in an HTTP `Content-Type` header using an
 /// RFC 9110 quote-aware parameter scanner.
+/// RFC 9110 §5.6.2 `token` check (`1*tchar`).
+fn is_rfc9110_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Validate an RFC 9110 `quoted-string` parameter value and return its
+/// unescaped inner text; returns `Err(())` on unclosed quotes, dangling
+/// escapes, or stray unescaped quotes.
+fn parse_rfc9110_quoted_string(v: &str) -> Result<String, ()> {
+    if v.len() < 2 || !v.starts_with('"') || !v.ends_with('"') {
+        return Err(());
+    }
+    let inner = &v[1..v.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut esc = false;
+    for ch in inner.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Err(());
+        } else {
+            out.push(ch);
+        }
+    }
+    if esc {
+        return Err(());
+    }
+    Ok(out)
+}
+
 ///
 /// Rejects:
-/// - unclosed quoted strings or trailing backslash escapes,
-/// - quoted parameter values containing `;` and `charset` (naive-vs-RFC9110
+/// - malformed media type (quotes, semicolons, or invalid RFC 9110 `token/token`
+///   syntax before the first `;`),
+/// - unclosed quoted strings, trailing backslash escapes, non-token parameter
+///   names, or stray quotes outside a valid `quoted-string` value,
+/// - any parameter segment containing both `;` and `charset` (naive-vs-RFC9110
 ///   parser differential smuggling),
 /// - duplicate `charset` parameters,
-/// - empty or non-token `charset` values (e.g. stray quotes),
+/// - empty or non-token `charset` values,
 /// - any `charset` outside the ASCII-compatible XML encoding allowlist.
 fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
     let bytes = content_type.as_bytes();
@@ -899,63 +955,58 @@ fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
     }
     segments.push(&content_type[seg_start..]);
 
+    // Validate media type (`segments[0]`) so quotes starting before the first
+    // `;` (e.g. `application/xml ";charset=utf-7;"`) cannot hide parameters
+    // inside `segments[0]`.
+    let media_type = segments[0].trim();
+    let Some((mt, mst)) = media_type.split_once('/') else {
+        return Err(());
+    };
+    if !is_rfc9110_token(mt) || !is_rfc9110_token(mst) {
+        return Err(());
+    }
+
     let mut seen_charset = false;
     for raw_param in segments.into_iter().skip(1) {
         let param = raw_param.trim();
         if param.is_empty() {
             continue;
         }
-        let (raw_k, raw_v) = match param.split_once('=') {
-            Some(pair) => pair,
-            None => {
-                if param.eq_ignore_ascii_case("charset") {
-                    return Err(());
-                }
-                continue;
+        // Reject any parameter segment containing both `;` and `charset`
+        // (regardless of whether `charset` appears before or after `=`) so
+        // naive `;`-splitting backends cannot extract a smuggled charset.
+        if param.contains(';') && param.to_ascii_lowercase().contains("charset") {
+            return Err(());
+        }
+        let Some((raw_k, raw_v)) = param.split_once('=') else {
+            if param.contains('"')
+                || param.contains(';')
+                || param.to_ascii_lowercase().contains("charset")
+            {
+                return Err(());
             }
+            continue;
         };
         let k = raw_k.trim();
         let v = raw_v.trim();
-        if !k.eq_ignore_ascii_case("charset") {
-            // Reject quoted-semicolon `charset` smuggling in either direction
-            // (so naive `;`-splitting downstream backends cannot extract a
-            // hidden `charset=utf-7` from another parameter's quoted value).
-            if v.contains(';') && v.to_ascii_lowercase().contains("charset") {
+        if !is_rfc9110_token(k) {
+            return Err(());
+        }
+        let decoded = if v.starts_with('"') {
+            parse_rfc9110_quoted_string(v)?
+        } else {
+            if v.contains('"') || v.contains(';') || v.contains('\\') {
                 return Err(());
             }
+            v.to_string()
+        };
+        if !k.eq_ignore_ascii_case("charset") {
             continue;
         }
         if seen_charset {
             return Err(());
         }
         seen_charset = true;
-
-        let decoded: String = if v.starts_with('"') {
-            if v.len() < 2 || !v.ends_with('"') {
-                return Err(());
-            }
-            let inner = &v[1..v.len() - 1];
-            let mut out = String::with_capacity(inner.len());
-            let mut esc = false;
-            for ch in inner.chars() {
-                if esc {
-                    out.push(ch);
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    return Err(());
-                } else {
-                    out.push(ch);
-                }
-            }
-            if esc {
-                return Err(());
-            }
-            out
-        } else {
-            v.to_string()
-        };
 
         let charset = decoded.trim();
         if charset.is_empty()

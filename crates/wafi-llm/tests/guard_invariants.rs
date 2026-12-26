@@ -1140,3 +1140,246 @@ async fn input_schema_position_matrix() {
         "input numeric credit card must block under pii=block"
     );
 }
+
+/// 6. Wave-18 invariants: `annotations[]` / `url_citation` strict allowlisting
+/// (zero-byte `(N-1)+1` key leakage and no arbitrary string buckets) plus
+/// cross-field / cross-bucket split-secret detection across single-chunk,
+/// multi-chunk (including padded out-of-order), and non-streaming completions,
+/// while preserving `Mode::Redact` for single-bucket PII alongside sibling fields.
+#[tokio::test]
+async fn wave18_annotations_allowlist_and_cross_bucket_split_invariants() {
+    let guard = full_guard();
+    let imds = wafi_http::client::Client::new();
+
+    // (a) `(N-1)+1` arbitrary annotation keys with null/empty values must be
+    //     stripped on chunk 1 (0 bytes leaked) and stop the stream on chunk 2.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c1 = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "delta": {"annotations": [{"AKIAIOSFODNN7EXAMPL": null}]},
+                "finish_reason": null
+            }]
+        });
+        let kept1 = filter.chunk(&mut c1);
+        let s1 = if kept1 { c1.to_string() } else { String::new() };
+        assert!(
+            !s1.contains("AKIAIOSFODNN7EXAMPL"),
+            "annotation arbitrary key leaked on chunk 1: {s1}"
+        );
+        let mut c2 = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "delta": {"annotations": [{"E": null}]},
+                "finish_reason": "stop"
+            }]
+        });
+        let kept2 = filter.chunk(&mut c2);
+        let s2 = if kept2 { c2.to_string() } else { String::new() };
+        assert!(filter.stopped, "split secret in annotation keys must stop");
+        assert!(!s2.contains("AKIA"), "leaked on chunk 2: {s2}");
+    }
+    // Arbitrary empty-string keys inside `annotations[]` are also stripped.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "delta": {"annotations": [{"covert_key": ""}]},
+                "finish_reason": "stop"
+            }]
+        });
+        let kept = filter.chunk(&mut c);
+        let s = if kept { c.to_string() } else { String::new() };
+        assert!(
+            !s.contains("covert_key"),
+            "arbitrary empty-string annotation key must be stripped: {s}"
+        );
+    }
+
+    // (b) Secret split across arbitrary keys inside `annotations[]` or
+    //     `annotations[].url_citation` must be blocked with 0 bytes leaked
+    //     in BOTH streaming and non-streaming modes.
+    for (label, delta_obj) in [
+        (
+            "annotations_arbitrary_keys",
+            json!({"annotations": [{"a": "AKIA", "b": "IOSFODNN", "c": "7EXAMPLE"}]}),
+        ),
+        (
+            "url_citation_arbitrary_keys",
+            json!({"annotations": [{"type": "url_citation", "url_citation": {"a": "AKIA", "b": "IOSFODNN", "c": "7EXAMPLE"}}]}),
+        ),
+    ] {
+        // Non-streaming
+        let mut body = json!({
+            "id": "1",
+            "choices": [{"index": 0, "message": delta_obj, "finish_reason": "stop"}]
+        });
+        let report = guard.inspect_completion(&mut body, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "non-stream missed {label}: {report:?}"
+        );
+        let s = body.to_string();
+        assert!(
+            !s.contains("AKIA") && !s.contains("IOSFODNN") && !s.contains("7EXAMPLE"),
+            "non-stream leaked in {label}: {s}"
+        );
+
+        // Streaming
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut chunk = json!({
+            "id": "1",
+            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": "stop"}]
+        });
+        let kept = filter.chunk(&mut chunk);
+        let s = if kept {
+            chunk.to_string()
+        } else {
+            String::new()
+        };
+        assert!(filter.stopped, "streaming missed {label}");
+        assert!(
+            !s.contains("AKIA") && !s.contains("IOSFODNN") && !s.contains("7EXAMPLE"),
+            "streaming leaked in {label}: {s}"
+        );
+    }
+
+    // (c) Non-streaming cross-field split across legitimate schema fields
+    //     (`content` + `reasoning` + `refusal` and `url_citation` fields).
+    for (label, msg) in [
+        (
+            "content_reasoning_refusal",
+            json!({"role": "assistant", "content": "AKIA", "reasoning": "IOSFODNN", "refusal": "7EXAMPLE"}),
+        ),
+        (
+            "url_citation_url_title_text",
+            json!({"role": "assistant", "annotations": [{"type": "url_citation", "url_citation": {"url": "AKIA", "title": "IOSFODNN"}, "text": "7EXAMPLE"}]}),
+        ),
+        (
+            "alphanumeric_adjacent_siblings",
+            json!({"role": "assistant", "content": "answer", "reasoning": "AKIA", "refusal": "IOSFODNN7EXAMPLE", "annotations": [{"type": "url_citation", "text": "thanks"}]}),
+        ),
+    ] {
+        let mut body = json!({
+            "id": "1",
+            "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}]
+        });
+        let report = guard.inspect_completion(&mut body, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "non-stream cross-field split missed {label}: {report:?}"
+        );
+        let s = body.to_string();
+        assert!(
+            !s.contains("AKIA") && !s.contains("IOSFODNN") && !s.contains("7EXAMPLE"),
+            "non-stream cross-field split leaked in {label}: {s}"
+        );
+    }
+
+    // (d) Streaming single-chunk, multi-chunk (EOF flush), and padded
+    //     out-of-order cross-bucket splits across legitimate schema fields.
+    let stream_cross_cases: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "single_chunk_content_reasoning_refusal",
+            vec![json!({
+                "id": "1",
+                "choices": [{"index": 0, "delta": {"content": "AKIA", "reasoning": "IOSFODNN", "refusal": "7EXAMPLE"}, "finish_reason": "stop"}]
+            })],
+        ),
+        (
+            "multi_chunk_url_title_text_eof_flush",
+            vec![
+                json!({"id": "1", "choices": [{"index": 0, "delta": {"annotations": [{"type": "url_citation", "url_citation": {"url": "AKIA"}}]}, "finish_reason": null}]}),
+                json!({"id": "1", "choices": [{"index": 0, "delta": {"annotations": [{"type": "url_citation", "url_citation": {"title": "IOSFODNN"}}]}, "finish_reason": null}]}),
+                json!({"id": "1", "choices": [{"index": 0, "delta": {"annotations": [{"type": "url_citation", "text": "7EXAMPLE"}]}, "finish_reason": null}]}),
+            ],
+        ),
+        (
+            "multi_chunk_padded_reasoning_before_content_flush",
+            vec![
+                json!({"id": "1", "choices": [{"index": 0, "delta": {"content": "AKIA"}, "finish_reason": null}]}),
+                json!({"id": "1", "choices": [{"index": 0, "delta": {"reasoning": format!("IOSFODNN7EXAMPLE{}", " ".repeat(220))}, "finish_reason": null}]}),
+            ],
+        ),
+        (
+            "alphanumeric_adjacent_buckets_streaming",
+            vec![json!({
+                "id": "1",
+                "choices": [{"index": 0, "delta": {"content": "answer", "reasoning": "AKIA", "refusal": "IOSFODNN7EXAMPLE", "annotations": [{"type": "url_citation", "text": "thanks"}]}, "finish_reason": "stop"}]
+            })],
+        ),
+        (
+            "alphanumeric_adjacent_extra_fields_cross_chunk",
+            vec![
+                json!({"id": "1", "choices": [{"index": 0, "delta": {"a_noise": "hello", "b_part": "AKIA"}, "finish_reason": null}]}),
+                json!({"id": "1", "choices": [{"index": 0, "delta": {"c_part": "IOSFODNN7EXAMPLE", "d_tail": "world"}, "finish_reason": "stop"}]}),
+            ],
+        ),
+    ];
+    for (label, mut chunks) in stream_cross_cases {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut emitted = String::new();
+        for c in &mut chunks {
+            if filter.chunk(c) {
+                emitted.push_str(&c.to_string());
+            }
+        }
+        if let Some(flushed) = filter.flush() {
+            emitted.push_str(&flushed.to_string());
+        }
+        assert!(filter.stopped, "streaming cross-bucket missed {label}");
+        assert!(
+            !emitted.contains("AKIA")
+                && !emitted.contains("IOSFODNN")
+                && !emitted.contains("7EXAMPLE"),
+            "streaming cross-bucket leaked in {label}: {emitted}"
+        );
+    }
+
+    // (e) `Mode::Redact` on single-bucket PII alongside benign sibling fields
+    //     must still redact rather than false-blocking as a cross-bucket hit.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut chunk = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "Contact alice@example.com please", "reasoning": "user asked for help"},
+                "finish_reason": "stop"
+            }]
+        });
+        assert!(filter.chunk(&mut chunk));
+        assert!(
+            !filter.stopped,
+            "single-bucket redactable PII must not false-block when sibling bucket exists"
+        );
+        let s = chunk.to_string();
+        assert!(!s.contains("alice@example.com"), "PII not redacted: {s}");
+        assert!(
+            s.contains("[REDACTED:email]"),
+            "expected redaction marker: {s}"
+        );
+    }
+
+    // (f) Exceeding `MAX_PENDING_BUCKETS` fails closed.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let anns: Vec<Value> = (0..130)
+            .map(|_| json!({"type": "url_citation", "text": "x"}))
+            .collect();
+        let mut chunk = json!({
+            "id": "1",
+            "choices": [{"index": 0, "delta": {"annotations": anns}, "finish_reason": null}]
+        });
+        let _ = filter.chunk(&mut chunk);
+        assert!(
+            filter.stopped,
+            "exceeding MAX_PENDING_BUCKETS must fail closed"
+        );
+    }
+}

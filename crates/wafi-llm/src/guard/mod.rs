@@ -917,7 +917,9 @@ fn message_texts(message: &mut Value) -> Vec<(String, &mut String)> {
                             match (k.as_str(), v) {
                                 ("url_citation", Value::Object(cit)) => {
                                     for (ck, cv) in cit.iter_mut() {
-                                        if let Value::String(text) = cv {
+                                        if matches!(ck.as_str(), "url" | "title")
+                                            && let Value::String(text) = cv
+                                        {
                                             out.push((
                                                 format!("annotation:{i}:url_citation:{ck}"),
                                                 text,
@@ -925,8 +927,8 @@ fn message_texts(message: &mut Value) -> Vec<(String, &mut String)> {
                                         }
                                     }
                                 }
-                                (other, Value::String(text)) if other != "type" => {
-                                    out.push((format!("annotation:{i}:{other}"), text));
+                                ("text", Value::String(text)) => {
+                                    out.push((format!("annotation:{i}:text"), text));
                                 }
                                 _ => {}
                             }
@@ -2771,12 +2773,7 @@ impl LlmGuard {
                             if let Value::Object(am) = ann {
                                 self.scan_output_object_keys(
                                     am,
-                                    |k| {
-                                        matches!(
-                                            k,
-                                            "type" | "url_citation" | "file_citation" | "file_path"
-                                        )
-                                    },
+                                    |k| matches!(k, "type" | "url_citation" | "text"),
                                     report,
                                     block,
                                     all,
@@ -2798,6 +2795,9 @@ impl LlmGuard {
                                         }
                                         continue;
                                     }
+                                    if ak == "text" && (av.is_string() || av.is_null()) {
+                                        continue;
+                                    }
                                     if ak == "url_citation"
                                         && let Value::Object(cit) = av
                                     {
@@ -2814,7 +2814,8 @@ impl LlmGuard {
                                             all,
                                         );
                                         for (ck, cv) in cit.iter_mut() {
-                                            if cv.is_string()
+                                            if (matches!(ck.as_str(), "url" | "title")
+                                                && (cv.is_string() || cv.is_null()))
                                                 || (matches!(
                                                     ck.as_str(),
                                                     "start_index" | "end_index"
@@ -2832,12 +2833,8 @@ impl LlmGuard {
                                         }
                                         continue;
                                     }
-                                    if !av.is_string() {
-                                        let key = format!("annotations.{ak}");
-                                        self.scan_output_json_tree_keyed(
-                                            &key, av, report, block, all,
-                                        );
-                                    }
+                                    let key = format!("annotations.{ak}");
+                                    self.scan_output_json_tree_keyed(&key, av, report, block, all);
                                 }
                             } else {
                                 self.scan_output_json_tree_keyed(
@@ -3032,6 +3029,8 @@ impl LlmGuard {
                 block = true;
             }
             let mut all = String::new();
+            let mut value_segments: Vec<(usize, String)> = Vec::new();
+            let mut next_seg_id = 0usize;
             for (name, text) in choice_texts(choice, chat) {
                 let findings = self.output.scan(text);
                 for (f, mode) in &findings {
@@ -3083,17 +3082,77 @@ impl LlmGuard {
                                 all.push('\n');
                             }
                             all.push_str(&unescaped);
+                            value_segments.push((next_seg_id, unescaped));
+                            next_seg_id += 1;
                         }
                     }
                 }
-                if !all.is_empty() {
-                    all.push('\n');
+                if !text.is_empty() {
+                    if !all.is_empty() {
+                        all.push('\n');
+                    }
+                    all.push_str(text);
+                    value_segments.push((next_seg_id, text.clone()));
+                    next_seg_id += 1;
                 }
-                all.push_str(text);
             }
+            let mut key_segments: Vec<(usize, String)> = Vec::new();
             if !block {
                 let primary = if chat { "message" } else { "text" };
-                self.scan_choice_extra_fields(choice, primary, &mut report, &mut block, &mut all);
+                let mut extra_sink = ExtraStreamSink::default();
+                self.scan_choice_extra_fields(
+                    choice,
+                    primary,
+                    &mut report,
+                    &mut block,
+                    &mut extra_sink,
+                );
+                if !extra_sink.text.is_empty() {
+                    if !all.is_empty() {
+                        all.push('\n');
+                    }
+                    all.push_str(&extra_sink.text);
+                }
+                if !block {
+                    for (_, val) in extra_sink.values {
+                        if !val.is_empty() {
+                            value_segments.push((next_seg_id, val));
+                            next_seg_id += 1;
+                        }
+                    }
+                    for key in extra_sink.keys {
+                        if !key.is_empty() {
+                            key_segments.push((next_seg_id, key));
+                            next_seg_id += 1;
+                        }
+                    }
+                }
+            }
+            // Catch secrets or PII split across distinct sibling fields (values
+            // or keys) of the same choice, even when surrounded by benign
+            // alphanumeric fields that would otherwise mask word boundaries.
+            if !block {
+                let val_refs: Vec<(usize, &str)> = value_segments
+                    .iter()
+                    .map(|(id, s)| (*id, s.as_str()))
+                    .collect();
+                let key_refs: Vec<(usize, &str)> = key_segments
+                    .iter()
+                    .map(|(id, s)| (*id, s.as_str()))
+                    .collect();
+                for (f, mode) in scan_cross_segment_spans(&self.output, &val_refs)
+                    .into_iter()
+                    .chain(scan_cross_segment_spans(&self.output, &key_refs))
+                {
+                    match mode {
+                        Mode::Block | Mode::Redact => {
+                            report.add(Mode::Block, &f.kind);
+                            block = true;
+                        }
+                        Mode::Log => report.add(Mode::Log, &f.kind),
+                        Mode::Off => {}
+                    }
+                }
             }
             if !block
                 && !all.is_empty()
@@ -3232,15 +3291,19 @@ impl LlmGuard {
             guard: self.clone(),
             chat,
             pending: BTreeMap::new(),
+            bucket_order: Vec::new(),
             template: None,
             stopped: false,
             report: Report::default(),
             released: String::new(),
             sse_control_tails: BTreeMap::new(),
-            extra_values_tail: String::new(),
-            extra_keys_tail: String::new(),
+            extra_values_pieces: std::collections::VecDeque::new(),
+            extra_keys_pieces: std::collections::VecDeque::new(),
             extra_field_tails: BTreeMap::new(),
             pinned_meta: BTreeMap::new(),
+            cross_bucket_tail: String::new(),
+            last_released_bucket: None,
+            cross_bucket_blocked: false,
         })
     }
 }
@@ -3401,12 +3464,16 @@ impl OutputSink for ExtraStreamSink {
     }
 }
 
+const MAX_PENDING_BUCKETS: usize = 128;
+
 /// Filters streamed completion chunks (`data: {...}` events).
 pub struct StreamFilter {
     guard: std::sync::Arc<LlmGuard>,
     chat: bool,
     /// Text not yet released, per choice and text (see [`message_texts`]).
     pending: BTreeMap<(u64, String), String>,
+    /// Arrival order of pending buckets so cross-bucket scans follow wire order.
+    bucket_order: Vec<(u64, String)>,
     /// The last chunk, for building a flush chunk.
     template: Option<Value>,
     /// A block-level finding ended the stream.
@@ -3416,16 +3483,229 @@ pub struct StreamFilter {
     released: String,
     /// Rolling cross-event tails per SSE control field (`event`, `id`, `comment`).
     sse_control_tails: BTreeMap<String, String>,
-    /// Rolling cross-chunk tail for concatenated extra JSON string values.
-    extra_values_tail: String,
-    /// Rolling cross-chunk tail for concatenated extra JSON object keys.
-    extra_keys_tail: String,
+    /// Bounded recent extra JSON string values (preserving piece boundaries so
+    /// benign alphanumeric siblings cannot mask word-boundary regexes).
+    extra_values_pieces: std::collections::VecDeque<String>,
+    /// Bounded recent extra JSON object keys (preserving piece boundaries).
+    extra_keys_pieces: std::collections::VecDeque<String>,
     /// Dedicated per-field rolling tails for extra JSON string values.
     extra_field_tails: BTreeMap<String, String>,
     /// Pinned stream-invariant top-level identifiers (`id`, `model`,
     /// `system_fingerprint`); mutating them mid-stream fails closed so they
     /// cannot be used to smuggle cross-chunk secrets.
     pinned_meta: BTreeMap<String, String>,
+    /// Rolling cross-bucket tail across released text fields so secrets or PII
+    /// split across distinct schema fields (`content` + `reasoning`,
+    /// `annotations[0]` + `annotations[1]`, etc.) fail closed before emission.
+    cross_bucket_tail: String,
+    /// Most recently released `(choice_index, bucket_name)`.
+    last_released_bucket: Option<(u64, String)>,
+    /// Set when a cross-bucket finding fired during the current chunk/flush so
+    /// all earlier buckets in that chunk are wiped before emission.
+    cross_bucket_blocked: bool,
+}
+
+const MAX_CROSS_PIECES: usize = 64;
+const MAX_CROSS_PIECE_BYTES: usize = 512;
+
+fn tail_bytes_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn head_bytes_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn push_bounded_piece(buf: &mut std::collections::VecDeque<String>, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    let capped = tail_bytes_utf8(piece, MAX_CROSS_PIECE_BYTES).to_string();
+    buf.push_back(capped);
+    let mut total: usize = buf.iter().map(String::len).sum();
+    while buf.len() > MAX_CROSS_PIECES || (buf.len() > 1 && total > MAX_CROSS_PIECE_BYTES) {
+        if let Some(removed) = buf.pop_front() {
+            total = total.saturating_sub(removed.len());
+        }
+    }
+}
+
+/// Scan cross-segment combinations of `segments` in one batched `Stage::scan`
+/// pass, returning only findings that cross at least two segments with distinct
+/// keys `K`. Surrounding each sequence with `\n\0\n` isolates boundaries so
+/// leading/trailing benign alphanumeric fields cannot mask word boundaries
+/// (`\b`), while covering all permutations for up to 4 segments (and forward,
+/// reverse, and ordered pairs for larger sets) defeats `serde_json` BTreeMap
+/// key-order permutations.
+fn scan_cross_segment_spans<K: PartialEq>(
+    stage: &Stage,
+    segments: &[(K, &str)],
+) -> Vec<(Finding, Mode)> {
+    let segs: Vec<(&K, &str)> = segments
+        .iter()
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(k, s)| (k, *s))
+        .collect();
+    if segs.len() < 2 {
+        return Vec::new();
+    }
+    let first_key = segs[0].0;
+    if !segs.iter().any(|(k, _)| *k != first_key) {
+        return Vec::new();
+    }
+
+    const MAX_BATCH_BYTES: usize = 128 * 1024;
+    const BOUNDARY_SLICE_BYTES: usize = 128;
+    const MAX_MID_BYTES: usize = 512;
+
+    let mut batch = String::new();
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut append_seq = |seq: &[usize], bounded: bool| -> bool {
+        if seq.len() < 2 {
+            return true;
+        }
+        if bounded && batch.len() >= MAX_BATCH_BYTES {
+            return false;
+        }
+        if !batch.is_empty() {
+            batch.push_str("\n\0\n");
+        }
+        let last = seq.len() - 1;
+        for (pos, &m) in seq.iter().enumerate() {
+            let text = segs[m].1;
+            let piece = if bounded && pos == 0 {
+                tail_bytes_utf8(text, BOUNDARY_SLICE_BYTES)
+            } else if bounded && pos == last {
+                head_bytes_utf8(text, BOUNDARY_SLICE_BYTES)
+            } else {
+                text
+            };
+            let start = batch.len();
+            batch.push_str(piece);
+            let end = batch.len();
+            if end > start {
+                ranges.push((start, end, m));
+            }
+        }
+        true
+    };
+
+    let n = segs.len();
+    let forward: Vec<usize> = (0..n).collect();
+    let reverse: Vec<usize> = (0..n).rev().collect();
+
+    // Always scan full forward and reverse concatenations so large multiline
+    // secrets (e.g. PEM blocks split across fields) are covered regardless of
+    // length.
+    append_seq(&forward, false);
+    append_seq(&reverse, false);
+
+    if n <= 4 {
+        // Cover every permutation of length 2..=n (at most 24 full orders +
+        // 12 pairs + 24 triples) so arbitrary JSON key sorting cannot hide
+        // splits across up to 4 sibling fields.
+        let mut perm: Vec<usize> = Vec::with_capacity(n);
+        let mut used = [false; 4];
+        fn visit_perms(
+            n: usize,
+            used: &mut [bool; 4],
+            perm: &mut Vec<usize>,
+            f: &mut impl FnMut(&[usize]) -> bool,
+        ) -> bool {
+            if perm.len() >= 2 && !f(perm) {
+                return false;
+            }
+            if perm.len() == n {
+                return true;
+            }
+            for i in 0..n {
+                if !used[i] {
+                    used[i] = true;
+                    perm.push(i);
+                    let cont = visit_perms(n, used, perm, f);
+                    perm.pop();
+                    used[i] = false;
+                    if !cont {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        visit_perms(n, &mut used, &mut perm, &mut |seq| append_seq(seq, true));
+    } else {
+        for order in [&forward, &reverse] {
+            'outer: for i in 0..n {
+                let mut mid_bytes = 0usize;
+                for j in (i + 1)..n {
+                    if i == 0 && j == n - 1 {
+                        continue;
+                    }
+                    if j > i + 1 {
+                        mid_bytes = mid_bytes.saturating_add(segs[order[j - 1]].1.len());
+                        if mid_bytes > MAX_MID_BYTES {
+                            break;
+                        }
+                    }
+                    if !append_seq(&order[i..=j], true) {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        // Cover arbitrary 2-field splits in any order across larger objects.
+        'pairs: for i in 0..n {
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                if !append_seq(&[i, j], true) {
+                    break 'pairs;
+                }
+            }
+        }
+    }
+
+    let mut hits = Vec::new();
+    for (f, mode) in stage.scan(&batch) {
+        let start_idx = ranges.partition_point(|&(_, e, _)| e <= f.start);
+        let mut first_touched: Option<&K> = None;
+        let mut crosses = false;
+        for &(s, e, seg_idx) in &ranges[start_idx..] {
+            if s >= f.end {
+                break;
+            }
+            if s < f.end && f.start < e {
+                let k = segs[seg_idx].0;
+                match first_touched {
+                    None => first_touched = Some(k),
+                    Some(prev) if prev != k => {
+                        crosses = true;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if crosses {
+            hits.push((f, mode));
+        }
+    }
+    hits
 }
 
 fn trim_rolling_tail(buf: &mut String, max_chars: usize) {
@@ -3489,26 +3769,37 @@ impl StreamFilter {
         true
     }
 
-    /// Feed non-standard streaming JSON keys and values into rolling
-    /// cross-chunk tails (values-only, keys-only, and per-field) so secrets or
-    /// PII split across consecutive chunks fail closed.
+    /// Feed non-standard streaming JSON keys and values into bounded piece
+    /// queues (values-only, keys-only) and per-field rolling tails so secrets
+    /// or PII split across consecutive chunks or sibling fields fail closed.
     fn record_extra_sink(&mut self, sink: &ExtraStreamSink) -> bool {
         if !sink.keys.is_empty() {
             for k in &sink.keys {
-                self.extra_keys_tail.push_str(k);
+                push_bounded_piece(&mut self.extra_keys_pieces, k);
             }
-            trim_rolling_tail(&mut self.extra_keys_tail, CROSS_CHUNK_TAIL_CHARS);
-            let snapshot = self.extra_keys_tail.clone();
-            if !self.scan_cross_chunk_tail(&snapshot) {
-                return false;
+            let key_segs: Vec<(usize, &str)> = self
+                .extra_keys_pieces
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (idx, s.as_str()))
+                .collect();
+            for (f, mode) in scan_cross_segment_spans(&self.guard.output, &key_segs) {
+                match mode {
+                    Mode::Block | Mode::Redact => {
+                        self.report.add(Mode::Block, &f.kind);
+                        self.stopped = true;
+                        return false;
+                    }
+                    Mode::Log => self.report.add(Mode::Log, &f.kind),
+                    Mode::Off => {}
+                }
             }
         }
+        let mut saw_value = false;
         for (field, val) in &sink.values {
-            self.extra_values_tail.push_str(val);
-            trim_rolling_tail(&mut self.extra_values_tail, CROSS_CHUNK_TAIL_CHARS);
-            let values_snapshot = self.extra_values_tail.clone();
-            if !self.scan_cross_chunk_tail(&values_snapshot) {
-                return false;
+            if !val.is_empty() {
+                push_bounded_piece(&mut self.extra_values_pieces, val);
+                saw_value = true;
             }
             if !field.is_empty() {
                 if !self.extra_field_tails.contains_key(field)
@@ -3523,6 +3814,25 @@ impl StreamFilter {
                 let field_snapshot = entry.clone();
                 if !self.scan_cross_chunk_tail(&field_snapshot) {
                     return false;
+                }
+            }
+        }
+        if saw_value {
+            let val_segs: Vec<(usize, &str)> = self
+                .extra_values_pieces
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (idx, s.as_str()))
+                .collect();
+            for (f, mode) in scan_cross_segment_spans(&self.guard.output, &val_segs) {
+                match mode {
+                    Mode::Block | Mode::Redact => {
+                        self.report.add(Mode::Block, &f.kind);
+                        self.stopped = true;
+                        return false;
+                    }
+                    Mode::Log => self.report.add(Mode::Log, &f.kind),
+                    Mode::Off => {}
                 }
             }
         }
@@ -3709,25 +4019,132 @@ impl StreamFilter {
                 }
             }
         }
+        if !text.is_empty()
+            && !self.cross_bucket_tail.is_empty()
+            && self.last_released_bucket.as_ref() != Some(&key)
+        {
+            let tail_len = self.cross_bucket_tail.len();
+            let mut combined = String::with_capacity(tail_len + text.len());
+            combined.push_str(&self.cross_bucket_tail);
+            combined.push_str(&text);
+            for (f, mode) in self.guard.output.scan(&combined) {
+                if f.start < tail_len && f.end > tail_len {
+                    match mode {
+                        Mode::Block | Mode::Redact => {
+                            self.stopped = true;
+                            self.cross_bucket_blocked = true;
+                            self.report.add(Mode::Block, &f.kind);
+                            return String::new();
+                        }
+                        Mode::Log => self.report.add(Mode::Log, &f.kind),
+                        Mode::Off => {}
+                    }
+                }
+            }
+        }
         if !rest.is_empty() && !self.stopped {
-            self.pending.insert(key, rest.to_string());
+            self.pending.insert(key.clone(), rest.to_string());
+        } else {
+            self.bucket_order.retain(|k| k != &key);
         }
         if !text.is_empty() {
             if !self.released.is_empty() {
                 self.released.push('\n');
             }
             self.released.push_str(&text);
+            self.cross_bucket_tail.push_str(&text);
+            trim_rolling_tail(&mut self.cross_bucket_tail, CROSS_CHUNK_TAIL_CHARS);
+            self.last_released_bucket = Some(key);
         }
         text
     }
 
-    /// The names of the texts pending for a choice.
-    fn pending_names(&self, index: u64) -> Vec<String> {
-        self.pending
+    fn record_bucket_order(&mut self, key: (u64, String)) {
+        if !self.bucket_order.contains(&key) {
+            self.bucket_order.push(key);
+        }
+    }
+
+    fn clear_choice_pending(&mut self, index: u64) {
+        self.pending.retain(|(i, _), _| *i != index);
+        self.bucket_order.retain(|(i, _)| *i != index);
+    }
+
+    fn scan_ordered_buckets(&mut self, ordered: &[(u64, String)]) -> bool {
+        let mut owned: Vec<((u64, String), String)> = Vec::new();
+        if !self.cross_bucket_tail.is_empty()
+            && let Some(ref last_key) = self.last_released_bucket
+        {
+            owned.push((last_key.clone(), self.cross_bucket_tail.clone()));
+        }
+        for key in ordered {
+            let Some(val) = self.pending.get(key) else {
+                continue;
+            };
+            if val.is_empty() {
+                continue;
+            }
+            let text = if is_tool_arg_name(&key.1) && val.contains('\\') {
+                unescape_json_with_map(val).0
+            } else {
+                val.clone()
+            };
+            if !text.is_empty() {
+                owned.push((key.clone(), text));
+            }
+        }
+        let segs: Vec<((u64, String), &str)> =
+            owned.iter().map(|(k, s)| (k.clone(), s.as_str())).collect();
+        for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
+            match mode {
+                Mode::Block | Mode::Redact => {
+                    self.stopped = true;
+                    self.cross_bucket_blocked = true;
+                    self.report.add(Mode::Block, &f.kind);
+                    return false;
+                }
+                Mode::Log => self.report.add(Mode::Log, &f.kind),
+                Mode::Off => {}
+            }
+        }
+        true
+    }
+
+    fn check_cross_bucket(&mut self, index: u64) -> bool {
+        let wire: Vec<(u64, String)> = self
+            .bucket_order
+            .iter()
+            .filter(|(i, _)| *i == index)
+            .filter(|k| self.pending.contains_key(*k))
+            .cloned()
+            .collect();
+        if !self.scan_ordered_buckets(&wire) {
+            return false;
+        }
+        let canon: Vec<(u64, String)> = self
+            .pending
             .keys()
             .filter(|(i, _)| *i == index)
+            .cloned()
+            .collect();
+        canon == wire || self.scan_ordered_buckets(&canon)
+    }
+
+    /// The names of the texts pending for a choice, in wire arrival order.
+    fn pending_names(&self, index: u64) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .bucket_order
+            .iter()
+            .filter(|(i, _)| *i == index)
+            .filter(|k| self.pending.contains_key(*k))
             .map(|(_, name)| name.clone())
-            .collect()
+            .collect();
+        for (i, name) in self.pending.keys() {
+            if *i == index && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
     }
 
     /// Strip any non-standard / unheld fields from a streamed choice (and its
@@ -3847,7 +4264,8 @@ impl StreamFilter {
                                 .is_some_and(|s| SAFE_ANNOTATION_TYPES.contains(&s))
                     }
                     "url_citation" => av.is_object() || av.is_null(),
-                    _ => av.is_string() || av.is_null(),
+                    "text" => av.is_string() || av.is_null(),
+                    _ => false,
                 });
                 if let Some(Value::Object(cit)) = am.get_mut("url_citation") {
                     cit.retain(|ck, cv| match ck.as_str() {
@@ -3868,6 +4286,7 @@ impl StreamFilter {
         if self.stopped {
             return false;
         }
+        self.cross_bucket_blocked = false;
         drop_top_level_logprobs(json);
 
         // Scan any non-standard top-level fields (and non-`choices` JSON SSE
@@ -3964,9 +4383,7 @@ impl StreamFilter {
             drop_logprobs(choice);
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
             if self.stopped {
-                for name in self.pending_names(index) {
-                    self.pending.remove(&(index, name));
-                }
+                self.clear_choice_pending(index);
                 clear_stream_choice(choice, chat);
                 continue;
             }
@@ -3980,9 +4397,7 @@ impl StreamFilter {
             {
                 self.stopped = true;
                 self.report.add(Mode::Block, "uninspectable_output_audio");
-                for name in self.pending_names(index) {
-                    self.pending.remove(&(index, name));
-                }
+                self.clear_choice_pending(index);
                 clear_stream_choice(choice, chat);
                 continue;
             }
@@ -3998,9 +4413,7 @@ impl StreamFilter {
             );
             if choice_extra_blocked || !self.record_extra_sink(&choice_extra_sink) {
                 self.stopped = true;
-                for name in self.pending_names(index) {
-                    self.pending.remove(&(index, name));
-                }
+                self.clear_choice_pending(index);
                 clear_stream_choice(choice, chat);
                 continue;
             }
@@ -4026,16 +4439,33 @@ impl StreamFilter {
                 }
             };
             for (name, text) in texts {
+                let key = (index, name.clone());
+                self.record_bucket_order(key.clone());
                 self.pending
-                    .entry((index, name.clone()))
+                    .entry(key)
                     .or_default()
                     .push_str(&std::mem::take(text));
                 present.push(name);
             }
+            if self.pending.len() > MAX_PENDING_BUCKETS {
+                self.stopped = true;
+                self.cross_bucket_blocked = true;
+                self.report.add(Mode::Block, "too_many_stream_buckets");
+                self.clear_choice_pending(index);
+                clear_stream_choice(choice, chat);
+                continue;
+            }
+            if !self.check_cross_bucket(index) {
+                self.clear_choice_pending(index);
+                clear_stream_choice(choice, chat);
+                continue;
+            }
             for name in self.pending_names(index) {
                 if self.stopped {
                     // Nothing more is released after a block.
-                    self.pending.remove(&(index, name));
+                    let key = (index, name);
+                    self.pending.remove(&key);
+                    self.bucket_order.retain(|k| k != &key);
                     continue;
                 }
                 let text = self.release(index, &name, finished);
@@ -4051,6 +4481,10 @@ impl StreamFilter {
         }
         if self.stopped {
             for choice in choices.iter_mut() {
+                if self.cross_bucket_blocked {
+                    clear_stream_choice(choice, chat);
+                    continue;
+                }
                 let index = canonical_choice_index(choice);
                 if chat {
                     let mut delta = serde_json::Map::new();
@@ -4094,31 +4528,67 @@ impl StreamFilter {
         if self.stopped || self.pending.is_empty() {
             return None;
         }
+        self.cross_bucket_blocked = false;
         let chat = self.chat;
-        let keys: Vec<(u64, String)> = self.pending.keys().cloned().collect();
+        let mut keys: Vec<(u64, String)> = self
+            .bucket_order
+            .iter()
+            .filter(|k| self.pending.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in self.pending.keys() {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        let mut choice_indices = Vec::new();
+        for (index, _) in &keys {
+            if !choice_indices.contains(index) {
+                choice_indices.push(*index);
+            }
+        }
         let mut choices: BTreeMap<u64, Value> = BTreeMap::new();
-        for (index, name) in keys {
-            if self.stopped {
+        for index in choice_indices {
+            if !self.check_cross_bucket(index) {
+                self.clear_choice_pending(index);
+                let mut blocked = if chat {
+                    serde_json::json!({"index": index, "delta": {}, "finish_reason": "content_filter"})
+                } else {
+                    serde_json::json!({"index": index, "text": "", "finish_reason": "content_filter"})
+                };
+                clear_stream_choice(&mut blocked, chat);
+                choices.insert(index, blocked);
                 break;
             }
-            let text = self.release(index, &name, true);
-            let choice = choices.entry(index).or_insert_with(|| {
-                if chat {
-                    serde_json::json!({"index": index, "delta": {}, "finish_reason": null})
-                } else {
-                    serde_json::json!({"index": index, "text": "", "finish_reason": null})
+        }
+        if !self.stopped {
+            for (index, name) in keys {
+                if self.stopped {
+                    break;
                 }
-            });
-            if chat {
-                set_message_text(&mut choice["delta"], &name, text);
-            } else {
-                choice["text"] = Value::String(text);
+                let text = self.release(index, &name, true);
+                let choice = choices.entry(index).or_insert_with(|| {
+                    if chat {
+                        serde_json::json!({"index": index, "delta": {}, "finish_reason": null})
+                    } else {
+                        serde_json::json!({"index": index, "text": "", "finish_reason": null})
+                    }
+                });
+                if chat {
+                    set_message_text(&mut choice["delta"], &name, text);
+                } else {
+                    choice["text"] = Value::String(text);
+                }
             }
         }
         let mut choices: Vec<Value> = choices.into_values().collect();
         if self.stopped {
             for choice in &mut choices {
-                choice["finish_reason"] = Value::String("content_filter".into());
+                if self.cross_bucket_blocked {
+                    clear_stream_choice(choice, chat);
+                } else {
+                    choice["finish_reason"] = Value::String("content_filter".into());
+                }
             }
         }
         let mut chunk = self

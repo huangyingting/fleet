@@ -491,6 +491,13 @@ fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
         r#"application/xml; charset="utf-8\"""#,
         r#"application/xml; foo="unterminated\"#,
         r#"application/xml; charset=utf-16"#,
+        // Wave-18: quoted parameter names / leading quotes before `=` and
+        // quotes spanning segments[0] (media type) must also fail closed.
+        r#"application/xml; ";charset=utf-7;""#,
+        r#"application/xml; charset=utf-8; ";charset=utf-7;""#,
+        r#"application/xml ";charset=utf-7;""#,
+        r#"application/xml; "bad=name"=val"#,
+        r#"application/xml; foo=bar"baz"#,
     ] {
         assert!(
             run(BODY_ERROR_RULE, ct, body),

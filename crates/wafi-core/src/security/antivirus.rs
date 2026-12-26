@@ -108,13 +108,21 @@ pub async fn scan_bytes(config: &AntivirusConfig, data: &[u8]) -> anyhow::Result
 }
 
 /// Whether a request body is scanned: multipart uploads and binary types;
-/// JSON, text and URL-encoded forms are left to the WAF.
+/// JSON, text and URL-encoded forms are left to the WAF. Malformed media types
+/// (non-RFC 9110 tokens, folded comma values, quotes before `;`) are always
+/// scanned rather than skipped.
 pub fn scannable(content_type: Option<&str>) -> bool {
     let media = content_type
         .and_then(|c| c.split(';').next())
         .map(|c| c.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    !(media.starts_with("text/")
+    let Some((mt, mst)) = media.split_once('/') else {
+        return true;
+    };
+    if !is_rfc9110_token(mt) || !is_rfc9110_token(mst) {
+        return true;
+    }
+    !(mt == "text"
         || media == "application/json"
         || media.ends_with("+json")
         || media == "application/x-www-form-urlencoded")
@@ -138,36 +146,41 @@ pub fn scannable_headers(headers: &http::HeaderMap) -> bool {
     }
 }
 
+fn is_rfc9110_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 /// Detect repeated or malformed `boundary=` parameters in a
 /// `multipart/form-data` Content-Type header using an RFC 9110 quote-aware
 /// parameter scanner (forcing whole-body AV scan on parser differentials such
-/// as duplicate boundaries, quoted-semicolon smuggling, or unclosed quotes).
+/// as duplicate boundaries, quoted-semicolon smuggling, non-token parameter
+/// names, malformed media types, or unclosed quotes).
 fn has_duplicate_boundary(content_type: &str) -> bool {
-    let check_param = |param: &str, count: &mut usize| -> bool {
-        let Some((name, val)) = param.split_once('=') else {
-            return false;
-        };
-        let name = name.trim();
-        let val = val.trim();
-        if name.eq_ignore_ascii_case("boundary") {
-            *count += 1;
-            if *count > 1 || val.contains(';') {
-                return true;
-            }
-        } else if val.contains(';') && val.to_ascii_lowercase().contains("boundary") {
-            // Quoted parameter value like `foo="a; boundary=evil"` splits into
-            // a phantom `boundary=` parameter under naive split(';') backends.
-            return true;
-        }
-        false
-    };
-
     let bytes = content_type.as_bytes();
+    let mut segments: Vec<&str> = Vec::new();
     let mut in_quotes = false;
     let mut escaped = false;
     let mut seg_start = 0usize;
-    let mut first = true;
-    let mut count = 0usize;
 
     for (i, &b) in bytes.iter().enumerate() {
         if escaped {
@@ -185,10 +198,7 @@ fn has_duplicate_boundary(content_type: &str) -> bool {
         match b {
             b'"' => in_quotes = true,
             b';' => {
-                if !first && check_param(&content_type[seg_start..i], &mut count) {
-                    return true;
-                }
-                first = false;
+                segments.push(&content_type[seg_start..i]);
                 seg_start = i + 1;
             }
             _ => {}
@@ -197,8 +207,54 @@ fn has_duplicate_boundary(content_type: &str) -> bool {
     if in_quotes || escaped {
         return true;
     }
-    if !first && check_param(&content_type[seg_start..], &mut count) {
+    segments.push(&content_type[seg_start..]);
+
+    // Reject quotes/semicolons/malformed tokens inside the media type itself
+    // (e.g. `multipart/form-data ";boundary=evil;"`).
+    let media_type = segments[0].trim();
+    let Some((mt, mst)) = media_type.split_once('/') else {
         return true;
+    };
+    if !is_rfc9110_token(mt) || !is_rfc9110_token(mst) {
+        return true;
+    }
+
+    let mut count = 0usize;
+    for raw_param in segments.into_iter().skip(1) {
+        let param = raw_param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        if param.contains(';') && param.to_ascii_lowercase().contains("boundary") {
+            return true;
+        }
+        let Some((name, val)) = param.split_once('=') else {
+            if param.contains('"')
+                || param.contains(';')
+                || param.to_ascii_lowercase().contains("boundary")
+            {
+                return true;
+            }
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if !is_rfc9110_token(name) {
+            return true;
+        }
+        if val.starts_with('"') {
+            if val.len() < 2 || !val.ends_with('"') {
+                return true;
+            }
+        } else if val.contains('"') || val.contains(';') || val.contains('\\') {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("boundary") {
+            count += 1;
+            if count > 1 || val.contains(';') {
+                return true;
+            }
+        }
     }
     false
 }
@@ -366,6 +422,8 @@ mod tests {
         assert!(scan_bytes(&down, b"x").await.is_err());
         assert!(scannable(Some("multipart/form-data; boundary=x")));
         assert!(scannable(Some("application/octet-stream")));
+        assert!(scannable(Some("text/plain, multipart/form-data")));
+        assert!(scannable(Some(r#"text/plain ";boundary=x;""#)));
         assert!(!scannable(Some("application/json; charset=utf-8")));
         assert!(!scannable(Some("text/plain")));
 
@@ -406,6 +464,18 @@ mod tests {
                 r#"multipart/form-data; foo="x; boundary=Other"; boundary=XyZ"#,
                 format!(
                     "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--XyZ--\r\n--Other\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n{EICAR}\r\n--Other--\r\n"
+                ),
+            ),
+            (
+                r#"multipart/form-data; boundary=XyZ; ";boundary=Other;""#,
+                format!(
+                    "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--XyZ--\r\n--Other\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n{EICAR}\r\n--Other--\r\n"
+                ),
+            ),
+            (
+                r#"multipart/form-data ";boundary=Other;""#,
+                format!(
+                    "--Other\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n{EICAR}\r\n--Other--\r\n"
                 ),
             ),
             (

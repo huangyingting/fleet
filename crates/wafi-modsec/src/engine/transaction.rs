@@ -33,14 +33,17 @@ use crate::variables::{
     TxCollection, VariableResolver, CAPTURE_KEYS,
 };
 
-/// Extract the trimmed, lowercased RFC 9110 media-type essence (`type/subtype`
-/// before any `;` parameters) from a `Content-Type` header value.
+/// Extract the trimmed, lowercased leading media-type token (`type/subtype`
+/// before any `;`, `,`, `"`, or whitespace) from a `Content-Type` header value
+/// so malformed headers like `application/xml ";charset=utf-7;"` or
+/// `application/json, text/plain` still route to the corresponding processor
+/// (where strict parameter validation runs) rather than falling through.
 fn media_type_essence(ct: &str) -> String {
-    ct.split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
+    let trimmed = ct.trim_start();
+    let end = trimmed
+        .find(|c: char| c == ';' || c == ',' || c == '"' || c.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    trimmed[..end].to_ascii_lowercase()
 }
 
 /// Returns `true` if a `Content-Type` header contains an unquoted comma
@@ -738,26 +741,20 @@ impl Transaction {
                     if has_unquoted_comma(ct) {
                         return true;
                     }
-                    let media = ct.split(';').next().unwrap_or("").trim();
+                    let media = media_type_essence(ct);
                     config
                         .response_mime_types
                         .iter()
-                        .any(|t| t.eq_ignore_ascii_case(media))
+                        .any(|t| t.eq_ignore_ascii_case(&media))
                 })
                 || (self.response.content_types.is_empty()
                     && !self.response.content_type.is_empty()
                     && (has_unquoted_comma(&self.response.content_type) || {
-                        let media = self
-                            .response
-                            .content_type
-                            .split(';')
-                            .next()
-                            .unwrap_or("")
-                            .trim();
+                        let media = media_type_essence(&self.response.content_type);
                         config
                             .response_mime_types
                             .iter()
-                            .any(|t| t.eq_ignore_ascii_case(media))
+                            .any(|t| t.eq_ignore_ascii_case(&media))
                     }));
             if !config.response_access || !mime_allowed {
                 return;
