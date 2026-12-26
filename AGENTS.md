@@ -15,21 +15,27 @@ Spot GPU LLM service for Asia (README.md); the gateway grew into the product.
 
 | Crate | What it holds |
 | --- | --- |
-| `wafi-common` | in-house replacements: codecs, LRU (S3-FIFO), metrics, YAML, Unicode/IDNA, ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
-| `wafi-core` | gateway core: proxy, WAF glue, TLS, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors |
+| `wafi-common` | in-house replacements: codecs, LRU (S3-FIFO), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
+| `wafi-core` | gateway core: proxy, static files, WAF glue, TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH) |
+| `wafi-http` | in-house HTTP/1.1 & HTTP/2 server and client stack, router, WHATWG URL parser, SSE, headers, and body framing (replaced `hyper`, `reqwest`, `tower`, `tower-http`) |
 | `wafi-modsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |
 | `wafi-guard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |
-| `wafi-http` | the HTTP/1.1 and HTTP/2 serving stack (owned by another machine, see §3) |
-| `wafi-auth`, `wafi-llm`, `wafi-wasm` | gateway modules |
-| `wafi-gateway`, `wafi-edge` | the two binaries (with and without the LLM API) |
+| `wafi-auth`, `wafi-llm`, `wafi-wasm` | gateway auth (API keys, OAuth/OIDC, Entra, admin sessions), OpenAI-compatible LLM proxy + guardrails, and Proxy-Wasm plugins |
+| `wafi-gateway`, `wafi-edge` | the two gateway binaries (with and without the LLM API) |
+| `wafi-controller`, `wafi-node-agent`, `wafi-mock-llm` | Fleet control-plane controller, GPU node agent, and local mock LLM test server |
 | `tools/compare` | differential tests and benchmarks against the crates we replaced (own workspace) |
 | `fuzz/` | cargo-fuzz targets (own workspace) |
 
 ## 2. Goals
 
 1. **Security first.** Hostile input must not crash the process, exhaust
-   CPU or memory, or change a WAF/security verdict. Every security fix
-   gets a regression test.
+   CPU or memory, or change a WAF/security verdict.
+   - **Fix the whole bug class, not just one spot.** Whenever you find a
+     bug or security issue, search the codebase for sibling/similar
+     instances of the same pattern (other protocols, parsers, codecs,
+     endpoints, validators, or symmetric input/output/streaming paths) and
+     fix the entire class together.
+   - Every security fix gets a regression test.
 2. **Own the code on the request path.** Third-party crates on the hot or
    untrusted-input path were replaced with in-house code. A replacement is
    kept only if it is (a) conformant (official suites, differential tests
@@ -45,11 +51,9 @@ Spot GPU LLM service for Asia (README.md); the gateway grew into the product.
    inference), simdutf/aklomp-base64 (codecs), hiredis (RESP),
    Caffeine/quick_cache (caches). Borrow techniques freely; verbatim code
    needs a licence check and a NOTICE.
-4. **Gateway throughput vs nginx.** Last Azure report (issue #42, D4s_v5
-   gateway): HTTP/1.1 1 KB at 83% of nginx, 16 KB at parity, HTTP/2 at 62%,
-   new TLS connections at 149%. Closing the HTTP/1.1 and HTTP/2 gap is the
-   other machine's work; the WAF cost (full CRS: 50–80% of gateway CPU,
-   issue #91) is this side's.
+4. **Gateway throughput vs nginx.** Close both the HTTP/1.1 & HTTP/2
+   serving gap (issue #42) and the full-CRS WAF CPU cost (issue #91),
+   verified with callgrind and the three-VM Azure rig (`scripts/bench/rig.sh`).
 
 ### Optimisation policy (issue #95)
 
@@ -67,24 +71,21 @@ Spot GPU LLM service for Asia (README.md); the gateway grew into the product.
   `bf16`/`int8` are opt-in (they flip 1–2 / 37–46 of 779 evaluation texts).
   bf16x3 is safe. See docs/gateway.md and issue #98.
 
-## 3. Branches, commits and the other machine
+## 3. Branches, commits and collaboration
 
 - Work happens on **`security/hardening`** (pushed to
-  `huangyingting/wafi`). `main` is merged by pull request only. A PR of the
-  whole branch into `main` is planned once the security work is complete
-  and `cargo fmt --all --check` is clean.
-- **Another machine works on the same branch.** It owns the HTTP serving
-  stack: `crates/wafi-http`, hyper/h2, per-connection and per-stream
-  handling (and has also pushed `wafi-core` `protocols.rs`, `tcp.rs`,
-  `edge.rs`, `upstream_*`). Don't edit that code here; pass profiling
-  numbers about it on instead (issue #83).
-- **Commit and push after every verified unit** so the other machine can
+  `huangyingting/wafi`). `main` is merged by pull request only.
+- **Multiple machines push to the same branch.** Always `git fetch` and
+  fast-forward or rebase local commits onto `origin/security/hardening`
+  before pushing (in a scratch worktree if the working tree has unrelated
+  edits, then `git reset --keep <rebased>`). Never force push, never stash
+  over others' edits, never push to `main`.
+- Avoid running parallel editors against the same files in one working
+  tree; parallelise only across disjoint files or separate machines.
+- **Commit and push after every verified unit** so other machines can
   sync. Verified means: it builds, the relevant tests and suites pass,
-  clippy is clean for the touched crates.
-- Before pushing: `git fetch`, rebase local commits onto
-  `origin/security/hardening` (in a scratch worktree if the working tree
-  has unrelated edits), then `git reset --keep <rebased>`. Never force
-  push, never stash over others' edits, never push to `main`.
+  clippy is clean for the touched crates, and `cargo fmt --all --check`
+  passes.
 - To commit part of a dirty tree: create a worktree from `HEAD`
   (`git worktree add ~/wafi-work/commit-wtN HEAD`), apply only the wanted
   diffs, run the gates there, commit, then move the branch to that commit
@@ -122,7 +123,7 @@ Use instruction counts or a quiet VM for performance claims (§8).
 cargo test --release -p <crate>
 WAFI_SIMD=portable cargo test --release -p <crate>      # the portable path
 cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all --check        # pending: a workspace-wide fmt commit before the PR
+cargo fmt --all --check
 
 # External conformance suites (pinned, SHA-256 checked)
 scripts/testdata/fetch.sh                                # into ~/wafi-work/testdata
@@ -162,8 +163,7 @@ fuzz/run.sh 60                          # every target, a minute each
   `tools/compare` benchmarks against a stored baseline (load-independent;
   CI uses it).
 - For the WAF, compare instructions per transaction (callgrind) before and
-  after a change; JSON POST went from 3,113 to 4,925 req/s end to end, with
-  −56% instructions per transaction.
+  after a change.
 - Pitfalls and lessons: docs/performance-tuning.md, issue #93.
 
 ## 8. Azure test machines
@@ -210,49 +210,3 @@ check it before trusting a comparison.
   replacing crates, the optimisation policy, Azure CPUs, precision), and
   durable how-tos in `docs/`.
 - Respect §5: write-ups of security bugs wait until the fix is pushed.
-
-## 10. How the work was run, and what we learned about it
-
-- Up to five AI sub-agents worked in parallel on one working tree (WAF
-  engine, request bodies, JSON Schema, classifier, test hardening). It was
-  **not faster**: their edits interleaved in shared files, so every commit
-  waited for all of them to pause and was re-verified as a combined
-  snapshot, and their builds competed for the 8 cores. Work sequentially
-  in one session now; parallelise only on separate machines or separate
-  files.
-- Review the user's standing decisions before acting (no NAT gateway, no
-  paid DDoS, public repo, commit continuously, HTTP stack elsewhere).
-
-## 11. State on 2026-12-25 and next steps
-
-Done and pushed (selection):
-- JSON Schema validator and reader beat the `jsonschema` crate in all 126
-  benchmark cases; JSON Schema Test Suite 7500 passed, 0 failed; cyclic
-  `$ref`s end.
-- YAML 1.2 fixes; yaml-test-suite 307 passed, 0 failed.
-- Classifier: Arm 62–74% faster, start-up faster everywhere; per-CPU
-  kernels (AMX, BFMMLA, SDOT/VNNI int8).
-- Codecs and LRU at best-in-class; other replacements beat their crates on
-  three CPU families.
-- Security fixes found by the new suites and fuzzing (regex nesting,
-  Punycode, MaxMind offsets, uniqueItems, JSON argument amplification,
-  libinjection, multipart, decoders, @ipMatch, YAML/safetensors/RESP/DNS/
-  httpdate strictness).
-
-Next, in order:
-1. Commit the combined `wafi-modsec` work (MATCHED_VARS v3 scope, body
-   limits incl. `SecRequestBodyJsonDepthLimit`, transformation fixes, quoted
-   collection keys, request-target forms, SERVER_NAME/REMOTE_HOST/AUTH_TYPE)
-   after CRS 5463/5463, the ModSecurity suites, portable tests and clippy
-   pass. Exclusions (`ctl:ruleRemoveTarget*`) keep exact argument-name
-   matching on purpose: an exclusion must never widen.
-2. Close the remaining medium items in the private findings
-   (`~/wafi-work/reports/`), then publish the held runners and lessons.
-3. Workspace-wide `cargo fmt` (coordinate with the other machine), then the
-   PR `security/hardening` → `main`.
-4. End-to-end Azure benchmark against nginx with `scripts/bench/rig.sh`;
-   update docs/azure-vm-sizes.md and docs/gateway.md (int8 on SDOT/VNNI).
-5. WAF CPU: multi-pattern matching in the style of Hyperscan, fewer
-   per-transaction allocations (issue #91). JSON reader: an iterative
-   (non-recursive) reader toward sonic-rs, which is still 2–6× faster on
-   structured bodies; its arena DOM would need an API change.
