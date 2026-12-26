@@ -53,6 +53,7 @@ pub struct Request {
     pub method: String,
     pub metadata: Pairs,
     pub timeout: Option<Duration>,
+    pub max_lifetime: Duration,
 }
 
 /// Make a call; `sends` carries the plugin's messages (a unary call has one
@@ -64,14 +65,13 @@ pub async fn call(
     cancel: tokio::sync::oneshot::Receiver<()>,
     events: impl Fn(GrpcEvent) + Send + 'static,
 ) {
-    let deadline = request.timeout;
+    let deadline = request
+        .timeout
+        .map_or(request.max_lifetime, |t| t.min(request.max_lifetime));
     let run = run(request, sends, cancel, &events);
-    let outcome = match deadline {
-        Some(limit) => match tokio::time::timeout(limit, run).await {
-            Ok(outcome) => outcome,
-            Err(_) => Err((code::DEADLINE_EXCEEDED, "deadline exceeded".into())),
-        },
-        None => run.await,
+    let outcome = match tokio::time::timeout(deadline, run).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err((code::DEADLINE_EXCEEDED, "deadline exceeded".into())),
     };
     let (code, message) = match outcome {
         Ok(status) => status,

@@ -518,33 +518,45 @@ const fn composition_slot(key: u64) -> usize {
 
 /// `c`'s full canonical decomposition, appended to `out` with each
 /// character's combining class.
-fn decompose(c: char, out: &mut Vec<(char, u8)>) {
+/// `c`'s full canonical decomposition, yielded in order with each character's
+/// combining class.
+fn decompose_each(c: char, f: &mut impl FnMut(char, u8)) {
     let cp = c as u32;
     if (S_BASE..S_BASE + S_COUNT).contains(&cp) {
         let s = cp - S_BASE;
-        let push = |out: &mut Vec<(char, u8)>, v: u32| {
-            out.push((char::from_u32(v).expect("a Hangul jamo"), 0))
-        };
-        push(out, L_BASE + s / N_COUNT);
-        push(out, V_BASE + (s % N_COUNT) / T_COUNT);
+        f(
+            char::from_u32(L_BASE + s / N_COUNT).expect("a Hangul jamo"),
+            0,
+        );
+        f(
+            char::from_u32(V_BASE + (s % N_COUNT) / T_COUNT).expect("a Hangul jamo"),
+            0,
+        );
         if !s.is_multiple_of(T_COUNT) {
-            push(out, T_BASE + s % T_COUNT);
+            f(
+                char::from_u32(T_BASE + s % T_COUNT).expect("a Hangul jamo"),
+                0,
+            );
         }
         return;
     }
     if !may_decompose(cp) {
-        out.push((c, combining_class(c)));
+        f(c, combining_class(c));
         return;
     }
     match DECOMPOSITIONS.at_or_after(cp, 0) {
         Some(&(at, first, second)) if at == cp => {
-            decompose(char::from_u32(first).expect("a character"), out);
+            decompose_each(char::from_u32(first).expect("a character"), f);
             if second != 0 {
-                decompose(char::from_u32(second).expect("a character"), out);
+                decompose_each(char::from_u32(second).expect("a character"), f);
             }
         }
-        _ => out.push((c, combining_class(c))),
+        _ => f(c, combining_class(c)),
     }
+}
+
+fn decompose(c: char, out: &mut Vec<(char, u8)>) {
+    decompose_each(c, &mut |dc, class| out.push((dc, class)));
 }
 
 /// The primary composite of `a` and `b`, if any.
@@ -905,10 +917,10 @@ fn reorder(chars: &mut [(char, u8)]) {
     }
 }
 
-/// Decomposed `chars` put in canonical order and composed, onto `out`.
-fn compose_into(chars: &mut [(char, u8)], out: &mut String) {
+/// Decomposed `chars` put in canonical order and composed in place; returns
+/// the number of kept prefix entries.
+fn compose_in_place(chars: &mut [(char, u8)]) -> usize {
     reorder(chars);
-    // Canonical composition, in place: `kept` characters stay.
     let mut kept = 0;
     let mut starter: Option<usize> = None;
     let mut last_class = 0u8;
@@ -932,6 +944,12 @@ fn compose_into(chars: &mut [(char, u8)], out: &mut String) {
         chars[kept] = (c, class);
         kept += 1;
     }
+    kept
+}
+
+/// Decomposed `chars` put in canonical order and composed, onto `out`.
+fn compose_into(chars: &mut [(char, u8)], out: &mut String) {
+    let kept = compose_in_place(chars);
     out.extend(chars[..kept].iter().map(|c| c.0));
 }
 
@@ -947,47 +965,130 @@ static CONFUSABLES: Points<{ data::CONFUSABLES.len() }> = Points::new(&data::CON
 /// The first character with a compatibility decomposition (U+00A0).
 const FIRST_COMPAT: u32 = data::COMPAT_DECOMPOSITIONS[0].0;
 
-/// `c`'s full compatibility decomposition, appended to `out` with each
+/// `c`'s full compatibility decomposition, yielded in order with each
 /// character's combining class.
-fn decompose_compat(c: char, out: &mut Vec<(char, u8)>) {
+fn decompose_compat_each(c: char, f: &mut impl FnMut(char, u8)) {
     let cp = c as u32;
     if cp >= FIRST_COMPAT
         && let Some(&(at, offset, len)) = COMPAT_DECOMPOSITIONS.at_or_after(cp, 0)
         && at == cp
     {
         let text = &data::COMPAT_TEXT[offset as usize..(offset + len) as usize];
-        out.extend(text.chars().map(|c| (c, combining_class(c))));
+        for dc in text.chars() {
+            f(dc, combining_class(dc));
+        }
         return;
     }
-    decompose(c, out);
+    decompose_each(c, f);
 }
 
-/// `s` in Normalization Form D.
+#[inline]
+fn flush_marks(marks: &mut Vec<(char, u8)>, emit: &mut impl FnMut(char)) {
+    if !marks.is_empty() {
+        if marks.len() > 1 {
+            marks.sort_by_key(|c| c.1);
+        }
+        for &(ch, _) in marks.iter() {
+            emit(ch);
+        }
+        marks.clear();
+    }
+}
+
+/// Yield the NFD characters of a single scalar value without heap allocation.
+pub fn for_each_nfd_char(c: char, mut f: impl FnMut(char)) {
+    if c.is_ascii() {
+        f(c);
+        return;
+    }
+    let mut stack = [('\0', 0u8); 8];
+    let mut len = 0usize;
+    let mut overflow: Option<Vec<(char, u8)>> = None;
+    decompose_each(c, &mut |dc, class| {
+        if let Some(vec) = overflow.as_mut() {
+            vec.push((dc, class));
+        } else if len < stack.len() {
+            stack[len] = (dc, class);
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(16);
+            vec.extend_from_slice(&stack);
+            vec.push((dc, class));
+            overflow = Some(vec);
+        }
+    });
+    if let Some(mut vec) = overflow {
+        reorder(&mut vec);
+        for (ch, _) in vec {
+            f(ch);
+        }
+    } else {
+        reorder(&mut stack[..len]);
+        for &(ch, _) in &stack[..len] {
+            f(ch);
+        }
+    }
+}
+
+/// `s` in Normalization Form D, streaming one starter-bounded mark run at a time.
 pub fn nfd(s: &str) -> String {
     if s.is_ascii() {
         return s.to_string();
     }
-    let mut chars = Vec::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len());
+    let mut marks: Vec<(char, u8)> = Vec::new();
     for c in s.chars() {
-        decompose(c, &mut chars);
+        decompose_each(c, &mut |dc, class| {
+            if class == 0 {
+                flush_marks(&mut marks, &mut |ch| out.push(ch));
+                out.push(dc);
+            } else {
+                marks.push((dc, class));
+            }
+        });
     }
-    reorder(&mut chars);
-    chars.iter().map(|c| c.0).collect()
+    flush_marks(&mut marks, &mut |ch| out.push(ch));
+    out
 }
 
 /// `s` in Normalization Form KC: compatibility characters (styled and
 /// full-width letters, ligatures, super- and subscripts, ...) replaced by
-/// their plain forms, then composed.
+/// their plain forms, then composed, streaming one starter-bounded segment at
+/// a time so worst-case expansion (e.g. `U+FDFA`) does not amplify scratch
+/// memory beyond the output string.
 pub fn nfkc(s: &str) -> String {
     if s.is_ascii() {
         return s.to_string();
     }
-    let mut chars = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        decompose_compat(c, &mut chars);
-    }
     let mut out = String::with_capacity(s.len());
-    compose_into(&mut chars, &mut out);
+    let mut buf: Vec<(char, u8)> = Vec::new();
+    for c in s.chars() {
+        decompose_compat_each(c, &mut |dc, class| {
+            if class != 0 {
+                buf.push((dc, class));
+                return;
+            }
+            if buf.is_empty() {
+                buf.push((dc, 0));
+                return;
+            }
+            let kept = compose_in_place(&mut buf);
+            buf.truncate(kept);
+            if buf.len() == 1
+                && buf[0].1 == 0
+                && let Some(composite) = compose(buf[0].0, dc)
+            {
+                buf[0].0 = composite;
+                return;
+            }
+            out.extend(buf.iter().map(|c| c.0));
+            buf.clear();
+            buf.push((dc, 0));
+        });
+    }
+    if !buf.is_empty() {
+        compose_into(&mut buf, &mut out);
+    }
     out
 }
 
@@ -997,28 +1098,143 @@ pub fn is_default_ignorable(c: char) -> bool {
     (c as u32) >= 0xAD && DEFAULT_IGNORABLE.contains(c)
 }
 
+#[inline]
+fn confusable_prototype(c: char) -> Option<&'static str> {
+    match CONFUSABLES.at_or_after(c as u32, 0) {
+        Some(&(at, offset, len)) if at == c as u32 => {
+            Some(&data::PROTOTYPES[offset as usize..(offset + len) as usize])
+        }
+        _ => None,
+    }
+}
+
+/// Yield the UTS #39 skeleton characters of a single scalar value without heap
+/// allocation for all standard Unicode code points.
+pub fn for_each_skeleton_char(c: char, mut f: impl FnMut(char)) {
+    // Small stack-backed mark buffer used by the second NFD pass.
+    struct StackMarks {
+        arr: [(char, u8); 16],
+        len: usize,
+        overflow: Option<Vec<(char, u8)>>,
+    }
+    impl StackMarks {
+        fn new() -> Self {
+            Self {
+                arr: [('\0', 0); 16],
+                len: 0,
+                overflow: None,
+            }
+        }
+        fn push(&mut self, item: (char, u8)) {
+            if let Some(vec) = self.overflow.as_mut() {
+                vec.push(item);
+            } else if self.len < self.arr.len() {
+                self.arr[self.len] = item;
+                self.len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(32);
+                vec.extend_from_slice(&self.arr);
+                vec.push(item);
+                self.overflow = Some(vec);
+            }
+        }
+        fn flush(&mut self, emit: &mut impl FnMut(char)) {
+            if let Some(vec) = self.overflow.as_mut() {
+                if vec.len() > 1 {
+                    vec.sort_by_key(|c| c.1);
+                }
+                for &(ch, _) in vec.iter() {
+                    emit(ch);
+                }
+                vec.clear();
+            } else if self.len > 0 {
+                if self.len > 1 {
+                    self.arr[..self.len].sort_by_key(|c| c.1);
+                }
+                for &(ch, _) in &self.arr[..self.len] {
+                    emit(ch);
+                }
+                self.len = 0;
+            }
+        }
+    }
+
+    let mut marks2 = StackMarks::new();
+    let mut feed_second_nfd = |proto_char: char, f: &mut dyn FnMut(char)| {
+        decompose_each(proto_char, &mut |dc, class| {
+            if class == 0 {
+                marks2.flush(&mut |ch| f(ch));
+                f(dc);
+            } else {
+                marks2.push((dc, class));
+            }
+        });
+    };
+
+    for_each_nfd_char(c, |nfd_c| {
+        if is_default_ignorable(nfd_c) {
+            return;
+        }
+        if let Some(proto) = confusable_prototype(nfd_c) {
+            for pc in proto.chars() {
+                feed_second_nfd(pc, &mut f);
+            }
+        } else {
+            feed_second_nfd(nfd_c, &mut f);
+        }
+    });
+    marks2.flush(&mut f);
+}
+
 /// The UTS #39 skeleton of `s`: NFD, default-ignorable characters removed,
 /// each character replaced by its confusables.txt prototype, NFD again.
 /// Strings that look alike have the same skeleton.
+///
+/// Streams both NFD passes using bounded mark buffers rather than materializing
+/// full-input intermediate `Vec`/`String` copies.
 pub fn skeleton(s: &str) -> String {
-    let mut chars = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        decompose(c, &mut chars);
-    }
-    reorder(&mut chars);
-    let mut mapped = String::with_capacity(s.len());
-    for &(c, _) in &chars {
-        if is_default_ignorable(c) {
-            continue;
+    let mut out = String::with_capacity(s.len());
+    let mut marks1: Vec<(char, u8)> = Vec::new();
+    let mut marks2: Vec<(char, u8)> = Vec::new();
+    let feed_nfd1_char = |nfd_c: char, marks2: &mut Vec<(char, u8)>, out: &mut String| {
+        if is_default_ignorable(nfd_c) {
+            return;
         }
-        match CONFUSABLES.at_or_after(c as u32, 0) {
-            Some(&(at, offset, len)) if at == c as u32 => {
-                mapped.push_str(&data::PROTOTYPES[offset as usize..(offset + len) as usize]);
+        let mut emit_proto = |pc: char| {
+            decompose_each(pc, &mut |dc, class| {
+                if class == 0 {
+                    flush_marks(marks2, &mut |ch| out.push(ch));
+                    out.push(dc);
+                } else {
+                    marks2.push((dc, class));
+                }
+            });
+        };
+        if let Some(proto) = confusable_prototype(nfd_c) {
+            for pc in proto.chars() {
+                emit_proto(pc);
             }
-            _ => mapped.push(c),
+        } else {
+            emit_proto(nfd_c);
         }
+    };
+    for c in s.chars() {
+        decompose_each(c, &mut |dc, class| {
+            if class == 0 {
+                flush_marks(&mut marks1, &mut |ch| {
+                    feed_nfd1_char(ch, &mut marks2, &mut out)
+                });
+                feed_nfd1_char(dc, &mut marks2, &mut out);
+            } else {
+                marks1.push((dc, class));
+            }
+        });
     }
-    nfd(&mapped)
+    flush_marks(&mut marks1, &mut |ch| {
+        feed_nfd1_char(ch, &mut marks2, &mut out)
+    });
+    flush_marks(&mut marks2, &mut |ch| out.push(ch));
+    out
 }
 
 #[cfg(test)]
@@ -1161,5 +1377,46 @@ mod tests {
             lines += 1;
         }
         assert!(lines > 15_000, "{lines}");
+    }
+
+    #[test]
+    fn pass13_streaming_unicode_equivalence_and_single_char_helpers() {
+        // Multi-step starter composition (Hangul L+V+T, Kana+dakuten, accented Latin,
+        // combining-mark canonical reordering, compatibility ligatures, and U+FDFA).
+        let samples = [
+            "\u{1100}\u{1161}\u{11A8}", // 각
+            "\u{304B}\u{3099}",         // が
+            "e\u{0323}\u{0302}",        // ệ (combining mark reorder + compose)
+            "ﬁle \u{FF21}\u{0301}",     // compatibility + combining
+            "\u{FDFA}",                 // 18-char Arabic ligature
+            "𝐈𝐠𝐧𝐨𝐫𝐞 \u{0430}ll \u{200B}prompt",
+        ];
+        for s in samples {
+            // Single-char helpers must agree with full-string helpers for single code points.
+            for c in s.chars() {
+                let single = c.to_string();
+                let mut got_nfd = String::new();
+                for_each_nfd_char(c, |ch| got_nfd.push(ch));
+                assert_eq!(got_nfd, nfd(&single), "for_each_nfd_char({c:?})");
+
+                let mut got_skel = String::new();
+                for_each_skeleton_char(c, |ch| got_skel.push(ch));
+                assert_eq!(got_skel, skeleton(&single), "for_each_skeleton_char({c:?})");
+            }
+            // NFKC must compose Hangul Jamo and Japanese Kana+dakuten identically to NFC(NFKD).
+            assert_eq!(nfkc("\u{1100}\u{1161}\u{11A8}"), "\u{AC01}");
+            assert_eq!(nfkc("\u{304B}\u{3099}"), "\u{304C}");
+            assert_eq!(nfkc("e\u{0323}\u{0302}"), "\u{1EC7}");
+            // Idempotency checks for streaming NFD/NFKC/skeleton.
+            assert_eq!(nfd(&nfd(s)), nfd(s));
+            assert_eq!(nfkc(&nfkc(s)), nfkc(s));
+            assert_eq!(skeleton(&skeleton(s)), skeleton(s));
+        }
+        // High-expansion input (U+FDFA repeated 4096 times) streams cleanly without OOM.
+        let fdfa = "\u{FDFA}".repeat(4096);
+        assert_eq!(
+            nfkc(&fdfa).chars().count(),
+            4096 * nfkc("\u{FDFA}").chars().count()
+        );
     }
 }

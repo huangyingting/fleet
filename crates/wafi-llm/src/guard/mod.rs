@@ -692,26 +692,43 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
     }
 }
 
-/// Log probabilities repeat the generated tokens and their likeliest
-/// alternatives, so they would carry whatever the filters take out of the
-/// text: with output protection on they are not passed on.
+/// Log probabilities and raw token IDs repeat the generated tokens and their
+/// likeliest alternatives, so they would carry whatever the filters take out
+/// of the text: with output protection on they are not passed on.
 fn drop_logprobs(choice: &mut Value) {
     if let Some(choice) = choice.as_object_mut() {
         if choice.get("logprobs").is_some_and(|l| !l.is_null()) {
             choice.insert("logprobs".into(), Value::Null);
         }
         choice.remove("prompt_logprobs");
+        choice.remove("token_ids");
+        choice.remove("prompt_token_ids");
+        for sub in ["message", "delta"] {
+            if let Some(obj) = choice.get_mut(sub).and_then(Value::as_object_mut) {
+                obj.remove("token_ids");
+                obj.remove("prompt_token_ids");
+            }
+        }
     }
 }
 
 fn drop_top_level_logprobs(json: &mut Value) {
     if let Some(obj) = json.as_object_mut() {
         obj.remove("prompt_logprobs");
+        obj.remove("prompt_token_ids");
+        obj.remove("token_ids");
     }
 }
 
-/// Request parameters asking for log probabilities (see [`drop_logprobs`]).
-const LOGPROB_PARAMS: &[&str] = &["logprobs", "top_logprobs", "prompt_logprobs"];
+/// Request parameters asking for log probabilities or raw token IDs
+/// (see [`drop_logprobs`]).
+const LOGPROB_PARAMS: &[&str] = &[
+    "logprobs",
+    "top_logprobs",
+    "prompt_logprobs",
+    "return_token_ids",
+    "return_tokens_as_token_ids",
+];
 
 /// Mutable views of completion choices: (choice, chat).
 fn completion_texts(json: &mut Value) -> Vec<(&mut Value, bool)> {
@@ -739,8 +756,9 @@ fn choice_texts(choice: &mut Value, chat: bool) -> Vec<(String, &mut String)> {
     }
 }
 
-/// Empty a blocked choice: no text, and no tool call/audio/annotation to act on.
+/// Empty a blocked choice: no text, and no tool call/audio/annotation/token_ids to act on.
 fn withhold(choice: &mut Value, chat: bool) {
+    drop_logprobs(choice);
     for (_, text) in choice_texts(choice, chat) {
         text.clear();
     }
@@ -752,6 +770,23 @@ fn withhold(choice: &mut Value, chat: bool) {
         if matches!(message.get("content"), Some(Value::Array(_))) {
             message.insert("content".into(), Value::String(String::new()));
         }
+    }
+    choice["finish_reason"] = Value::String("content_filter".into());
+}
+
+/// Empty a blocked streaming choice's `delta` (or `text`) so sibling or
+/// vendor-extension fields cannot leak unscanned content when stopping early.
+fn clear_stream_choice(choice: &mut Value, chat: bool) {
+    drop_logprobs(choice);
+    if let Some(obj) = choice.as_object_mut() {
+        obj.retain(|k, _| matches!(k.as_str(), "index" | "delta" | "text" | "finish_reason"));
+    }
+    if chat {
+        if let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) {
+            delta.retain(|k, _| k == "role");
+        }
+    } else if let Some(Value::String(text)) = choice.get_mut("text") {
+        text.clear();
     }
     choice["finish_reason"] = Value::String("content_filter".into());
 }
@@ -1595,41 +1630,53 @@ impl LlmGuard {
         }
 
         if let Some(model) = &self.injection_model {
-            for verdict in model.check_all(&model_texts).await {
-                match verdict {
-                    Verdict::Score(p) if model.is_injection(p) => {
-                        report.add(model.config.action, "injection_model");
-                        if model.config.action == Mode::Block {
+            if model_texts.len() > injection_model::InjectionModel::MAX_TEXTS_PER_REQUEST {
+                report.add(model.config.action, "injection_model_limit_exceeded");
+                if model.config.action == Mode::Block {
+                    return Err(Blocked {
+                        status: 400,
+                        reason: "prompt exceeds injection-model segment count limit".into(),
+                        report,
+                    });
+                }
+            } else {
+                for verdict in model.check_all(&model_texts).await {
+                    match verdict {
+                        Verdict::Score(p) if model.is_injection(p) => {
+                            report.add(model.config.action, "injection_model");
+                            if model.config.action == Mode::Block {
+                                return Err(Blocked {
+                                    status: 400,
+                                    reason: "prompt injection".into(),
+                                    report,
+                                });
+                            }
+                        }
+                        Verdict::Truncated(_) => {
+                            report.add(model.config.action, "injection_model_limit_exceeded");
+                            if model.config.action == Mode::Block {
+                                return Err(Blocked {
+                                    status: 400,
+                                    reason:
+                                        "prompt exceeds injection-model inspection window limit"
+                                            .into(),
+                                    report,
+                                });
+                            }
+                        }
+                        Verdict::Score(_) | Verdict::Skipped => {}
+                        Verdict::Unavailable(why) if model.config.fail_open => {
+                            tracing::warn!(reason = %why, "prompt-injection model gave no verdict; allowing the request");
+                            report.add(Mode::Log, "injection_model_unavailable");
+                        }
+                        Verdict::Unavailable(why) => {
+                            tracing::warn!(reason = %why, "prompt-injection model gave no verdict; refusing the request");
                             return Err(Blocked {
-                                status: 400,
-                                reason: "prompt injection".into(),
+                                status: 503,
+                                reason: "prompt-injection check unavailable".into(),
                                 report,
                             });
                         }
-                    }
-                    Verdict::Truncated(_) => {
-                        report.add(model.config.action, "injection_model_limit_exceeded");
-                        if model.config.action == Mode::Block {
-                            return Err(Blocked {
-                                status: 400,
-                                reason: "prompt exceeds injection-model inspection window limit"
-                                    .into(),
-                                report,
-                            });
-                        }
-                    }
-                    Verdict::Score(_) | Verdict::Skipped => {}
-                    Verdict::Unavailable(why) if model.config.fail_open => {
-                        tracing::warn!(reason = %why, "prompt-injection model gave no verdict; allowing the request");
-                        report.add(Mode::Log, "injection_model_unavailable");
-                    }
-                    Verdict::Unavailable(why) => {
-                        tracing::warn!(reason = %why, "prompt-injection model gave no verdict; refusing the request");
-                        return Err(Blocked {
-                            status: 503,
-                            reason: "prompt-injection check unavailable".into(),
-                            report,
-                        });
                     }
                 }
             }
@@ -1952,24 +1999,23 @@ fn last_run_start(pending: &str) -> usize {
         .map_or(0, |(i, c)| i + c.len_utf8())
 }
 
-/// Byte offset up to which `pending` can be released, or `None` when an
-/// unbroken run exceeds `MAX_RUN` and the stream must fail closed.
-fn release_point(pending: &str, findings: &[(Finding, Mode)]) -> Option<usize> {
-    let run_start = last_run_start(pending);
-    if pending.len() - run_start > MAX_RUN {
-        return None;
+/// Clamp a candidate release cut offset so it never splits an incomplete PEM
+/// header, a potential spaced IBAN, or any detected finding (whether Block,
+/// Redact, or Log).
+fn clamp_release_cut(pending: &str, mut cut: usize, findings: &[(Finding, Mode)]) -> usize {
+    cut = cut.min(pending.len());
+    while !pending.is_char_boundary(cut) {
+        cut -= 1;
     }
-    let mut cut = pending.len().saturating_sub(HOLD).min(run_start);
-    // Hold back any incomplete PEM private-key header spanning spaces within
-    // the recent tail.
-    let pem_window_start = pending.floor_char_boundary(pending.len().saturating_sub(128));
-    if let Some(rel) = pending[pem_window_start..].rfind("-----BEGIN") {
+    // Hold back any incomplete PEM private-key header spanning spaces before `cut`.
+    let pem_window_start = pending.floor_char_boundary(cut.saturating_sub(128));
+    if let Some(rel) = pending[pem_window_start..cut].rfind("-----BEGIN") {
         cut = cut.min(pem_window_start + rel);
     }
     // Hold back any potential spaced IBAN (`[A-Z]{2}\d{2}` + up to 64 bytes)
-    // within the recent tail.
-    let iban_window_start = pending.floor_char_boundary(pending.len().saturating_sub(68));
-    let tail = &pending.as_bytes()[iban_window_start..];
+    // within the tail preceding `cut`.
+    let iban_window_start = pending.floor_char_boundary(cut.saturating_sub(68));
+    let tail = &pending.as_bytes()[iban_window_start..cut];
     if tail.len() >= 4 {
         for i in 0..=tail.len() - 4 {
             if tail[i].is_ascii_uppercase()
@@ -1985,16 +2031,56 @@ fn release_point(pending: &str, findings: &[(Finding, Mode)]) -> Option<usize> {
     while !pending.is_char_boundary(cut) {
         cut -= 1;
     }
-    // Never split a match (or a match that may still be growing).
-    for (f, _) in findings {
-        if f.start < cut && f.end > cut {
-            cut = f.start;
+    // Never split a match (or a match that may still be growing). Iterate to a
+    // fixed point so overlapping findings cannot expose a partial span.
+    loop {
+        let mut changed = false;
+        for (f, _) in findings {
+            if f.start < cut && f.end > cut {
+                cut = f.start;
+                changed = true;
+            }
+            if f.end == pending.len() && f.start < cut {
+                cut = f.start;
+                changed = true;
+            }
         }
-        if f.end == pending.len() && f.start < cut {
-            cut = f.start;
+        if !changed {
+            break;
         }
     }
-    Some(cut)
+    cut
+}
+
+/// Byte offset up to which `pending` can be released, or `None` when an
+/// unbroken run exceeds `MAX_RUN` and the stream must fail closed.
+fn release_point(pending: &str, findings: &[(Finding, Mode)]) -> Option<usize> {
+    let run_start = last_run_start(pending);
+    if pending.len() - run_start > MAX_RUN {
+        return None;
+    }
+    let mut cut = pending.len().saturating_sub(HOLD).min(run_start);
+    // Also check PEM/IBAN patterns anchored near the end of `pending` (beyond
+    // `cut`) whose prefix may start before `cut`.
+    let pem_tail_start = pending.floor_char_boundary(pending.len().saturating_sub(128));
+    if let Some(rel) = pending[pem_tail_start..].rfind("-----BEGIN") {
+        cut = cut.min(pem_tail_start + rel);
+    }
+    let iban_tail_start = pending.floor_char_boundary(pending.len().saturating_sub(68));
+    let tail = &pending.as_bytes()[iban_tail_start..];
+    if tail.len() >= 4 {
+        for i in 0..=tail.len() - 4 {
+            if tail[i].is_ascii_uppercase()
+                && tail[i + 1].is_ascii_uppercase()
+                && tail[i + 2].is_ascii_digit()
+                && tail[i + 3].is_ascii_digit()
+            {
+                cut = cut.min(iban_tail_start + i);
+                break;
+            }
+        }
+    }
+    Some(clamp_release_cut(pending, cut, findings))
 }
 
 /// Filters streamed completion chunks (`data: {...}` events).
@@ -2028,11 +2114,13 @@ impl StreamFilter {
                 None => {
                     // Fail closed when an unbroken non-delimiter run exceeds
                     // MAX_RUN so an attacker cannot push a secret past the
-                    // holdback boundary with padding.
+                    // holdback boundary with padding. Clamp the prefix cut so
+                    // no Redact/Block finding or incomplete PEM/IBAN crossing
+                    // the run boundary leaks unredacted.
                     self.stopped = true;
                     buffer_exceeded = true;
                     self.report.add(Mode::Block, "stream_buffer_exceeded");
-                    last_run_start(&pending)
+                    clamp_release_cut(&pending, last_run_start(&pending), &findings)
                 }
             }
         };
@@ -2123,6 +2211,14 @@ impl StreamFilter {
         let chat = self.chat;
         for choice in choices.iter_mut() {
             drop_logprobs(choice);
+            let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
+            if self.stopped {
+                for name in self.pending_names(index) {
+                    self.pending.remove(&(index, name));
+                }
+                clear_stream_choice(choice, chat);
+                continue;
+            }
             if chat
                 && choice
                     .get("delta")
@@ -2130,12 +2226,12 @@ impl StreamFilter {
             {
                 self.stopped = true;
                 self.report.add(Mode::Block, "uninspectable_output_audio");
-                if let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) {
-                    delta.remove("audio");
+                for name in self.pending_names(index) {
+                    self.pending.remove(&(index, name));
                 }
+                clear_stream_choice(choice, chat);
                 continue;
             }
-            let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
             let finished = choice.get("finish_reason").is_some_and(|f| !f.is_null());
             // This chunk's texts join what is pending.
             let mut present = Vec::new();
@@ -3195,5 +3291,75 @@ mod tests {
                 .contains("alice@example.com"),
             "PII hidden in root object key must be redacted"
         );
+    }
+
+    #[tokio::test]
+    async fn pass13_llm_guardrails_hardening() {
+        let imds = wafi_http::client::Client::new();
+
+        // 1. StreamFilter buffer_exceeded must not flush raw PII / secrets across the cut.
+        let g_redact = guard(r#"output = { pii = "redact" }"#);
+        let mut sf = g_redact.stream_filter(true).unwrap();
+        let payload = format!("{}alice@example.com", "a".repeat(16 * 1024 + 5));
+        let mut ev = json!({"choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": null}]});
+        let _ = sf.chunk(&mut ev);
+        assert!(sf.stopped);
+        let emitted = ev["choices"][0]["delta"]["content"].as_str().unwrap_or("");
+        assert!(
+            !emitted.contains("alice@example.com"),
+            "buffer_exceeded must redact/withhold PII instead of leaking raw suffix"
+        );
+
+        // 2. Streaming audio delta must be stripped (not leaked to client) and fail closed.
+        let g_audio = guard(r#"output = { pii = "block" }"#);
+        let mut sf_audio = g_audio.stream_filter(true).unwrap();
+        let mut ev_audio = json!({
+            "choices": [
+                {"index": 0, "delta": {"audio": {"data": "UklGRg=="}}, "finish_reason": null},
+                {"index": 1, "delta": {"content": "should not leak"}, "finish_reason": null}
+            ]
+        });
+        assert!(sf_audio.chunk(&mut ev_audio));
+        assert!(sf_audio.stopped);
+        assert!(ev_audio["choices"][0]["delta"].get("audio").is_none());
+        assert_eq!(ev_audio["choices"][0]["finish_reason"], "content_filter");
+        assert!(ev_audio["choices"][1]["delta"].get("content").is_none());
+
+        // 3. return_token_ids / return_tokens_as_token_ids stripped on request, and
+        //    token_ids / prompt_token_ids stripped on completion response.
+        let g_logprob = guard(r#"output = { pii = "redact" }"#);
+        let mut req_body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "return_token_ids": true,
+            "return_tokens_as_token_ids": true,
+            "logprobs": true
+        });
+        assert!(g_logprob.strip_logprob_params(&mut req_body));
+        assert!(req_body.get("return_token_ids").is_none());
+        assert!(req_body.get("return_tokens_as_token_ids").is_none());
+        assert!(req_body.get("logprobs").is_none());
+
+        let mut resp_body = json!({
+            "prompt_token_ids": [1, 2, 3],
+            "choices": [{
+                "index": 0,
+                "token_ids": [4, 5, 6],
+                "message": {"role": "assistant", "content": "contact alice@example.com"}
+            }]
+        });
+        let _ = g_logprob.inspect_completion(&mut resp_body, &imds).await;
+        assert!(resp_body.get("prompt_token_ids").is_none());
+        assert!(resp_body["choices"][0].get("token_ids").is_none());
+
+        // 4. Streaming token_ids stripped when output guards are active.
+        let mut sf_tok = g_logprob.stream_filter(true).unwrap();
+        let mut ev_tok = json!({
+            "prompt_token_ids": [10, 20],
+            "choices": [{"index": 0, "token_ids": [30, 40], "delta": {"content": "hello "}, "finish_reason": null}]
+        });
+        let _ = sf_tok.chunk(&mut ev_tok);
+        assert!(ev_tok.get("prompt_token_ids").is_none());
+        assert!(ev_tok["choices"][0].get("token_ids").is_none());
     }
 }

@@ -590,23 +590,37 @@ pub fn is_forbidden_backend_v6(ip: std::net::Ipv6Addr) -> bool {
             return true;
         }
     }
-    // Teredo (`2001:0000::/32`, RFC 4380) with obfuscated client IPv4 in segments 6..8.
+    // Teredo (`2001:0000::/32`, RFC 4380) with server IPv4 in segments 2..4 and
+    // obfuscated client IPv4 in segments 6..8.
     if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let server_v4 = std::net::Ipv4Addr::new(
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+            (segs[3] >> 8) as u8,
+            segs[3] as u8,
+        );
         let client_v4 = std::net::Ipv4Addr::new(
             ((segs[6] >> 8) as u8) ^ 0xff,
             (segs[6] as u8) ^ 0xff,
             ((segs[7] >> 8) as u8) ^ 0xff,
             (segs[7] as u8) ^ 0xff,
         );
-        if is_forbidden_backend_v4(client_v4) {
+        if is_forbidden_backend_v4(server_v4) || is_forbidden_backend_v4(client_v4) {
             return true;
         }
     }
+    // Discard-only prefix (`100::/64`, RFC 6666).
+    let is_discard = segs[0..4] == [0x0100, 0, 0, 0];
     // AWS EC2 IPv6 IMDSv2 / VPC link services (`fd00:ec2::/32`, notably `fd00:ec2::254`).
     let is_aws_ec2_imds = segs[0] == 0xfd00 && segs[1] == 0x0ec2;
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
     let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
-    ip.is_unspecified() || ip.is_multicast() || is_link_local || is_site_local || is_aws_ec2_imds
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || is_link_local
+        || is_site_local
+        || is_discard
+        || is_aws_ec2_imds
 }
 
 pub fn is_forbidden_backend_ip(ip: std::net::IpAddr) -> bool {

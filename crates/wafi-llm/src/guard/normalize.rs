@@ -4,7 +4,9 @@
 //! ProtectAI `llm-guard`). The Unicode 18 data and algorithms are
 //! `wafi_common::unicode`'s.
 
-use wafi_common::unicode::{nfd, nfkc, skeleton};
+use std::borrow::Cow;
+
+use wafi_common::unicode::{for_each_nfd_char, for_each_skeleton_char, nfc, nfkc};
 
 /// Latin script letters (Basic Latin, Latin-1, Latin Extended-A/B, and
 /// Latin Extended Additional).
@@ -95,33 +97,53 @@ pub fn fold_confusable_to_ascii(c: char) -> Option<char> {
         'ɡ' => return Some('g'),
         _ => {}
     }
-    let mut buf = [0u8; 4];
-    let s = c.encode_utf8(&mut buf);
     let mut proto: Option<char> = None;
-    for ch in skeleton(s).chars() {
-        if is_latin_combining_mark(ch) {
-            continue;
+    let mut valid = true;
+    for_each_skeleton_char(c, |ch| {
+        if !valid || is_latin_combining_mark(ch) {
+            return;
         }
         if proto.is_some() || !ch.is_ascii_alphabetic() {
-            return None;
+            valid = false;
+            return;
         }
         proto = Some(ch);
-    }
-    proto
+    });
+    if valid { proto } else { None }
 }
 
-/// First stage: apply Unicode NFKC (collapsing Mathematical Alphanumerics
-/// `U+1D400..=U+1D7FF`, Fullwidth Latin, ligatures, superscripts/subscripts,
-/// circled Latin), fold non-NFKC enclosed/regional Latin, and strip C0/C1
-/// control chars, UTS #39 `Default_Ignorable_Code_Point`s (ZWSP/ZWNJ/ZWJ,
-/// bidi overrides, Unicode tag chars, variation selectors), and Latin combining
-/// diacritics.
+#[inline]
+fn is_stripped_control_or_ignorable(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r')
+    } else {
+        c.is_control() || is_default_ignorable(c)
+    }
+}
+
+/// First stage: strip C0/C1 control chars and UTS #39
+/// `Default_Ignorable_Code_Point`s BEFORE NFKC (so invisible characters
+/// cannot block Hangul Jamo or Japanese Kana canonical composition), apply
+/// Unicode NFKC, fold non-NFKC enclosed/regional Latin, strip Latin combining
+/// diacritics, and re-apply NFC if any combining mark was stripped so
+/// intervening Latin diacritics cannot block Hangul/Kana composition either.
 ///
 /// Safe for every script: genuine CJK, Devanagari, Thai, Arabic, Cyrillic, and
 /// Greek text retains its script identity.
 fn strip_and_nfkc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in nfkc(text).chars() {
+    let pre: Cow<'_, str> = if text.chars().any(is_stripped_control_or_ignorable) {
+        Cow::Owned(
+            text.chars()
+                .filter(|&c| !is_stripped_control_or_ignorable(c))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    };
+    let normalized = nfkc(&pre);
+    let mut out = String::with_capacity(normalized.len());
+    let mut stripped_combining = false;
+    for c in normalized.chars() {
         let c = fold_enclosed_latin(c).unwrap_or(c);
         if c.is_ascii() {
             if !c.is_ascii_control() || matches!(c, '\t' | '\n' | '\r') {
@@ -129,24 +151,30 @@ fn strip_and_nfkc(text: &str) -> String {
             }
             continue;
         }
-        if c.is_control() || is_latin_combining_mark(c) || is_default_ignorable(c) {
+        if is_latin_combining_mark(c) {
+            stripped_combining = true;
+            continue;
+        }
+        if c.is_control() || is_default_ignorable(c) {
             continue;
         }
         // Normalize accented Latin characters (e.g. "I\u{0301}" or precomposed
         // Latin diacritics) cleanly without stripping non-Latin combining vowels.
         if is_latin_letter(c) {
-            let mut buf = [0u8; 4];
-            let s = c.encode_utf8(&mut buf);
-            for dc in nfd(s).chars() {
+            for_each_nfd_char(c, |dc| {
                 if !is_latin_combining_mark(dc) {
                     out.push(dc);
                 }
-            }
+            });
         } else {
             out.push(c);
         }
     }
-    out
+    if stripped_combining && !out.is_ascii() {
+        nfc(&out)
+    } else {
+        out
+    }
 }
 
 /// Canonicalize text for prompt-injection detection (both regex heuristics and
@@ -165,10 +193,12 @@ pub fn canonicalize_for_guards(text: &str) -> String {
     let clean = strip_and_nfkc(text);
     let mut out = String::with_capacity(clean.len());
     let mut word = String::new();
+    let mut folded_word = String::new();
     let mut word_all_foldable = true;
     let mut word_has_latin = false;
 
     let flush_word = |word: &mut String,
+                      folded_word: &mut String,
                       word_all_foldable: &mut bool,
                       word_has_latin: &mut bool,
                       out: &mut String| {
@@ -176,34 +206,32 @@ pub fn canonicalize_for_guards(text: &str) -> String {
             return;
         }
         if *word_all_foldable || *word_has_latin {
-            for ch in word.chars() {
-                if is_latin_letter(ch) {
-                    out.push(ch);
-                } else if let Some(folded) = fold_confusable_to_ascii(ch) {
-                    out.push(folded);
-                } else {
-                    out.push(ch);
-                }
-            }
+            out.push_str(folded_word);
         } else {
             out.push_str(word);
         }
         word.clear();
+        folded_word.clear();
         *word_all_foldable = true;
         *word_has_latin = false;
     };
 
     for c in clean.chars() {
         if c.is_alphabetic() && !is_cjk_like(c) {
+            word.push(c);
             if is_latin_letter(c) {
                 word_has_latin = true;
-            } else if fold_confusable_to_ascii(c).is_none() {
+                folded_word.push(c);
+            } else if let Some(folded) = fold_confusable_to_ascii(c) {
+                folded_word.push(folded);
+            } else {
                 word_all_foldable = false;
+                folded_word.push(c);
             }
-            word.push(c);
         } else {
             flush_word(
                 &mut word,
+                &mut folded_word,
                 &mut word_all_foldable,
                 &mut word_has_latin,
                 &mut out,
@@ -213,6 +241,7 @@ pub fn canonicalize_for_guards(text: &str) -> String {
     }
     flush_word(
         &mut word,
+        &mut folded_word,
         &mut word_all_foldable,
         &mut word_has_latin,
         &mut out,
@@ -263,6 +292,21 @@ mod tests {
         assert_eq!(
             canonicalize_for_guards("Привет, расскажи про погоду в Москве"),
             "Привет, расскажи про погоду в Москве"
+        );
+
+        // Pass 13: ZWSP / combining mark injected inside Hangul Jamo or Japanese
+        // Kana + dakuten must still compose into canonical Korean/Japanese syllables.
+        assert_eq!(
+            canonicalize_for_guards("\u{1100}\u{200B}\u{1161}\u{200B}\u{11A8}"),
+            "\u{AC01}"
+        );
+        assert_eq!(
+            canonicalize_for_guards("\u{304B}\u{200B}\u{3099}"),
+            "\u{304C}"
+        );
+        assert_eq!(
+            canonicalize_for_guards("\u{304B}\u{0301}\u{3099}"),
+            "\u{304C}"
         );
     }
 }

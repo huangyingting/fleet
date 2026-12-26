@@ -44,6 +44,8 @@ const MAX_CUSTOM_PROPS_BYTES: usize = 256 * 1024;
 const MAX_OPEN_CALLS_PER_CTX: usize = 32;
 const MAX_PLUGIN_IN_FLIGHT_CALLS: usize = 256;
 const MAX_GRPC_STREAM_CHANNEL: usize = 64;
+const MAX_CALL_TIMEOUT_MS: u64 = 60_000;
+const MAX_GRPC_STREAM_LIFETIME: Duration = Duration::from_secs(300);
 
 /// Plugin-wide state, shared by its instances.
 pub struct Shared {
@@ -273,6 +275,8 @@ pub struct Host {
     next_token: u32,
     /// Open gRPC streams the plugin sends on, by token.
     pub grpc_streams: HashMap<u32, GrpcStreamHandle>,
+    /// Cancellation senders for open unary gRPC calls, by token.
+    pub unary_cancels: HashMap<u32, oneshot::Sender<()>>,
 }
 
 impl Host {
@@ -322,6 +326,7 @@ impl Vm {
             tick: None,
             next_token: 1,
             grpc_streams: HashMap::new(),
+            unary_cancels: HashMap::new(),
         };
         let mut store = Store::new(pre.module().engine(), host);
         store.limiter(|h| &mut h.limits);
@@ -437,6 +442,9 @@ impl Vm {
             for token in ctx.open {
                 if let Some(handle) = host.grpc_streams.remove(&token) {
                     handle.cancel();
+                }
+                if let Some(cancel) = host.unary_cancels.remove(&token) {
+                    let _ = cancel.send(());
                 }
             }
         }
@@ -1257,10 +1265,12 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                 return Ok(status::INTERNAL_FAILURE);
             }
             let (sender, sends) = mpsc::channel(2);
-            let (_cancel_tx, cancel_rx) = oneshot::channel();
+            let (cancel_tx, cancel_rx) = oneshot::channel();
             let _ = sender.try_send(StreamSend::Message(message));
             let _ = sender.try_send(StreamSend::End);
-            let ctx = caller.data_mut().ctx().expect("checked");
+            let host = caller.data_mut();
+            host.unary_cancels.insert(token, cancel_tx);
+            let ctx = host.ctx().expect("checked");
             ctx.open.insert(token);
             ctx.unary.insert(token, None);
             ctx.ops.push(Op::Grpc {
@@ -1366,6 +1376,9 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
         if let Some(handle) = host.grpc_streams.remove(&token) {
             handle.cancel();
         }
+        if let Some(cancel) = host.unary_cancels.remove(&token) {
+            let _ = cancel.send(());
+        }
         // Its answer, if it still comes, is not delivered.
         Ok(if forget(host, token) {
             status::OK
@@ -1382,11 +1395,16 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                 let _ = handle.sender.try_send(StreamSend::End);
                 Ok(status::OK)
             }
-            None => Ok(if forget(host, token) {
-                status::OK
-            } else {
-                status::NOT_FOUND
-            }),
+            None => {
+                if let Some(cancel) = host.unary_cancels.remove(&token) {
+                    let _ = cancel.send(());
+                }
+                Ok(if forget(host, token) {
+                    status::OK
+                } else {
+                    status::NOT_FOUND
+                })
+            }
         }
     });
     host_fn!(
@@ -1575,15 +1593,26 @@ fn grpc_request(
         return Ok(None);
     }
     let token = caller.data_mut().token();
+    let (grpc_timeout, max_lifetime) = match timeout {
+        Some(t) => {
+            let clamped = if t <= 0 {
+                MAX_CALL_TIMEOUT_MS
+            } else {
+                (t as u64).min(MAX_CALL_TIMEOUT_MS)
+            };
+            let dur = Duration::from_millis(clamped);
+            (Some(dur), dur)
+        }
+        None => (None, MAX_GRPC_STREAM_LIFETIME),
+    };
     Ok(Some((
         grpc::Request {
             base,
             service,
             method,
             metadata,
-            timeout: timeout
-                .filter(|t| *t > 0)
-                .map(|t| Duration::from_millis(t as u32 as u64)),
+            timeout: grpc_timeout,
+            max_lifetime,
         },
         token,
     )))

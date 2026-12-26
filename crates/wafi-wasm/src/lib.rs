@@ -389,11 +389,10 @@ impl Extension for Wasm {
             tokio::spawn(async move {
                 while let Some((slot, generation, event)) = events.recv().await {
                     let sink = plugin.root_sink(slot, generation);
-                    let delivered = plugin.with(slot, generation, |vm| {
+                    let delivered = plugin.with_root(slot, generation, |vm| {
                         let root = vm.root;
                         deliver(vm, root, event)?;
-                        start_ops(vm, root, &plugin.client, &sink);
-                        Ok(())
+                        Ok(start_ops(vm, root, &plugin.client, &sink))
                     });
                     if let Err(e) = delivered {
                         tracing::debug!(plugin = %plugin.shared.name, error = %format!("{e:#}"), "answer for a replaced instance dropped");
@@ -423,7 +422,8 @@ impl Extension for Wasm {
                             }
                             let root = slot.vm.root;
                             let sink = plugin.root_sink(i, slot.generation);
-                            start_ops(&mut slot.vm, root, &plugin.client, &sink);
+                            let handles = start_ops(&mut slot.vm, root, &plugin.client, &sink);
+                            slot.track_root_ops(handles);
                         }
                     }
                 }
@@ -437,6 +437,26 @@ impl Extension for Wasm {
 struct Slot {
     vm: Vm,
     generation: u64,
+    root_tasks: Vec<AbortHandle>,
+}
+
+impl Slot {
+    fn track_root_ops(&mut self, handles: Vec<AbortHandle>) {
+        self.root_tasks.retain(|h| !h.is_finished());
+        self.root_tasks.extend(handles);
+    }
+
+    fn abort_root_ops(&mut self) {
+        for h in self.root_tasks.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.abort_root_ops();
+    }
 }
 
 pub struct Plugin {
@@ -504,8 +524,12 @@ impl Plugin {
             let mut vm = Vm::new(&pre, shared.clone())
                 .with_context(|| format!("plugin {}: starting", config.name))?;
             let root = vm.root;
-            start_ops(&mut vm, root, &client, &tagged(&root_tx, i, 0));
-            slots.push(Mutex::new(Slot { vm, generation: 0 }));
+            let root_tasks = start_ops(&mut vm, root, &client, &tagged(&root_tx, i, 0));
+            slots.push(Mutex::new(Slot {
+                vm,
+                generation: 0,
+                root_tasks,
+            }));
         }
         Ok(Self {
             config: config.clone(),
@@ -527,15 +551,17 @@ impl Plugin {
 
     /// A fresh instance for a poisoned one.
     fn replace(&self, i: usize, slot: &mut Slot) -> anyhow::Result<()> {
+        slot.abort_root_ops();
         slot.vm = Vm::new(&self.pre, self.shared.clone())?;
         slot.generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         let root = slot.vm.root;
-        start_ops(
+        let handles = start_ops(
             &mut slot.vm,
             root,
             &self.client,
             &self.root_sink(i, slot.generation),
         );
+        slot.track_root_ops(handles);
         tracing::warn!(plugin = %self.shared.name, "plugin instance replaced after a failure");
         Ok(())
     }
@@ -557,6 +583,27 @@ impl Plugin {
             "the plugin instance serving this request failed"
         );
         f(&mut slot.vm)
+    }
+
+    /// Run a root-context callback and retain any newly spawned background
+    /// task handles on the slot so `replace()`/`Drop` aborts them.
+    fn with_root(
+        &self,
+        i: usize,
+        generation: u64,
+        f: impl FnOnce(&mut Vm) -> anyhow::Result<Vec<AbortHandle>>,
+    ) -> anyhow::Result<()> {
+        let mut slot = self.slots[i].lock().unwrap_or_else(|e| e.into_inner());
+        if slot.vm.poisoned {
+            self.replace(i, &mut slot)?;
+        }
+        ensure!(
+            slot.generation == generation,
+            "the plugin instance serving this request failed"
+        );
+        let handles = f(&mut slot.vm)?;
+        slot.track_root_ops(handles);
+        Ok(())
     }
 }
 
@@ -1269,6 +1316,7 @@ fn deliver(vm: &mut Vm, ctx: u32, event: Event) -> anyhow::Result<()> {
                     c.open.remove(&token);
                     let received = c.unary.remove(&token).flatten();
                     vm.store.data_mut().grpc_streams.remove(&token);
+                    vm.store.data_mut().unary_cancels.remove(&token);
                     let c = vm.ctx(ctx).expect("checked");
                     match received {
                         Some(body) if code == 0 => {
@@ -1473,14 +1521,40 @@ fn percent_decode_segment(seg: &str) -> String {
 
 fn has_unsafe_path_segments(path: &str) -> bool {
     let path_only = path.split('?').next().unwrap_or(path);
-    for seg in path_only.split('/') {
-        if seg == ".." || seg == "." {
-            return true;
+    if path_only.contains(';') {
+        return true;
+    }
+    // Check raw segments and up to 4 iterative percent-decoding passes so
+    // double-encoded traversal (`%252e%252e`), matrix params (`..;`, `%3b`),
+    // slashes (`%2f`, `%5c`), and control bytes cannot escape the upstream
+    // base path prefix.
+    let mut current = path_only.to_string();
+    for _ in 0..4 {
+        for seg in current.split('/') {
+            if seg == ".."
+                || seg == "."
+                || seg.contains('\\')
+                || seg.contains(';')
+                || seg.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return true;
+            }
+            let decoded_seg = percent_decode_segment(seg);
+            if decoded_seg == ".."
+                || decoded_seg == "."
+                || decoded_seg.contains('\\')
+                || decoded_seg.contains('/')
+                || decoded_seg.contains(';')
+                || decoded_seg.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return true;
+            }
         }
-        let decoded = percent_decode_segment(seg);
-        if decoded == ".." || decoded == "." || decoded.contains('\\') || decoded.contains('/') {
-            return true;
+        let next = percent_decode_segment(&current);
+        if next == current {
+            break;
         }
+        current = next;
     }
     false
 }
@@ -1616,6 +1690,13 @@ mod tests {
             "/v1/%2fadmin",
             "/v1/%5cadmin",
             "/v1/./admin",
+            "/v1/..;/admin",
+            "/v1/foo;bar/admin",
+            "/v1/%3b/admin",
+            "/v1/%252e%252e/admin",
+            "/v1/%25252e%25252e/admin",
+            "/v1/%252fadmin",
+            "/v1/a%09b",
         ] {
             assert!(
                 has_unsafe_path_segments(bad),

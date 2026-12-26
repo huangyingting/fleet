@@ -819,12 +819,23 @@ fn sql_lex_verbs(
         // PostgreSQL Unicode delimited identifiers (`U&"..."`) and Unicode
         // string literals (`U&'...'`): skip the `U&` prefix so the quote
         // scanner consumes the entire literal/identifier as a single token.
+        // Inside PostgreSQL `EXPLAIN (...)`, any `U&"..."` option identifier
+        // can spell `"analyze"` with arbitrary Unicode escapes/UESCAPE, so
+        // conservatively flag `"ANALYZE"`.
         if dialect == SqlDialect::Postgres
             && matches!(bytes[i], b'U' | b'u')
             && i + 2 < len
             && bytes[i + 1] == b'&'
             && matches!(bytes[i + 2], b'"' | b'\'')
         {
+            if bytes[i + 2] == b'"'
+                && in_explain
+                && explain_seeking_stmt
+                && paren_depth > 0
+                && !verbs.iter().any(|v| v == "ANALYZE")
+            {
+                verbs.push("ANALYZE".to_string());
+            }
             i += 2;
             continue;
         }
@@ -888,6 +899,15 @@ fn sql_lex_verbs(
         }
         // Double-quoted identifier / string.
         if bytes[i] == b'"' {
+            let check_pg_explain_opt = dialect == SqlDialect::Postgres
+                && in_explain
+                && explain_seeking_stmt
+                && paren_depth > 0;
+            let mut quoted_opt = if check_pg_explain_opt {
+                Some(Vec::new())
+            } else {
+                None
+            };
             want_verb = false;
             nested_clause_ready = false;
             check_start_target = false;
@@ -905,16 +925,31 @@ fn sql_lex_verbs(
                 if bytes[i] == b'"' {
                     i += 1;
                     if i < len && bytes[i] == b'"' {
+                        if let Some(buf) = quoted_opt.as_mut()
+                            && buf.len() < 32
+                        {
+                            buf.push(b'"');
+                        }
                         i += 1;
                         continue;
                     }
                     closed = true;
                     break;
                 }
+                if let Some(buf) = quoted_opt.as_mut()
+                    && buf.len() < 32
+                {
+                    buf.push(bytes[i]);
+                }
                 i += 1;
             }
             if !closed {
                 unterminated = true;
+            } else if let Some(buf) = quoted_opt
+                && (buf.eq_ignore_ascii_case(b"analyze") || buf.eq_ignore_ascii_case(b"analyse"))
+                && !verbs.iter().any(|v| v == "ANALYZE")
+            {
+                verbs.push("ANALYZE".to_string());
             }
             continue;
         }
@@ -1005,7 +1040,13 @@ fn sql_lex_verbs(
             }
             let word = sql[start..i].to_ascii_uppercase();
             if want_verb {
-                let is_explain = matches!(word.as_str(), "EXPLAIN" | "DESCRIBE" | "DESC");
+                // MariaDB `ANALYZE [FORMAT=JSON] <DML>` executes the wrapped
+                // statement (like `EXPLAIN ANALYZE`), so treat leading
+                // `ANALYZE` in MySQL/MariaDB as an explain-style wrapper
+                // (while `ANALYZE [LOCAL|NO_WRITE_TO_BINLOG] TABLE ...`
+                // cleanly exits `explain_seeking_stmt` on `TABLE`).
+                let is_explain = matches!(word.as_str(), "EXPLAIN" | "DESCRIBE" | "DESC")
+                    || (dialect == SqlDialect::Mysql && word == "ANALYZE");
                 if is_explain || matches!(word.as_str(), "WITH" | "PREPARE") {
                     inspect_nested = true;
                     nested_clause_ready = is_explain;
@@ -1020,6 +1061,7 @@ fn sql_lex_verbs(
                         | "EXPLAIN"
                         | "DESCRIBE"
                         | "DESC"
+                        | "ANALYZE"
                         | "PREPARE"
                         | "TABLE"
                         | "VALUES"
@@ -1419,6 +1461,7 @@ fn is_blocked_pg_startup_guc(name_lower: &str) -> bool {
             | "search_path"
             | "session_preload_libraries"
             | "local_preload_libraries"
+            | "replication"
     )
 }
 
@@ -1653,14 +1696,24 @@ where
                 user = val.into_owned();
             } else if key == "database" {
                 database = val.into_owned();
-            } else if policy.has_sql_policy() {
+            } else {
                 let key_l = key.to_ascii_lowercase();
-                if is_blocked_pg_startup_guc(&key_l) {
-                    blocked_startup_param = Some(key_l);
-                } else if key_l == "client_encoding" && !is_safe_pg_client_encoding(&val) {
-                    blocked_startup_param = Some("client_encoding".into());
-                } else if key_l == "options" && pg_options_contains_blocked_guc(&val) {
-                    blocked_startup_param = Some("options".into());
+                if key_l == "replication"
+                    && (policy.has_sql_policy() || !policy.allowed_databases.is_empty())
+                    && !matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "false" | "off" | "no" | "0"
+                    )
+                {
+                    blocked_startup_param = Some("replication".into());
+                } else if policy.has_sql_policy() {
+                    if is_blocked_pg_startup_guc(&key_l) {
+                        blocked_startup_param = Some(key_l);
+                    } else if key_l == "client_encoding" && !is_safe_pg_client_encoding(&val) {
+                        blocked_startup_param = Some("client_encoding".into());
+                    } else if key_l == "options" && pg_options_contains_blocked_guc(&val) {
+                        blocked_startup_param = Some("options".into());
+                    }
                 }
             }
         }
@@ -1990,11 +2043,12 @@ impl ProtocolInspector for PostgresInspector {
             }
             let total = 1 + msg_len;
             if total > MAX_INSPECT_FRAME {
-                // Never fail open on oversized SQL query, fast-path, or active
-                // state-change extended-protocol frames when a SQL policy is
-                // active (blocks padding-based bypasses).
+                // Never fail open on oversized SQL query, fast-path, Close, or
+                // active state-change extended-protocol frames when a SQL
+                // policy is active (blocks padding-based bypasses and Close
+                // queue desync).
                 let block_oversized = self.policy.has_sql_policy()
-                    && (matches!(msg_type, b'Q' | b'P' | b'F')
+                    && (matches!(msg_type, b'Q' | b'P' | b'F' | b'C')
                         || (matches!(msg_type, b'B' | b'E')
                             && (self.param_barrier_active()
                                 || !self.state_changing_stmts.is_empty()
@@ -2103,6 +2157,16 @@ impl ProtocolInspector for PostgresInspector {
                     let mut parts = payload.split(|&b| b == 0);
                     let stmt_name = parts.next().unwrap_or(&[]);
                     let sql_bytes = parts.next().unwrap_or(&[]);
+                    // PostgreSQL silently truncates statement/portal names at
+                    // NAMEDATALEN - 1 (63 bytes); rejecting longer names under
+                    // active SQL policy prevents truncation-aliasing desync and
+                    // bounds tracked-object memory.
+                    if self.policy.has_sql_policy() && stmt_name.len() > 63 {
+                        return self.close_blocked(
+                            "command",
+                            "PostgreSQL prepared statement name exceeds 63-byte NAMEDATALEN limit",
+                        );
+                    }
                     let inspected = if self.policy.has_sql_policy() {
                         match std::str::from_utf8(sql_bytes) {
                             Ok(sql) => self.inspect_sql(sql, false),
@@ -2201,6 +2265,12 @@ impl ProtocolInspector for PostgresInspector {
                         let mut parts = payload.split(|&b| b == 0);
                         let portal_name = parts.next().unwrap_or(&[]);
                         let stmt_name = parts.next().unwrap_or(&[]);
+                        if portal_name.len() > 63 || stmt_name.len() > 63 {
+                            return self.close_blocked(
+                                "command",
+                                "PostgreSQL Bind identifier exceeds 63-byte NAMEDATALEN limit",
+                            );
+                        }
                         if self.state_changing_stmts.contains_key(stmt_name) {
                             if !self.state_changing_portals.contains_key(portal_name)
                                 && self.state_changing_portals.len() >= MAX_TRACKED_PG_OBJECTS
@@ -2237,6 +2307,12 @@ impl ProtocolInspector for PostgresInspector {
                             );
                         }
                         let portal_name = payload.split(|&b| b == 0).next().unwrap_or(&[]);
+                        if portal_name.len() > 63 {
+                            return self.close_blocked(
+                                "command",
+                                "PostgreSQL portal name exceeds 63-byte NAMEDATALEN limit",
+                            );
+                        }
                         if self.state_changing_portals.contains_key(portal_name) {
                             self.awaiting_sync_for_param = true;
                         }
@@ -2247,7 +2323,11 @@ impl ProtocolInspector for PostgresInspector {
                     // Extended Close: target_type ('S' | 'P') name\0
                     // Defer untracking until server CloseComplete ('3') so
                     // error-ignored Close frames never evict state-changing objects.
-                    if self.policy.has_sql_policy() && payload.len() >= 2 {
+                    if self.policy.has_sql_policy() {
+                        if payload.len() < 2 {
+                            return self
+                                .close_blocked("command", "malformed PostgreSQL Close frame");
+                        }
                         self.has_unsynced_ext_ops = true;
                         if self.pending_closes.len() >= MAX_PENDING_PG_EXT_OPS {
                             return self.close_blocked(
@@ -2257,6 +2337,12 @@ impl ProtocolInspector for PostgresInspector {
                         }
                         let target = payload[0];
                         let name = payload[1..].split(|&b| b == 0).next().unwrap_or(&[]);
+                        if name.len() > 63 {
+                            return self.close_blocked(
+                                "command",
+                                "PostgreSQL Close identifier exceeds 63-byte NAMEDATALEN limit",
+                            );
+                        }
                         self.next_obj_gen = self.next_obj_gen.wrapping_add(1);
                         self.pending_closes.push_back((
                             self.client_ready_epoch,
@@ -3977,7 +4063,55 @@ impl ProtocolInspector for MysqlInspector {
                             self.pending_cmd_started = Some(Instant::now());
                             forward.put_slice(&frame);
                         }
-                        _ => forward.put_slice(&frame),
+                        // Explicitly allowlisted safe post-auth MySQL binary opcodes:
+                        // COM_QUIT (0x01), COM_STATISTICS (0x09), COM_PING (0x0e),
+                        // COM_STMT_EXECUTE (0x17), COM_STMT_SEND_LONG_DATA (0x18),
+                        // COM_STMT_CLOSE (0x19), COM_STMT_RESET (0x1a),
+                        // COM_SET_OPTION (0x1b), COM_STMT_FETCH (0x1c),
+                        // COM_RESET_CONNECTION (0x1f).
+                        0x01 | 0x09 | 0x0e | 0x17 | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1f => {
+                            forward.put_slice(&frame);
+                        }
+                        // Block all remaining/unknown binary opcodes (e.g.,
+                        // COM_BINLOG_DUMP 0x12, COM_TABLE_DUMP 0x13,
+                        // COM_REGISTER_SLAVE 0x15, COM_BINLOG_DUMP_GTID 0x1e,
+                        // COM_CLONE 0x21, COM_DELAYED_INSERT 0x10,
+                        // COM_SUBSCRIBE_GROUP_REPLICATION_STREAM 0x22) whenever
+                        // SQL policies or allowed_databases are active.
+                        other => {
+                            if self.policy.has_sql_policy()
+                                || !self.policy.allowed_databases.is_empty()
+                            {
+                                self.metrics
+                                    .blocked
+                                    .with_label_values(&[
+                                        self.policy.listener.as_str(),
+                                        "mysql",
+                                        "command",
+                                    ])
+                                    .inc();
+                                tracing::warn!(
+                                    listener = %self.policy.listener,
+                                    protocol = "mysql",
+                                    peer = %self.peer,
+                                    user = %self.user,
+                                    database = %self.database,
+                                    opcode = other,
+                                    "blocked non-allowlisted MySQL binary opcode by gateway policy"
+                                );
+                                let msg = format!(
+                                    "MySQL binary opcode 0x{other:02x} blocked by gateway policy"
+                                );
+                                reply.put_slice(&mysql_err_packet(
+                                    seq_id.wrapping_add(1),
+                                    1142,
+                                    b"42000",
+                                    &msg,
+                                ));
+                                continue;
+                            }
+                            forward.put_slice(&frame);
+                        }
                     }
                 }
                 MysqlPhase::TlsBypass => forward.put_slice(&frame),
@@ -4395,89 +4529,446 @@ fn parse_redis_inline_cmd(trimmed: &[u8]) -> Result<Option<(String, Option<Strin
     Ok(Some((cmd, subcmd)))
 }
 
-/// Try to parse one complete RESP2 client command (multibulk `*N\r\n...` or
-/// inline `CMD arg\r\n`) from `buf`.
+/// Incremental cursor so `RedisInspector::on_client` parses both inline and
+/// multibulk RESP2 client commands in strict O(N) total time even under
+/// 1-byte-at-a-time trickle framing (no O(N²) re-scanning or repeated `String`
+/// allocations).
+#[derive(Debug)]
+enum RedisClientScan {
+    Inline {
+        scanned: usize,
+    },
+    Multibulk {
+        pos: usize,
+        parsed_args: usize,
+        total_args: usize,
+        /// If a bulk header `$N\r\n` has already been validated, stores
+        /// `(data_start, frame_end)` so subsequent chunks check `buf.len()` in O(1).
+        pending_bulk: Option<(usize, usize)>,
+        cmd_span: Option<(usize, usize)>,
+        subcmd_span: Option<(usize, usize)>,
+    },
+}
+
+/// Incrementally parse one complete RESP2 client command (multibulk `*N\r\n...`
+/// or inline `CMD arg\r\n`) from `buf`, advancing `scan` monotonically.
 /// Returns `Ok(Some((total_bytes, Some((uppercase_cmd, optional_subcmd)))))`,
 /// `Ok(Some((total_bytes, None)))` for a blank inline line or empty multibulk,
 /// `Ok(None)` if incomplete, or `Err(())` if malformed / oversized.
 #[allow(clippy::type_complexity)]
-fn parse_redis_command(
+fn parse_redis_command_incremental(
     buf: &[u8],
+    scan: &mut Option<RedisClientScan>,
 ) -> Result<Option<(usize, Option<(String, Option<String>)>)>, ()> {
     if buf.is_empty() {
         return Ok(None);
     }
-    if buf[0] != b'*' {
-        // Inline command terminated by \r\n (or \n).
-        let Some(nl) = buf.iter().position(|&b| b == b'\n') else {
-            return if buf.len() > MAX_INSPECT_FRAME {
-                Err(())
-            } else {
-                Ok(None)
+
+    if scan.is_none() {
+        if buf[0] != b'*' {
+            *scan = Some(RedisClientScan::Inline { scanned: 0 });
+        } else {
+            let Some(first_crlf) = find_crlf(buf) else {
+                return if buf.len() > 64 { Err(()) } else { Ok(None) };
             };
-        };
-        let line = &buf[..nl];
-        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-        let cmd = parse_redis_inline_cmd(trimmed)?;
-        return Ok(Some((nl + 1, cmd)));
+            let count_str = std::str::from_utf8(&buf[1..first_crlf]).map_err(|_| ())?;
+            let count: i64 = count_str.parse().map_err(|_| ())?;
+            if count <= 0 {
+                return Ok(Some((first_crlf + 2, None)));
+            }
+            let count = count as usize;
+            if count > 100_000 {
+                return Err(());
+            }
+            *scan = Some(RedisClientScan::Multibulk {
+                pos: first_crlf + 2,
+                parsed_args: 0,
+                total_args: count,
+                pending_bulk: None,
+                cmd_span: None,
+                subcmd_span: None,
+            });
+        }
     }
 
-    let Some(first_crlf) = find_crlf(buf) else {
-        return if buf.len() > 64 { Err(()) } else { Ok(None) };
+    let res = match scan.as_mut() {
+        Some(RedisClientScan::Inline { scanned }) => {
+            if let Some(rel_nl) = buf[*scanned..].iter().position(|&b| b == b'\n') {
+                let nl = *scanned + rel_nl;
+                if nl + 1 > MAX_INSPECT_FRAME {
+                    Err(())
+                } else {
+                    let line = &buf[..nl];
+                    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                    parse_redis_inline_cmd(trimmed).map(|cmd| Some((nl + 1, cmd)))
+                }
+            } else {
+                *scanned = buf.len();
+                if buf.len() > MAX_INSPECT_FRAME {
+                    Err(())
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+        Some(RedisClientScan::Multibulk {
+            pos,
+            parsed_args,
+            total_args,
+            pending_bulk,
+            cmd_span,
+            subcmd_span,
+        }) => (|| {
+            while *parsed_args < *total_args {
+                if let Some((data_start, end)) = *pending_bulk {
+                    if buf.len() < end {
+                        return Ok(None);
+                    }
+                    if &buf[end - 2..end] != b"\r\n" {
+                        return Err(());
+                    }
+                    let data_end = end - 2;
+                    if *parsed_args == 0 {
+                        *cmd_span = Some((data_start, data_end));
+                    } else if *parsed_args == 1 {
+                        *subcmd_span = Some((data_start, data_end));
+                    }
+                    *pos = end;
+                    *parsed_args += 1;
+                    *pending_bulk = None;
+                    continue;
+                }
+
+                if *pos >= buf.len() {
+                    return Ok(None);
+                }
+                if buf[*pos] != b'$' {
+                    return Err(());
+                }
+                let Some(rel_crlf) = find_crlf(&buf[*pos..]) else {
+                    return if buf.len() - *pos > 64 {
+                        Err(())
+                    } else {
+                        Ok(None)
+                    };
+                };
+                let len_str =
+                    std::str::from_utf8(&buf[*pos + 1..*pos + rel_crlf]).map_err(|_| ())?;
+                let bulk_len: i64 = len_str.parse().map_err(|_| ())?;
+                let data_start = *pos + rel_crlf + 2;
+                if bulk_len < 0 {
+                    *pos = data_start;
+                    *parsed_args += 1;
+                    continue;
+                }
+                let bulk_len = bulk_len as usize;
+                let end = data_start.saturating_add(bulk_len).saturating_add(2);
+                if end > MAX_INSPECT_FRAME {
+                    return Err(());
+                }
+                if buf.len() < end {
+                    *pending_bulk = Some((data_start, end));
+                    return Ok(None);
+                }
+                if &buf[end - 2..end] != b"\r\n" {
+                    return Err(());
+                }
+                let data_end = end - 2;
+                if *parsed_args == 0 {
+                    *cmd_span = Some((data_start, data_end));
+                } else if *parsed_args == 1 {
+                    *subcmd_span = Some((data_start, data_end));
+                }
+                *pos = end;
+                *parsed_args += 1;
+            }
+            let frame_len = *pos;
+            let cmd = cmd_span
+                .map(|(s, e)| String::from_utf8_lossy(&buf[s..e]).to_ascii_uppercase())
+                .unwrap_or_default();
+            let subcmd =
+                subcmd_span.map(|(s, e)| String::from_utf8_lossy(&buf[s..e]).to_ascii_uppercase());
+            Ok(Some((frame_len, Some((cmd, subcmd)))))
+        })(),
+        None => unreachable!(),
     };
-    let count_str = std::str::from_utf8(&buf[1..first_crlf]).map_err(|_| ())?;
-    let count: i64 = count_str.parse().map_err(|_| ())?;
-    if count <= 0 {
-        return Ok(Some((first_crlf + 2, None)));
+    if res.is_err() || matches!(res, Ok(Some(_))) {
+        *scan = None;
     }
-    let count = count as usize;
-    if count > 100_000 {
-        return Err(());
-    }
-
-    let mut pos = first_crlf + 2;
-    let mut cmd = String::new();
-    let mut subcmd = None;
-    for idx in 0..count {
-        if pos >= buf.len() {
-            return Ok(None);
-        }
-        if buf[pos] != b'$' {
-            return Err(());
-        }
-        let Some(rel_crlf) = find_crlf(&buf[pos..]) else {
-            return if buf.len() - pos > 64 {
-                Err(())
-            } else {
-                Ok(None)
-            };
-        };
-        let len_str = std::str::from_utf8(&buf[pos + 1..pos + rel_crlf]).map_err(|_| ())?;
-        let bulk_len: i64 = len_str.parse().map_err(|_| ())?;
-        pos += rel_crlf + 2;
-        if bulk_len < 0 {
-            continue;
-        }
-        let bulk_len = bulk_len as usize;
-        if pos.saturating_add(bulk_len).saturating_add(2) > MAX_INSPECT_FRAME {
-            return Err(());
-        }
-        if pos + bulk_len + 2 > buf.len() {
-            return Ok(None);
-        }
-        if &buf[pos + bulk_len..pos + bulk_len + 2] != b"\r\n" {
-            return Err(());
-        }
-        if idx == 0 {
-            cmd = String::from_utf8_lossy(&buf[pos..pos + bulk_len]).to_ascii_uppercase();
-        } else if idx == 1 {
-            subcmd = Some(String::from_utf8_lossy(&buf[pos..pos + bulk_len]).to_ascii_uppercase());
-        }
-        pos += bulk_len + 2;
-    }
-    Ok(Some((pos, Some((cmd, subcmd)))))
+    res
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RespContainer {
+    /// RESP2/RESP3 aggregate (`*`, `~`, `>`, `%`) expecting `remaining` items.
+    Aggregate { remaining: usize },
+    /// RESP3 attribute prefix (`|N\r\n`): `attr_remaining` key/val items
+    /// precede the single wrapped reply.
+    Attribute { attr_remaining: usize },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RedisReplyStep {
+    /// Top-level reply finished.
+    Complete { is_err: bool, is_push: bool },
+    /// Consumed a header/element; more elements remain for the current reply.
+    Progress,
+    /// More upstream bytes are needed.
+    NeedMore,
+}
+
+/// Streaming O(N)-time, O(1)-memory RESP2/RESP3 server-reply framer.
+///
+/// Forwards every header line and bulk payload immediately without buffering
+/// full arrays/maps or re-scanning already-seen prefixes on partial TCP reads.
+#[derive(Debug, Default)]
+struct RedisReplyFramer {
+    stack: Vec<RespContainer>,
+    /// Remaining bytes (payload + trailing `\r\n`) of an active bulk string
+    /// (`$`, `!`, `=`) streamed directly through without buffering.
+    skip: usize,
+    /// True while a bulk string payload is in flight.
+    in_bulk: bool,
+    /// True after consuming at least one header of the current top-level reply.
+    in_reply: bool,
+    /// Top-level reply error (`-` / `!`) and push (`>`) classification.
+    top_is_err: bool,
+    top_is_push: bool,
+}
+
+impl RedisReplyFramer {
+    const MAX_DEPTH: usize = 16;
+
+    fn is_idle(&self) -> bool {
+        !self.in_reply && !self.in_bulk && self.stack.is_empty()
+    }
+
+    fn complete_one(&mut self) -> Option<(bool, bool)> {
+        loop {
+            match self.stack.last_mut() {
+                None => {
+                    self.in_reply = false;
+                    let res = (self.top_is_err, self.top_is_push);
+                    self.top_is_err = false;
+                    self.top_is_push = false;
+                    return Some(res);
+                }
+                Some(RespContainer::Aggregate { remaining }) => {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.stack.pop();
+                        continue;
+                    }
+                    return None;
+                }
+                Some(RespContainer::Attribute { attr_remaining }) => {
+                    *attr_remaining -= 1;
+                    if *attr_remaining == 0 {
+                        // Attribute key/value pairs are done; the wrapped
+                        // reply follows immediately at the enclosing level.
+                        self.stack.pop();
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Consume up to `self.skip` bytes of an in-flight bulk payload straight
+    /// from `data` into `forward`, validating the trailing `\r\n`.
+    /// Returns `(consumed_bytes, optional_completed_top_level_reply)`.
+    #[allow(clippy::type_complexity)]
+    fn consume_bulk_bytes(
+        &mut self,
+        data: &[u8],
+        forward: &mut BytesMut,
+    ) -> Result<(usize, Option<(bool, bool)>), ()> {
+        if !self.in_bulk {
+            return Ok((0, None));
+        }
+        let take = self.skip.min(data.len());
+        if take > 0 {
+            let new_skip = self.skip - take;
+            if new_skip <= 1 {
+                if self.skip >= 2 && new_skip <= 1 {
+                    let cr_idx = take - (2 - new_skip);
+                    if data[cr_idx] != b'\r' {
+                        return Err(());
+                    }
+                }
+                if new_skip == 0 && data[take - 1] != b'\n' {
+                    return Err(());
+                }
+            }
+            forward.put_slice(&data[..take]);
+            self.skip = new_skip;
+        }
+        if self.skip == 0 {
+            self.in_bulk = false;
+            return Ok((take, self.complete_one()));
+        }
+        Ok((take, None))
+    }
+
+    /// Advance the framer by one RESP header/element from `buf`, immediately
+    /// moving consumed bytes to `forward`.
+    fn step(&mut self, buf: &mut BytesMut, forward: &mut BytesMut) -> Result<RedisReplyStep, ()> {
+        if self.in_bulk {
+            let (consumed, done) = self.consume_bulk_bytes(buf, forward)?;
+            if consumed > 0 {
+                let _ = buf.split_to(consumed);
+            }
+            return Ok(match done {
+                Some((is_err, is_push)) => RedisReplyStep::Complete { is_err, is_push },
+                None if self.in_bulk => RedisReplyStep::NeedMore,
+                None => RedisReplyStep::Progress,
+            });
+        }
+
+        if buf.is_empty() {
+            return Ok(RedisReplyStep::NeedMore);
+        }
+
+        let prefix = buf[0];
+        let at_top = self.stack.is_empty();
+        match prefix {
+            // Simple line replies: +OK, -ERR, :123, _ (null), #t/#f, ,1.23, (bignum
+            b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' => {
+                let Some(crlf) = find_crlf(buf) else {
+                    return if buf.len() > MAX_INSPECT_FRAME {
+                        Err(())
+                    } else {
+                        Ok(RedisReplyStep::NeedMore)
+                    };
+                };
+                if at_top {
+                    self.top_is_err = prefix == b'-';
+                    self.top_is_push = false;
+                }
+                self.in_reply = true;
+                let line = buf.split_to(crlf + 2);
+                forward.put_slice(&line);
+                Ok(match self.complete_one() {
+                    Some((is_err, is_push)) => RedisReplyStep::Complete { is_err, is_push },
+                    None => RedisReplyStep::Progress,
+                })
+            }
+            // Bulk strings ($), blob errors (!), verbatim strings (=)
+            b'$' | b'!' | b'=' => {
+                let Some(crlf) = find_crlf(buf) else {
+                    return if buf.len() > 64 {
+                        Err(())
+                    } else {
+                        Ok(RedisReplyStep::NeedMore)
+                    };
+                };
+                let len_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
+                let n: i64 = len_str.parse().map_err(|_| ())?;
+                if at_top {
+                    self.top_is_err = prefix == b'!';
+                    self.top_is_push = false;
+                }
+                self.in_reply = true;
+                let header = buf.split_to(crlf + 2);
+                forward.put_slice(&header);
+                if n < 0 {
+                    return Ok(match self.complete_one() {
+                        Some((is_err, is_push)) => RedisReplyStep::Complete { is_err, is_push },
+                        None => RedisReplyStep::Progress,
+                    });
+                }
+                let payload_and_crlf = usize::try_from(n)
+                    .ok()
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or(())?;
+                self.skip = payload_and_crlf;
+                self.in_bulk = true;
+                let (consumed, done) = self.consume_bulk_bytes(buf, forward)?;
+                if consumed > 0 {
+                    let _ = buf.split_to(consumed);
+                }
+                Ok(match done {
+                    Some((is_err, is_push)) => RedisReplyStep::Complete { is_err, is_push },
+                    None if self.in_bulk => RedisReplyStep::NeedMore,
+                    None => RedisReplyStep::Progress,
+                })
+            }
+            // RESP3 attribute prefix (`|N\r\n` + 2*N key/val elements + wrapped reply).
+            b'|' => {
+                let Some(crlf) = find_crlf(buf) else {
+                    return if buf.len() > 64 {
+                        Err(())
+                    } else {
+                        Ok(RedisReplyStep::NeedMore)
+                    };
+                };
+                let count_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
+                let count: i64 = count_str.parse().map_err(|_| ())?;
+                if count < 0 {
+                    return Err(());
+                }
+                let items = usize::try_from(count)
+                    .ok()
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or(())?;
+                if items > 0 && self.stack.len() >= Self::MAX_DEPTH {
+                    return Err(());
+                }
+                self.in_reply = true;
+                let header = buf.split_to(crlf + 2);
+                forward.put_slice(&header);
+                if items > 0 {
+                    self.stack.push(RespContainer::Attribute {
+                        attr_remaining: items,
+                    });
+                }
+                Ok(RedisReplyStep::Progress)
+            }
+            // Aggregate replies: arrays (*), sets (~), pushes (>), maps (% = 2*N)
+            b'*' | b'~' | b'>' | b'%' => {
+                let Some(crlf) = find_crlf(buf) else {
+                    return if buf.len() > 64 {
+                        Err(())
+                    } else {
+                        Ok(RedisReplyStep::NeedMore)
+                    };
+                };
+                let count_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
+                let count: i64 = count_str.parse().map_err(|_| ())?;
+                if at_top {
+                    self.top_is_err = false;
+                    self.top_is_push = prefix == b'>';
+                }
+                self.in_reply = true;
+                if count <= 0 {
+                    let header = buf.split_to(crlf + 2);
+                    forward.put_slice(&header);
+                    return Ok(match self.complete_one() {
+                        Some((is_err, is_push)) => RedisReplyStep::Complete { is_err, is_push },
+                        None => RedisReplyStep::Progress,
+                    });
+                }
+                let count_u = usize::try_from(count).map_err(|_| ())?;
+                let items = if prefix == b'%' {
+                    count_u.checked_mul(2).ok_or(())?
+                } else {
+                    count_u
+                };
+                if self.stack.len() >= Self::MAX_DEPTH {
+                    return Err(());
+                }
+                let header = buf.split_to(crlf + 2);
+                forward.put_slice(&header);
+                self.stack
+                    .push(RespContainer::Aggregate { remaining: items });
+                Ok(RedisReplyStep::Progress)
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum RedisReplyParse {
     Complete {
@@ -4485,161 +4976,26 @@ enum RedisReplyParse {
         is_err: bool,
         is_push: bool,
     },
-    /// Top-level bulk string/error/verbatim reply larger than `MAX_INSPECT_FRAME`:
-    /// stream through via `upstream_skip` without losing framing or disabling policies.
-    LargeBulk {
-        total: usize,
-        is_err: bool,
-    },
     Incomplete,
 }
 
-/// Try to locate the exact byte length of one complete RESP2/RESP3 server reply
-/// in `buf`, plus whether it is a RESP error (`-` or `!`) or an out-of-band
-/// RESP3 push frame (`>`).
-fn parse_redis_reply(buf: &[u8], depth: usize) -> Result<RedisReplyParse, ()> {
-    if buf.is_empty() {
-        return Ok(RedisReplyParse::Incomplete);
-    }
-    if depth > 16 {
-        return Err(());
-    }
-    let prefix = buf[0];
-    match prefix {
-        // Simple line replies: +OK, -ERR, :123, _ (null), #t/#f, ,1.23, (bignum
-        b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' => {
-            let Some(crlf) = find_crlf(buf) else {
-                return if buf.len() > MAX_INSPECT_FRAME {
-                    Err(())
-                } else {
-                    Ok(RedisReplyParse::Incomplete)
-                };
-            };
-            Ok(RedisReplyParse::Complete {
-                len: crlf + 2,
-                is_err: prefix == b'-',
-                is_push: false,
-            })
-        }
-        // Bulk strings ($), blob errors (!), verbatim strings (=)
-        b'$' | b'!' | b'=' => {
-            let Some(crlf) = find_crlf(buf) else {
-                return if buf.len() > 64 {
-                    Err(())
-                } else {
-                    Ok(RedisReplyParse::Incomplete)
-                };
-            };
-            let len_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
-            let n: i64 = len_str.parse().map_err(|_| ())?;
-            let header_end = crlf + 2;
-            if n < 0 {
+#[cfg(test)]
+fn parse_redis_reply(buf: &[u8], _depth: usize) -> Result<RedisReplyParse, ()> {
+    let mut framer = RedisReplyFramer::default();
+    let mut input = BytesMut::from(buf);
+    let mut out = BytesMut::new();
+    loop {
+        match framer.step(&mut input, &mut out)? {
+            RedisReplyStep::Complete { is_err, is_push } => {
                 return Ok(RedisReplyParse::Complete {
-                    len: header_end,
-                    is_err: prefix == b'!',
-                    is_push: false,
-                });
-            }
-            let total = header_end.saturating_add(n as usize).saturating_add(2);
-            if total > MAX_INSPECT_FRAME {
-                return if depth == 0 {
-                    Ok(RedisReplyParse::LargeBulk {
-                        total,
-                        is_err: prefix == b'!',
-                    })
-                } else {
-                    Err(())
-                };
-            }
-            if buf.len() < total {
-                return Ok(RedisReplyParse::Incomplete);
-            }
-            Ok(RedisReplyParse::Complete {
-                len: total,
-                is_err: prefix == b'!',
-                is_push: false,
-            })
-        }
-        // RESP3 attribute prefix (`|N\r\n` + 2*N key/val elements + wrapped reply).
-        b'|' => {
-            let Some(crlf) = find_crlf(buf) else {
-                return if buf.len() > 64 {
-                    Err(())
-                } else {
-                    Ok(RedisReplyParse::Incomplete)
-                };
-            };
-            let count_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
-            let count: i64 = count_str.parse().map_err(|_| ())?;
-            let mut pos = crlf + 2;
-            if count > 0 {
-                let items = (count as usize).saturating_mul(2);
-                if items > 100_000 {
-                    return Err(());
-                }
-                for _ in 0..items {
-                    match parse_redis_reply(&buf[pos..], depth + 1)? {
-                        RedisReplyParse::Complete { len, .. } => pos += len,
-                        RedisReplyParse::Incomplete => return Ok(RedisReplyParse::Incomplete),
-                        RedisReplyParse::LargeBulk { .. } => return Err(()),
-                    }
-                }
-            }
-            match parse_redis_reply(&buf[pos..], depth + 1)? {
-                RedisReplyParse::Complete {
-                    len,
+                    len: out.len(),
                     is_err,
                     is_push,
-                } => Ok(RedisReplyParse::Complete {
-                    len: pos + len,
-                    is_err,
-                    is_push,
-                }),
-                RedisReplyParse::Incomplete => Ok(RedisReplyParse::Incomplete),
-                RedisReplyParse::LargeBulk { .. } => Err(()),
-            }
-        }
-        // Aggregate replies: arrays (*), sets (~), pushes (>), maps (% = 2*N)
-        b'*' | b'~' | b'>' | b'%' => {
-            let Some(crlf) = find_crlf(buf) else {
-                return if buf.len() > 64 {
-                    Err(())
-                } else {
-                    Ok(RedisReplyParse::Incomplete)
-                };
-            };
-            let count_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
-            let count: i64 = count_str.parse().map_err(|_| ())?;
-            let mut pos = crlf + 2;
-            if count <= 0 {
-                return Ok(RedisReplyParse::Complete {
-                    len: pos,
-                    is_err: false,
-                    is_push: prefix == b'>',
                 });
             }
-            let items = if prefix == b'%' {
-                (count as usize).saturating_mul(2)
-            } else {
-                count as usize
-            };
-            if items > 100_000 {
-                return Err(());
-            }
-            for _ in 0..items {
-                match parse_redis_reply(&buf[pos..], depth + 1)? {
-                    RedisReplyParse::Complete { len, .. } => pos += len,
-                    RedisReplyParse::Incomplete => return Ok(RedisReplyParse::Incomplete),
-                    RedisReplyParse::LargeBulk { .. } => return Err(()),
-                }
-            }
-            Ok(RedisReplyParse::Complete {
-                len: pos,
-                is_err: false,
-                is_push: prefix == b'>',
-            })
+            RedisReplyStep::Progress => continue,
+            RedisReplyStep::NeedMore => return Ok(RedisReplyParse::Incomplete),
         }
-        _ => Err(()),
     }
 }
 
@@ -4661,9 +5017,9 @@ struct RedisInspector {
     policy: Arc<CompiledProtocolPolicy>,
     metrics: ProtocolMetrics,
     client_buf: BytesMut,
+    client_scan: Option<RedisClientScan>,
     upstream_buf: BytesMut,
-    upstream_skip: usize,
-    flush_synthetics_after_skip: bool,
+    reply_framer: RedisReplyFramer,
     reply_queue: VecDeque<RedisReplySlot>,
     auth_failures: u32,
     pending_auth_cmds: u32,
@@ -4693,9 +5049,9 @@ impl RedisInspector {
             policy,
             metrics,
             client_buf: BytesMut::new(),
+            client_scan: None,
             upstream_buf: BytesMut::new(),
-            upstream_skip: 0,
-            flush_synthetics_after_skip: false,
+            reply_framer: RedisReplyFramer::default(),
             reply_queue: VecDeque::new(),
             auth_failures: 0,
             pending_auth_cmds: 0,
@@ -4804,7 +5160,7 @@ impl ProtocolInspector for RedisInspector {
         let mut reply = BytesMut::new();
 
         loop {
-            match parse_redis_command(&self.client_buf) {
+            match parse_redis_command_incremental(&self.client_buf, &mut self.client_scan) {
                 Ok(Some((frame_len, maybe_cmd))) => {
                     let frame = self.client_buf.split_to(frame_len);
                     let Some((cmd, subcmd)) = maybe_cmd else {
@@ -4942,7 +5298,7 @@ impl ProtocolInspector for RedisInspector {
                             if self.policy.has_redis_policy() {
                                 self.client_entered_unframed = true;
                                 if !self.upstream_unframed {
-                                    if self.reply_queue.is_empty() && self.upstream_skip == 0 {
+                                    if self.reply_queue.is_empty() && self.reply_framer.is_idle() {
                                         self.upstream_unframed = true;
                                     } else if self.reply_queue.len() < MAX_PENDING_TIMESTAMPS {
                                         if !matches!(
@@ -5048,15 +5404,59 @@ impl ProtocolInspector for RedisInspector {
         let mut close = false;
         let mut close_outcome = None;
 
-        if self.upstream_skip > 0 {
-            let take = self.upstream_skip.min(data.len());
-            forward.put_slice(&data[..take]);
-            self.upstream_skip -= take;
-            data = &data[take..];
-            if self.upstream_skip == 0 && self.flush_synthetics_after_skip {
-                self.flush_synthetics_after_skip = false;
-                self.flush_ready_slots(&mut forward);
-                if self.upstream_unframed {
+        // Fast path: stream an in-flight bulk payload straight from `data`
+        // without copying through `self.upstream_buf`.
+        if self.reply_framer.in_bulk {
+            match self.reply_framer.consume_bulk_bytes(data, &mut forward) {
+                Ok((consumed, done)) => {
+                    data = &data[consumed..];
+                    if let Some((is_err, is_push)) = done {
+                        if !is_push && self.record_upstream_reply(is_err) {
+                            return InspectAction {
+                                forward: forward.freeze(),
+                                reply_to_client: Bytes::new(),
+                                close: true,
+                                close_outcome: Some("protocol_blocked"),
+                            };
+                        }
+                        self.flush_ready_slots(&mut forward);
+                        if self.upstream_unframed {
+                            forward.put_slice(data);
+                            return InspectAction {
+                                forward: forward.freeze(),
+                                reply_to_client: Bytes::new(),
+                                close: false,
+                                close_outcome: None,
+                            };
+                        }
+                    }
+                    if self.reply_framer.in_bulk {
+                        return InspectAction {
+                            forward: forward.freeze(),
+                            reply_to_client: Bytes::new(),
+                            close: false,
+                            close_outcome: None,
+                        };
+                    }
+                }
+                Err(()) => {
+                    if self.policy.has_redis_policy() {
+                        self.metrics
+                            .blocked
+                            .with_label_values(&[
+                                self.policy.listener.as_str(),
+                                "redis",
+                                "bad_upstream_frame",
+                            ])
+                            .inc();
+                        return InspectAction {
+                            forward: forward.freeze(),
+                            reply_to_client: Bytes::new(),
+                            close: true,
+                            close_outcome: Some("protocol_blocked"),
+                        };
+                    }
+                    self.passthrough = true;
                     forward.put_slice(data);
                     return InspectAction {
                         forward: forward.freeze(),
@@ -5067,10 +5467,12 @@ impl ProtocolInspector for RedisInspector {
                 }
             }
         }
+
         self.upstream_buf.put_slice(data);
 
-        // Drain any synthetic replies or EnterUnframed marker sitting at the head.
-        if self.upstream_skip == 0 {
+        // Drain any synthetic replies or EnterUnframed marker sitting at the head
+        // ONLY at a clean top-level reply boundary.
+        if self.reply_framer.is_idle() {
             self.flush_ready_slots(&mut forward);
             if self.upstream_unframed {
                 return InspectAction {
@@ -5082,40 +5484,18 @@ impl ProtocolInspector for RedisInspector {
             }
         }
 
-        while self.upstream_skip == 0 && !self.upstream_unframed {
-            match parse_redis_reply(&self.upstream_buf, 0) {
-                Ok(RedisReplyParse::Complete {
-                    len,
-                    is_err,
-                    is_push,
-                }) => {
-                    let frame = self.upstream_buf.split_to(len);
-                    forward.put_slice(&frame);
+        while !self.upstream_unframed {
+            match self.reply_framer.step(&mut self.upstream_buf, &mut forward) {
+                Ok(RedisReplyStep::Complete { is_err, is_push }) => {
                     if !is_push && self.record_upstream_reply(is_err) {
                         close = true;
                         close_outcome = Some("protocol_blocked");
                         break;
                     }
-                    // Flush any synthetic replies or pending EnterUnframed barrier.
                     self.flush_ready_slots(&mut forward);
                 }
-                Ok(RedisReplyParse::LargeBulk { total, is_err }) => {
-                    let avail = self.upstream_buf.len();
-                    forward.put_slice(&self.upstream_buf.split());
-                    self.upstream_skip = total.saturating_sub(avail);
-                    if self.record_upstream_reply(is_err) {
-                        close = true;
-                        close_outcome = Some("protocol_blocked");
-                        break;
-                    }
-                    if self.upstream_skip == 0 {
-                        self.flush_ready_slots(&mut forward);
-                    } else {
-                        self.flush_synthetics_after_skip = true;
-                    }
-                    break;
-                }
-                Ok(RedisReplyParse::Incomplete) => break,
+                Ok(RedisReplyStep::Progress) => continue,
+                Ok(RedisReplyStep::NeedMore) => break,
                 Err(()) => {
                     // When any Redis policy is active, NEVER drop out of client
                     // inspection on malformed or unframed upstream replies (e.g.
@@ -7672,6 +8052,198 @@ mod tests {
         assert!(
             u6.close,
             "RESP3 push frame must not consume AUTH slot and bypass lockout"
+        );
+    }
+
+    #[test]
+    fn pass13_protocols_postgres_mysql_redis_hardening() {
+        let metrics = Metrics::new();
+        let peer: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+
+        // 1. PostgreSQL: NAMEDATALEN (>63B) rejected on Parse, Bind, Execute, Close;
+        //    oversized Close (>1MiB) fails closed; replication startup param blocked.
+        let pg_pol = CompiledProtocolPolicy::compile(
+            "pg-p13",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let mut pg = PostgresInspector::new_ready(
+            peer,
+            "u".into(),
+            "db".into(),
+            pg_pol.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let long_name = "a".repeat(64);
+        let mut parse_frame = vec![b'P'];
+        let mut body = Vec::new();
+        body.extend_from_slice(long_name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(b"SELECT 1\0");
+        body.extend_from_slice(&0u16.to_be_bytes());
+        parse_frame.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+        parse_frame.extend_from_slice(&body);
+        assert!(
+            pg.on_client(&parse_frame).close,
+            "PG Parse stmt name > 63 bytes must fail closed"
+        );
+
+        let mut pg_close = PostgresInspector::new_ready(
+            peer,
+            "u".into(),
+            "db".into(),
+            pg_pol.clone(),
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        let mut huge_close = vec![b'C'];
+        huge_close.extend_from_slice(&((MAX_INSPECT_FRAME + 16) as u32).to_be_bytes());
+        assert!(
+            pg_close.on_client(&huge_close).close,
+            "oversized PG Close frame must fail closed"
+        );
+
+        // PG StartupMessage with replication=database must be rejected under allowed_databases or SQL policy.
+        let pg_db_pol = CompiledProtocolPolicy::compile(
+            "pg-db",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                allowed_databases: vec!["app".into()],
+                ..Default::default()
+            },
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut client_end, mut proxy_end) = tokio::io::duplex(4096);
+            let mut startup_body = Vec::new();
+            startup_body.extend_from_slice(&196_608u32.to_be_bytes());
+            startup_body.extend_from_slice(b"user\0u\0database\0app\0replication\0database\0\0");
+            let mut startup_frame = ((4 + startup_body.len()) as u32).to_be_bytes().to_vec();
+            startup_frame.extend_from_slice(&startup_body);
+            client_end.write_all(&startup_frame).await.unwrap();
+            let outcome = pre_connect_postgres(
+                &mut proxy_end,
+                peer,
+                pg_db_pol,
+                ProtocolMetrics::from_metrics(&metrics),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, PreConnectOutcome::Blocked(_)),
+                "PG replication=database startup param must be rejected"
+            );
+        });
+
+        // 2. SQL lexer: PostgreSQL quoted EXPLAIN ("analyze") / U&"..." & MariaDB ANALYZE DML.
+        let pg_q = sql_statement_verbs_for(
+            "EXPLAIN (\"analyze\") DELETE FROM users",
+            SqlDialect::Postgres,
+        );
+        assert!(pg_q.contains(&"ANALYZE".to_string()), "got {pg_q:?}");
+        assert!(pg_q.contains(&"DELETE".to_string()), "got {pg_q:?}");
+
+        let pg_u = sql_statement_verbs_for(
+            "EXPLAIN (U&\"anal\\0079ze\") DELETE FROM users",
+            SqlDialect::Postgres,
+        );
+        assert!(pg_u.contains(&"ANALYZE".to_string()), "got {pg_u:?}");
+        assert!(pg_u.contains(&"DELETE".to_string()), "got {pg_u:?}");
+
+        let maria =
+            sql_statement_verbs_for("ANALYZE FORMAT=JSON DELETE FROM users", SqlDialect::Mysql);
+        assert!(maria.contains(&"DELETE".to_string()), "got {maria:?}");
+        let maria_tbl = sql_statement_verbs_for("ANALYZE TABLE users", SqlDialect::Mysql);
+        assert_eq!(maria_tbl, vec!["ANALYZE"]);
+
+        // 3. MySQL post-auth binary opcode allowlist blocks COM_BINLOG_DUMP (0x12) & COM_CLONE (0x21).
+        let my_pol = CompiledProtocolPolicy::compile(
+            "my-p13",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let mut my = MysqlInspector::new(peer, my_pol, ProtocolMetrics::from_metrics(&metrics));
+        let mut hs = Vec::new();
+        let flags = MYSQL_CLIENT_PROTOCOL_41 | MYSQL_CLIENT_SECURE_CONNECTION;
+        hs.extend_from_slice(&flags.to_le_bytes());
+        hs.extend_from_slice(&16_777_216u32.to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&[0u8; 23]);
+        hs.extend_from_slice(b"app\0");
+        hs.push(0);
+        let mut pkt = vec![hs.len() as u8, 0, 0, 1];
+        pkt.extend_from_slice(&hs);
+        assert!(!my.on_client(&pkt).close);
+        let _ = my.on_upstream(&[7, 0, 0, 2, 0x00, 0, 0, 2, 0, 0, 0]);
+        for bad_op in [0x12u8, 0x13, 0x15, 0x1e, 0x21, 0x22] {
+            let frame = [1u8, 0, 0, 0, bad_op];
+            let act = my.on_client(&frame);
+            assert!(
+                act.forward.is_empty() && act.reply_to_client[4] == 0xff,
+                "MySQL opcode 0x{bad_op:02x} must be blocked"
+            );
+        }
+        // Safe allowlisted COM_PING (0x0e) stays allowed.
+        let ping = [1u8, 0, 0, 0, 0x0e];
+        let ping_act = my.on_client(&ping);
+        assert_eq!(ping_act.forward.as_ref(), &ping);
+
+        // 4. Redis streaming upstream framer handles >1MiB bulk INSIDE array in O(1) memory,
+        //    and 1-byte trickle client+upstream frames parse identically without O(N²).
+        let rd_pol = CompiledProtocolPolicy::compile(
+            "rd-p13",
+            TcpProtocol::Redis,
+            &ProtocolPolicy {
+                read_only: true,
+                max_auth_failures: 1,
+                ..Default::default()
+            },
+        );
+        let mut rd = RedisInspector::new(peer, rd_pol, ProtocolMetrics::from_metrics(&metrics));
+        // Feed client command 1 byte at a time: GET big + AUTH bad
+        let client_wire = b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n*2\r\n$4\r\nAUTH\r\n$3\r\nbad\r\n";
+        let mut forwarded_c = Vec::new();
+        for b in client_wire {
+            let act = rd.on_client(&[*b]);
+            assert!(!act.close);
+            forwarded_c.extend_from_slice(&act.forward);
+        }
+        assert_eq!(forwarded_c, client_wire);
+
+        // Upstream sends *1\r\n followed by a 2 MiB bulk string inside the array,
+        // streamed in chunks, followed by -WRONGPASS for the pipelined AUTH.
+        let big_len = 2 * 1024 * 1024;
+        let hdr = format!("*1\r\n${big_len}\r\n");
+        let a_hdr = rd.on_upstream(hdr.as_bytes());
+        assert!(!a_hdr.close);
+        assert_eq!(a_hdr.forward.as_ref(), hdr.as_bytes());
+        assert!(
+            rd.upstream_buf.is_empty(),
+            "header must stream without buffering"
+        );
+        let chunk = vec![b'x'; 65_536];
+        for _ in 0..(big_len / chunk.len()) {
+            let a = rd.on_upstream(&chunk);
+            assert!(!a.close);
+            assert_eq!(a.forward.len(), chunk.len());
+            assert!(
+                rd.upstream_buf.is_empty(),
+                "bulk payload must stream in O(1) memory"
+            );
+        }
+        let tail = rd.on_upstream(b"\r\n-WRONGPASS invalid\r\n");
+        assert!(
+            tail.close,
+            "AUTH failure right after streamed >1MiB array reply must still trigger lockout"
         );
     }
 }

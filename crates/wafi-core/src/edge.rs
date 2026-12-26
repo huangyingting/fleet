@@ -942,7 +942,15 @@ async fn serve_redirect_inner(
                                 } else {
                                     format!(":{https_port}")
                                 };
-                                let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+                                let path = req
+                                    .uri()
+                                    .path_and_query()
+                                    .map(|p| p.as_str())
+                                    .filter(|p| {
+                                        p.starts_with('/')
+                                            && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
+                                    })
+                                    .unwrap_or("/");
                                 Response::builder()
                                     .status(StatusCode::PERMANENT_REDIRECT)
                                     .header(header::LOCATION, format!("https://{host}{port}{path}"))

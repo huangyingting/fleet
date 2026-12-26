@@ -531,14 +531,29 @@ impl SiteRules {
     }
 }
 
-/// A path built from user input never starts with `//` or `/\` (which
-/// browsers take for another host): one slash it is.
+/// A path built from user input never starts with `//`, `/\`, or ASCII
+/// control/whitespace that browsers strip before interpreting `//host` as
+/// protocol-relative: collapse leading slashes/backslashes/whitespace to `/`.
 fn safe_path(target: String) -> String {
-    if target.starts_with("//") || target.starts_with("/\\") {
-        format!("/{}", target.trim_start_matches(['/', '\\']))
-    } else {
-        target
+    let lead = target.trim_start_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace());
+    if lead.starts_with('/') || lead.starts_with('\\') {
+        let rest = &lead[1..];
+        let after =
+            rest.trim_start_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace());
+        if lead.len() != target.len()
+            || lead.starts_with('\\')
+            || after.starts_with('/')
+            || after.starts_with('\\')
+        {
+            return format!(
+                "/{}",
+                after.trim_start_matches(|c: char| {
+                    matches!(c, '/' | '\\') || c.is_ascii_control() || c.is_ascii_whitespace()
+                })
+            );
+        }
     }
+    target
 }
 
 /// Extension marker indicating site/route response headers and CORS were
@@ -707,11 +722,10 @@ pub(crate) fn apply_redirect(
         .redirects
         .iter()
         .find_map(|(r, status)| r.apply(&match_path, query, &vars).map(|to| (to, *status)))?;
-    let to = if to.starts_with('/') {
-        safe_path(to)
-    } else {
-        to
-    };
+    let to = safe_path(to);
+    if to.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Some((StatusCode::BAD_REQUEST, "bad redirect").into_response());
+    }
     Some(match HeaderValue::from_str(&to) {
         Ok(location) => (status, [(header::LOCATION, location)]).into_response(),
         Err(_) => (StatusCode::BAD_REQUEST, "bad redirect").into_response(),
@@ -876,9 +890,11 @@ mod tests {
             prefix.apply("/old/a", "", &vars()).unwrap(),
             "https://new.test/x"
         );
-        // Never a path that browsers read as another host.
+        // Never a path that browsers read as another host, including HTAB/control prefixes.
         assert_eq!(safe_path("//evil.test/x".into()), "/evil.test/x");
         assert_eq!(safe_path("/\\evil.test".into()), "/evil.test");
+        assert_eq!(safe_path("/\t/evil.test/x".into()), "/evil.test/x");
+        assert_eq!(safe_path(" \t//evil.test".into()), "/evil.test");
         assert!(check_target("{path}", true).is_err());
         assert!(check_target("/a/$1", false).is_ok());
         assert!(check_target("https://x.test/", false).is_err());

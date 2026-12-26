@@ -49,19 +49,66 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if crate::is_forbidden_backend_v6(ip) {
+        return false;
+    }
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_v4(v4);
     }
     let segs = ip.segments();
+    let tail_v4 = Ipv4Addr::new(
+        (segs[6] >> 8) as u8,
+        segs[6] as u8,
+        (segs[7] >> 8) as u8,
+        segs[7] as u8,
+    );
+    // IPv4-compatible (`::a.b.c.d`, excluding `::` and `::1`).
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        return is_public_v4(tail_v4);
+    }
+    // IPv4-translated / SIIT (`::ffff:0:a.b.c.d`, RFC 2765).
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return is_public_v4(tail_v4);
+    }
+    // NAT64 well-known prefix (`64:ff9b::/96`, RFC 6052).
+    if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return is_public_v4(tail_v4);
+    }
+    // NAT64 local-use prefix (`64:ff9b:1::/48`, RFC 8215).
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return false;
+    }
+    // 6to4 (`2002::/16`, RFC 3056) embeds IPv4 in segments 1..3.
+    if segs[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        );
+        return is_public_v4(embedded);
+    }
+    // Teredo (`2001:0000::/32`, RFC 4380) is a deprecated tunneling range.
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return false;
+    }
     let is_ula = (segs[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    let is_discard = segs[0..4] == [0x0100, 0, 0, 0];
     let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_benchmark = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
+    let is_orchid = segs[0] == 0x2001 && (segs[1] & 0xfff0 == 0x0010 || segs[1] & 0xfff0 == 0x0020);
     !(ip.is_loopback()
         || ip.is_multicast()
         || ip.is_unspecified()
         || is_ula
         || is_link_local
-        || is_doc)
+        || is_site_local
+        || is_discard
+        || is_doc
+        || is_benchmark
+        || is_orchid)
 }
 
 /// Parse an `https://` feed URL using the WHATWG parser (handling IDNA/punycode
@@ -301,6 +348,13 @@ async fn fetch(
                 .await
                 .map_err(|e| anyhow::anyhow!("feed DNS validation task failed: {e}"))??;
         effective_url = canonical_url;
+        anyhow::ensure!(
+            !addrs.is_empty()
+                && addrs
+                    .iter()
+                    .all(|a| is_public_ip(a.ip()) && !crate::is_forbidden_backend_ip(a.ip())),
+            "remote feed resolved to a non-public or forbidden IP address"
+        );
         pinned_client = wafi_http::client::Client::builder()
             .redirect(wafi_http::client::Redirect::none())
             .no_proxy()
@@ -401,11 +455,31 @@ mod tests {
             "https://www.spamhaus.org:0/drop/drop.txt",
             "http://metadata.google.internal/computeMetadata/v1/",
             "file:///etc/passwd",
+            // IPv6 transition/special SSRF ranges must all be rejected:
+            "http://[::169.254.169.254]/drop.txt",
+            "http://[::ffff:0:169.254.169.254]/drop.txt",
+            "http://[64:ff9b::169.254.169.254]/drop.txt",
+            "http://[64:ff9b:1::10.0.0.1]/drop.txt",
+            "http://[2002:a9fe:a9fe::1]/drop.txt",
+            "http://[2001:0:4136:e378:8000:63bf:5601:5601]/drop.txt", // Teredo client 169.254.169.254
+            "http://[2001:0:a9fe:a9fe::1]/drop.txt", // Teredo server 169.254.169.254
+            "http://[fec0::1]/drop.txt",
+            "http://[100::1]/drop.txt",
+            "http://[2001:2::1]/drop.txt",
+            "http://[2001:10::1]/drop.txt",
+            "http://[2001:20::1]/drop.txt",
         ] {
             assert!(
                 validate_public_feed_url(bad).is_err(),
                 "expected rejection for feed URL: {bad}"
             );
         }
+        // Public 6to4 / NAT64 / global unicast remain allowed where non-private.
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_public_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(crate::is_forbidden_backend_ip("100::1".parse().unwrap()));
+        assert!(crate::is_forbidden_backend_ip(
+            "2001:0:a9fe:a9fe:0:0:feff:feff".parse().unwrap()
+        ));
     }
 }

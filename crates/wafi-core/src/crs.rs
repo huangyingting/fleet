@@ -130,15 +130,27 @@ async fn download(http: &wafi_http::client::Client, url: &str) -> anyhow::Result
 fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
     const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_UNCOMPRESSED_STREAM_BYTES: u64 = 96 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 4096;
 
     let parent = dir.parent().context("CRS directory has no parent")?;
     let staging = parent.join(format!(".crs-staging-{:016x}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&staging)?;
     let result = (|| {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tarball));
+        let decoder = std::io::Read::take(
+            flate2::read::GzDecoder::new(tarball),
+            MAX_UNCOMPRESSED_STREAM_BYTES + 1,
+        );
+        let mut archive = tar::Archive::new(decoder);
         archive.set_preserve_permissions(false);
         let mut total_bytes: u64 = 0;
+        let mut entry_count: usize = 0;
         for entry in archive.entries().context("reading the CRS archive")? {
+            entry_count += 1;
+            ensure!(
+                entry_count <= MAX_ENTRIES,
+                "CRS archive exceeds maximum entry count ({MAX_ENTRIES})"
+            );
             let mut entry = entry.context("reading a CRS archive entry")?;
             let entry_type = entry.header().entry_type();
             let raw_path = entry.path().context("reading CRS entry path")?;
@@ -170,15 +182,17 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
                     std::fs::create_dir_all(&dest)?;
                 }
                 tar::EntryType::Regular => {
-                    let size = entry.header().size().context("reading CRS entry size")?;
+                    // Use PAX-aware `entry.size()` rather than USTAR `header().size()`,
+                    // and enforce both declared size and actual copied bytes against the
+                    // cumulative budget.
+                    let size = entry.size();
                     ensure!(
                         size <= MAX_ENTRY_BYTES,
                         "CRS archive entry {} exceeds size limit ({size} bytes)",
                         rel.display()
                     );
-                    total_bytes = total_bytes.saturating_add(size);
                     ensure!(
-                        total_bytes <= MAX_TOTAL_BYTES,
+                        total_bytes.saturating_add(size) <= MAX_TOTAL_BYTES,
                         "CRS archive exceeds unpacked size limit"
                     );
                     if let Some(p) = dest.parent() {
@@ -190,12 +204,19 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
                         .create_new(true)
                         .open(&dest)
                         .with_context(|| format!("creating {}", rel.display()))?;
-                    let mut limited = std::io::Read::take(&mut entry, MAX_ENTRY_BYTES + 1);
+                    let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+                    let entry_limit = MAX_ENTRY_BYTES.min(remaining);
+                    let mut limited = std::io::Read::take(&mut entry, entry_limit + 1);
                     let written = std::io::copy(&mut limited, &mut out)?;
                     ensure!(
                         written <= MAX_ENTRY_BYTES,
                         "CRS archive entry {} exceeded size limit",
                         rel.display()
+                    );
+                    total_bytes = total_bytes.saturating_add(written);
+                    ensure!(
+                        total_bytes <= MAX_TOTAL_BYTES,
+                        "CRS archive exceeds unpacked size limit"
                     );
                 }
                 other => {
@@ -206,6 +227,10 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
                 }
             }
         }
+        ensure!(
+            archive.into_inner().limit() > 0,
+            "CRS archive uncompressed stream exceeded safety limit"
+        );
         let mut roots = std::fs::read_dir(&staging)?.filter_map(Result::ok);
         let root = roots.next().context("empty archive")?.path();
         ensure!(roots.next().is_none(), "unexpected archive layout");
@@ -560,6 +585,35 @@ mod tests {
             }
         });
         assert!(unpack(&with_dup, &crs_dir).is_err());
+
+        // Entry count exceeding the archive entry cap (4096) must be rejected.
+        let too_many = gzip_tar(|b| {
+            for i in 0..=4096usize {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(0);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(
+                    &mut h,
+                    format!("coreruleset-4.0.0/rules/f{i}.conf"),
+                    &[][..],
+                )
+                .unwrap();
+            }
+        });
+        assert!(unpack(&too_many, &crs_dir).is_err());
+
+        // Gzip bomb expanding beyond MAX_UNCOMPRESSED_STREAM_BYTES (96 MiB) must be rejected.
+        let bomb = {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let zeros = vec![0u8; 1024 * 1024];
+            for _ in 0..97 {
+                std::io::Write::write_all(&mut gz, &zeros).unwrap();
+            }
+            gz.finish().unwrap()
+        };
+        assert!(unpack(&bomb, &crs_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

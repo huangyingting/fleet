@@ -156,19 +156,26 @@ fn date(headers: &HeaderMap, name: header::HeaderName) -> Option<SystemTime> {
     wafi_common::httpdate::parse(headers.get(name)?.to_str().ok()?)
 }
 
-/// Lock for one entry's miss; the lock's slot goes when nobody waits.
-struct Fill {
+/// Cleans up a key's collapsing mutex entry when the last handle drops,
+/// including when a waiter times out or is cancelled before acquiring the lock.
+struct LockSlot {
     key: String,
     locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-impl Drop for Fill {
+impl Drop for LockSlot {
     fn drop(&mut self) {
-        self.guard.take();
         self.locks
             .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
     }
+}
+
+/// Lock for one entry's miss; the lock's slot goes when nobody waits.
+/// Field order matters: `guard` drops before `_slot` so `Arc::strong_count`
+/// drops to 1 before `LockSlot::drop` checks whether to remove the map entry.
+struct Fill {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _slot: LockSlot,
 }
 
 impl Cache {
@@ -290,7 +297,11 @@ impl Cache {
         if !cacheable_request {
             return inner(req).await;
         }
-        let authenticated = authenticated || req.headers().contains_key(header::AUTHORIZATION);
+        let authenticated = authenticated
+            || req.headers().contains_key(header::AUTHORIZATION)
+            || vary_headers
+                .as_ref()
+                .is_some_and(|h| h.contains_key(header::AUTHORIZATION));
         let host = crate::sites::request_host(&req).unwrap_or_default();
         let key = Self::cache_key(&host, req.uri());
         let client_no_cache = self.config.honor_client_no_cache && {
@@ -311,13 +322,17 @@ impl Cache {
         // One miss at a time per entry; the others wait for its response.
         let mut fill = None;
         if method == Method::GET && !client_no_cache && self.config.lock_timeout_ms > 0 {
+            let slot = LockSlot {
+                key: key.clone(),
+                locks: self.locks.clone(),
+            };
             let lock = self.locks.entry(key.clone()).or_default().clone();
             let wait = Duration::from_millis(self.config.lock_timeout_ms);
-            if let Ok(guard) = tokio::time::timeout(wait, lock.lock_owned()).await {
+            let acquired = tokio::time::timeout(wait, lock.lock_owned()).await;
+            if let Ok(guard) = acquired {
                 fill = Some(Fill {
-                    key: key.clone(),
-                    locks: self.locks.clone(),
-                    guard: Some(guard),
+                    _guard: guard,
+                    _slot: slot,
                 });
                 let vary_ref = vary_headers.as_ref().unwrap_or_else(|| req.headers());
                 if let Some(entry) = self.lookup(&key, vary_ref, authenticated)
@@ -327,6 +342,9 @@ impl Cache {
                     return self.answer(&entry, &req, "hit; collapsed");
                 }
             }
+            // If `acquired` timed out (or this future is cancelled mid-await),
+            // `lock` / the `lock_owned()` future drops before `slot`, so
+            // `LockSlot::drop` reclaims the DashMap entry when nobody else waits.
         }
         // The client's own headers (conditional validators go by them) and
         // canonical upstream-visible headers (Vary variants go by them).
@@ -713,13 +731,8 @@ fn vary_names(headers: &HeaderMap) -> Option<Vec<HeaderName>> {
 /// The headers kept with an entry (not hop-by-hop ones).
 fn stored_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = headers.clone();
-    for name in [
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "cache-status",
-        "age",
-    ] {
+    crate::upstream_pool::strip_hop_by_hop(&mut out);
+    for name in ["cache-status", "age"] {
         out.remove(name);
     }
     out
@@ -1218,6 +1231,78 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .contains("fwd=miss")
+        );
+    }
+
+    #[tokio::test]
+    async fn pass13_cache_lock_slot_reclaimed_on_waiter_timeout() {
+        let cfg = crate::config::Cache {
+            max_bytes: 1024 * 1024,
+            max_entry_bytes: 64 * 1024,
+            default_ttl_secs: 60,
+            stale_if_error_secs: 0,
+            lock_timeout_ms: 25,
+            honor_client_no_cache: false,
+        };
+        let lookups = wafi_common::metrics::IntCounterVec::new(
+            wafi_common::metrics::Opts::new("cache_lock_test_lookups", "-"),
+            &["site", "result"],
+        )
+        .unwrap();
+        let bytes = wafi_common::metrics::IntGauge::new("cache_lock_test_bytes", "-").unwrap();
+        let cache = Arc::new(Cache::new(&cfg, "t", lookups, bytes));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let c1 = cache.clone();
+        let h1 = tokio::spawn(async move {
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/slow")
+                .header(header::HOST, "site.test")
+                .body(Body::empty())
+                .unwrap();
+            let resp = c1
+                .serve(req, false, |_| async move {
+                    let _ = rx.await;
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("done"))
+                        .unwrap()
+                })
+                .await;
+            let _ = wafi_http::body::to_bytes(resp.into_body(), 1024).await;
+        });
+
+        // Give h1 time to acquire the lock, then launch a waiter that times out.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let c2 = cache.clone();
+        let h2 = tokio::spawn(async move {
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/slow")
+                .header(header::HOST, "site.test")
+                .body(Body::empty())
+                .unwrap();
+            let resp = c2
+                .serve(req, false, |_| async {
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("waiter"))
+                        .unwrap()
+                })
+                .await;
+            let _ = wafi_http::body::to_bytes(resp.into_body(), 1024).await;
+        });
+
+        let _ = tx.send(());
+        h1.await.unwrap();
+        h2.await.unwrap();
+        assert_eq!(
+            cache.locks.len(),
+            0,
+            "collapsing lock DashMap must not leak entries after timeout/completion"
         );
     }
 }

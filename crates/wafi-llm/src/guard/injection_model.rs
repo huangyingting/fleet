@@ -157,13 +157,12 @@ pub fn mostly_latin(text: &str) -> bool {
     letters == 0 || latin * 10 >= letters * 8
 }
 
-/// Extract substantial embedded Latin content from canonicalized text when
-/// `latin_only` is enabled and `mostly_latin` is false, so non-Latin padding
-/// cannot suppress scoring of an embedded English prompt injection while
-/// genuine non-Latin text still skips cleanly.
-fn extract_latin_for_scoring(text: &str) -> Option<String> {
+/// Extract substantial embedded Latin content from already-canonicalized text
+/// when `latin_only` is enabled and `mostly_latin` is false, so non-Latin
+/// padding cannot suppress scoring of an embedded English prompt injection
+/// while genuine non-Latin text still skips cleanly.
+fn extract_latin_from_canonical(canonical: &str) -> Option<String> {
     const MIN_LATIN_LETTERS: usize = 12;
-    let canonical = canonicalize_for_guards(text);
     let mut out = String::new();
     let mut latin_letters = 0usize;
     let mut last_was_space = true;
@@ -195,6 +194,11 @@ fn extract_latin_for_scoring(text: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+fn extract_latin_for_scoring(text: &str) -> Option<String> {
+    extract_latin_from_canonical(&canonicalize_for_guards(text))
+}
+
 /// Prepare text for classification: always apply Unicode NFKC, invisible/tag/
 /// combining-mark stripping, and UTS #39 confusable folding BEFORE the
 /// `latin_only` check and tokenization so styled Latin, zero-width obfuscation,
@@ -205,7 +209,7 @@ pub(crate) fn prepare_for_scoring(text: &str, latin_only: bool) -> Option<String
         return None;
     }
     if latin_only && !mostly_latin(&canonical) {
-        extract_latin_for_scoring(&canonical)
+        extract_latin_from_canonical(&canonical)
     } else {
         Some(canonical)
     }
@@ -368,10 +372,25 @@ impl InjectionModel {
         probability >= self.config.threshold
     }
 
-    /// Classify several texts (they are queued together, so they can share
-    /// a batch), waiting at most `timeout_ms`.
+    /// Maximum number of extracted text segments a single request may submit to
+    /// the local injection model; exceeding this fails closed (like
+    /// `Verdict::Truncated`) so a single crafted request cannot overflow
+    /// `QUEUE_LIMIT` and bypass inspection under `fail_open = true`.
+    pub const MAX_TEXTS_PER_REQUEST: usize = 256;
+    /// Maximum jobs one request may enqueue concurrently into the shared queue.
+    const MAX_CONCURRENT_PER_REQUEST: usize = 32;
+
+    /// Classify several texts in bounded batches (so one request can share a
+    /// worker batch without saturating `QUEUE_LIMIT`), waiting at most
+    /// `timeout_ms` per text.
     pub async fn check_all<S: AsRef<str>>(&self, texts: &[S]) -> Vec<Verdict> {
-        futures_util::future::join_all(texts.iter().map(|t| self.check(t.as_ref()))).await
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(Self::MAX_CONCURRENT_PER_REQUEST) {
+            out.extend(
+                futures_util::future::join_all(chunk.iter().map(|t| self.check(t.as_ref()))).await,
+            );
+        }
+        out
     }
 
     /// Classify one text, waiting at most `timeout_ms` (queueing included).

@@ -134,6 +134,17 @@ fn sum_json_string_bytes(value: &Value) -> usize {
     }
 }
 
+fn count_token_id_elements(value: &Value) -> u64 {
+    match value {
+        Value::Number(_) => 1,
+        Value::Array(items) => items
+            .iter()
+            .map(count_token_id_elements)
+            .fold(0u64, u64::saturating_add),
+        _ => 0,
+    }
+}
+
 fn estimate_prompt_tokens(json: &Value) -> u64 {
     let Some(map) = json.as_object() else {
         return 1;
@@ -151,7 +162,13 @@ fn estimate_prompt_tokens(json: &Value) -> u64 {
             bytes = bytes.saturating_add(sum_json_string_bytes(v));
         }
     }
-    (bytes as u64).div_ceil(4).max(1)
+    let mut token_ids = 0u64;
+    for key in ["prompt", "prompt_token_ids"] {
+        if let Some(v) = map.get(key) {
+            token_ids = token_ids.saturating_add(count_token_id_elements(v));
+        }
+    }
+    (bytes as u64).div_ceil(4).saturating_add(token_ids).max(1)
 }
 
 impl Drop for Finalizer {
@@ -1135,4 +1152,22 @@ async fn read_limited(
         out.extend_from_slice(&chunk);
     }
     Ok(out.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn estimate_prompt_tokens_counts_token_id_arrays() {
+        let single_ids = json!({ "prompt": [101, 202, 303, 404, 505] });
+        assert_eq!(estimate_prompt_tokens(&single_ids), 5);
+
+        let batch_ids = json!({ "prompt": [[1, 2, 3], [4, 5, 6, 7]] });
+        assert_eq!(estimate_prompt_tokens(&batch_ids), 7);
+
+        let vllm_ids = json!({ "prompt_token_ids": [10, 20, 30, 40] });
+        assert_eq!(estimate_prompt_tokens(&vllm_ids), 4);
+    }
 }

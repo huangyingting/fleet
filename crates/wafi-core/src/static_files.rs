@@ -62,9 +62,12 @@ impl Files {
         let found = match self.resolve(path).await {
             Some(Target::File(file)) => self.open(&file, headers).await,
             Some(Target::Directory) => {
-                // Collapse any leading `/` or `\` so `GET //<dir>` cannot emit a
-                // protocol-relative `Location: //<dir>/` open redirect.
-                let clean = path.trim_start_matches(['/', '\\']);
+                // Collapse any leading `/`, `\`, or ASCII whitespace/control bytes
+                // so `GET //<dir>` or `GET /\t/<dir>` cannot emit a protocol-relative
+                // `Location` open redirect.
+                let clean = path.trim_start_matches(|c: char| {
+                    matches!(c, '/' | '\\') || c.is_ascii_control() || c.is_ascii_whitespace()
+                });
                 let location = match query {
                     Some(q) => format!("/{clean}/?{q}"),
                     None => format!("/{clean}/"),
@@ -415,6 +418,9 @@ fn status(code: StatusCode) -> Response {
 }
 
 fn redirect(location: &str) -> Response {
+    if location.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return status(StatusCode::BAD_REQUEST);
+    }
     let mut response = status(StatusCode::TEMPORARY_REDIRECT);
     if let Ok(value) = HeaderValue::from_str(location) {
         response.headers_mut().insert(header::LOCATION, value);
