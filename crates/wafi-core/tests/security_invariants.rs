@@ -410,6 +410,97 @@ fn deflate_polyglot_and_corrupt_midstream_fail_closed() {
         matches!(res, Err(CodingError::Corrupt)),
         "corrupt block after valid bytes must return Corrupt even when complete=false: {res:?}"
     );
+
+    // Pass-17 Alert B5: Complete zlib stream wrapping a valid raw-deflate
+    // polyglot whose 4-byte Adler-32 trailer sits after raw-deflate EOF
+    // (`total_in == data.len() - 4`). Must fail closed in BOTH
+    // `decoded_with_budget` and `decoded_prefix_with_budget`!
+    let mut zlib_inner = vec![0x00, 0x63, 0xFF, 0x9C, 0x00]; // stored block LEN=65379 (0xFF63), NLEN=0x009C
+    // First 151 bytes of zlib stored-block payload complete raw-deflate's
+    // 156-byte stored block (starting at offset 5 after `78 9C 00 63 FF`? Wait:
+    // raw-deflate starts at offset 0: `78` (BFINAL=0,BTYPE=00), LEN=`9C 00` (156),
+    // NLEN=`63 FF` (!156), then 156 literal bytes at offsets 5..161).
+    let mut full_polyglot = vec![0x78, 0x9C, 0x00, 0x63, 0xFF, 0x9C, 0x00];
+    // Pad offsets 7..161 (154 bytes) to finish raw-deflate's 156-byte literal run,
+    // then place the complete raw-deflate final block containing the XSS payload,
+    // then pad to complete zlib's 65379-byte stored block (offsets 7..7+65379)
+    // followed by a final empty zlib stored block (`01 00 00 FF FF`) + real Adler-32!
+    let mut zlib_plain = Vec::with_capacity(65379);
+    zlib_plain.extend_from_slice(&[0x9C, 0x00]); // already at offsets 5..7 -> part of zlib payload? Wait:
+    // Build it cleanly via offsets:
+    // offsets 0..2: 78 9C (zlib header)
+    // offset 2: 00 (zlib BFINAL=0, BTYPE=00 stored)
+    // offsets 3..5: 63 FF (zlib LEN = 0xFF63 = 65379)
+    // offsets 5..7: 9C 00 (zlib NLEN = 0x009C)
+    // offsets 7..7+65379: zlib stored block payload!
+    // Meanwhile raw deflate reads:
+    // offset 0: 78 (BFINAL=0, BTYPE=00 stored)
+    // offsets 1..3: 9C 00 (raw LEN = 0x009C = 156)
+    // offsets 3..5: 63 FF (raw NLEN = 0xFF63)
+    // offsets 5..161: raw literal bytes (156 bytes: 9C 00 + 154 bytes of zlib payload)
+    // offset 161..: raw final block (`raw_attack`, BFINAL=1) -> raw deflate hits EOF!
+    zlib_plain.clear();
+    zlib_plain.resize(154, b'A');
+    zlib_plain.extend_from_slice(&raw_attack);
+    zlib_plain.resize(65379, b'B');
+    // Compute real Adler-32 of `zlib_plain`:
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in &zlib_plain {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    let adler = (s2 << 16) | s1;
+    let _ = &mut zlib_inner;
+    full_polyglot.extend_from_slice(&zlib_plain);
+    full_polyglot.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]); // final empty zlib stored block
+    full_polyglot.extend_from_slice(&adler.to_be_bytes()); // valid Adler-32!
+
+    assert!(
+        matches!(
+            coding::decoded_with_budget(&headers, &full_polyglot, 128 * 1024, Some(&budget)),
+            Err(CodingError::Corrupt)
+        ),
+        "complete zlib+raw-deflate polyglot with valid Adler-32 must fail closed in decoded_with_budget"
+    );
+    assert!(
+        matches!(
+            coding::decoded_prefix_with_budget(
+                &headers,
+                &full_polyglot,
+                128 * 1024,
+                true,
+                Some(&budget)
+            ),
+            Err(CodingError::Corrupt)
+        ),
+        "complete zlib+raw-deflate polyglot with valid Adler-32 must fail closed in decoded_prefix_with_budget"
+    );
+
+    // Valid zlib followed by trailing bytes must return Corrupt immediately and
+    // must NOT fall back to DeflateDecoder.
+    let mut zlib_with_trailing = compress_zlib(b"benign");
+    zlib_with_trailing.extend_from_slice(b"EXTRA");
+    assert!(
+        matches!(
+            coding::decoded_with_budget(&headers, &zlib_with_trailing, 4096, Some(&budget)),
+            Err(CodingError::Corrupt)
+        ),
+        "zlib with trailing bytes must fail closed in decoded_with_budget"
+    );
+    assert!(
+        matches!(
+            coding::decoded_prefix_with_budget(
+                &headers,
+                &zlib_with_trailing,
+                4096,
+                true,
+                Some(&budget)
+            ),
+            Err(CodingError::Corrupt)
+        ),
+        "zlib with trailing bytes must fail closed in decoded_prefix_with_budget"
+    );
 }
 
 /// 3. Path prefix smuggling matrix: traversal, mixed encodings, backslashes,

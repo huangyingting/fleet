@@ -155,6 +155,18 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
             );
             let entry_type = entry.kind;
             let raw_path = &entry.path;
+            // Enforce entry type BEFORE normalizing/skipping empty paths so a
+            // PAX global header (`g`) or disallowed entry with path `"."` or
+            // `""` can never be silently discarded.
+            match entry_type {
+                wafi_common::tar::Kind::Directory | wafi_common::tar::Kind::Regular => {}
+                other => {
+                    anyhow::bail!(
+                        "CRS archive entry {} has disallowed type {other:?}",
+                        raw_path.display()
+                    );
+                }
+            }
             let mut rel = PathBuf::new();
             for comp in raw_path.components() {
                 match comp {
@@ -175,7 +187,13 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
                 }
             }
             if rel.as_os_str().is_empty() {
-                continue;
+                if entry_type == wafi_common::tar::Kind::Directory {
+                    continue;
+                }
+                anyhow::bail!(
+                    "CRS archive regular entry has empty path: {}",
+                    raw_path.display()
+                );
             }
             let dest = staging.join(&rel);
             match entry_type {
@@ -616,6 +634,42 @@ mod tests {
             gz.finish().unwrap()
         };
         assert!(unpack(&bomb, &crs_dir).is_err());
+
+        // Non-regular/directory entries (Symlink, GlobalHeader) with an empty
+        // relative path after stripping the top directory, as well as a Regular
+        // file with an empty normalized path, must be rejected (not silently
+        // skipped by `rel.as_os_str().is_empty()`).
+        let symlink_at_root = gzip_tar(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_cksum();
+            b.append_link(&mut h, "coreruleset-4.0.0/", "/etc").unwrap();
+        });
+        assert!(unpack(&symlink_at_root, &crs_dir).is_err());
+
+        let regular_at_root = gzip_tar(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(3);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "coreruleset-4.0.0/.", b"abc".as_slice())
+                .unwrap();
+        });
+        assert!(unpack(&regular_at_root, &crs_dir).is_err());
+
+        let global_hdr_at_root = gzip_tar(|b| {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(tar::EntryType::XGlobalHeader);
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "coreruleset-4.0.0/", &[][..])
+                .unwrap();
+        });
+        assert!(unpack(&global_hdr_at_root, &crs_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

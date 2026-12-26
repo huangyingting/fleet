@@ -475,13 +475,13 @@ impl RequestData {
             }};
         }
 
-        // Validate any HTTP `Content-Type` `charset` parameter before touching
-        // the body (e.g. `application/xml; charset=utf-7` or `charset=ibm037`).
+        // Validate every HTTP `Content-Type` `charset` parameter with an RFC 9110
+        // quote-aware parser before touching the body (rejecting non-ASCII
+        // encodings, duplicate `charset` params, malformed quoting, and
+        // quoted-semicolon `charset` smuggling).
         for ct in self.headers.values("content-type") {
-            if let Some(charset) = extract_content_type_charset(ct) {
-                if xml_encoding_name(charset.as_bytes()) != XmlEncoding::Ascii {
-                    refuse!(XML_ENCODING_REFUSED);
-                }
+            if validate_content_type_charset(ct).is_err() {
+                refuse!(XML_ENCODING_REFUSED);
             }
         }
 
@@ -793,26 +793,121 @@ const XML_INTERNAL_SUBSET: &str = "XML: DTD internal subset is not allowed.";
 const XML_ENCODING_REFUSED: &str = "XML: Unsupported character encoding.";
 const XML_VERSION_REFUSED: &str = "XML: Unsupported XML version (only 1.0 is accepted).";
 
-/// Extract the `charset` parameter value from an HTTP `Content-Type` header.
-fn extract_content_type_charset(content_type: &str) -> Option<String> {
-    for param in content_type.split(';').skip(1) {
-        let Some((k, v)) = param.split_once('=') else {
+/// Validate `charset` parameters in an HTTP `Content-Type` header using an
+/// RFC 9110 quote-aware parameter scanner.
+///
+/// Rejects:
+/// - unclosed quoted strings or trailing backslash escapes,
+/// - quoted parameter values containing `;` and `charset` (naive-vs-RFC9110
+///   parser differential smuggling),
+/// - duplicate `charset` parameters,
+/// - empty or non-token `charset` values (e.g. stray quotes),
+/// - any `charset` outside the ASCII-compatible XML encoding allowlist.
+fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
+    let bytes = content_type.as_bytes();
+    let mut segments: Vec<&str> = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut seg_start = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
             continue;
-        };
-        if k.trim().eq_ignore_ascii_case("charset") {
-            let v = v.trim();
-            let unquoted = v
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                .unwrap_or(v)
-                .trim();
-            if !unquoted.is_empty() {
-                return Some(unquoted.to_string());
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
             }
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b';' => {
+                segments.push(&content_type[seg_start..i]);
+                seg_start = i + 1;
+            }
+            _ => {}
         }
     }
-    None
+    if in_quotes || escaped {
+        return Err(());
+    }
+    segments.push(&content_type[seg_start..]);
+
+    let mut seen_charset = false;
+    for raw_param in segments.into_iter().skip(1) {
+        let param = raw_param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match param.split_once('=') {
+            Some(pair) => pair,
+            None => {
+                if param.eq_ignore_ascii_case("charset") {
+                    return Err(());
+                }
+                continue;
+            }
+        };
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        if !k.eq_ignore_ascii_case("charset") {
+            // Reject quoted-semicolon `charset` smuggling in either direction
+            // (so naive `;`-splitting downstream backends cannot extract a
+            // hidden `charset=utf-7` from another parameter's quoted value).
+            if v.contains(';') && v.to_ascii_lowercase().contains("charset") {
+                return Err(());
+            }
+            continue;
+        }
+        if seen_charset {
+            return Err(());
+        }
+        seen_charset = true;
+
+        let decoded: String = if v.starts_with('"') {
+            if v.len() < 2 || !v.ends_with('"') {
+                return Err(());
+            }
+            let inner = &v[1..v.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut esc = false;
+            for ch in inner.chars() {
+                if esc {
+                    out.push(ch);
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    return Err(());
+                } else {
+                    out.push(ch);
+                }
+            }
+            if esc {
+                return Err(());
+            }
+            out
+        } else {
+            v.to_string()
+        };
+
+        let charset = decoded.trim();
+        if charset.is_empty()
+            || !charset
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'+'))
+        {
+            return Err(());
+        }
+        if xml_encoding_name(charset.as_bytes()) != XmlEncoding::Ascii {
+            return Err(());
+        }
+    }
+    Ok(())
 }
 
 /// The encoding families v3.0.19 tells apart (`EncodingFamily`).

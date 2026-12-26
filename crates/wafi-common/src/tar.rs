@@ -107,18 +107,29 @@ fn without_nul(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-/// An octal field: text up to a NUL, white space around it.
+/// An octal field: text up to a NUL, white space around it, strictly octal
+/// digits (no leading `+`/`-` signs).
 fn octal(bytes: &[u8]) -> io::Result<u64> {
-    std::str::from_utf8(field(bytes))
-        .ok()
-        .and_then(|text| u64::from_str_radix(text.trim(), 8).ok())
-        .ok_or_else(|| invalid("numeric field was not a number"))
+    let text = std::str::from_utf8(field(bytes))
+        .map(str::trim)
+        .map_err(|_| invalid("numeric field was not a number"))?;
+    if text.starts_with('+') || text.starts_with('-') {
+        return Err(invalid("signed octal field"));
+    }
+    if text.is_empty() || !text.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(invalid("numeric field was not a number"));
+    }
+    u64::from_str_radix(text, 8).map_err(|_| invalid("numeric field was not a number"))
 }
 
-/// The size field: octal, or GNU's base-256 (high bit of the first byte
-/// set; the last 8 bytes).
+/// The size field: octal, or GNU's non-negative base-256 (high bit `0x80` on
+/// byte 0, bytes 1..4 zero so the value fits in `u64`, big-endian `u64` in
+/// bytes 4..12).
 fn size_field(bytes: &[u8; 12]) -> io::Result<u64> {
     if bytes[0] & 0x80 != 0 {
+        if bytes[0] != 0x80 || bytes[1..4] != [0, 0, 0] {
+            return Err(invalid("invalid base-256 size"));
+        }
         let mut last = [0u8; 8];
         last.copy_from_slice(&bytes[4..]);
         return Ok(u64::from_be_bytes(last));
@@ -137,40 +148,84 @@ fn path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// The records of a pax header (`<length> <key>=<value>`, a line each),
-/// to the first empty line; `None` for a malformed one.
-fn pax_records(data: &[u8]) -> impl Iterator<Item = Option<(&[u8], &[u8])>> {
-    data.split(|&b| b == b'\n')
-        .take_while(|line| !line.is_empty())
-        .map(|line| {
-            let space = line.iter().position(|&b| b == b' ')?;
-            let len: usize = std::str::from_utf8(&line[..space]).ok()?.parse().ok()?;
-            if line.len() + 1 != len {
-                return None;
-            }
-            let record = &line[space + 1..];
-            let eq = record.iter().position(|&b| b == b'=')?;
-            Some((&record[..eq], &record[eq + 1..]))
-        })
+#[derive(Default)]
+struct PaxOverrides<'a> {
+    path: Option<&'a [u8]>,
+    linkpath: Option<&'a [u8]>,
+    size: Option<u64>,
 }
 
-/// The first well-formed `key` record's value.
-fn pax_value<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    pax_records(data)
-        .flatten()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| v)
-}
-
-/// The `size` record's, if it and every record before it are well formed.
-fn pax_size(data: &[u8]) -> Option<u64> {
-    for record in pax_records(data) {
-        let (key, value) = record?;
-        if key == b"size" {
-            return std::str::from_utf8(value).ok()?.parse().ok();
+/// Parse a POSIX.1-2001 PAX extended header strictly by declared `<length>`
+/// byte counts (never splitting on `\n`, which would desynchronize on
+/// multi-line values). Fails closed on any malformed record, non-numeric
+/// `size`, trailing garbage, or duplicate `path`/`linkpath`/`size` record
+/// (CVE-2025-62518 / TARmageddon).
+fn parse_pax(data: &[u8]) -> io::Result<PaxOverrides<'_>> {
+    let mut overrides = PaxOverrides::default();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let rest = &data[pos..];
+        let space = rest
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or_else(|| invalid("malformed pax record"))?;
+        let len_bytes = &rest[..space];
+        if len_bytes.is_empty() || !len_bytes.iter().all(u8::is_ascii_digit) {
+            return Err(invalid("malformed pax record length"));
         }
+        let len: usize = std::str::from_utf8(len_bytes)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| invalid("malformed pax record length"))?;
+        // Minimum valid record is `<len> <k>=\n` (at least `space + 4` bytes).
+        if len < space + 4 || len > rest.len() {
+            return Err(invalid("malformed pax record length"));
+        }
+        let record = &rest[..len];
+        if record[len - 1] != b'\n' {
+            return Err(invalid("pax record missing trailing newline"));
+        }
+        let body = &record[space + 1..len - 1];
+        let eq = body
+            .iter()
+            .position(|&b| b == b'=')
+            .ok_or_else(|| invalid("malformed pax record"))?;
+        let key = &body[..eq];
+        if key.is_empty() {
+            return Err(invalid("empty pax record key"));
+        }
+        let value = &body[eq + 1..];
+        match key {
+            b"path" => {
+                if overrides.path.is_some() {
+                    return Err(invalid("duplicate pax path record"));
+                }
+                overrides.path = Some(value);
+            }
+            b"linkpath" => {
+                if overrides.linkpath.is_some() {
+                    return Err(invalid("duplicate pax linkpath record"));
+                }
+                overrides.linkpath = Some(value);
+            }
+            b"size" => {
+                if overrides.size.is_some() {
+                    return Err(invalid("duplicate pax size record"));
+                }
+                if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                    return Err(invalid("invalid pax size record"));
+                }
+                let n: u64 = std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| invalid("invalid pax size record"))?;
+                overrides.size = Some(n);
+            }
+            _ => {}
+        }
+        pos += len;
     }
-    None
+    Ok(overrides)
 }
 
 /// `size` rounded up to whole blocks.
@@ -307,31 +362,41 @@ impl<R: Read> Archive<R> {
                 return Err(invalid("GNU sparse entries are not supported"));
             }
             let extension = matches!(flag, b'L' | b'K' | b'x' | b'g');
-            if let Some(n) = pax.as_deref().filter(|_| !extension).and_then(pax_size) {
+            let pax_overrides = pax.as_deref().map(parse_pax).transpose()?;
+            if !extension && let Some(n) = pax_overrides.as_ref().and_then(|p| p.size) {
                 size = n;
             }
-            let name = match long_name {
-                Some(name) => without_nul(name),
-                None => match pax.as_deref().and_then(|p| pax_value(p, b"path")) {
-                    Some(name) => name.to_vec(),
-                    None => {
-                        let name = field(&block[..100]);
-                        let prefix = field(&block[345..500]);
-                        if ustar && !prefix.is_empty() {
-                            [prefix, b"/", name].concat()
-                        } else {
-                            name.to_vec()
-                        }
+            let name = match (long_name, pax_overrides.as_ref().and_then(|p| p.path)) {
+                (Some(gnu_name), Some(pax_path)) => {
+                    let gnu_name = without_nul(gnu_name);
+                    if gnu_name.as_slice() != pax_path {
+                        return Err(invalid("conflicting GNU long name and pax path"));
                     }
-                },
+                    gnu_name
+                }
+                (Some(name), None) => without_nul(name),
+                (None, Some(name)) => name.to_vec(),
+                (None, None) => {
+                    let name = field(&block[..100]);
+                    let prefix = field(&block[345..500]);
+                    if ustar && !prefix.is_empty() {
+                        [prefix, b"/", name].concat()
+                    } else {
+                        name.to_vec()
+                    }
+                }
             };
-            let link = match long_link {
-                Some(link) => Some(without_nul(link)),
-                None => pax
-                    .as_deref()
-                    .and_then(|p| pax_value(p, b"linkpath"))
-                    .map(<[u8]>::to_vec)
-                    .or_else(|| (block[157] != 0).then(|| field(&block[157..257]).to_vec())),
+            let link = match (long_link, pax_overrides.as_ref().and_then(|p| p.linkpath)) {
+                (Some(gnu_link), Some(pax_link)) => {
+                    let gnu_link = without_nul(gnu_link);
+                    if gnu_link.as_slice() != pax_link {
+                        return Err(invalid("conflicting GNU long link and pax linkpath"));
+                    }
+                    Some(gnu_link)
+                }
+                (Some(link), None) => Some(without_nul(link)),
+                (None, Some(link)) => Some(link.to_vec()),
+                (None, None) => (block[157] != 0).then(|| field(&block[157..257]).to_vec()),
             };
             self.pad = blocks(size)? - size;
             self.left = size;
@@ -456,5 +521,82 @@ mod tests {
             Some(PathBuf::from("b"))
         );
         assert_eq!(archive.next_entry().unwrap(), None);
+    }
+
+    #[test]
+    fn pass17_tarmageddon_strict_pax_base256_and_octal() {
+        let pax_rec = |kv: &str| -> String {
+            let mut len = kv.len() + 2;
+            loop {
+                let s = format!("{len} {kv}\n");
+                if s.len() == len {
+                    return s;
+                }
+                len = s.len();
+            }
+        };
+
+        // Valid POSIX.1-2001 PAX record containing an embedded newline inside an
+        // earlier comment value must be parsed by declared byte length (not `\n`
+        // splitting), so the smuggled `size=0` line inside `comment` is ignored
+        // and the real `path`/`size` records apply accurately.
+        let mut good_pax = Vec::new();
+        let rec1 = pax_rec("comment=line1\n9 size=0");
+        let rec2 = pax_rec("path=dir/real.conf");
+        let rec3 = pax_rec("size=4");
+        let pax_data = format!("{rec1}{rec2}{rec3}");
+        entry(&mut good_pax, "PaxHeaders/x", b'x', pax_data.as_bytes());
+        entry(&mut good_pax, "ignored", b'0', b"body");
+        good_pax.extend_from_slice(&[0; 1024]);
+        let mut ar = Archive::new(&good_pax[..]);
+        let e = ar.next_entry().unwrap().unwrap();
+        assert_eq!(e.path, PathBuf::from("dir/real.conf"));
+        assert_eq!(e.size, 4);
+
+        // Malformed PAX records (non-numeric size, duplicate path/size, bad length)
+        // must fail closed rather than silently falling back to the USTAR header.
+        for bad_pax in [
+            pax_rec("size=x1"),
+            format!("{}{}", pax_rec("path=a"), pax_rec("path=b")),
+            format!("{}{}", pax_rec("size=1"), pax_rec("size=2")),
+            "999 path=short\n".to_string(),
+            "0 path=bad\n".to_string(),
+        ] {
+            let mut t = Vec::new();
+            entry(&mut t, "PaxHeaders/x", b'x', bad_pax.as_bytes());
+            entry(&mut t, "fallback", b'0', b"ok");
+            assert!(
+                Archive::new(&t[..]).next_entry().is_err(),
+                "malformed PAX must be rejected: {bad_pax:?}"
+            );
+        }
+
+        // Conflicting GNU `L` long name vs PAX `path` must be rejected.
+        let mut conflict = Vec::new();
+        entry(&mut conflict, "././@LongLink", b'L', b"gnu/name.conf\0");
+        entry(
+            &mut conflict,
+            "PaxHeaders/x",
+            b'x',
+            pax_rec("path=pax/other.conf").as_bytes(),
+        );
+        entry(&mut conflict, "short", b'0', b"ok");
+        assert!(Archive::new(&conflict[..]).next_entry().is_err());
+
+        // Non-canonical / negative GNU base-256 sizes (byte 0 != 0x80 or non-zero
+        // bytes 1..4) and signed octal (`+`/`-`) must be rejected.
+        let mut neg_b256 = header("neg", b'0', 0);
+        neg_b256[124..136].copy_from_slice(&[0xff; 12]);
+        neg_b256[148..156].copy_from_slice(b"        ");
+        let sum: u32 = neg_b256.iter().map(|&x| u32::from(x)).sum();
+        neg_b256[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        assert!(Archive::new(&neg_b256[..]).next_entry().is_err());
+
+        let mut signed_oct = header("plus", b'0', 0);
+        signed_oct[124..136].copy_from_slice(b"+0000000004\0");
+        signed_oct[148..156].copy_from_slice(b"        ");
+        let sum: u32 = signed_oct.iter().map(|&x| u32::from(x)).sum();
+        signed_oct[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        assert!(Archive::new(&signed_oct[..]).next_entry().is_err());
     }
 }

@@ -138,20 +138,67 @@ pub fn scannable_headers(headers: &http::HeaderMap) -> bool {
     }
 }
 
-/// Detect repeated `boundary=` parameters in a `multipart/form-data`
-/// Content-Type header (parser differential: different backends pick the
-/// first vs last boundary).
+/// Detect repeated or malformed `boundary=` parameters in a
+/// `multipart/form-data` Content-Type header using an RFC 9110 quote-aware
+/// parameter scanner (forcing whole-body AV scan on parser differentials such
+/// as duplicate boundaries, quoted-semicolon smuggling, or unclosed quotes).
 fn has_duplicate_boundary(content_type: &str) -> bool {
-    let mut count = 0usize;
-    for param in content_type.split(';').skip(1) {
-        if let Some((name, _)) = param.split_once('=')
-            && name.trim().eq_ignore_ascii_case("boundary")
-        {
-            count += 1;
-            if count > 1 {
+    let check_param = |param: &str, count: &mut usize| -> bool {
+        let Some((name, val)) = param.split_once('=') else {
+            return false;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("boundary") {
+            *count += 1;
+            if *count > 1 || val.contains(';') {
                 return true;
             }
+        } else if val.contains(';') && val.to_ascii_lowercase().contains("boundary") {
+            // Quoted parameter value like `foo="a; boundary=evil"` splits into
+            // a phantom `boundary=` parameter under naive split(';') backends.
+            return true;
         }
+        false
+    };
+
+    let bytes = content_type.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut seg_start = 0usize;
+    let mut first = true;
+    let mut count = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b';' => {
+                if !first && check_param(&content_type[seg_start..i], &mut count) {
+                    return true;
+                }
+                first = false;
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes || escaped {
+        return true;
+    }
+    if !first && check_param(&content_type[seg_start..], &mut count) {
+        return true;
     }
     false
 }
@@ -354,6 +401,16 @@ mod tests {
                 format!(
                     "--Other\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n{EICAR}\r\n--Other--\r\n"
                 ),
+            ),
+            (
+                r#"multipart/form-data; foo="x; boundary=Other"; boundary=XyZ"#,
+                format!(
+                    "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--XyZ--\r\n--Other\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n{EICAR}\r\n--Other--\r\n"
+                ),
+            ),
+            (
+                r#"multipart/form-data; boundary="XyZ"#,
+                format!("raw {EICAR} payload"),
             ),
             (
                 "multipart/form-data; boundary=NoMatch",

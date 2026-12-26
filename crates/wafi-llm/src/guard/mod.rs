@@ -678,10 +678,54 @@ const SAFE_CHOICE_METADATA_KEYS: &[&str] = &[
     "content_filter_results",
 ];
 
+/// Maximum Unix timestamp accepted as a safe metadata integer (`created`,
+/// `audio.expires_at`): year 2100 (10 digits), strictly shorter than 12–19
+/// digit numeric PII (credit cards, Aadhaar, NIK, national IDs).
+const MAX_SAFE_TIMESTAMP: u64 = 4_102_444_800;
+
+/// Maximum safe token count integer inside `usage` (100M = 9 digits, strictly
+/// shorter than numeric PII formats).
+const MAX_SAFE_USAGE_TOKENS: u64 = 100_000_000;
+
+/// Maximum safe array/position index in framing metadata (`choice.index`,
+/// `tool_calls[].index`, `prompt_index`).
+const MAX_SAFE_INDEX: u64 = 1_000_000;
+
+/// Standard OpenAI / Azure OpenAI / Anthropic / vLLM numeric token-usage keys.
+/// Any non-standard key inside `"usage"` causes `is_numeric_usage_value` to
+/// return `false` so `"usage"` is scanned (keys and values) by output guards.
+const STANDARD_USAGE_KEYS: &[&str] = &[
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "prompt_tokens_details",
+    "completion_tokens_details",
+    "input_tokens_details",
+    "output_tokens_details",
+    "prompt_cache_hit_tokens",
+    "prompt_cache_miss_tokens",
+    "cached_tokens",
+    "audio_tokens",
+    "text_tokens",
+    "image_tokens",
+    "reasoning_tokens",
+    "accepted_prediction_tokens",
+    "rejected_prediction_tokens",
+    "ephemeral_5m_input_tokens",
+    "ephemeral_1h_input_tokens",
+    "web_search_requests",
+    "server_tool_use",
+    "cache_creation",
+];
+
 fn is_safe_response_metadata_value(key: &str, value: &Value) -> bool {
     match key {
-        "choices" => true,
-        "created" => value.is_u64() || value.is_null(),
+        "choices" => value.is_array(),
+        "created" => value.is_null() || value.as_u64().is_some_and(|t| t <= MAX_SAFE_TIMESTAMP),
         "object" => {
             value.is_null()
                 || value.as_str().is_some_and(|s| {
@@ -701,7 +745,7 @@ fn is_safe_response_metadata_value(key: &str, value: &Value) -> bool {
                     matches!(s, "auto" | "default" | "flex" | "scale" | "priority")
                 })
         }
-        "usage" => value.is_null() || is_numeric_usage_value(value),
+        "usage" => value.is_null() || (value.is_object() && is_numeric_usage_value(value)),
         "prompt_filter_results" => value.is_null() || is_safe_filter_results(value),
         _ => false,
     }
@@ -709,13 +753,11 @@ fn is_safe_response_metadata_value(key: &str, value: &Value) -> bool {
 
 fn is_numeric_usage_value(value: &Value) -> bool {
     match value {
-        Value::Null | Value::Number(_) => true,
-        Value::Object(map) => map.iter().all(|(k, v)| {
-            k.len() <= 48
-                && k.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                && is_numeric_usage_value(v)
-        }),
+        Value::Null => true,
+        Value::Number(n) => n.as_u64().is_some_and(|v| v <= MAX_SAFE_USAGE_TOKENS),
+        Value::Object(map) => map
+            .iter()
+            .all(|(k, v)| STANDARD_USAGE_KEYS.contains(&k.as_str()) && is_numeric_usage_value(v)),
         _ => false,
     }
 }
@@ -723,7 +765,7 @@ fn is_numeric_usage_value(value: &Value) -> bool {
 fn is_safe_filter_results(value: &Value) -> bool {
     match value {
         Value::Null | Value::Bool(_) => true,
-        Value::Number(n) => n.is_u64(),
+        Value::Number(n) => n.as_u64().is_some_and(|v| v <= MAX_SAFE_INDEX),
         Value::String(s) => matches!(s.as_str(), "safe" | "low" | "medium" | "high"),
         Value::Array(items) => items.iter().all(is_safe_filter_results),
         Value::Object(map) => map.iter().all(|(k, v)| {
@@ -856,8 +898,16 @@ fn message_texts(message: &mut Value) -> Vec<(String, &mut String)> {
                 }
             }
             ("audio", Value::Object(audio)) => {
-                if let Some(Value::String(transcript)) = audio.get_mut("transcript") {
-                    out.push(("audio_transcript".into(), transcript));
+                for (ak, av) in audio.iter_mut() {
+                    match (ak.as_str(), av) {
+                        ("id", Value::String(id)) => {
+                            out.push(("audio_id".into(), id));
+                        }
+                        ("transcript", Value::String(transcript)) => {
+                            out.push(("audio_transcript".into(), transcript));
+                        }
+                        _ => {}
+                    }
                 }
             }
             ("annotations", Value::Array(anns)) => {
@@ -1033,6 +1083,11 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
             return;
         }
         message["function_call"]["name"] = Value::String(text);
+    } else if name == "audio_id" {
+        if !message["audio"].is_object() {
+            message["audio"] = Value::Object(Default::default());
+        }
+        message["audio"]["id"] = Value::String(text);
     } else if name == "audio_transcript" {
         if !message["audio"].is_object() {
             message["audio"] = Value::Object(Default::default());
@@ -1448,6 +1503,16 @@ impl LlmGuard {
                     collected.push(s.clone());
                 }
             }
+            Value::Number(n) => {
+                let mut num_str = n.to_string();
+                if num_str.len() >= 8 {
+                    let orig = num_str.clone();
+                    self.scan_and_redact_text(&mut num_str, report, blocked);
+                    if num_str != orig {
+                        *value = Value::String(num_str);
+                    }
+                }
+            }
             Value::Array(items) => {
                 for item in items {
                     self.inspect_json_tree(item, report, blocked, collected, skip_structural);
@@ -1669,8 +1734,34 @@ impl LlmGuard {
 
             for (key, value) in fields.iter_mut() {
                 match key.as_str() {
-                    // Validated against the model router; never prompt prose.
-                    "model" => {}
+                    "model" => {
+                        if let Value::String(s) = value {
+                            if !is_safe_short_identifier_value(&Value::String(s.clone())) {
+                                self.scan_and_redact_text(s, &mut report, &mut blocked);
+                            } else {
+                                let orig = s.clone();
+                                self.scan_and_redact_text(s, &mut report, &mut blocked);
+                                if *s != orig && !s.is_empty() {
+                                    all_transcript.push(s.clone());
+                                }
+                            }
+                        } else if !value.is_null() {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                value,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                false,
+                            );
+                            let combined = collected.join("\n");
+                            if !combined.is_empty() {
+                                model_texts.push(combined.clone());
+                                all_transcript.push(combined.clone());
+                                documents.push(combined);
+                            }
+                        }
+                    }
                     "messages" => {
                         let Value::Array(messages) = value else {
                             let mut collected = Vec::new();
@@ -1747,7 +1838,30 @@ impl LlmGuard {
 
                             for (field, fval) in msg.iter_mut() {
                                 match (field.as_str(), fval) {
-                                    ("role", _) => {}
+                                    ("role", rval) => {
+                                        let safe_role = rval.as_str().is_some_and(|r| {
+                                            matches!(
+                                                r,
+                                                "assistant"
+                                                    | "user"
+                                                    | "system"
+                                                    | "developer"
+                                                    | "tool"
+                                                    | "function"
+                                            )
+                                        });
+                                        if !safe_role && !rval.is_null() {
+                                            let mut collected = Vec::new();
+                                            self.inspect_json_tree(
+                                                rval,
+                                                &mut report,
+                                                &mut blocked,
+                                                &mut collected,
+                                                false,
+                                            );
+                                            msg_segments.extend(collected);
+                                        }
+                                    }
                                     ("content", Value::String(text)) => {
                                         self.scan_and_redact_text(text, &mut report, &mut blocked);
                                         if !text.is_empty() {
@@ -2377,7 +2491,9 @@ impl LlmGuard {
         );
         for (k, v) in obj.iter_mut() {
             match k.as_str() {
-                "index" if v.is_u64() || v.is_null() => continue,
+                "index" if v.is_null() || v.as_u64().is_some_and(|i| i <= MAX_SAFE_INDEX) => {
+                    continue;
+                }
                 "finish_reason"
                     if v.is_null()
                         || v.as_str().is_some_and(|s| SAFE_FINISH_REASONS.contains(&s)) =>
@@ -2435,7 +2551,7 @@ impl LlmGuard {
                         )
                     });
                     if !safe_role && !v.is_null() {
-                        self.scan_output_json_tree(v, report, block, all);
+                        self.scan_output_json_tree_keyed("role", v, report, block, all);
                     }
                 }
                 name if MESSAGE_TEXTS.contains(&name) => {
@@ -2475,14 +2591,21 @@ impl LlmGuard {
                                     {
                                         continue;
                                     }
-                                    self.scan_output_json_tree(pv, report, block, all);
+                                    let key = format!("content_part.{pk}");
+                                    self.scan_output_json_tree_keyed(&key, pv, report, block, all);
                                 }
                             } else {
-                                self.scan_output_json_tree(part, report, block, all);
+                                self.scan_output_json_tree_keyed(
+                                    "content_part",
+                                    part,
+                                    report,
+                                    block,
+                                    all,
+                                );
                             }
                         }
                     } else {
-                        self.scan_output_json_tree(v, report, block, all);
+                        self.scan_output_json_tree_keyed(name, v, report, block, all);
                     }
                 }
                 "tool_calls" => {
@@ -2501,7 +2624,11 @@ impl LlmGuard {
                                 for (ck, cv) in cm.iter_mut() {
                                     match ck.as_str() {
                                         "id" if cv.is_string() || cv.is_null() => {}
-                                        "index" if cv.is_u64() || cv.is_null() => {}
+                                        "index"
+                                            if cv.is_null()
+                                                || cv
+                                                    .as_u64()
+                                                    .is_some_and(|i| i <= MAX_SAFE_INDEX) => {}
                                         "type"
                                             if cv.is_null()
                                                 || matches!(
@@ -2523,12 +2650,19 @@ impl LlmGuard {
                                                     {
                                                         continue;
                                                     }
-                                                    self.scan_output_json_tree(
-                                                        fv, report, block, all,
+                                                    let key = format!("tool_calls.function.{fk}");
+                                                    self.scan_output_json_tree_keyed(
+                                                        &key, fv, report, block, all,
                                                     );
                                                 }
                                             } else if !cv.is_null() {
-                                                self.scan_output_json_tree(cv, report, block, all);
+                                                self.scan_output_json_tree_keyed(
+                                                    "tool_calls.function",
+                                                    cv,
+                                                    report,
+                                                    block,
+                                                    all,
+                                                );
                                             }
                                         }
                                         "custom" => {
@@ -2546,25 +2680,41 @@ impl LlmGuard {
                                                     {
                                                         continue;
                                                     }
-                                                    self.scan_output_json_tree(
-                                                        fv, report, block, all,
+                                                    let key = format!("tool_calls.custom.{fk}");
+                                                    self.scan_output_json_tree_keyed(
+                                                        &key, fv, report, block, all,
                                                     );
                                                 }
                                             } else if !cv.is_null() {
-                                                self.scan_output_json_tree(cv, report, block, all);
+                                                self.scan_output_json_tree_keyed(
+                                                    "tool_calls.custom",
+                                                    cv,
+                                                    report,
+                                                    block,
+                                                    all,
+                                                );
                                             }
                                         }
                                         _ => {
-                                            self.scan_output_json_tree(cv, report, block, all);
+                                            let key = format!("tool_calls.{ck}");
+                                            self.scan_output_json_tree_keyed(
+                                                &key, cv, report, block, all,
+                                            );
                                         }
                                     }
                                 }
                             } else {
-                                self.scan_output_json_tree(call, report, block, all);
+                                self.scan_output_json_tree_keyed(
+                                    "tool_calls",
+                                    call,
+                                    report,
+                                    block,
+                                    all,
+                                );
                             }
                         }
                     } else if !v.is_null() {
-                        self.scan_output_json_tree(v, report, block, all);
+                        self.scan_output_json_tree_keyed("tool_calls", v, report, block, all);
                     }
                 }
                 "function_call" => {
@@ -2582,10 +2732,11 @@ impl LlmGuard {
                             {
                                 continue;
                             }
-                            self.scan_output_json_tree(fv, report, block, all);
+                            let key = format!("function_call.{fk}");
+                            self.scan_output_json_tree_keyed(&key, fv, report, block, all);
                         }
                     } else if !v.is_null() {
-                        self.scan_output_json_tree(v, report, block, all);
+                        self.scan_output_json_tree_keyed("function_call", v, report, block, all);
                     }
                 }
                 "audio" => {
@@ -2598,16 +2749,20 @@ impl LlmGuard {
                             all,
                         );
                         for (ak, av) in am.iter_mut() {
-                            if (ak == "expires_at" && (av.is_number() || av.is_null()))
+                            if (ak == "expires_at"
+                                && (av.is_null()
+                                    || av.as_u64().is_some_and(|t| t <= MAX_SAFE_TIMESTAMP)))
+                                || (ak == "id" && (av.is_string() || av.is_null()))
                                 || (ak == "transcript" && (av.is_string() || av.is_null()))
                                 || (ak == "data" && (av.is_null() || av.as_str() == Some("")))
                             {
                                 continue;
                             }
-                            self.scan_output_json_tree(av, report, block, all);
+                            let key = format!("audio.{ak}");
+                            self.scan_output_json_tree_keyed(&key, av, report, block, all);
                         }
                     } else if !v.is_null() {
-                        self.scan_output_json_tree(v, report, block, all);
+                        self.scan_output_json_tree_keyed("audio", v, report, block, all);
                     }
                 }
                 "annotations" => {
@@ -2633,7 +2788,13 @@ impl LlmGuard {
                                                 SAFE_ANNOTATION_TYPES.contains(&s)
                                             }))
                                         {
-                                            self.scan_output_json_tree(av, report, block, all);
+                                            self.scan_output_json_tree_keyed(
+                                                "annotations.type",
+                                                av,
+                                                report,
+                                                block,
+                                                all,
+                                            );
                                         }
                                         continue;
                                     }
@@ -2652,23 +2813,44 @@ impl LlmGuard {
                                             block,
                                             all,
                                         );
-                                        for (_, cv) in cit.iter_mut() {
-                                            if !cv.is_string() {
-                                                self.scan_output_json_tree(cv, report, block, all);
+                                        for (ck, cv) in cit.iter_mut() {
+                                            if cv.is_string()
+                                                || (matches!(
+                                                    ck.as_str(),
+                                                    "start_index" | "end_index"
+                                                ) && (cv.is_null()
+                                                    || cv
+                                                        .as_u64()
+                                                        .is_some_and(|i| i <= 10_000_000)))
+                                            {
+                                                continue;
                                             }
+                                            let key = format!("annotations.url_citation.{ck}");
+                                            self.scan_output_json_tree_keyed(
+                                                &key, cv, report, block, all,
+                                            );
                                         }
                                         continue;
                                     }
                                     if !av.is_string() {
-                                        self.scan_output_json_tree(av, report, block, all);
+                                        let key = format!("annotations.{ak}");
+                                        self.scan_output_json_tree_keyed(
+                                            &key, av, report, block, all,
+                                        );
                                     }
                                 }
                             } else {
-                                self.scan_output_json_tree(ann, report, block, all);
+                                self.scan_output_json_tree_keyed(
+                                    "annotations",
+                                    ann,
+                                    report,
+                                    block,
+                                    all,
+                                );
                             }
                         }
                     } else if !v.is_null() {
-                        self.scan_output_json_tree(v, report, block, all);
+                        self.scan_output_json_tree_keyed("annotations", v, report, block, all);
                     }
                 }
                 _ => {
@@ -2742,6 +2924,29 @@ impl LlmGuard {
                     collected.push_value(field_key, text);
                 }
             }
+            Value::Number(n) => {
+                let num_str = n.to_string();
+                if num_str.len() >= 8 {
+                    let findings = self.output.scan(&num_str);
+                    for (f, mode) in &findings {
+                        report.add(*mode, &f.kind);
+                        *blocked |= *mode == Mode::Block;
+                    }
+                    let redactions: Vec<Finding> = findings
+                        .into_iter()
+                        .filter(|(_, m)| *m == Mode::Redact)
+                        .map(|(f, _)| f)
+                        .collect();
+                    if !redactions.is_empty() {
+                        let redacted = detectors::redact(&num_str, &redactions);
+                        if redacted != num_str {
+                            *value = Value::String(redacted);
+                            *modified = true;
+                        }
+                    }
+                    collected.push_value(field_key, &num_str);
+                }
+            }
             Value::Array(items) => {
                 for item in items {
                     self.scan_output_json_tree_tracked(
@@ -2781,8 +2986,13 @@ impl LlmGuard {
                     }
                 }
                 for (k, v) in map.iter_mut() {
+                    let child_key = if field_key.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{field_key}.{k}")
+                    };
                     self.scan_output_json_tree_tracked(
-                        k.as_str(),
+                        child_key.as_str(),
                         v,
                         report,
                         blocked,
@@ -3030,6 +3240,7 @@ impl LlmGuard {
             extra_values_tail: String::new(),
             extra_keys_tail: String::new(),
             extra_field_tails: BTreeMap::new(),
+            pinned_meta: BTreeMap::new(),
         })
     }
 }
@@ -3211,6 +3422,10 @@ pub struct StreamFilter {
     extra_keys_tail: String,
     /// Dedicated per-field rolling tails for extra JSON string values.
     extra_field_tails: BTreeMap<String, String>,
+    /// Pinned stream-invariant top-level identifiers (`id`, `model`,
+    /// `system_fingerprint`); mutating them mid-stream fails closed so they
+    /// cannot be used to smuggle cross-chunk secrets.
+    pinned_meta: BTreeMap<String, String>,
 }
 
 fn trim_rolling_tail(buf: &mut String, max_chars: usize) {
@@ -3298,9 +3513,9 @@ impl StreamFilter {
             if !field.is_empty() {
                 if !self.extra_field_tails.contains_key(field)
                     && self.extra_field_tails.len() >= MAX_TRACKED_EXTRA_FIELDS
-                    && let Some(first_key) = self.extra_field_tails.keys().next().cloned()
                 {
-                    self.extra_field_tails.remove(&first_key);
+                    self.fail_closed("too_many_extra_stream_fields");
+                    return false;
                 }
                 let entry = self.extra_field_tails.entry(field.clone()).or_default();
                 entry.push_str(val);
@@ -3515,6 +3730,139 @@ impl StreamFilter {
             .collect()
     }
 
+    /// Strip any non-standard / unheld fields from a streamed choice (and its
+    /// `delta` / `text` payload) after `scan_choice_extra_fields` has inspected
+    /// them, so every emitted string in a guarded SSE stream is either held back
+    /// by `StreamFilter::pending`, pinned stream-invariant, or in a fixed protocol
+    /// allowlist — eliminating `(N-1)+1` pre-detection leakage on covert channels.
+    fn strip_unheld_stream_choice(choice: &mut Value, chat: bool) {
+        let Some(obj) = choice.as_object_mut() else {
+            return;
+        };
+        obj.retain(|k, v| match k.as_str() {
+            "index" => v.is_null() || v.as_u64().is_some_and(|i| i <= MAX_SAFE_INDEX),
+            "finish_reason" => {
+                v.is_null() || v.as_str().is_some_and(|s| SAFE_FINISH_REASONS.contains(&s))
+            }
+            "logprobs" => v.is_null(),
+            "content_filter_results" => v.is_null() || is_safe_filter_results(v),
+            "delta" if chat => v.is_object() || v.is_null(),
+            "text" if !chat => v.is_string() || v.is_null(),
+            _ => false,
+        });
+        if !chat {
+            return;
+        }
+        let Some(delta) = obj.get_mut("delta").and_then(Value::as_object_mut) else {
+            return;
+        };
+        delta.retain(|k, v| match k.as_str() {
+            "role" => {
+                v.is_null()
+                    || v.as_str().is_some_and(|r| {
+                        matches!(
+                            r,
+                            "assistant" | "user" | "system" | "developer" | "tool" | "function"
+                        )
+                    })
+            }
+            name if MESSAGE_TEXTS.contains(&name) => {
+                v.is_string() || v.is_null() || (name == "content" && v.is_array())
+            }
+            "tool_calls" | "annotations" => v.is_array() || v.is_null(),
+            "function_call" | "audio" => v.is_object() || v.is_null(),
+            _ => false,
+        });
+        if let Some(Value::Array(parts)) = delta.get_mut("content") {
+            parts.retain_mut(|part| {
+                let Some(map) = part.as_object_mut() else {
+                    return false;
+                };
+                map.retain(|pk, pv| match pk.as_str() {
+                    "type" => {
+                        pv.is_null()
+                            || pv
+                                .as_str()
+                                .is_some_and(|s| SAFE_CONTENT_PART_TYPES.contains(&s))
+                    }
+                    "text" | "refusal" | "thinking" | "transcript" => {
+                        pv.is_string() || pv.is_null()
+                    }
+                    _ => false,
+                });
+                !map.is_empty()
+            });
+        }
+        if let Some(Value::Array(calls)) = delta.get_mut("tool_calls") {
+            calls.retain_mut(|call| {
+                let Some(cm) = call.as_object_mut() else {
+                    return false;
+                };
+                cm.retain(|ck, cv| match ck.as_str() {
+                    "id" => cv.is_string() || cv.is_null(),
+                    "index" => cv.is_null() || cv.as_u64().is_some_and(|i| i <= MAX_SAFE_INDEX),
+                    "type" => cv.is_null() || matches!(cv.as_str(), Some("function" | "custom")),
+                    "function" | "custom" => cv.is_object() || cv.is_null(),
+                    _ => false,
+                });
+                if let Some(Value::Object(fm)) = cm.get_mut("function") {
+                    fm.retain(|fk, fv| {
+                        matches!(fk.as_str(), "name" | "arguments")
+                            && (fv.is_string() || fv.is_null())
+                    });
+                }
+                if let Some(Value::Object(cust)) = cm.get_mut("custom") {
+                    cust.retain(|fk, fv| {
+                        matches!(fk.as_str(), "name" | "input") && (fv.is_string() || fv.is_null())
+                    });
+                }
+                !cm.is_empty()
+            });
+        }
+        if let Some(Value::Object(fm)) = delta.get_mut("function_call") {
+            fm.retain(|fk, fv| {
+                matches!(fk.as_str(), "name" | "arguments") && (fv.is_string() || fv.is_null())
+            });
+        }
+        if let Some(Value::Object(am)) = delta.get_mut("audio") {
+            am.retain(|ak, av| match ak.as_str() {
+                "id" | "transcript" => av.is_string() || av.is_null(),
+                "expires_at" => {
+                    av.is_null() || av.as_u64().is_some_and(|t| t <= MAX_SAFE_TIMESTAMP)
+                }
+                "data" => av.is_null() || av.as_str() == Some(""),
+                _ => false,
+            });
+        }
+        if let Some(Value::Array(anns)) = delta.get_mut("annotations") {
+            anns.retain_mut(|ann| {
+                let Some(am) = ann.as_object_mut() else {
+                    return false;
+                };
+                am.retain(|ak, av| match ak.as_str() {
+                    "type" => {
+                        av.is_null()
+                            || av
+                                .as_str()
+                                .is_some_and(|s| SAFE_ANNOTATION_TYPES.contains(&s))
+                    }
+                    "url_citation" => av.is_object() || av.is_null(),
+                    _ => av.is_string() || av.is_null(),
+                });
+                if let Some(Value::Object(cit)) = am.get_mut("url_citation") {
+                    cit.retain(|ck, cv| match ck.as_str() {
+                        "url" | "title" => cv.is_string() || cv.is_null(),
+                        "start_index" | "end_index" => {
+                            cv.is_null() || cv.as_u64().is_some_and(|i| i <= 10_000_000)
+                        }
+                        _ => false,
+                    });
+                }
+                !am.is_empty()
+            });
+        }
+    }
+
     /// Rewrite one chunk; false to drop it.
     pub fn chunk(&mut self, json: &mut Value) -> bool {
         if self.stopped {
@@ -3526,7 +3874,15 @@ impl StreamFilter {
         // payloads) so alternative chunk shapes cannot bypass output filters.
         let mut extra_blocked = false;
         let mut extra_sink = ExtraStreamSink::default();
+        let mut non_array_choices = false;
+        let mut mutated_meta = false;
+        let mut strip_top_keys: Vec<String> = Vec::new();
         if let Some(obj) = json.as_object_mut() {
+            if let Some(c) = obj.get("choices")
+                && !c.is_array()
+            {
+                non_array_choices = true;
+            }
             self.guard.scan_output_object_keys(
                 obj,
                 |k| SAFE_RESPONSE_METADATA_KEYS.contains(&k),
@@ -3541,6 +3897,18 @@ impl StreamFilter {
                 if matches!(k.as_str(), "id" | "model" | "system_fingerprint")
                     && is_safe_short_identifier_value(v)
                 {
+                    if let Value::String(raw_id) = v {
+                        let raw_clone = raw_id.clone();
+                        if let Some(prev) = self.pinned_meta.get(k) {
+                            if prev != &raw_clone {
+                                mutated_meta = true;
+                                extra_sink.push_value(k, prev);
+                                extra_sink.push_value(k, &raw_clone);
+                            }
+                        } else {
+                            self.pinned_meta.insert(k.clone(), raw_clone);
+                        }
+                    }
                     let mut ignored_text = String::new();
                     self.guard.scan_output_json_tree_keyed(
                         k,
@@ -3551,6 +3919,7 @@ impl StreamFilter {
                     );
                     continue;
                 }
+                strip_top_keys.push(k.clone());
                 self.guard.scan_output_json_tree_keyed(
                     k,
                     v,
@@ -3559,11 +3928,22 @@ impl StreamFilter {
                     &mut extra_sink,
                 );
             }
+            for k in &strip_top_keys {
+                obj.remove(k);
+            }
         } else {
             return false;
         }
         if extra_blocked || !self.record_extra_sink(&extra_sink) {
             self.stopped = true;
+            return false;
+        }
+        if mutated_meta {
+            self.fail_closed("mutated_stream_metadata");
+            return false;
+        }
+        if non_array_choices {
+            self.fail_closed("non_array_choices");
             return false;
         }
         if !extra_sink.text.is_empty() {
@@ -3574,7 +3954,7 @@ impl StreamFilter {
         }
 
         let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) else {
-            return true;
+            return json.get("usage").is_some_and(Value::is_object);
         };
         if choices.is_empty() {
             return true; // usage chunk
@@ -3630,6 +4010,7 @@ impl StreamFilter {
                 }
                 self.released.push_str(&choice_extra_sink.text);
             }
+            Self::strip_unheld_stream_choice(choice, chat);
             let finished = choice.get("finish_reason").is_some_and(|f| !f.is_null());
             // This chunk's texts join what is pending.
             let mut present = Vec::new();

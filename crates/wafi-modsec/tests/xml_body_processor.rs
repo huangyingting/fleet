@@ -470,3 +470,31 @@ fn xmlns_entities_are_validated_and_latin1_attributes_are_preserved() {
          SecRule XML \"@contains <script>\" \"id:55,phase:2,deny\"";
     assert!(run(rules, "application/xml", latin1_xml));
 }
+
+#[test]
+fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
+    let body = br#"<root><v>ok</v></root>"#;
+    // Valid quoted parameter with benign semicolon and valid quoted charset passes.
+    assert!(!run(
+        BODY_ERROR_RULE,
+        r#"application/xml; foo="a;b"; charset="UTF-8""#,
+        body
+    ));
+
+    // All charset smuggling / parser-differential Content-Type forms must set REQBODY_ERROR.
+    for ct in [
+        r#"application/xml; foo="a; charset=utf-16"; charset=utf-8"#,
+        r#"application/xml; charset="utf-8; foo=bar""#,
+        r#"application/xml; charset=utf-8; charset=utf-16"#,
+        r#"application/xml; charset=utf-8; charset=utf-8"#,
+        r#"application/xml; charset="utf-8"#,
+        r#"application/xml; charset="utf-8\"""#,
+        r#"application/xml; foo="unterminated\"#,
+        r#"application/xml; charset=utf-16"#,
+    ] {
+        assert!(
+            run(BODY_ERROR_RULE, ct, body),
+            "expected REQBODY_ERROR for smuggled Content-Type: {ct}"
+        );
+    }
+}

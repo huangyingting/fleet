@@ -5,8 +5,12 @@
 //! then mutated: header bytes changed with the checksum fixed up half the
 //! time, archives cut short, zero blocks put in. Both read entry by entry
 //! must agree on type, path, link, size and data, and on where an error
-//! stops the archive. One difference is by design: ours refuses GNU sparse
-//! entries (`S`) where tar reads them, so tar's entries are cut there.
+//! stops the archive. Deliberate security strictness differences (CVE-2025-62518
+//! / TARmageddon class): ours refuses GNU sparse entries (`S`), malformed or
+//! duplicate pax `path`/`linkpath`/`size` records, conflicting GNU long name
+//! vs pax `path` (or `K` vs `linkpath`), non-canonical/negative base-256
+//! sizes, and signed (`+`/`-`) octal fields where tar 0.4.47 silently fell
+//! back or ignored errors.
 
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -43,13 +47,32 @@ fn flag(kind: Kind) -> u8 {
     }
 }
 
-fn ours(input: &[u8]) -> (Vec<Seen>, bool) {
+fn is_deliberate_strictness_error(msg: &str) -> bool {
+    matches!(
+        msg,
+        "GNU sparse entries are not supported"
+            | "malformed pax record"
+            | "malformed pax record length"
+            | "pax record missing trailing newline"
+            | "empty pax record key"
+            | "duplicate pax path record"
+            | "duplicate pax linkpath record"
+            | "duplicate pax size record"
+            | "invalid pax size record"
+            | "conflicting GNU long name and pax path"
+            | "conflicting GNU long link and pax linkpath"
+            | "invalid base-256 size"
+            | "signed octal field"
+    )
+}
+
+fn ours(input: &[u8]) -> (Vec<Seen>, Option<String>) {
     let mut archive = wafi_common::tar::Archive::new(input);
     let mut seen = Vec::new();
     loop {
         match archive.next_entry() {
-            Ok(None) => return (seen, false),
-            Err(_) => return (seen, true),
+            Ok(None) => return (seen, None),
+            Err(e) => return (seen, Some(e.to_string())),
             Ok(Some(e)) => {
                 let mut data = Vec::new();
                 let data = archive.data().read_to_end(&mut data).ok().map(|_| digest(data));
@@ -236,11 +259,20 @@ fn entries_agree() {
             if rng.u8(..3) == 0 { tar } else { mutated(rng, tar) }
         },
         |tar: &Vec<u8>| {
-            let (a, a_err) = ours(tar);
+            let (a, a_err_msg) = ours(tar);
+            let a_err = a_err_msg.is_some();
             let (mut b, mut b_err) = theirs(tar);
             if let Some(i) = b.iter().position(|e| e.0 == 'S') {
                 b.truncate(i);
                 b_err = true;
+            }
+            if a_err_msg
+                .as_deref()
+                .is_some_and(is_deliberate_strictness_error)
+                && a.len() <= b.len()
+                && a == b[..a.len()]
+            {
+                return Ok(());
             }
             same("entries", &a, &b)?;
             same("ends in an error", a_err, b_err)

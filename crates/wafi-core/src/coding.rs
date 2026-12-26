@@ -164,6 +164,7 @@ fn decode_prefix(
             Ok((out, permit, truncated))
         }
         "deflate" => {
+            let mut zlib_trailing = false;
             let zlib_res = (|| {
                 let mut dec = flate2::bufread::ZlibDecoder::new(data);
                 let (out, permit, truncated) = read_prefix(&mut dec, limit, complete, budget)?;
@@ -171,6 +172,7 @@ fn decode_prefix(
                     && complete
                     && (dec.total_in() as usize != data.len() || !dec.into_inner().is_empty())
                 {
+                    zlib_trailing = true;
                     return Err(CodingError::Corrupt);
                 }
                 Ok((out, permit, truncated))
@@ -186,6 +188,7 @@ fn decode_prefix(
                     }
                     Ok((out, permit, truncated))
                 }
+                Err(CodingError::Corrupt) if zlib_trailing => Err(CodingError::Corrupt),
                 Err(CodingError::Corrupt) => {
                     let mut dec = flate2::bufread::DeflateDecoder::new(data);
                     let (out, permit, truncated) = read_prefix(&mut dec, limit, complete, budget)?;
@@ -348,14 +351,14 @@ fn raw_deflate_decodes_differently(
     let mut buf = [0u8; 8192];
     let mut pos = 0usize;
     let mut differs = false;
-    let truncated = loop {
+    loop {
         let remaining = limit.saturating_sub(pos);
         if remaining == 0 {
-            break true;
+            break;
         }
         let to_read = buf.len().min(remaining);
         match dec.read(&mut buf[..to_read]) {
-            Ok(0) => break false,
+            Ok(0) => break,
             Ok(n) => {
                 let chunk = &buf[..n];
                 let expected = zlib_out.get(pos..pos + n);
@@ -366,18 +369,16 @@ fn raw_deflate_decodes_differently(
             }
             Err(err) => {
                 if !complete && pos > 0 && err.kind() == std::io::ErrorKind::UnexpectedEof {
-                    break true;
+                    break;
                 }
                 return false;
             }
         }
-    };
-    if !truncated
-        && complete
-        && (dec.total_in() as usize != data.len() || !dec.into_inner().is_empty())
-    {
-        return false;
     }
+    // Note: do NOT dismiss a clean raw-deflate `Ok(0)` simply because trailing
+    // bytes remain (such as a zlib wrapper's 4-byte Adler-32 trailer) — most
+    // HTTP raw-deflate decoders (Go, Node, Python, zlib) stop at `BFINAL=1`
+    // and ignore trailing bytes, which is the exact zlib/raw-deflate polyglot.
     differs || pos != zlib_out.len()
 }
 
@@ -404,10 +405,12 @@ fn decode(
         // require consuming every input byte so trailing payloads cannot
         // smuggle past WAF inspection.
         "deflate" => {
+            let mut zlib_trailing = false;
             let zlib_res = (|| {
                 let mut dec = flate2::bufread::ZlibDecoder::new(data);
                 let res = read_all(&mut dec, limit, budget)?;
                 if dec.total_in() as usize != data.len() || !dec.into_inner().is_empty() {
+                    zlib_trailing = true;
                     return Err(CodingError::Corrupt);
                 }
                 Ok(res)
@@ -419,6 +422,7 @@ fn decode(
                     }
                     Ok((out, permit))
                 }
+                Err(CodingError::Corrupt) if zlib_trailing => Err(CodingError::Corrupt),
                 Err(CodingError::Corrupt) => {
                     let mut dec = flate2::bufread::DeflateDecoder::new(data);
                     let res = read_all(&mut dec, limit, budget)?;

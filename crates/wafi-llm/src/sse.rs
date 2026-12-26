@@ -109,11 +109,16 @@ impl SseProcessor {
             return;
         }
         // Validate every non-data SSE control line (`event:`, `id:`, `retry:`)
-        // and comment line (`: ...`) for UTF-8, strict `retry:` syntax, and
+        // and comment line (`: ...`) for UTF-8, strict syntax/bounds, and
         // output guardrails (including cross-event split-secret detection).
-        // Comment payloads are ALSO stripped from forwarded output when output
-        // filtering is active so comments cannot carry any covert data.
-        for line in &parsed.other_lines {
+        // When output filtering is active:
+        // - `event:` must be a standard LLM SSE event name (fail closed otherwise)
+        // - `id:` and `retry:` are scanned for secrets/PII (including cross-event
+        //   splits) and stripped from forwarded output so unheld control lines
+        //   cannot leak `(N-1)+1` bytes before detection
+        // - comment payloads (`: ...`) are scanned and stripped to bare `:\n\n`.
+        let mut forward_control_lines: Vec<&[u8]> = Vec::new();
+        for &line in &parsed.other_lines {
             let Ok(text) = std::str::from_utf8(line) else {
                 filter.fail_closed("uninspectable_sse_event");
                 return;
@@ -122,15 +127,35 @@ impl SseProcessor {
                 Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
                 None => (text, ""),
             };
-            if field == "retry" {
-                if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
+            match field {
+                "retry" => {
+                    if !is_valid_guarded_retry(raw_val) {
+                        filter.fail_closed("uninspectable_sse_event");
+                        return;
+                    }
+                    if !filter.inspect_sse_control_line("retry", raw_val) {
+                        return;
+                    }
+                }
+                "event" => {
+                    if !filter.inspect_sse_control_line("event", raw_val) {
+                        return;
+                    }
+                    if !is_standard_sse_event_name(raw_val) {
+                        filter.fail_closed("uninspectable_sse_event");
+                        return;
+                    }
+                    forward_control_lines.push(line);
+                }
+                "id" => {
+                    if !filter.inspect_sse_control_line("id", raw_val) {
+                        return;
+                    }
+                }
+                _ => {
                     filter.fail_closed("uninspectable_sse_event");
                     return;
                 }
-                continue;
-            }
-            if !filter.inspect_sse_control_line(field, raw_val) {
-                return;
             }
         }
         for line in &parsed.comment_lines {
@@ -145,14 +170,14 @@ impl SseProcessor {
             }
         }
         if parsed.data_lines.is_empty() {
-            if parsed.other_lines.is_empty() {
+            if forward_control_lines.is_empty() {
                 if !parsed.comment_lines.is_empty() {
                     // Preserve keepalive liveness without forwarding untrusted
                     // comment text.
                     out.extend_from_slice(b":\n\n");
                 }
             } else {
-                for line in &parsed.other_lines {
+                for line in &forward_control_lines {
                     out.extend_from_slice(line);
                     out.extend_from_slice(b"\n");
                 }
@@ -171,13 +196,13 @@ impl SseProcessor {
             if let Some(chunk) = filter.flush() {
                 out.extend_from_slice(format!("data: {chunk}\n\n").as_bytes());
             }
-            write_sse_event(&parsed.other_lines, b"[DONE]", out);
+            write_sse_event(&forward_control_lines, b"[DONE]", out);
             return;
         }
         if let Ok(mut json) = serde_json::from_str::<Value>(trimmed)
             && filter.chunk(&mut json)
         {
-            write_sse_event(&parsed.other_lines, json.to_string().as_bytes(), out);
+            write_sse_event(&forward_control_lines, json.to_string().as_bytes(), out);
         }
     }
 
@@ -327,6 +352,86 @@ fn parse_sse_event(body: &[u8]) -> ParsedSseEvent<'_> {
         comment_lines,
         unknown_lines,
     }
+}
+
+/// Standard SSE `event:` names emitted by OpenAI (Chat Completions,
+/// Responses, Assistants) and Anthropic Messages API streams. When output
+/// guardrails are active, only these known protocol event names are forwarded
+/// so `event:` cannot be used as an unheld covert exfiltration channel.
+fn is_standard_sse_event_name(name: &str) -> bool {
+    matches!(
+        name,
+        "message"
+            | "delta"
+            | "done"
+            | "ping"
+            | "error"
+            | "message_start"
+            | "message_delta"
+            | "message_stop"
+            | "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "response.created"
+            | "response.in_progress"
+            | "response.completed"
+            | "response.failed"
+            | "response.incomplete"
+            | "response.queued"
+            | "response.output_item.added"
+            | "response.output_item.done"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.refusal.delta"
+            | "response.refusal.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done"
+            | "thread.created"
+            | "thread.run.created"
+            | "thread.run.queued"
+            | "thread.run.in_progress"
+            | "thread.run.requires_action"
+            | "thread.run.completed"
+            | "thread.run.incomplete"
+            | "thread.run.failed"
+            | "thread.run.cancelling"
+            | "thread.run.cancelled"
+            | "thread.run.expired"
+            | "thread.run.step.created"
+            | "thread.run.step.in_progress"
+            | "thread.run.step.delta"
+            | "thread.run.step.completed"
+            | "thread.run.step.failed"
+            | "thread.run.step.cancelled"
+            | "thread.run.step.expired"
+            | "thread.message.created"
+            | "thread.message.in_progress"
+            | "thread.message.delta"
+            | "thread.message.completed"
+            | "thread.message.incomplete"
+    )
+}
+
+/// Maximum `retry:` delay (1 hour = 3,600,000 ms, <= 7 ASCII digits) accepted
+/// when output guardrails are active — strictly shorter than numeric PII
+/// formats (phone >= 10, Aadhaar/MyNumber 12, credit card 13–19, ID 16–18).
+const MAX_GUARDED_SSE_RETRY_MS: u32 = 3_600_000;
+
+fn is_valid_guarded_retry(raw_val: &str) -> bool {
+    !raw_val.is_empty()
+        && raw_val.len() <= 7
+        && raw_val.bytes().all(|b| b.is_ascii_digit())
+        && raw_val
+            .parse::<u32>()
+            .is_ok_and(|ms| ms <= MAX_GUARDED_SSE_RETRY_MS)
 }
 
 fn write_sse_event(other_lines: &[&[u8]], data: &[u8], out: &mut BytesMut) {

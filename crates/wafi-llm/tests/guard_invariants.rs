@@ -865,9 +865,177 @@ async fn output_schema_position_matrix() {
             "split secret across chunks missed in {label}"
         );
         assert!(
+            !s1.contains(split_half1),
+            "first half leaked on chunk 1 in {label}: chunk1={s1}"
+        );
+        assert!(
             !s2.contains(split_half2),
             "second half leaked in {label}: chunk1={s1} chunk2={s2}"
         );
+    }
+
+    // Pass-17 invariants (Alerts B1, B2, B3, B4):
+    // (d) Non-array `choices`, secrets in `usage` keys, 16-digit credit card
+    //     in JSON numeric fields (`created`, `usage.*`, `choice.index`, extra
+    //     number), and `audio.id` must be detected and never leak.
+    let cc_num: u64 = 4532_0151_1283_0366;
+    for (label, mut body) in [
+        (
+            "non_array_choices_string",
+            json!({"id": "1", "choices": secret}),
+        ),
+        (
+            "usage_secret_key",
+            json!({"id": "1", "usage": {secret: 1}, "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "created_cc_number",
+            json!({"id": "1", "created": cc_num, "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "usage_cc_number",
+            json!({"id": "1", "usage": {"prompt_tokens": cc_num}, "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "choice_index_cc_number",
+            json!({"id": "1", "choices": [{"index": cc_num, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "audio_id_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": {"role": "assistant", "audio": {"id": secret, "transcript": "ok"}}, "finish_reason": "stop"}]}),
+        ),
+    ] {
+        let report = guard.inspect_completion(&mut body, &imds).await;
+        let serialized = body.to_string();
+        assert!(
+            !report.findings.is_empty(),
+            "Pass-17 non-stream finding missed in {label}: {report:?}"
+        );
+        assert!(
+            !serialized.contains("ghp_") && !serialized.contains("4532015112830366"),
+            "Pass-17 non-stream leaked secret/CC in {label}: {serialized}"
+        );
+    }
+
+    // (e) Streaming non-array `choices` fails closed even on benign text, and
+    //     mid-stream mutation of `id`/`model`/`system_fingerprint` fails closed.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c = json!({"id": "1", "choices": "not_an_array"});
+        assert!(!filter.chunk(&mut c));
+        assert!(filter.stopped);
+    }
+    for field in ["id", "model", "system_fingerprint"] {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c1 = json!({"id": "chatcmpl-1", "model": "gpt-4o", "system_fingerprint": "fp_1", "choices": [{"index": 0, "delta": {"content": "hi "}, "finish_reason": null}]});
+        assert!(filter.chunk(&mut c1));
+        let mut c2 = c1.clone();
+        c2[field] = json!("mutated_value");
+        assert!(!filter.chunk(&mut c2), "mutating {field} must drop chunk");
+        assert!(filter.stopped, "mutating {field} must stop stream");
+    }
+
+    // (f) `(N-1)+1` zero-byte leak invariant on non-standard top-level & delta
+    //     fields (39-byte prefix on chunk 1, 1 byte on chunk 2 -> 0 bytes of
+    //     prefix emitted on chunk 1, stream stopped on chunk 2), plus >64
+    //     distinct extra field names fail closed instead of evicting state.
+    let prefix39 = "ghp_0123456789abcdefghijklmnopqrstuvwx";
+    let suffix1 = "yZ";
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c1 = json!({"id": "1", "vendor_top": prefix39, "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]});
+        let kept1 = filter.chunk(&mut c1);
+        let s1 = if kept1 { c1.to_string() } else { String::new() };
+        assert!(
+            !s1.contains("ghp_"),
+            "top-level extra field leaked prefix on chunk 1: {s1}"
+        );
+        let mut c2 = json!({"id": "1", "vendor_top": suffix1, "choices": [{"index": 0, "delta": {"content": "!"}, "finish_reason": "stop"}]});
+        assert!(!filter.chunk(&mut c2));
+        assert!(filter.stopped);
+    }
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut extra = serde_json::Map::new();
+        for i in 0..70 {
+            extra.insert(format!("k{i}"), json!("v"));
+        }
+        let mut c = json!({"id": "1", "choices": [{"index": 0, "delta": Value::Object(extra), "finish_reason": null}]});
+        let _ = filter.chunk(&mut c);
+        assert!(
+            filter.stopped,
+            "exceeding MAX_TRACKED_EXTRA_FIELDS must fail closed"
+        );
+    }
+
+    // (g) SSE control lines (Alerts B3 & B4): unknown `event:`, >7-digit or
+    //     CC-bearing `retry:`, and `id:` with secret must fail closed; benign
+    //     `id:`/`retry:` are stripped when filtering is active so 0 unheld
+    //     control bytes leak; standard OpenAI/Anthropic `event:` names pass.
+    {
+        let mut p = SseProcessor::new(false);
+        p.filter = guard.stream_filter(true);
+        let mut out = Vec::new();
+        if let Some(b) = p.push(
+            b"retry: 4532015112830366\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ) {
+            out.extend_from_slice(&b);
+        }
+        if let Some(b) = p.finish() {
+            out.extend_from_slice(&b);
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(
+            !s.contains("4532015112830366"),
+            "CC in SSE retry leaked: {s}"
+        );
+        assert!(p.stopped(), "CC in SSE retry must stop stream");
+    }
+    {
+        let mut p = SseProcessor::new(false);
+        p.filter = guard.stream_filter(true);
+        let mut out = Vec::new();
+        if let Some(b) = p.push(
+            b"event: custom_exfil_channel\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ) {
+            out.extend_from_slice(&b);
+        }
+        if let Some(b) = p.finish() {
+            out.extend_from_slice(&b);
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(
+            !s.contains("custom_exfil_channel"),
+            "non-standard SSE event leaked: {s}"
+        );
+        assert!(p.stopped(), "non-standard SSE event must stop stream");
+    }
+    {
+        let mut p = SseProcessor::new(false);
+        p.filter = guard.stream_filter(true);
+        let mut out = Vec::new();
+        if let Some(b) = p.push(
+            b"event: content_block_delta\nid: 42\nretry: 3000\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"},\"finish_reason\":\"stop\"}]}\n\n",
+        ) {
+            out.extend_from_slice(&b);
+        }
+        if let Some(b) = p.finish() {
+            out.extend_from_slice(&b);
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(
+            s.contains("event: content_block_delta\n"),
+            "standard event dropped: {s}"
+        );
+        assert!(
+            !s.contains("id: 42"),
+            "SSE id must be stripped while filtering: {s}"
+        );
+        assert!(
+            !s.contains("retry: 3000"),
+            "SSE retry must be stripped while filtering: {s}"
+        );
+        assert!(!p.stopped(), "benign stream should not stop");
     }
 }
 
@@ -920,6 +1088,14 @@ async fn input_schema_position_matrix() {
                 "tool_call_escaped_args",
                 json!({"model": "m", "messages": [{"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run", "arguments": format!("{{\"x\":\"{}\"}}", escape_ascii_as_unicode_json(needle))}}]}]}),
             ),
+            (
+                "top_level_model_field",
+                json!({"model": needle, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "message_role_field",
+                json!({"model": "m", "messages": [{"role": needle, "content": "hi"}]}),
+            ),
         ]
     };
 
@@ -939,4 +1115,28 @@ async fn input_schema_position_matrix() {
             "input PII not redacted in {label}: {body}"
         );
     }
+    // Numeric credit card in JSON number field must be redacted under pii=redact
+    // and blocked under pii=block.
+    let mut num_req = json!({"model": "m", "seed": 4532_0151_1283_0366u64, "messages": [{"role": "user", "content": "hi"}]});
+    let report = guard
+        .inspect_request(&mut num_req, &imds)
+        .await
+        .expect("pii=redact should redact numeric credit card");
+    assert!(
+        report.findings.iter().any(|f| f == "redact:credit_card"),
+        "expected redact:credit_card finding: {report:?}"
+    );
+    assert!(
+        !num_req.to_string().contains("4532015112830366"),
+        "input numeric credit card leaked: {num_req}"
+    );
+    let block_guard = compile_guard("[input]\npii = \"block\"\n");
+    let mut num_req_block = json!({"model": "m", "seed": 4532_0151_1283_0366u64, "messages": [{"role": "user", "content": "hi"}]});
+    assert!(
+        block_guard
+            .inspect_request(&mut num_req_block, &imds)
+            .await
+            .is_err(),
+        "input numeric credit card must block under pii=block"
+    );
 }

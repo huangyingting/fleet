@@ -247,8 +247,15 @@ through inserts, removals (`shift_remove`) and clears.
 
 **tar.** Ours refuses GNU sparse entries (`S`), which tar reads; the CRS
 updater refused them as a type anyway. Ours also bounds a pax header or
-GNU long name at 1 MiB, where tar reads any size. Otherwise the same
-entries, paths, links, sizes and data, and errors at the same entry.
+GNU long name at 1 MiB, where tar reads any size. For CVE-2025-62518
+(TARmageddon) hardening, ours parses PAX extended headers strictly by
+POSIX.1-2001 declared byte length rather than splitting on `\n`, and fails
+closed on malformed PAX records, non-numeric PAX `size`, duplicate PAX
+`path`/`linkpath`/`size`, conflicting GNU long name (`L`/`K`) vs PAX
+`path`/`linkpath`, non-canonical/negative GNU base-256 sizes, and signed
+(`+`/`-`) octal fields (where tar 0.4.47 silently fell back or ignored errors).
+Otherwise the same entries, paths, links, sizes and data, and errors at the
+same entry.
 
 **Bugs these tests found** (all reported, most fixed the same day): see
 ~/wafi-work/reports/test-hardening.md. Fixed ones have regression tests in
