@@ -74,6 +74,14 @@ fn media_type_essence(ct: &str) -> String {
 /// folding) so reverse-order folded headers such as
 /// `text/plain, application/json` or `text/plain, application/xml; charset=utf-7`
 /// are still dispatched to their structured body processors.
+/// Whether `text` starts with a media type, `type/subtype` (both parts
+/// present).
+fn is_media_type(text: &str) -> bool {
+    media_type_essence(text)
+        .split_once('/')
+        .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty())
+}
+
 fn split_unquoted_commas(value: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
@@ -595,7 +603,18 @@ impl Transaction {
             .iter()
             .flat_map(|ct| split_unquoted_commas(ct))
             .collect();
-        let has_ambiguous_ct = all_cts.len() > 1 || ct_parts.len() > all_cts.len();
+        // Ambiguous: several Content-Type headers, or one folding a second
+        // media type in after a comma. A comma inside a parameter, an
+        // unquoted multipart boundary's (RFC 2046 allows it there), is not
+        // folding: the multipart parser flags its quoting, and v3 reports no
+        // request body error for it.
+        let has_ambiguous_ct = all_cts.len() > 1
+            || all_cts.iter().any(|ct| {
+                split_unquoted_commas(ct)
+                    .iter()
+                    .skip(1)
+                    .any(|p| is_media_type(p))
+            });
 
         // ctl:requestBodyAccess=Off, typically set in phase 1, suppresses body
         // parsing entirely. Phase 2 rules still run; they just find no ARGS_POST
@@ -634,7 +653,10 @@ impl Transaction {
             // MULTIPART_PART_HEADERS and the MULTIPART_* flags. Never fall
             // back to the urlencoded parser for multipart payloads — that
             // would produce bogus ARGS.
-            let mp_ct = if all_cts.len() == 1 && ct_parts.len() == 1 {
+            // One header: the parser gets all of it, so a comma in an
+            // unquoted boundary is its to flag (MULTIPART_INVALID_QUOTING,
+            // as v3); the comma still makes the body an error below.
+            let mp_ct = if all_cts.len() == 1 {
                 content_type.as_deref()
             } else {
                 Some(mp_part.trim())
