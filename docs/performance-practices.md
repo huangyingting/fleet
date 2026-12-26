@@ -56,6 +56,12 @@ timings lie.
    instructions in one run and 12% faster in the next. Split this way, its
    own code took 5.6k vs 7.7k instructions and it made 100 vs 104
    allocator calls: faster on both counts.
+
+   Randomized hashing moves whole-program counts too: one WAF binary
+   measured 1.603M, 1.605M and 1.612M instructions per request in three
+   callgrind runs, because each process seeds its hash maps differently.
+   A change of under 1% needs three runs per side, compared by mean and
+   range; a single run can show a regression that isn't there.
 3. **Alternate the sides within each round, report medians and ranges,
    conclude on ratios.** Keep three columns: the original, ours before, ours
    now (#92).

@@ -1161,6 +1161,15 @@ impl Transaction {
         self.response.inspected_length = self
             .inspects_response_body()
             .then_some(self.response.body.len());
+        // The response body processor (Coraza's), on an inspected body: its
+        // arguments have SecArgumentsLimit to themselves.
+        if self.response.inspected_length.is_some() {
+            let limits = &self.ruleset.body_config().limits;
+            let room = limits.arguments.unwrap_or(usize::MAX);
+            if self.response.process_body(room, limits.response_json_depth) {
+                self.request.arguments_limit_reached = true;
+            }
+        }
         self.run_phase(Phase::ResponseBody)?;
         Ok(())
     }
@@ -2239,9 +2248,9 @@ impl Transaction {
     fn apply_control(&mut self, directive: CtlDirective) {
         let too_late = match directive {
             CtlDirective::RequestBodyLimit(_) => self.phase > Phase::RequestHeaders,
-            CtlDirective::ResponseBodyAccess(_) | CtlDirective::ResponseBodyLimit(_) => {
-                self.phase > Phase::ResponseHeaders
-            }
+            CtlDirective::ResponseBodyAccess(_)
+            | CtlDirective::ResponseBodyLimit(_)
+            | CtlDirective::ResponseBodyProcessor(_) => self.phase > Phase::ResponseHeaders,
             _ => false,
         };
         if too_late {
@@ -2250,6 +2259,9 @@ impl Transaction {
         }
         if let CtlDirective::RequestBodyProcessor(processor) = &directive {
             self.request.body_processor = processor.to_string();
+        }
+        if let CtlDirective::ResponseBodyProcessor(processor) = &directive {
+            self.response.processor.get_or_insert_default().name = processor.to_string();
         }
         self.controls.apply(directive);
     }

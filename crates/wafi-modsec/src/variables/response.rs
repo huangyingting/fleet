@@ -25,12 +25,50 @@ pub struct ResponseData {
     /// The inspected body's length, from phase 4 on, when the body is
     /// inspected (`RESPONSE_CONTENT_LENGTH`).
     pub inspected_length: Option<usize>,
+    /// The response body processor and what it read (Coraza's), when
+    /// `ctl:responseBodyProcessor` chose one: boxed, as most transactions
+    /// have none.
+    pub processor: Option<Box<ResponseProcessor>>,
+}
+
+/// The response body processor `ctl:responseBodyProcessor` chose, and what
+/// it read (Coraza's).
+#[derive(Debug, Clone, Default)]
+pub struct ResponseProcessor {
+    /// `RES_BODY_PROCESSOR`: `JSON` or `XML`.
+    pub name: String,
+    /// What the JSON processor read from the body, flattened as a request's
+    /// JSON body is (`RESPONSE_ARGS`).
+    pub args: HashMapCollection,
+    /// `RESPONSE_XML`, which Coraza's XML response processor leaves empty,
+    /// as this one does.
+    pub xml: HashMapCollection,
+    /// Why the processor could not read the body (`RES_BODY_ERROR_MSG`).
+    pub error: Option<String>,
 }
 
 impl ResponseData {
     /// Create new response data.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Run the response body processor on the body: JSON fills `args`
+    /// (`RESPONSE_ARGS`), at most `room` of them and `depth` deep (what was
+    /// read before an error stays); XML reads nothing, as Coraza's. Whether
+    /// arguments were dropped over `room`.
+    pub(crate) fn process_body(&mut self, room: usize, depth: Option<usize>) -> bool {
+        let Some(processor) = self.processor.as_deref_mut().filter(|p| p.name == "JSON") else {
+            return false;
+        };
+        match super::json::flatten_json_body(&self.body, &mut processor.args, false, room, depth) {
+            Ok(()) => false,
+            Err(msg) => {
+                let over = msg.contains("SecArgumentsLimit exceeded");
+                processor.error = Some(msg);
+                over
+            }
+        }
     }
 
     /// Set the status code.

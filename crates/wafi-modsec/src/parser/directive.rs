@@ -52,6 +52,9 @@ pub enum Directive {
     /// SecWebAppId: the application name persistent collections are kept
     /// under (`WEBAPPID`).
     SecWebAppId(String),
+    /// SecIgnoreRuleCompilationErrors (Coraza): a rule that does not load
+    /// is left out instead of failing the load. The parser acts on it.
+    SecIgnoreRuleCompilationErrors(bool),
     /// SecDataset (Coraza): a named list of entries in the configuration,
     /// for `@pmFromDataset` and `@ipMatchFromDataset`. The parser resolves
     /// the operators; the directive itself does nothing.
@@ -69,6 +72,9 @@ pub enum Directive {
     SecArgumentSeparator(u8),
     /// SecRequestBodyJsonDepthLimit: most nested JSON arrays and objects.
     SecRequestBodyJsonDepthLimit(usize),
+    /// SecResponseBodyJsonDepthLimit (Coraza): the same for a JSON response
+    /// body.
+    SecResponseBodyJsonDepthLimit(usize),
     /// SecResponseBodyLimit directive.
     SecResponseBodyLimit(usize),
     /// Action when the request body exceeds its limit.

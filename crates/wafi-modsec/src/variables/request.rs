@@ -132,6 +132,9 @@ pub struct BodyLimits {
     pub no_files: Option<usize>,
     /// `SecRequestBodyJsonDepthLimit`: most nested JSON arrays and objects.
     pub json_depth: Option<usize>,
+    /// `SecResponseBodyJsonDepthLimit` (Coraza): the same for a JSON
+    /// response body.
+    pub response_json_depth: Option<usize>,
     /// `SecArgumentSeparator`: what separates the arguments of a query
     /// string and of a urlencoded body (an ASCII byte; `&` when unset).
     pub argument_separator: Option<u8>,

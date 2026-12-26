@@ -206,3 +206,68 @@ SecRule REQUEST_XML:/* "@streq attack" "id:2,phase:2,pass,chain"
     tx.process_request_body().unwrap();
     assert_eq!(tx.matched_rules(), ["1", "2"]);
 }
+
+/// The response of a GET of `/`: `content_type` and `body`, and the rules
+/// that matched.
+fn respond(rules: &str, content_type: &str, body: &str) -> Vec<String> {
+    let waf = ModSecurity::from_string(rules).unwrap();
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    tx.process_request_body().unwrap();
+    tx.set_response_status(200, "HTTP/1.1");
+    tx.add_response_header("Content-Type", content_type)
+        .unwrap();
+    tx.process_response_headers().unwrap();
+    tx.append_response_body(body.as_bytes()).unwrap();
+    tx.process_response_body().unwrap();
+    tx.matched_rules().to_vec()
+}
+
+#[test]
+fn a_json_response_fills_response_args() {
+    let rules = r#"SecRuleEngine On
+SecResponseBodyAccess On
+SecResponseBodyMimeType application/json
+SecResponseBodyJsonDepthLimit 3
+SecRule RESPONSE_HEADERS:Content-Type "@beginsWith application/json" "id:1,phase:3,pass,ctl:responseBodyProcessor=JSON"
+SecRule RES_BODY_PROCESSOR "@streq JSON" "id:2,phase:4,pass"
+SecRule RESPONSE_ARGS:json.user.ssn "@rx ^\d{3}-\d{2}-\d{4}$" "id:3,phase:4,pass"
+SecRule RES_BODY_ERROR "!@eq 0" "id:4,phase:4,pass""#;
+    let ok = r#"{"user":{"ssn":"219-09-9999"}}"#;
+    assert_eq!(respond(rules, "application/json", ok), ["1", "2", "3"]);
+    // Read up to the error, which is reported.
+    let cut = r#"{"user":{"ssn":"219-09-9999"},"#;
+    assert_eq!(
+        respond(rules, "application/json", cut),
+        ["1", "2", "3", "4"]
+    );
+    // Deeper than SecResponseBodyJsonDepthLimit.
+    let deep = r#"{"a":{"b":{"c":{"d":1}}}}"#;
+    assert_eq!(respond(rules, "application/json", deep), ["1", "2", "4"]);
+    // No processor chosen: nothing read.
+    assert!(respond(rules, "text/html", ok).is_empty());
+}
+
+#[test]
+fn ignored_compilation_errors_drop_the_whole_chain() {
+    let rules = r#"SecRuleEngine On
+SecIgnoreRuleCompilationErrors On
+SecRule REQUEST_URI "@beginsWith /pay" "id:1,phase:1,deny,status:403,chain"
+    SecRule ARGS:card "@unknownOperator x" "chain"
+        SecRule ARGS:card "@rx ." "setvar:tx.leak=1"
+SecRule TX:leak "@eq 1" "id:2,phase:1,pass"
+SecRule REQUEST_URI "@beginsWith /pay" id:3,phase:1,pass,chain
+    SecRule REQUEST_URI "@rx ." ""
+SecRule UNKNOWN_VARIABLE "@rx ." "id:4,phase:1,pass,chain"
+SecMarker END
+SecRule ARGS "@contains attack" "id:5,phase:1,deny,status:403""#;
+    assert_eq!(
+        matched(rules, "/pay?card=1", "1.1.1.1"),
+        Vec::<String>::new()
+    );
+    assert_eq!(matched(rules, "/x?q=attack", "1.1.1.1"), ["5"]);
+    // Off (the default), a faulty rule fails the load.
+    let strict = rules.replace("SecIgnoreRuleCompilationErrors On", "");
+    assert!(ModSecurity::from_string(&strict).is_err());
+}

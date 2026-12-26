@@ -423,6 +423,9 @@ impl CompiledRuleset {
                 Directive::SecArgumentSeparator(value) => {
                     ruleset.body_config.limits.argument_separator = Some(value)
                 }
+                Directive::SecResponseBodyJsonDepthLimit(value) => {
+                    ruleset.body_config.limits.response_json_depth = Some(value)
+                }
                 Directive::SecRequestBodyJsonDepthLimit(value) => {
                     ruleset.body_config.limits.json_depth = Some(value)
                 }

@@ -114,6 +114,9 @@ pub enum CtlDirective {
     /// `ctl:forceResponseBodyVariable=On|Off` (Coraza): the response body is
     /// inspected whatever its media type.
     ForceResponseBodyVariable(bool),
+    /// `ctl:responseBodyProcessor=JSON|XML` (Coraza), before the response
+    /// body; it sets RES_BODY_PROCESSOR at once.
+    ResponseBodyProcessor(String),
     /// `ctl:requestBodyAccess=On|Off`
     RequestBodyAccess(bool),
     /// `ctl:requestBodyProcessor=URLENCODED|MULTIPART|JSON|XML`
@@ -245,6 +248,16 @@ impl CtlDirective {
                     directive,
                     value,
                     "a body limit is a number of bytes above 0",
+                ),
+            },
+            "responsebodyprocessor" => match value.to_ascii_uppercase().as_str() {
+                processor @ ("JSON" | "XML") => {
+                    CtlDirective::ResponseBodyProcessor(processor.to_string())
+                }
+                _ => CtlDirective::unsupported(
+                    directive,
+                    value,
+                    "responseBodyProcessor accepts only JSON or XML",
                 ),
             },
             "responsebodyaccess" | "forceresponsebodyvariable" => {
@@ -538,6 +551,8 @@ impl TransactionControls {
                     .get_or_insert_default()
                     .force_response_body_variable = Some(on)
             }
+            // The transaction keeps it, in RES_BODY_PROCESSOR.
+            CtlDirective::ResponseBodyProcessor(_) => {}
             CtlDirective::RequestBodyAccess(on) => self.request_body_access = Some(on),
             CtlDirective::RequestBodyProcessor(p) => self.request_body_processor = Some(p),
             CtlDirective::ParseXmlIntoArgs(mode) => self.xml_args = Some(mode),

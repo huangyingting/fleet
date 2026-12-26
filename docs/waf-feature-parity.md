@@ -21,11 +21,11 @@ Speed against the two is in [waf-comparison.md](waf-comparison.md).
 | kind | supported | accepted, no effect | not known |
 | --- | --- | --- | --- |
 | transformations | 38 | 0 | 0 |
-| variables | 106 | 2 (GEO, FILES_TMPNAMES) | 14 |
-| operators | 35 (+5 that need a file or network) | 0 | 4 (Coraza's) |
+| variables | 118 | 2 (GEO, FILES_TMPNAMES) | 1 (FILES_TMP_CONTENT) |
+| operators | 36 (+8 that need a file, a dataset or a valid argument) | 0 | 0 |
 | actions | 42 | 0 | 6 (v3 does not run them either) |
-| `ctl:` options | 11 | 10 (Coraza's) | 0 |
-| directives | 19 (+10 the probe gave a bad argument) | 59 | 0 |
+| `ctl:` options | 18 | 3 (`debugLogLevel`, Coraza's hash options) | 0 |
+| directives | 22 (+11 the probe gave a bad argument) | 55 | 0 |
 
 Suites:
 - **ModSecurity v3.0.19 regression:** 885 cases pass, 561 pass in part, 127 are known failures (mostly deviations and log-text differences, below), and 163 are unsupported.
@@ -42,7 +42,8 @@ Suites:
 | Persistent collections: IP, SESSION, USER, GLOBAL, RESOURCE; `initcol`, `setsid`, `setuid`, `setrsc`, `expirevar`; SESSIONID, USERID, WEBAPPID; SecWebAppId, SecCollectionTimeout | `a941ccc` |
 | Coraza's `SecDataset` with `@pmFromDataset` and `@ipMatchFromDataset`; `@validateNid`; `@restpath` with ARGS_PATH (also in ARGS, ARGS_NAMES, ARGS_COMBINED_SIZE); blanks around an action's value (`id: 2`) as Coraza reads them | `befc4d2` |
 | Coraza's ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR and REQUEST_XML | `a5b946d` |
-| Coraza's `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg`, `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`; key regexes in `ctl:` target removals; target removals that reach a chain's links | this change |
+| Coraza's `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg`, `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`; key regexes in `ctl:` target removals; target removals that reach a chain's links | `ed3be41` |
+| Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
 
@@ -50,12 +51,10 @@ Ordered by what to do first. "Both" means v3 and Coraza implement it.
 
 ### 1. Coraza's extensions (#101)
 
-Coraza adds these to SecLang; v3 has none of them.
-
-| Feature | What it does |
-| --- | --- |
-| Response body processors: RESPONSE_ARGS, RESPONSE_XML, RES_BODY_PROCESSOR(_ERROR(_MSG)), RES_BODY_ERROR(_MSG); `ctl:responseBodyProcessor`; SecResponseBodyJsonDepthLimit | response JSON and XML parsed into variables, as request bodies are |
-| SecIgnoreRuleCompilationErrors | load a rule set with broken rules (Coraza warns it is unsafe) |
+Done but for `ctl:debugLogLevel`, which comes with the debug log (#105).
+Coraza's own engine tests (`testing/engine`, 165 profiles) run locally
+against this engine; their differences are the deviations below and the
+other gaps of this list.
 
 ### 2. GEO and `@geoLookup`, `@rbl` (#102)
 

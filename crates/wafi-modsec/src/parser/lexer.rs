@@ -48,6 +48,9 @@ fn is_modsecurity_separator(c: char) -> bool {
 
 /// Lexer for ModSecurity configuration.
 pub struct Lexer<'a> {
+    source: &'a str,
+    /// Bytes of `source` consumed.
+    offset: usize,
     input: Peekable<Chars<'a>>,
     line: usize,
     column: usize,
@@ -61,6 +64,8 @@ impl<'a> Lexer<'a> {
     /// Create a new lexer for the given input.
     pub fn new(input: &'a str) -> Self {
         Self {
+            source: input,
+            offset: 0,
             input: input.chars().peekable(),
             line: 1,
             column: 1,
@@ -153,6 +158,16 @@ impl<'a> Lexer<'a> {
         Some((name.to_owned(), entries))
     }
 
+    /// How many bytes of the input have been read.
+    pub(super) fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The input read from `start` (an [`offset`](Self::offset)) on.
+    pub(super) fn read_since(&self, start: usize) -> &'a str {
+        &self.source[start..self.offset]
+    }
+
     /// Peek at the next character without consuming it.
     pub fn peek(&mut self) -> Option<char> {
         self.input.peek().copied()
@@ -162,6 +177,7 @@ impl<'a> Lexer<'a> {
     fn advance(&mut self) -> Option<char> {
         let c = self.input.next();
         if let Some(ch) = c {
+            self.offset += ch.len_utf8();
             if is_line_terminator(ch) {
                 self.line += 1;
                 self.column = 1;

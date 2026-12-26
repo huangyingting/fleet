@@ -312,6 +312,13 @@ pub struct Parser {
     open_chain_phase: Option<u8>,
     /// The `SecDataset` lists defined so far, by name.
     datasets: HashMap<String, Vec<String>>,
+    /// `SecIgnoreRuleCompilationErrors On` (Coraza): a rule that does not
+    /// load is left out, with its whole chain, instead of failing the load.
+    ignore_rule_errors: bool,
+    /// Where the open chain's starter is among `directives`.
+    chain_start: Option<usize>,
+    /// The rest of a chain a faulty rule broke is being left out.
+    dropping_chain: bool,
 }
 
 impl Parser {
@@ -325,6 +332,9 @@ impl Parser {
             default_actions: HashMap::new(),
             open_chain_phase: None,
             datasets: HashMap::new(),
+            ignore_rule_errors: false,
+            chain_start: None,
+            dropping_chain: false,
         }
     }
 
@@ -341,11 +351,13 @@ impl Parser {
         let count = self.directives.len();
         let defaults = self.default_actions.clone();
         let open_chain_phase = self.open_chain_phase;
+        let (chain_start, dropping_chain) = (self.chain_start, self.dropping_chain);
         let location = self.location.clone();
         if let Err(error) = parse(self) {
             self.directives.truncate(count);
             self.default_actions = defaults;
             self.open_chain_phase = open_chain_phase;
+            (self.chain_start, self.dropping_chain) = (chain_start, dropping_chain);
             self.location = location;
             return Err(error);
         }
@@ -375,8 +387,20 @@ impl Parser {
 
             match token.kind {
                 TokenKind::Directive(name) => {
-                    let directive = self.parse_directive(&name, &mut lexer)?;
-                    self.directives.push(directive);
+                    let start = lexer.offset();
+                    let in_chain = self.open_chain_phase.is_some();
+                    match self.parse_directive(&name, &mut lexer) {
+                        Ok(directive) => self.add_directive(directive, in_chain),
+                        Err(error)
+                            if self.ignore_rule_errors
+                                && (name.eq_ignore_ascii_case("SecRule")
+                                    || name.eq_ignore_ascii_case("SecAction")) =>
+                        {
+                            self.skip_to_end_of_line(&mut lexer);
+                            self.leave_out_rule(&error, lexer.read_since(start), in_chain);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 TokenKind::Comment => {
                     // Skip comments
@@ -394,6 +418,50 @@ impl Parser {
         }
 
         Ok(())
+    }
+
+    /// Add a parsed directive, unless it is a link of a chain a faulty rule
+    /// broke (`SecIgnoreRuleCompilationErrors`), which a marker ends.
+    fn add_directive(&mut self, directive: Directive, in_chain: bool) {
+        let is_rule = matches!(directive, Directive::SecRule(_) | Directive::SecAction(_));
+        if self.dropping_chain {
+            if is_rule && self.open_chain_phase.is_some() {
+                return;
+            }
+            self.dropping_chain = false;
+            self.open_chain_phase = None;
+            if is_rule {
+                return;
+            }
+        }
+        if is_rule && !in_chain && self.open_chain_phase.is_some() {
+            self.chain_start = Some(self.directives.len());
+        }
+        if matches!(directive, Directive::SecMarker(_)) {
+            self.open_chain_phase = None;
+        }
+        self.directives.push(directive);
+    }
+
+    /// Leave out a rule that did not load (`SecIgnoreRuleCompilationErrors`,
+    /// as Coraza): its chain with it, the links before it and, when it says
+    /// `chain`, the links after it.
+    fn leave_out_rule(&mut self, error: &Error, text: &str, in_chain: bool) {
+        tracing::warn!(
+            location = %self.location,
+            %error,
+            "rule left out (SecIgnoreRuleCompilationErrors On): it does not load"
+        );
+        if in_chain && !self.dropping_chain {
+            if let Some(start) = self.chain_start.take() {
+                self.directives.truncate(start);
+            }
+        }
+        let declares_chain = text
+            .split(|c: char| c == ',' || c == '"' || c == '\'' || c.is_whitespace())
+            .any(|word| word.eq_ignore_ascii_case("chain"));
+        self.dropping_chain = declares_chain;
+        self.open_chain_phase = declares_chain.then_some(DEFAULT_PHASE);
     }
 
     /// Parse a configuration file.
@@ -495,6 +563,9 @@ impl Parser {
             "secrequestbodyjsondepthlimit" => {
                 self.parse_body_limit(lexer, Directive::SecRequestBodyJsonDepthLimit)
             }
+            "secresponsebodyjsondepthlimit" => {
+                self.parse_body_limit(lexer, Directive::SecResponseBodyJsonDepthLimit)
+            }
             "secresponsebodylimit" => self.parse_body_limit(lexer, Directive::SecResponseBodyLimit),
             "secrequestbodylimitaction" => {
                 self.parse_limit_action(lexer, Directive::SecRequestBodyLimitAction)
@@ -582,6 +653,31 @@ impl Parser {
                     })
             }
             "secwebappid" => Ok(Directive::SecWebAppId(lexer.remaining_argument())),
+            "secignorerulecompilationerrors" => {
+                let value = lexer.remaining_argument();
+                self.ignore_rule_errors = match value.to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(Error::parse(
+                            format!(
+                                "SecIgnoreRuleCompilationErrors takes On or Off, not '{value}'"
+                            ),
+                            self.location.to_string(),
+                        ))
+                    }
+                };
+                if self.ignore_rule_errors {
+                    tracing::warn!(
+                        location = %self.location,
+                        "SecIgnoreRuleCompilationErrors On: a rule that does not load is left \
+                         out, and protects nothing"
+                    );
+                }
+                Ok(Directive::SecIgnoreRuleCompilationErrors(
+                    self.ignore_rule_errors,
+                ))
+            }
             "secdataset" => {
                 let Some((name, entries)) = lexer.dataset_argument() else {
                     return Err(Error::parse(
@@ -663,6 +759,15 @@ impl Parser {
         } else {
             Vec::new()
         };
+        // Anything after the actions on the line (actions left unquoted, an
+        // operator left unquoted) is not a rule v3 reads either.
+        if self.peek_more_arguments(lexer) {
+            return Err(Error::parse(
+                "SecRule takes variables, an operator and actions, each quoted where it \
+                 holds blanks; there is more on the line",
+                self.location.to_string(),
+            ));
+        }
         let phase = self
             .open_chain_phase
             .take()

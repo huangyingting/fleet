@@ -167,6 +167,24 @@ pub enum VariableName {
     RequestBody,
     /// `REQUEST_BODY_LENGTH`
     RequestBodyLength,
+    /// `JSON` (Coraza): kept for compatibility; it holds nothing, in Coraza
+    /// as here.
+    Json,
+    /// `RESPONSE_ARGS` (Coraza): the response's JSON body, flattened.
+    ResponseArgs,
+    /// `RESPONSE_XML` (Coraza): empty, as Coraza's XML response processor
+    /// leaves it.
+    ResponseXml,
+    /// `RES_BODY_PROCESSOR` (Coraza): the response body processor chosen.
+    ResBodyProcessor,
+    /// `RES_BODY_ERROR` (Coraza): 1 when the response body processor failed.
+    ResBodyError,
+    /// `RES_BODY_ERROR_MSG` (Coraza): why.
+    ResBodyErrorMsg,
+    /// `RES_BODY_PROCESSOR_ERROR` (Coraza): as `RES_BODY_ERROR`.
+    ResBodyProcessorError,
+    /// `RES_BODY_PROCESSOR_ERROR_MSG` (Coraza): as `RES_BODY_ERROR_MSG`.
+    ResBodyProcessorErrorMsg,
     /// `ARGUMENTS_LIMIT_REACHED` (Coraza): 1 when arguments were dropped
     /// over SecArgumentsLimit.
     ArgumentsLimitReached,
@@ -463,6 +481,14 @@ impl VariableName {
             | VariableName::InboundDataError
             | VariableName::ArgumentsLimitReached
             | VariableName::UriParseError
+            | VariableName::ResponseArgs
+            | VariableName::ResponseXml
+            | VariableName::Json
+            | VariableName::ResBodyProcessor
+            | VariableName::ResBodyError
+            | VariableName::ResBodyErrorMsg
+            | VariableName::ResBodyProcessorError
+            | VariableName::ResBodyProcessorErrorMsg
             | VariableName::RequestXml
             | VariableName::RequestBodyLength
             | VariableName::QueryString
@@ -607,6 +633,14 @@ variable_names! {
     "REQUEST_BODY" => VariableName::RequestBody,
     "INBOUND_DATA_ERROR" => VariableName::InboundDataError,
     "ARGUMENTS_LIMIT_REACHED" => VariableName::ArgumentsLimitReached,
+    "RESPONSE_ARGS" => VariableName::ResponseArgs,
+    "JSON" => VariableName::Json,
+    "RESPONSE_XML" => VariableName::ResponseXml,
+    "RES_BODY_PROCESSOR" => VariableName::ResBodyProcessor,
+    "RES_BODY_ERROR" => VariableName::ResBodyError,
+    "RES_BODY_ERROR_MSG" => VariableName::ResBodyErrorMsg,
+    "RES_BODY_PROCESSOR_ERROR" => VariableName::ResBodyProcessorError,
+    "RES_BODY_PROCESSOR_ERROR_MSG" => VariableName::ResBodyProcessorErrorMsg,
     "URI_PARSE_ERROR" => VariableName::UriParseError,
     "OUTBOUND_DATA_ERROR" => VariableName::OutboundDataError,
     "REQUEST_BODY_LENGTH" => VariableName::RequestBodyLength,
@@ -729,6 +763,9 @@ impl VariableName {
                 | Self::ArgsGet
                 | Self::ArgsPost
                 | Self::ArgsPath
+                | Self::ResponseArgs
+                | Self::ResponseXml
+                | Self::Json
                 | Self::ArgsNames
                 | Self::RequestHeaders
                 | Self::RequestHeadersNames

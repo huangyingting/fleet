@@ -450,6 +450,53 @@ impl<'a> VariableResolver<'a> {
             }
             // The raw body, always, whichever body processor ran or none.
             // This is why ctl:forceRequestBodyVariable is accepted as a no-op.
+            // Coraza's, kept for compatibility: no data.
+            VariableName::Json => {}
+            VariableName::ResponseArgs => {
+                if let Some(processor) = &response.processor {
+                    visit_collection(visit, &processor.args, "RESPONSE_ARGS", selection, false)
+                }
+            }
+            VariableName::ResponseXml => {
+                if let Some(processor) = &response.processor {
+                    visit_collection(visit, &processor.xml, "RESPONSE_XML", selection, false)
+                }
+            }
+            VariableName::ResBodyProcessor => scalar(
+                visit,
+                "RES_BODY_PROCESSOR",
+                response.processor.as_ref().map_or("", |p| p.name.as_str()),
+            ),
+            VariableName::ResBodyError | VariableName::ResBodyProcessorError => scalar(
+                visit,
+                if matches!(name, VariableName::ResBodyError) {
+                    "RES_BODY_ERROR"
+                } else {
+                    "RES_BODY_PROCESSOR_ERROR"
+                },
+                if response
+                    .processor
+                    .as_ref()
+                    .is_some_and(|p| p.error.is_some())
+                {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
+            VariableName::ResBodyErrorMsg | VariableName::ResBodyProcessorErrorMsg => scalar(
+                visit,
+                if matches!(name, VariableName::ResBodyErrorMsg) {
+                    "RES_BODY_ERROR_MSG"
+                } else {
+                    "RES_BODY_PROCESSOR_ERROR_MSG"
+                },
+                response
+                    .processor
+                    .as_ref()
+                    .and_then(|p| p.error.as_deref())
+                    .unwrap_or(""),
+            ),
             VariableName::ArgumentsLimitReached => scalar(
                 visit,
                 "ARGUMENTS_LIMIT_REACHED",
