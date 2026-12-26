@@ -14,6 +14,7 @@ pub mod gateway;
 pub mod idna;
 pub mod lru;
 pub mod metrics;
+pub mod mmdb;
 pub mod multi_literal;
 pub mod ordered;
 pub mod simd;

@@ -238,7 +238,7 @@ fn engine_bytes(text: &str) -> Vec<u8> {
 /// What a case needs that this engine does not have, if anything.
 fn unsupported(case: &Case, rules: &str) -> Option<String> {
     if let Some(resource) = &case.resource {
-        if resource != "libxml2" {
+        if resource != "libxml2" && resource != "maxmind" {
             return Some(format!("resource {resource}"));
         }
     }
@@ -249,14 +249,15 @@ fn unsupported(case: &Case, rules: &str) -> Option<String> {
         ("secremoterules", "remote rules"),
         ("@inspectfile", "@inspectFile"),
         ("@fuzzyhash", "@fuzzyHash (ssdeep)"),
-        ("@geolookup", "@geoLookup"),
         ("@rbl", "@rbl"),
         ("@gsblookup", "@gsbLookup"),
         ("@validatedtd", "@validateDTD"),
         ("@validateschema", "@validateSchema"),
         ("@rsub", "@rsub"),
         ("@validatehash", "@validateHash"),
-        ("secgeolookupdb", "GeoIP database"),
+        // MaxMind DB files are read; the legacy GeoIP format is not.
+        ("geoipcity.dat", "legacy GeoIP database"),
+        ("geoipcity-unknown-region.dat", "legacy GeoIP database"),
         ("exec:", "exec action"),
     ] {
         if lower.contains(needle) {
@@ -363,7 +364,17 @@ fn probe_rules(rules: &str) -> String {
             out.push('\n');
             continue;
         }
-        let mut rule = format!("SecRule {} \"@unconditionalMatch\"", w[1]);
+        // An operator that fills variables (`@geoLookup` GEO, `@restpath`
+        // ARGS_PATH) is kept: the rules after it read what it filled.
+        let operator = w[2].trim_matches('"');
+        let keeps = ["@geolookup", "@restpath"]
+            .iter()
+            .any(|op| operator.to_ascii_lowercase().starts_with(op));
+        let mut rule = if keeps {
+            format!("SecRule {} {}", w[1], w[2])
+        } else {
+            format!("SecRule {} \"@unconditionalMatch\"", w[1])
+        };
         if w.len() == 3 {
             let _ = write!(rule, " \"{PROBE}\"");
         }

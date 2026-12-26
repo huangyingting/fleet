@@ -43,6 +43,7 @@ Suites:
 | Coraza's `SecDataset` with `@pmFromDataset` and `@ipMatchFromDataset`; `@validateNid`; `@restpath` with ARGS_PATH (also in ARGS, ARGS_NAMES, ARGS_COMBINED_SIZE); blanks around an action's value (`id: 2`) as Coraza reads them | `befc4d2` |
 | Coraza's ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR and REQUEST_XML | `a5b946d` |
 | Coraza's `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg`, `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`; key regexes in `ctl:` target removals; target removals that reach a chain's links | `ed3be41` |
+| `@geoLookup`, GEO, SecGeoLookupDb (MaxMind DB); `@rbl`, SecHttpBlKey; the MaxMind reader moved to `wafi_common::mmdb` | this change |
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
@@ -58,8 +59,12 @@ other gaps of this list.
 
 ### 2. GEO and `@geoLookup`, `@rbl` (#102)
 
-- **`@geoLookup` and GEO (with SecGeoLookupDb):** in v3 only; Coraza's `@geoLookup` always matches and fills nothing. The gateway already has a MaxMind reader (`wafi-core::security::geo`), so the engine needs a host hook to call it.
-- **`@rbl` (with SecHttpBlKey):** in both. A DNS blocklist lookup per value. The gateway has a DNS client (`wafi-core::dns`). Lookups must be cached and bounded, because every request would otherwise wait on DNS.
+Done: `@geoLookup` with SecGeoLookupDb (a MaxMind DB, read by
+`wafi_common::mmdb`) fills GEO as v3 does from one; `@rbl` with
+SecHttpBlKey asks the resolver the host gives the engine
+(`ModSecurity::with_dns_resolver`; `SystemResolver` blocks as v3 does, the
+gateway's `RblCache` never waits on DNS). Not done: v3's legacy GeoIP
+(`.dat`) databases, a format MaxMind retired.
 
 ### 3. File uploads (both) (#103)
 
@@ -127,6 +132,8 @@ Each is in the `.known` ratchets with its reason.
 | REQBODY_PROCESSOR_ERROR is REQBODY_ERROR | Coraza leaves it 0 for arguments over the limit | a rule blocking on it keeps blocking |
 | A `ctl:ruleEngine=On` after `Off` turns the engine back on | Coraza keeps it off for the transaction | the rules after it still run |
 | A body with no Content-Type has no REQBODY_PROCESSOR | Coraza names it URLENCODED | as v3 |
+| `@geoLookup` without a database, or for an address it lacks, does not match | Coraza's always matches and fills nothing | as v3 |
+| In the gateway, `@rbl` answers "not listed" for a name until its DNS answer arrives (asked in the background, at most 256 at once, kept for its TTL) | v3 waits on DNS in the request | a request never waits on DNS |
 
 ## Regenerating
 

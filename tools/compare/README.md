@@ -19,7 +19,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_core::json_schema` (validator and JSON reader) | jsonschema 0.67.0, serde_json 1.0.157 | `json_schema.rs`, `json.rs` | `json` |
 | `wafi_core::redis` (reply reader) | redis 1.8.5 | `resp.rs` | `io` |
 | `wafi_core::dns` (answer reader) | hickory-proto 0.26.4 (hickory-resolver's) | `dns.rs` | `io` |
-| `wafi_core::security::geo` (`mmdb.rs`) | maxminddb 0.34.1 | `geo.rs` | `io` |
+| `wafi_common::mmdb` (with `wafi_core::security::geo`) | maxminddb 0.34.1 | `geo.rs` | `io` |
 | `wafi_guard::tokenizer` | tokenizers 0.23.2 | `tokenizer.rs` | `text` |
 | `wafi_guard::safetensors` | safetensors 0.8.0 | `safetensors.rs` | `io` |
 | `wafi_modsec` `t:md5`, `t:sha1`, `t:htmlEntityDecode` | md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15 | `modsec.rs` | `modsec` |

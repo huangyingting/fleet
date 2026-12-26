@@ -14,8 +14,8 @@
 //! value was empty.
 //!
 //! The one operand that is still not compared is a macro on a collection the
-//! engine cannot resolve (`%{geo.MAX_LEN}`). libmodsecurity would resolve it;
-//! here it expands to nothing, and reading that as 0 would compare against a
+//! engine cannot resolve (`%{files_tmpnames.MAX_LEN}`). libmodsecurity would
+//! resolve it; here it expands to nothing, and reading that as 0 would compare against a
 //! limit nobody wrote. Such a rule keeps reporting no match and is named in a
 //! warning when the ruleset loads.
 
@@ -158,17 +158,17 @@ SecRule ARGS:size "@gt 1048576" "id:1,phase:2,deny,status:413"
 
 const OPERATORS: [&str; 5] = ["eq", "gt", "lt", "ge", "le"];
 
-/// One rule comparing `ARGS:size` with `operator`, e.g. `!@gt %{geo.MAX_LEN}`.
+/// One rule comparing `ARGS:size` with `operator`, e.g. `!@gt %{files_tmpnames.MAX_LEN}`.
 fn size_rule(operator: &str) -> String {
     format!("SecRuleEngine On\nSecRule ARGS:size \"{operator}\" \"id:1,phase:2,deny,status:413\"\n")
 }
 
 #[test]
 fn a_macro_the_engine_cannot_resolve_never_matches() {
-    let rules = size_rule("@gt %{geo.MAX_LEN}");
+    let rules = size_rule("@gt %{files_tmpnames.MAX_LEN}");
     assert_eq!(denied_by(&rules, "/?size=5"), None);
 
-    for collection in ["geo", "GEO"] {
+    for collection in ["files_tmpnames", "FILES_TMPNAMES"] {
         for operator in OPERATORS {
             let rules = size_rule(&format!("@{operator} %{{{collection}.x}}"));
             for uri in ["/?size=-5", "/?size=0", "/?size=5", "/?size="] {
@@ -184,7 +184,7 @@ fn a_macro_the_engine_cannot_resolve_never_matches() {
 
 #[test]
 fn a_negated_comparison_with_an_unresolvable_macro_always_matches() {
-    for collection in ["geo", "GEO"] {
+    for collection in ["files_tmpnames", "FILES_TMPNAMES"] {
         for operator in OPERATORS {
             let rules = size_rule(&format!("!@{operator} %{{{collection}.x}}"));
             for uri in ["/?size=-5", "/?size=0", "/?size=5", "/?size="] {
@@ -202,7 +202,7 @@ fn a_negated_comparison_with_an_unresolvable_macro_always_matches() {
 fn one_unresolvable_macro_is_enough_to_leave_the_operand_uncompared() {
     let rules = "SecRuleEngine On\n\
         SecAction \"id:1,phase:1,pass,nolog,setvar:tx.base=1\"\n\
-        SecRule ARGS:size \"@gt %{tx.base}%{geo.SUFFIX}\" \"id:2,phase:2,deny,status:413\"\n";
+        SecRule ARGS:size \"@gt %{tx.base}%{files_tmpnames.SUFFIX}\" \"id:2,phase:2,deny,status:413\"\n";
     assert_eq!(denied_by(rules, "/?size=5"), None);
 }
 
@@ -280,20 +280,26 @@ fn load_warnings(rules: &str) -> Vec<String> {
 fn an_unresolvable_macro_is_reported_once_when_the_rules_load() {
     let warnings = load_warnings(
         r#"SecRuleEngine On
-SecRule REQUEST_HEADERS:Content-Length "@gt %{geo.MAX_LEN}" "id:1,phase:1,deny"
-SecRule ARGS:size "!@le %{geo.MAX_LEN}" "id:2,phase:2,deny"
-SecRule ARGS:size "@eq %{geo.count}" "id:3,phase:2,deny"
+SecRule REQUEST_HEADERS:Content-Length "@gt %{files_tmpnames.MAX_LEN}" "id:1,phase:1,deny"
+SecRule ARGS:size "!@le %{files_tmpnames.MAX_LEN}" "id:2,phase:2,deny"
+SecRule ARGS:size "@eq %{files_tmpnames.count}" "id:3,phase:2,deny"
 SecRule ARGS:size "@ge %{tx.limit}" "id:4,phase:2,deny"
-SecRule ARGS:name "@streq %{geo.name}" "id:5,phase:2,deny"
+SecRule ARGS:name "@streq %{files_tmpnames.name}" "id:5,phase:2,deny"
 SecRule ARGS:size "@gt %{REMOTE_PORT}" "id:6,phase:2,deny"
 SecRule ARGS:name "@streq %{expected}" "id:7,phase:2,deny"
 "#,
     );
     // `%{REMOTE_PORT}` is a variable, read as libmodsecurity reads it
     assert_eq!(warnings.len(), 2, "{warnings:#?}");
-    assert!(warnings[0].contains("%{geo.MAX_LEN}"), "{warnings:#?}");
+    assert!(
+        warnings[0].contains("%{files_tmpnames.MAX_LEN}"),
+        "{warnings:#?}"
+    );
     assert!(warnings[0].contains("rules_affected=2"), "{warnings:#?}");
-    assert!(warnings[1].contains("%{geo.count}"), "{warnings:#?}");
+    assert!(
+        warnings[1].contains("%{files_tmpnames.count}"),
+        "{warnings:#?}"
+    );
     assert!(warnings[1].contains("rules_affected=1"), "{warnings:#?}");
     for warning in warnings {
         assert!(warning.contains("will never match"), "{warning}");

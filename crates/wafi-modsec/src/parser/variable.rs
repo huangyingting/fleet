@@ -572,10 +572,10 @@ impl VariableName {
             | VariableName::User
             | VariableName::SessionId
             | VariableName::UserId
-            | VariableName::WebAppId => true,
+            | VariableName::WebAppId
+            | VariableName::Geo => true,
 
-            VariableName::Geo
-            | VariableName::FilesTmpnames
+            VariableName::FilesTmpnames
             | VariableName::InboundAnomalyScore
             | VariableName::OutboundAnomalyScore => false,
         }

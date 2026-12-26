@@ -1,5 +1,5 @@
 //! maxmind/MaxMind-DB's test databases against the gateway's MaxMind DB
-//! reader (`security::geo::Geo`, over `security/mmdb.rs`).
+//! reader (`security::geo::Geo`, over `wafi_common::mmdb`).
 //!
 //! Data: `scripts/testdata/fetch.sh maxmind`, read from
 //! `$WAFI_TEST_DATA/maxmind-db`; skipped when `WAFI_TEST_DATA` is unset.

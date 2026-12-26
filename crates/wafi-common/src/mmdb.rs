@@ -22,8 +22,9 @@ const METADATA_WINDOW: usize = 128 * 1024;
 const MAX_DEPTH: usize = 32;
 
 /// A value's place in a data section, its type and its size field.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) struct Item {
+pub struct Item {
     kind: u8,
     size: usize,
     /// The value's payload.
@@ -31,8 +32,9 @@ pub(crate) struct Item {
 }
 
 /// A data section (or the metadata, decoded the same way).
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) struct Section<'a> {
+pub struct Section<'a> {
     bytes: &'a [u8],
 }
 
@@ -40,6 +42,7 @@ pub(crate) struct Section<'a> {
 // int32 and float, are skipped by their size).
 const POINTER: u8 = 1;
 const STRING: u8 = 2;
+const DOUBLE: u8 = 3;
 const UINT16: u8 = 5;
 const UINT32: u8 = 6;
 const MAP: u8 = 7;
@@ -47,6 +50,7 @@ const UINT64: u8 = 9;
 const UINT128: u8 = 10;
 const ARRAY: u8 = 11;
 const BOOLEAN: u8 = 14;
+const FLOAT: u8 = 15;
 
 /// What is wrong with a file, as decoding finds it: a message and nothing
 /// to allocate, so that the decoder's every step stays cheap (lookups make
@@ -229,6 +233,23 @@ impl<'a> Section<'a> {
             .map_err(|_| Bad("MaxMind string is not UTF-8"))
     }
 
+    /// A double, or a float widened to one (`location.latitude`).
+    fn double(&self, item: Item) -> Res<f64> {
+        match (item.kind, item.size) {
+            (DOUBLE, 8) => {
+                let bytes = self.slice(item.start, 8)?;
+                Ok(f64::from_be_bytes(bytes.try_into().expect("8 bytes")))
+            }
+            (FLOAT, 4) => {
+                let bytes = self.slice(item.start, 4)?;
+                Ok(f64::from(f32::from_be_bytes(
+                    bytes.try_into().expect("4 bytes"),
+                )))
+            }
+            _ => Err(Bad("MaxMind value is not a floating-point number")),
+        }
+    }
+
     fn unsigned(&self, item: Item) -> Res<u64> {
         let max = match item.kind {
             UINT16 => 2,
@@ -292,7 +313,8 @@ impl<'a> Section<'a> {
 }
 
 /// A value the gateway reads at a path.
-pub(crate) trait Field: Sized {
+pub trait Field: Sized {
+    /// The value of `item` in `section`, if it is of this type.
     fn read(section: &Section<'_>, item: Item) -> anyhow::Result<Self>;
 }
 
@@ -302,13 +324,19 @@ impl Field for String {
     }
 }
 
+impl Field for f64 {
+    fn read(section: &Section<'_>, item: Item) -> anyhow::Result<Self> {
+        Ok(section.double(item)?)
+    }
+}
+
 impl Field for u32 {
     fn read(section: &Section<'_>, item: Item) -> anyhow::Result<Self> {
         u32::try_from(section.unsigned(item)?).context("MaxMind integer out of range")
     }
 }
 
-pub(crate) struct Reader {
+pub struct Reader {
     bytes: Vec<u8>,
     node_count: usize,
     record_size: usize,
@@ -336,7 +364,7 @@ const V6_INDEX_BITS: usize = 8;
 const WALK_STEPS_PER_NODE: usize = 64;
 
 impl Reader {
-    pub(crate) fn from_bytes(bytes: Vec<u8>) -> anyhow::Result<Self> {
+    pub fn from_bytes(bytes: Vec<u8>) -> anyhow::Result<Self> {
         let window = bytes.len().saturating_sub(METADATA_WINDOW);
         let marker = bytes[window..]
             .windows(METADATA_MARKER.len())
@@ -509,7 +537,7 @@ impl Reader {
     }
 
     /// The record of the network holding `ip`, if any.
-    pub(crate) fn record_of(&self, ip: IpAddr) -> anyhow::Result<Option<usize>> {
+    pub fn record_of(&self, ip: IpAddr) -> anyhow::Result<Option<usize>> {
         let (bits, width, index, index_bits): (u128, usize, &[(u32, u8)], usize) = match ip {
             IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32, &self.v4_index, V4_INDEX_BITS),
             IpAddr::V6(v6) if self.ip_version == 6 => {
@@ -527,7 +555,7 @@ impl Reader {
     }
 
     /// The value at `path` in a record.
-    pub(crate) fn get<T: Field>(&self, record: usize, path: &[&str]) -> anyhow::Result<Option<T>> {
+    pub fn get<T: Field>(&self, record: usize, path: &[&str]) -> anyhow::Result<Option<T>> {
         let section = self.section();
         section
             .find(record, path)?
@@ -548,10 +576,10 @@ impl Reader {
     /// hostile download fails the reload instead of exhausting memory.
     /// (MaxMind's test databases, written with shared subtrees, take up to
     /// 3.4 steps a node; the DB-IP ones, without, 2.)
-    pub(crate) fn networks(
+    pub fn networks(
         &self,
         mut keep: impl FnMut(usize) -> anyhow::Result<bool>,
-    ) -> anyhow::Result<Vec<ipnet::IpNet>> {
+    ) -> anyhow::Result<Vec<(IpAddr, u8)>> {
         let mut out = Vec::new();
         let width = if self.ip_version == 6 { 128 } else { 32 };
         let ipv4_tree = self.ip_version == 6 && self.ipv4_start < self.node_count;
@@ -580,14 +608,11 @@ impl Reader {
                         bits << (width - depth)
                     };
                     out.push(if width == 32 {
-                        ipnet::IpNet::new(IpAddr::V4(Ipv4Addr::from(full as u32)), depth as u8)?
+                        (IpAddr::V4(Ipv4Addr::from(full as u32)), depth as u8)
                     } else if depth >= 96 && full >> 32 == 0 && self.ipv4_depth == 96 {
-                        ipnet::IpNet::new(
-                            IpAddr::V4(Ipv4Addr::from(full as u32)),
-                            (depth - 96) as u8,
-                        )?
+                        (IpAddr::V4(Ipv4Addr::from(full as u32)), (depth - 96) as u8)
                     } else {
-                        ipnet::IpNet::new(IpAddr::V6(Ipv6Addr::from(full)), depth as u8)?
+                        (IpAddr::V6(Ipv6Addr::from(full)), depth as u8)
                     });
                 }
                 continue;

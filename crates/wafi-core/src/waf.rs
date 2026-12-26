@@ -159,6 +159,11 @@ impl Waf {
         > = std::sync::OnceLock::new();
         let store = COLLECTIONS.get_or_init(|| std::sync::Arc::clone(engine.collections()));
         let engine = engine.with_collections(std::sync::Arc::clone(store));
+        // `@rbl`, answered from a cache that never waits on DNS.
+        let engine = match crate::dns::RblCache::system() {
+            Some(cache) => engine.with_dns_resolver(std::sync::Arc::new(cache)),
+            None => engine,
+        };
         anyhow::ensure!(engine.rule_count() > 0, "WAF rule set is empty");
         tracing::info!(
             rules = engine.rule_count(),

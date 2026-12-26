@@ -52,6 +52,11 @@ pub enum Directive {
     /// SecWebAppId: the application name persistent collections are kept
     /// under (`WEBAPPID`).
     SecWebAppId(String),
+    /// SecHttpBlKey: the access key httpbl.org's blocklist demands (`@rbl`).
+    SecHttpBlKey(String),
+    /// SecGeoLookupDb: the MaxMind DB file `@geoLookup` reads, resolved as
+    /// a `@pmFromFile` file is.
+    SecGeoLookupDb(std::path::PathBuf),
     /// SecIgnoreRuleCompilationErrors (Coraza): a rule that does not load
     /// is left out instead of failing the load. The parser acts on it.
     SecIgnoreRuleCompilationErrors(bool),

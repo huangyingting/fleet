@@ -987,6 +987,107 @@ async fn lookup_system_hosts(host: &str) -> anyhow::Result<(Vec<IpAddr>, u32)> {
     Ok((addrs, 30))
 }
 
+/// The WAF's `@rbl` resolver: blocklist names answered from a cache, never
+/// waiting on DNS in the request. A name not in the cache is not listed
+/// yet: it is asked in the background, and the requests after the answer
+/// see it. Bounded both ways an attacker could push: lookups in flight (a
+/// flood of new addresses asks at most [`RBL_IN_FLIGHT`] names at once) and
+/// names kept ([`RBL_ENTRIES`], then it starts over). Answers are kept for
+/// their TTL, between one minute and one hour; a failed lookup for a minute.
+pub struct RblCache {
+    resolver: Resolver,
+    runtime: tokio::runtime::Handle,
+    shared: Arc<RblShared>,
+}
+
+/// What [`RblCache`] shares with its lookups in the background.
+#[derive(Default)]
+struct RblShared {
+    answers: Mutex<HashMap<String, (Option<Ipv4Addr>, Instant)>>,
+    in_flight: AtomicUsize,
+}
+
+impl RblShared {
+    fn store(&self, name: String, answer: Option<Ipv4Addr>, ttl: Duration) {
+        let Ok(mut answers) = self.answers.lock() else {
+            return;
+        };
+        if answers.len() >= RBL_ENTRIES {
+            answers.clear();
+        }
+        answers.insert(name, (answer, Instant::now() + ttl));
+    }
+}
+
+/// Most `@rbl` lookups running at once.
+pub const RBL_IN_FLIGHT: usize = 256;
+/// Most names [`RblCache`] keeps.
+pub const RBL_ENTRIES: usize = 100_000;
+
+impl RblCache {
+    /// A cache asking the system's resolvers, run on the current tokio
+    /// runtime; `None` outside one or without a nameserver.
+    pub fn system() -> Option<Self> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let resolver = Resolver::system()
+            .map_err(|e| tracing::warn!(error = %e, "no DNS for @rbl; it matches nothing"))
+            .ok()?;
+        Some(Self::new(resolver, runtime))
+    }
+
+    /// A cache asking `resolver`, its lookups run on `runtime`.
+    pub fn new(resolver: Resolver, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            resolver,
+            runtime,
+            shared: Arc::default(),
+        }
+    }
+}
+
+impl wafi_modsec::engine::dns::DnsResolver for RblCache {
+    fn resolve_ipv4(&self, name: &str) -> Option<Ipv4Addr> {
+        let now = Instant::now();
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let shared = &self.shared;
+        {
+            let answers = shared.answers.lock().ok()?;
+            if let Some((answer, until)) = answers.get(&name)
+                && now < *until
+            {
+                return *answer;
+            }
+        }
+        // Asked once at a time: the slot is taken before the lookup starts,
+        // and a full table of lookups asks nothing more.
+        if shared.in_flight.fetch_add(1, Ordering::AcqRel) >= RBL_IN_FLIGHT {
+            shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        // A placeholder, so the requests before the answer do not ask again.
+        shared.store(name.clone(), None, Duration::from_secs(10));
+        let shared = Arc::clone(shared);
+        let resolver = self.resolver.clone();
+        self.runtime.spawn(async move {
+            let answer = resolver.lookup_with_ttl(&name, A).await;
+            let (ip, ttl) = match answer {
+                Ok(records) => records
+                    .into_iter()
+                    .find_map(|(data, ttl)| match data {
+                        Data::A(ip) => Some((Some(ip), ttl)),
+                        _ => None,
+                    })
+                    .unwrap_or((None, 60)),
+                Err(_) => (None, 60),
+            };
+            let ttl = Duration::from_secs(u64::from(ttl).clamp(60, 3600));
+            shared.store(name, ip, ttl);
+            shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+        });
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,5 +1474,61 @@ mod tests {
         let snap = cache2.snapshot();
         assert_eq!(snap.entries.len(), 1);
         assert!(snap.stale_hits >= 2);
+    }
+
+    /// `@rbl`'s cache: a name not known yet is not listed, and asked in the
+    /// background; then it is answered from the cache, listed or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rbl_cache_answers_after_asking_in_the_background() {
+        use wafi_modsec::engine::dns::DnsResolver;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (_, from) = udp.recv_from(&mut buf).await.unwrap();
+                let id = u16::from_be_bytes([buf[0], buf[1]]);
+                // The question's name, its labels read from offset 12.
+                let mut at = 12;
+                let mut labels = Vec::new();
+                while buf[at] != 0 {
+                    let len = usize::from(buf[at]);
+                    labels.push(String::from_utf8_lossy(&buf[at + 1..at + 1 + len]).into_owned());
+                    at += 1 + len;
+                }
+                let name = labels.join(".");
+                let reply = if name == "2.0.0.127.zen.test" {
+                    answer(id, &name, A, 0x8180, &[(A, vec![127, 0, 0, 4])])
+                } else {
+                    answer(id, &name, A, 0x8183, &[])
+                };
+                udp.send_to(&reply, from).await.unwrap();
+            }
+        });
+        let resolver = Resolver::new(vec![addr]).with_timeout(Duration::from_secs(2));
+        let cache = RblCache::new(resolver, tokio::runtime::Handle::current());
+        let settled = |name: &str| {
+            let name = name.to_string();
+            let cache = &cache;
+            async move {
+                let first = cache.resolve_ipv4(&name);
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let entry = cache.shared.answers.lock().unwrap().get(&name).copied();
+                    if entry
+                        .is_some_and(|(_, until)| until > Instant::now() + Duration::from_secs(30))
+                    {
+                        break;
+                    }
+                }
+                (first, cache.resolve_ipv4(&name))
+            }
+        };
+        assert_eq!(
+            settled("2.0.0.127.zen.test").await,
+            (None, Some(Ipv4Addr::new(127, 0, 0, 4)))
+        );
+        assert_eq!(settled("9.9.9.9.zen.test").await, (None, None));
+        assert_eq!(cache.shared.in_flight.load(Ordering::Acquire), 0);
     }
 }

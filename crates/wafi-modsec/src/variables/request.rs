@@ -29,6 +29,9 @@ pub struct RequestData {
     /// Path arguments: the placeholders of a `@restpath` template the
     /// request's path matched (Coraza's `ARGS_PATH`). Part of `ARGS`.
     pub args_path: HashMapCollection,
+    /// `GEO`: what the last `@geoLookup` found, boxed (most transactions
+    /// look nothing up).
+    pub geo: Option<Box<HashMapCollection>>,
     /// Arguments were dropped because SecArgumentsLimit was reached
     /// (Coraza's `ARGUMENTS_LIMIT_REACHED`).
     pub arguments_limit_reached: bool,

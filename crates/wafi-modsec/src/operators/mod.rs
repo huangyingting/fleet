@@ -2,6 +2,7 @@
 
 pub(crate) mod comparison;
 mod detection;
+mod geo;
 mod network;
 mod pattern;
 pub(crate) mod requirements;
@@ -15,7 +16,8 @@ pub use crate::bytes::Profile;
 pub use comparison::{BeginsWithOperator, ContainsOperator, EndsWithOperator, StreqOperator};
 pub use comparison::{EqOperator, GeOperator, GtOperator, LeOperator, LtOperator};
 pub use detection::{DetectSqliOperator, DetectXssOperator};
-pub use network::IpMatchOperator;
+pub(crate) use geo::geo_lookup;
+pub use network::{IpMatchOperator, RblOperator};
 pub use pattern::{PmOperator, RxOperator};
 pub use traits::{Operator, OperatorResult};
 pub use validation::{ValidateUrlEncodingOperator, ValidateUtf8EncodingOperator};
@@ -89,9 +91,10 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::ValidateHash | OperatorName::ValidateDtd | OperatorName::ValidateSchema => {
             Ok(Arc::new(NoMatchOperator))
         }
-        OperatorName::Rbl | OperatorName::GeoLookup | OperatorName::GsbLookup => {
-            Ok(Arc::new(NoMatchOperator))
-        }
+        OperatorName::Rbl => Ok(Arc::new(RblOperator::new(argument))),
+        // The engine runs @geoLookup (it fills GEO); @gsbLookup is not
+        // implemented, as in v3.
+        OperatorName::GeoLookup | OperatorName::GsbLookup => Ok(Arc::new(NoMatchOperator)),
         OperatorName::InspectFile | OperatorName::FuzzyHash | OperatorName::Rsub => {
             Ok(Arc::new(NoMatchOperator))
         }

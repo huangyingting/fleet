@@ -438,6 +438,57 @@ fn groups_at(b: &[u8], at: &mut usize, groups: &mut [u16]) -> (usize, bool) {
     (limit, false)
 }
 
+/// `@rbl`: whether the value is on a DNS blocklist (ModSecurity v3's
+/// `operators/rbl.cc`). An IPv4 address `a.b.c.d` is asked as
+/// `d.c.b.a.<zone>` (with the SecHttpBlKey key in front for httpbl.org, which
+/// demands one); any other value as `<value>.<zone>`. Listed when the name
+/// has an IPv4 address. The engine asks its resolver (`engine::dns`).
+pub struct RblOperator {
+    zone: String,
+    needs_key: bool,
+}
+
+impl RblOperator {
+    /// The operator for blocklist `zone`.
+    pub fn new(zone: &str) -> Self {
+        let zone = zone.trim().to_owned();
+        Self {
+            needs_key: zone.contains("httpbl.org"),
+            zone,
+        }
+    }
+
+    /// The name to ask about `value`, with `key` the SecHttpBlKey; `None`
+    /// when the zone demands a key and none is set.
+    pub(crate) fn query(&self, value: &str, key: Option<&str>) -> Option<String> {
+        let Ok(ip) = value.trim().parse::<std::net::Ipv4Addr>() else {
+            return Some(format!("{value}.{}", self.zone));
+        };
+        let [a, b, c, d] = ip.octets();
+        let name = format!("{d}.{c}.{b}.{a}.{}", self.zone);
+        if !self.needs_key {
+            return Some(name);
+        }
+        key.filter(|key| !key.is_empty())
+            .map(|key| format!("{key}.{name}"))
+    }
+}
+
+impl Operator for RblOperator {
+    // The engine asks its resolver; on its own the operator knows nothing.
+    fn execute(&self, _value: &str) -> OperatorResult {
+        OperatorResult::no_match()
+    }
+
+    fn name(&self) -> &'static str {
+        "rbl"
+    }
+
+    fn as_rbl(&self) -> Option<&RblOperator> {
+        Some(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

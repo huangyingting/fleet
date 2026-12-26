@@ -653,6 +653,11 @@ impl Parser {
                     })
             }
             "secwebappid" => Ok(Directive::SecWebAppId(lexer.remaining_argument())),
+            "sechttpblkey" => Ok(Directive::SecHttpBlKey(lexer.remaining_argument())),
+            "secgeolookupdb" => {
+                let file = lexer.remaining_argument();
+                Ok(Directive::SecGeoLookupDb(self.data_file(Path::new(&file))?))
+            }
             "secignorerulecompilationerrors" => {
                 let value = lexer.remaining_argument();
                 self.ignore_rule_errors = match value.to_ascii_lowercase().as_str() {

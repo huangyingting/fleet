@@ -401,9 +401,10 @@ pub struct Transaction {
     messages: Records<MessageRecord>,
     /// Regex captures from last match.
     captures: Vec<String>,
-    /// What `@restpath` found while a rule ran, for `ARGS_PATH` once it is
-    /// over (the rule reads the request, so it cannot store into it).
-    pending_path_args: std::cell::RefCell<Vec<(String, String)>>,
+    /// What `@restpath` and `@geoLookup` found while a rule ran, stored
+    /// once it is over (the rule reads the request, so it cannot store
+    /// into it).
+    pending_effects: std::cell::RefCell<Vec<Effect>>,
     /// ENV (what `setenv` set), HIGHEST_SEVERITY and the persistent
     /// collections named.
     vars: TransactionVars,
@@ -442,6 +443,15 @@ struct MatchedVariable {
     name: String,
     value: String,
     portion: Option<String>,
+}
+
+/// What an operator that stores into the transaction found, kept until
+/// its rule is over.
+enum Effect {
+    /// An `ARGS_PATH` argument (`@restpath`).
+    PathArgument(String, String),
+    /// A `GEO` key (`@geoLookup`).
+    Geo(&'static str, String),
 }
 
 /// The name of a value a rule tests, rendered only when the value matches.
@@ -614,7 +624,7 @@ impl Transaction {
             matched_vars: Vec::new(),
             messages: Records::default(),
             captures: Vec::new(),
-            pending_path_args: Default::default(),
+            pending_effects: Default::default(),
             vars: TransactionVars::default(),
             store: None,
             running_rule: None,
@@ -1466,8 +1476,11 @@ impl Transaction {
                     _ => rule,
                 };
                 self.evaluate_rule(rule, owner, plan, &mut matches, values)?;
-                if rule.operator_spec.name == crate::parser::OperatorName::RestPath {
-                    self.store_path_args(values);
+                if matches!(
+                    rule.operator_spec.name,
+                    crate::parser::OperatorName::RestPath | crate::parser::OperatorName::GeoLookup
+                ) {
+                    self.store_effects(values);
                 }
                 if rule.operand_has_macro && self.vars.regex_error.get() {
                     self.tx.set_str("MSC_PCRE_ERROR", "1".to_string());
@@ -2002,7 +2015,51 @@ impl Transaction {
                 );
                 let result = match found {
                     Some(args) => {
-                        self.pending_path_args.borrow_mut().extend(args);
+                        self.pending_effects
+                            .borrow_mut()
+                            .extend(args.into_iter().map(|(k, v)| Effect::PathArgument(k, v)));
+                        crate::operators::OperatorResult::matched(transformed.to_string())
+                    }
+                    None => crate::operators::OperatorResult::no_match(),
+                };
+                record(&transformed, result);
+                return;
+            }
+
+            // `@rbl` asks the engine's resolver whether the value is listed
+            // (as v3: no answer, no match; TX:0 the value with `capture`).
+            if let Some(rbl) = (rule.operator_spec.name == crate::parser::OperatorName::Rbl)
+                .then(|| operator.as_rbl())
+                .flatten()
+            {
+                let transformed = rule.transformations.apply(&value);
+                let listed = rbl
+                    .query(&transformed, self.ruleset.httpbl_key())
+                    .zip(self.ruleset.dns())
+                    .is_some_and(|(name, dns)| dns.resolve_ipv4(&name).is_some());
+                let result = if listed {
+                    crate::operators::OperatorResult::matched(transformed.to_string())
+                } else {
+                    crate::operators::OperatorResult::no_match()
+                };
+                record(&transformed, result);
+                return;
+            }
+
+            // `@geoLookup` finds the value, an address, in the
+            // SecGeoLookupDb database and fills GEO (as v3: no database, no
+            // match).
+            if rule.operator_spec.name == crate::parser::OperatorName::GeoLookup {
+                let transformed = rule.transformations.apply(&value);
+                let found = self
+                    .ruleset
+                    .geo_db()
+                    .and_then(|db| crate::operators::geo_lookup(db, &transformed));
+                let result = match found {
+                    Some(fields) => {
+                        self.pending_effects
+                            .borrow_mut()
+                            .extend(fields.into_iter().map(|(k, v)| Effect::Geo(k, v)));
                         crate::operators::OperatorResult::matched(transformed.to_string())
                     }
                     None => crate::operators::OperatorResult::no_match(),
@@ -2266,17 +2323,25 @@ impl Transaction {
         self.controls.apply(directive);
     }
 
-    /// Add to `ARGS_PATH` what `@restpath` found in the rule just run. The
-    /// request's arguments changed, so their widths are taken again and the
+    /// Store what `@restpath` and `@geoLookup` found in the rule just run:
+    /// `ARGS_PATH` and `GEO` (a key at a time, as v3 sets them). When the
+    /// request's arguments changed, their widths are taken again and the
     /// values transformed so far are forgotten: both describe `ARGS`.
-    fn store_path_args(&mut self, values: &mut ValueCache) {
-        let found = std::mem::take(&mut *self.pending_path_args.borrow_mut());
+    fn store_effects(&mut self, values: &mut ValueCache) {
+        let found = std::mem::take(&mut *self.pending_effects.borrow_mut());
         if found.is_empty() {
             return;
         }
         let mut added = false;
-        for (name, value) in &found {
-            added |= self.request.add_path_argument(name, value);
+        for effect in found {
+            match effect {
+                Effect::PathArgument(name, value) => {
+                    added |= self.request.add_path_argument(&name, &value);
+                }
+                Effect::Geo(key, value) => {
+                    self.request.geo.get_or_insert_default().set_ref(key, value);
+                }
+            }
         }
         if added {
             self.widths = Widths::of(&self.request);

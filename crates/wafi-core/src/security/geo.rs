@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use anyhow::Context;
 
-use super::mmdb::Reader;
+use wafi_common::mmdb::Reader;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GeoInfo {
@@ -76,6 +76,14 @@ fn code_word(code: &str) -> Option<u32> {
     }
 }
 
+/// The networks a reader lists, as `IpNet`s.
+fn net(networks: Vec<(IpAddr, u8)>) -> anyhow::Result<Vec<ipnet::IpNet>> {
+    networks
+        .into_iter()
+        .map(|(addr, prefix)| Ok(ipnet::IpNet::new(addr, prefix)?))
+        .collect()
+}
+
 fn open(path: &Path) -> anyhow::Result<Reader> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     Reader::from_bytes(bytes)
@@ -120,7 +128,7 @@ impl Geo {
                 .context("no country database ([geo] country_database)")?;
             let wanted: Vec<String> = countries.iter().map(|c| c.to_ascii_uppercase()).collect();
             let mut answers: HashMap<usize, bool> = HashMap::new();
-            out.extend(db.networks(|record| {
+            out.extend(net(db.networks(|record| {
                 if let Some(&keep) = answers.get(&record) {
                     return Ok(keep);
                 }
@@ -128,7 +136,7 @@ impl Geo {
                 let keep = code.is_some_and(|c| wanted.iter().any(|w| w.eq_ignore_ascii_case(&c)));
                 answers.insert(record, keep);
                 Ok(keep)
-            })?);
+            })?)?);
         }
         if !asns.is_empty() {
             let db = self
@@ -137,7 +145,7 @@ impl Geo {
                 .or(self.country.as_ref())
                 .context("no ASN database ([geo] asn_database)")?;
             let mut answers: HashMap<usize, bool> = HashMap::new();
-            out.extend(db.networks(|record| {
+            out.extend(net(db.networks(|record| {
                 if let Some(&keep) = answers.get(&record) {
                     return Ok(keep);
                 }
@@ -145,7 +153,7 @@ impl Geo {
                 let keep = asn.is_some_and(|a| asns.contains(&a));
                 answers.insert(record, keep);
                 Ok(keep)
-            })?);
+            })?)?);
         }
         Ok(ipnet::IpNet::aggregate(&out))
     }

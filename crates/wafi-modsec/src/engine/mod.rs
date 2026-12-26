@@ -3,6 +3,7 @@
 pub mod body;
 pub mod chain;
 pub mod control;
+pub mod dns;
 pub mod intervention;
 mod literals;
 mod operand_macro;
@@ -53,6 +54,13 @@ impl ModSecurity {
     /// one when rules reload ([`ModSecurity::with_collections`]).
     pub fn collections(&self) -> &Arc<persistent::CollectionStore> {
         &self.collections
+    }
+
+    /// Answer `@rbl` with `resolver` (`engine::dns`); without one, `@rbl`
+    /// matches nothing. Set once: a second resolver is ignored.
+    pub fn with_dns_resolver(self, resolver: Arc<dyn dns::DnsResolver>) -> Self {
+        let _ = self.ruleset.dns.set(resolver);
+        self
     }
 
     /// Keep the persistent collections in `store` (another engine's, so a

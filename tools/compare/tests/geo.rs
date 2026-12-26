@@ -1,4 +1,4 @@
-//! wafi-core's MaxMind DB reader (`security::Geo`, on `security/mmdb.rs`)
+//! wafi-core's MaxMind DB lookups (`security::Geo`, on `wafi_common::mmdb`)
 //! against `Geo` as it was (6c09ae0), on `maxminddb` 0.34.1: lookups of
 //! random addresses and the networks of countries and ASNs, on
 //!

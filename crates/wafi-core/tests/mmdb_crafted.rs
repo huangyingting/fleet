@@ -1,5 +1,5 @@
 //! MaxMind databases crafted to break a reader (`security::Geo`, on
-//! `mmdb.rs`): bad offsets and sizes in the tree, the data and the
+//! `wafi_common::mmdb`): bad offsets and sizes in the tree, the data and the
 //! metadata, truncation anywhere, pointers to pointers, nesting past the
 //! limit, and a tree whose nodes share children (a listing of its
 //! networks must not run away). Opening may fail and lookups may give

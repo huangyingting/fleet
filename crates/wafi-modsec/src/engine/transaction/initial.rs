@@ -146,8 +146,11 @@ fn decides_on_tx(rule: &CompiledRule) -> bool {
 fn acts_on_tx(rule: &CompiledRule) -> bool {
     let on_match = &rule.on_match;
     let only_tx = operand_macro::reads_only_tx;
-    // `@restpath` stores into ARGS_PATH, which is request data.
-    rule.operator.as_rest_path().is_none()
+    // `@restpath` and `@geoLookup` store into ARGS_PATH and GEO.
+    !matches!(
+        rule.operator_spec.name,
+        crate::parser::OperatorName::RestPath | crate::parser::OperatorName::GeoLookup
+    )
         && on_match.control_ops.is_empty()
         && on_match.env_ops.is_empty()
         // initcol, setsid, expirevar: persistent collections, not TX.

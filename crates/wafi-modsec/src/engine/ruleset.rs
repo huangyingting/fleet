@@ -302,6 +302,12 @@ pub struct CompiledRuleset {
     web_app_id: Arc<str>,
     /// `SecCollectionTimeout`, if set.
     collection_timeout: Option<u64>,
+    /// The MaxMind DB `SecGeoLookupDb` names, read when the rules load.
+    geo_db: Option<Arc<wafi_common::mmdb::Reader>>,
+    /// `SecHttpBlKey`: the key httpbl.org's blocklist demands (`@rbl`).
+    httpbl_key: Option<String>,
+    /// What answers `@rbl`, set by the host (`ModSecurity::with_dns_resolver`).
+    pub(crate) dns: std::sync::OnceLock<Arc<dyn super::dns::DnsResolver>>,
 }
 
 /// Rule engine operating mode.
@@ -333,6 +339,9 @@ impl CompiledRuleset {
             chain_literals: Vec::new(),
             components: Vec::new(),
             web_app_id: Arc::from(""),
+            geo_db: None,
+            httpbl_key: None,
+            dns: std::sync::OnceLock::new(),
             collection_timeout: None,
         }
     }
@@ -404,6 +413,21 @@ impl CompiledRuleset {
                 }
                 Directive::SecComponentSignature(name) => ruleset.components.push(name),
                 Directive::SecWebAppId(name) => ruleset.web_app_id = Arc::from(name),
+                Directive::SecHttpBlKey(key) => ruleset.httpbl_key = Some(key),
+                // v3 refuses a configuration whose database does not open.
+                Directive::SecGeoLookupDb(path) => {
+                    let bytes = std::fs::read(&path).map_err(|source| Error::RuleFileLoad {
+                        path: path.clone(),
+                        source,
+                    })?;
+                    let reader = wafi_common::mmdb::Reader::from_bytes(bytes).map_err(|e| {
+                        Error::parse(
+                            format!("SecGeoLookupDb {}: {e}", path.display()),
+                            String::new(),
+                        )
+                    })?;
+                    ruleset.geo_db = Some(Arc::new(reader));
+                }
                 Directive::SecCollectionTimeout(seconds) => {
                     ruleset.collection_timeout = Some(seconds)
                 }
@@ -738,6 +762,21 @@ impl CompiledRuleset {
     /// `SecWebAppId`: what persistent collections are kept under.
     pub fn web_app_id(&self) -> &Arc<str> {
         &self.web_app_id
+    }
+
+    /// `SecHttpBlKey`, if set.
+    pub(crate) fn httpbl_key(&self) -> Option<&str> {
+        self.httpbl_key.as_deref()
+    }
+
+    /// What answers `@rbl`, if the host gave one.
+    pub(crate) fn dns(&self) -> Option<&dyn super::dns::DnsResolver> {
+        self.dns.get().map(|resolver| &**resolver)
+    }
+
+    /// The database `@geoLookup` reads (`SecGeoLookupDb`), if any.
+    pub(crate) fn geo_db(&self) -> Option<&wafi_common::mmdb::Reader> {
+        self.geo_db.as_deref()
     }
 
     /// `SecCollectionTimeout`, if set.

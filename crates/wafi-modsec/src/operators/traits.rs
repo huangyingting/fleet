@@ -100,6 +100,11 @@ pub trait Operator: Send + Sync {
         false
     }
 
+    /// The operator as `@rbl`, which the engine runs with its resolver.
+    fn as_rbl(&self) -> Option<&super::network::RblOperator> {
+        None
+    }
+
     /// The operator as `@restpath`, which the engine runs itself: it stores
     /// into the transaction.
     fn as_rest_path(&self) -> Option<&super::restpath::RestPathOperator> {
