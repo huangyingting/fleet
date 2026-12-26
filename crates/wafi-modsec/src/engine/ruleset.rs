@@ -224,14 +224,31 @@ impl Rules {
     /// Called once the whole ruleset is compiled: a marker is declared after
     /// the rules that jump to it, and a name declared twice resolves to its
     /// last declaration, as [`marker`](Self::marker) answers at request time.
-    fn resolve_skip_targets(&mut self) {
+    ///
+    /// A name that is no marker but a rule's id (`rule_starts`, where each
+    /// rule starts in every phase) resumes with what follows that rule, as
+    /// Coraza reads it: in its phase after the rule and its chain, in
+    /// another phase where it would be, and where it was for a rule removed
+    /// at load. v3 knows markers only, and skips the rest of the phase for
+    /// any other name, so this runs more rules, never fewer.
+    fn resolve_skip_targets(&mut self, rule_starts: &HashMap<String, [usize; 5]>) {
         let Self { by_phase, markers } = self;
-        for (phase, rules) in by_phase {
-            for rule in rules {
-                rule.skip_after_index = skip_after_marker(&rule.actions)
-                    .and_then(|name| markers.get(name))
-                    .and_then(|positions| positions.get(phase))
-                    .copied();
+        for (phase, rules) in by_phase.iter_mut() {
+            let slot = Phase::ALL.iter().position(|p| p == phase).unwrap_or(0);
+            let mut targets = Vec::with_capacity(rules.len());
+            for rule in rules.iter() {
+                let target =
+                    skip_after_marker(&rule.actions).and_then(|name| match markers.get(name) {
+                        Some(positions) => positions.get(phase).copied(),
+                        None => {
+                            let start = rule_starts.get(name.trim())?[slot];
+                            Some(rule_end(rules, start, name.trim()))
+                        }
+                    });
+                targets.push(target);
+            }
+            for (rule, target) in rules.iter_mut().zip(targets) {
+                rule.skip_after_index = target;
             }
         }
     }
@@ -399,7 +416,27 @@ impl CompiledRuleset {
         let mut defaults: HashMap<Phase, Vec<Action>> = HashMap::new();
         let mut updated_rules: Vec<UpdatedRule> = Vec::new();
 
+        // Where each rule (by id) starts in every phase's list, for a
+        // `skipAfter` that names a rule (Coraza): kept for a rule removed at
+        // load too, whose place still ends the skip.
+        let mut rule_starts: HashMap<String, [usize; 5]> = HashMap::new();
+        let mut in_chain = false;
         for (directive, excluded) in directives.into_iter().zip(excluded) {
+            let actions = match &directive {
+                Directive::SecRule(rule) => Some(&rule.actions),
+                Directive::SecAction(action) => Some(&action.actions),
+                _ => None,
+            };
+            if let Some(actions) = actions {
+                if !in_chain {
+                    if let Some(id) = extract_id(actions) {
+                        let starts = Phase::ALL
+                            .map(|phase| ruleset.rules.by_phase.get(&phase).map_or(0, Vec::len));
+                        rule_starts.insert(id.trim().to_owned(), starts);
+                    }
+                }
+                in_chain = matches!(&directive, Directive::SecRule(_)) && has_chain(actions);
+            }
             if excluded {
                 continue;
             }
@@ -700,7 +737,7 @@ impl CompiledRuleset {
         // message only (`containsTag`, `containsMsg`), not by an update's.
         apply_action_updates(&mut ruleset, updated_rules, unicode_map.as_ref());
         ruleset.rules.apply_chain_logging();
-        ruleset.rules.resolve_skip_targets();
+        ruleset.rules.resolve_skip_targets(&rule_starts);
         ruleset.rules.number_chains();
         report_unresolvable_operands(&unresolvable_operands);
 
@@ -840,6 +877,24 @@ fn extract_tags(actions: &[Action]) -> Vec<String> {
 /// The last flow action of a rule decides what a match does next (see
 /// `execute_actions_without_metadata`), so an earlier `skipAfter` followed by
 /// `skip` or `chain` names no marker.
+/// Where the rule `id` that starts at `start` of a phase's `rules` ends,
+/// with its chain; `start` when it is not there (another phase's rule, or
+/// one removed at load).
+fn rule_end(rules: &[CompiledRule], start: usize, id: &str) -> usize {
+    let here = rules
+        .get(start)
+        .and_then(|rule| rule.id.as_deref())
+        .is_some_and(|own| own.trim() == id);
+    if !here {
+        return start;
+    }
+    let mut end = start + 1;
+    while end < rules.len() && rules[end - 1].is_chain {
+        end += 1;
+    }
+    end
+}
+
 fn skip_after_marker(actions: &[Action]) -> Option<&str> {
     let last_flow = actions.iter().rev().find_map(|action| match action {
         Action::Flow(flow) => Some(flow),

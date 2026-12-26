@@ -167,3 +167,17 @@ SecRule REQUEST_HEADERS:Missing|&REQUEST_COOKIES "@eq 0" "id:2,phase:2,pass"
     assert_eq!(tx.matched_data()[0].variable, "ARGS:q");
     assert_eq!(tx.matched_data()[1].value, "0");
 }
+
+#[test]
+fn a_comma_separates_targets_as_a_pipe_does() {
+    // v3's scanner reads `,` between targets as `|`; not inside a regex key.
+    assert_eq!(resolved("ARGS:a,ARGS:c"), "ARGS:a=2;ARGS:a=5;ARGS:c=6;");
+    assert_eq!(
+        resolved("ARGS_POST|!ARGS_POST:a,!ARGS_POST:x"),
+        "ARGS_POST:c=6;"
+    );
+    assert_eq!(
+        resolved("ARGS:/^[ac]{1,1}$/,ARGS:Ab"),
+        "ARGS:a=2;ARGS:a=5;ARGS:c=6;ARGS:Ab=4;"
+    );
+}

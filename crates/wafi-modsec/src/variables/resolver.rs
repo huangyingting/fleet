@@ -459,7 +459,7 @@ impl<'a> VariableResolver<'a> {
                     } else {
                         (&uploads.tmp_content, "FILES_TMP_CONTENT")
                     };
-                    visit_collection(visit, collection, label, selection, false)
+                    visit_php_collection(visit, collection, label, selection, true)
                 }
             }
             VariableName::Geo => {
@@ -551,30 +551,45 @@ impl<'a> VariableResolver<'a> {
 
             // Collections
             VariableName::Args => {
-                for collection in [&request.args_get, &request.args_post, &request.args_path] {
-                    visit_collection(visit, collection, "ARGS", selection, false);
-                }
+                visit_php_collection(visit, &request.args_get, "ARGS", selection, true);
+                let php = request.php_post_names();
+                visit_php_collection(visit, &request.args_post, "ARGS", selection, php);
+                visit_collection(visit, &request.args_path, "ARGS", selection, false);
             }
             VariableName::ArgsGet => {
-                visit_collection(visit, &request.args_get, "ARGS_GET", selection, false)
+                visit_php_collection(visit, &request.args_get, "ARGS_GET", selection, true)
             }
-            VariableName::ArgsPost => {
-                visit_collection(visit, &request.args_post, "ARGS_POST", selection, false)
-            }
+            VariableName::ArgsPost => visit_php_collection(
+                visit,
+                &request.args_post,
+                "ARGS_POST",
+                selection,
+                request.php_post_names(),
+            ),
             VariableName::ArgsPath => {
                 visit_collection(visit, &request.args_path, "ARGS_PATH", selection, false)
             }
-            VariableName::ArgsNames => visit_names(
-                visit,
-                &[&request.args_get, &request.args_post, &request.args_path],
-                "ARGS_NAMES",
-                selection,
-            ),
+            VariableName::ArgsNames => {
+                visit_names(
+                    visit,
+                    &[&request.args_get, &request.args_post, &request.args_path],
+                    "ARGS_NAMES",
+                    selection,
+                );
+                visit_php_names(visit, &request.args_get, "ARGS_NAMES", selection);
+                if request.php_post_names() {
+                    visit_php_names(visit, &request.args_post, "ARGS_NAMES", selection);
+                }
+            }
             VariableName::ArgsGetNames => {
-                visit_names(visit, &[&request.args_get], "ARGS_GET_NAMES", selection)
+                visit_names(visit, &[&request.args_get], "ARGS_GET_NAMES", selection);
+                visit_php_names(visit, &request.args_get, "ARGS_GET_NAMES", selection);
             }
             VariableName::ArgsPostNames => {
-                visit_names(visit, &[&request.args_post], "ARGS_POST_NAMES", selection)
+                visit_names(visit, &[&request.args_post], "ARGS_POST_NAMES", selection);
+                if request.php_post_names() {
+                    visit_php_names(visit, &request.args_post, "ARGS_POST_NAMES", selection);
+                }
             }
             VariableName::RequestHeaders => {
                 visit_collection(visit, &request.headers, "REQUEST_HEADERS", selection, true)
@@ -586,14 +601,17 @@ impl<'a> VariableResolver<'a> {
                 selection,
             ),
             VariableName::RequestCookies => {
-                visit_collection(visit, &request.cookies, "REQUEST_COOKIES", selection, false)
+                visit_php_collection(visit, &request.cookies, "REQUEST_COOKIES", selection, true)
             }
-            VariableName::RequestCookiesNames => visit_names(
-                visit,
-                &[&request.cookies],
-                "REQUEST_COOKIES_NAMES",
-                selection,
-            ),
+            VariableName::RequestCookiesNames => {
+                visit_names(
+                    visit,
+                    &[&request.cookies],
+                    "REQUEST_COOKIES_NAMES",
+                    selection,
+                );
+                visit_php_names(visit, &request.cookies, "REQUEST_COOKIES_NAMES", selection);
+            }
 
             // Multipart body processor results
             VariableName::MultipartPartHeaders => visit_collection(
@@ -632,13 +650,14 @@ impl<'a> VariableResolver<'a> {
                 false,
             ),
             VariableName::Files => {
-                visit_collection(visit, &request.files, "FILES", selection, false)
+                visit_php_collection(visit, &request.files, "FILES", selection, true)
             }
             VariableName::FilesNames => {
-                visit_names(visit, &[&request.files], "FILES_NAMES", selection)
+                visit_names(visit, &[&request.files], "FILES_NAMES", selection);
+                visit_php_names(visit, &request.files, "FILES_NAMES", selection);
             }
             VariableName::FilesSizes => {
-                visit_collection(visit, &request.files_sizes, "FILES_SIZES", selection, false)
+                visit_php_collection(visit, &request.files_sizes, "FILES_SIZES", selection, true)
             }
             // Always present -- "0" without uploads -- so a rule comparing the
             // total against a limit, or against 0, finds a value, as in
@@ -1099,13 +1118,105 @@ fn visit_names<'s>(
     for collection in collections {
         for (key, _) in collection.iter() {
             let selected = match selection {
-                Some(Selection::Key(sel)) => key.eq_ignore_ascii_case(sel),
+                Some(Selection::Key(sel)) => same_key(key, sel),
                 Some(Selection::Regex(pattern)) => pattern.is_match(key),
                 None => true,
             };
             if selected {
                 visit(ResolvedName::member(prefix, key), Cow::Borrowed(key));
             }
+        }
+    }
+}
+
+/// The name PHP files a request argument or cookie sent as `name` under
+/// (`php_register_variable_ex`): cut at a NUL, leading spaces dropped, and
+/// up to the first `[` each space and `.` made `_`; a `[` that no `]`
+/// follows is made `_` too, and what follows it is kept, as is an array
+/// index. `None` when that is `name` itself, or when PHP drops the
+/// argument (nothing left, or a name that starts with `[`).
+pub(crate) fn php_name(name: &str) -> Option<String> {
+    if !name.bytes().any(|b| matches!(b, b' ' | b'.' | b'[' | 0)) {
+        return None;
+    }
+    let sent = name;
+    let name = name.split('\0').next().unwrap_or_default();
+    let name = name.trim_start_matches(' ');
+    let bracket = name.find('[');
+    if name.is_empty() || bracket == Some(0) {
+        return None;
+    }
+    let (base, rest) = name.split_at(bracket.unwrap_or(name.len()));
+    let mut php: String = base
+        .chars()
+        .map(|c| if c == ' ' || c == '.' { '_' } else { c })
+        .collect();
+    match rest.strip_prefix('[') {
+        Some(after) if !after.contains(']') => {
+            php.push('_');
+            php.push_str(after);
+        }
+        _ => php.push_str(rest),
+    }
+    (php != sent).then_some(php)
+}
+
+/// [`visit_collection`] for request arguments, cookies and files, which a PHP
+/// backend reads under another name ([`php_name`]) when `php`: a key or
+/// regex selection also finds the values sent under a name PHP files under
+/// it (`user.id=` is `$_GET['user_id']`), as Coraza does. The values are
+/// named as sent; a whole collection, its count and its limits are as
+/// stored.
+fn visit_php_collection<'s>(
+    visit: &mut impl FnMut(ResolvedName<'s>, Cow<'s, str>),
+    collection: &'s HashMapCollection,
+    prefix: &'static str,
+    selection: &'s Option<Selection>,
+    php: bool,
+) {
+    visit_collection(visit, collection, prefix, selection, false);
+    if !php || selection.is_none() {
+        return;
+    }
+    let found = |name: &str, alias: &str| match selection {
+        Some(Selection::Key(key)) => !same_key(name, key) && same_key(alias, key),
+        Some(Selection::Regex(pattern)) => !pattern.is_match(name) && pattern.is_match(alias),
+        None => false,
+    };
+    for (name, values) in collection.entries() {
+        if php_name(name).is_some_and(|alias| found(name, &alias)) {
+            for value in values {
+                visit(ResolvedName::member(prefix, name), Cow::Borrowed(value));
+            }
+        }
+    }
+}
+
+/// The names PHP files the keys of `collection` under, where they differ
+/// from the keys ([`php_name`]): `*_NAMES` lists both, as Coraza does. A
+/// key selection finds the names sent under the one it gives.
+fn visit_php_names<'s>(
+    visit: &mut impl FnMut(ResolvedName<'s>, Cow<'s, str>),
+    collection: &'s HashMapCollection,
+    prefix: &'static str,
+    selection: &Option<Selection>,
+) {
+    for (key, _) in collection.iter() {
+        let Some(alias) = php_name(key) else {
+            continue;
+        };
+        match selection {
+            Some(Selection::Key(sel)) => {
+                if !same_key(key, sel) && same_key(&alias, sel) {
+                    visit(ResolvedName::member(prefix, key), Cow::Borrowed(key));
+                }
+            }
+            Some(Selection::Regex(pattern)) => {
+                if !pattern.is_match(key) && pattern.is_match(&alias) {
+                    visit(ResolvedName::member(prefix, key), Cow::Owned(alias));
+                }
+            }
+            None => visit(ResolvedName::member(prefix, key), Cow::Owned(alias)),
         }
     }
 }

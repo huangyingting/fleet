@@ -842,17 +842,39 @@ fn key_selector(sel: &str) -> Result<KeySelector<'_>> {
     }
 }
 
-/// The `|`-separated targets of `input`, a `|` inside a quoted key not
-/// separating.
+/// The targets of `input`, separated by `|` or, as v3's scanner reads it,
+/// `,` (`ARGS:user,ARGS:comment`). Neither separates inside a quoted key;
+/// a `,` does not inside an unquoted `/regex/` key either (`{1,3}`), which
+/// ends at a `/` before a separator, a blank or the end.
 fn split_targets(input: &str) -> impl Iterator<Item = &str> {
+    let bytes = input.as_bytes();
     let mut quoted = false;
-    input
-        .split(move |c| {
-            if c == '\'' {
-                quoted = !quoted;
+    let mut regex = false;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'\'' if !regex => quoted = !quoted,
+            b'/' if !quoted && i > 0 && bytes[i - 1] == b':' => regex = true,
+            b'/' if regex => {
+                regex = !matches!(bytes.get(i + 1), None | Some(b'|' | b',' | b' ' | b'\t'));
             }
-            c == '|' && !quoted
-        })
+            b'|' if !quoted => {
+                // A `|` ends the target even inside a regex, as in v3.
+                regex = false;
+                parts.push(&input[start..i]);
+                start = i + 1;
+            }
+            b',' if !quoted && !regex => {
+                parts.push(&input[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+        .into_iter()
         .map(str::trim)
         .filter(|part| !part.is_empty())
 }

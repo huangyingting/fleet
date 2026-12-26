@@ -373,6 +373,12 @@ impl RequestData {
         self.body.extend_from_slice(data);
     }
 
+    /// Whether a PHP backend reads `ARGS_POST` under its own names
+    /// (`resolver::php_name`): a form, not a JSON or XML body.
+    pub(crate) fn php_post_names(&self) -> bool {
+        !matches!(self.body_processor.as_str(), "JSON" | "XML")
+    }
+
     /// Get body as string.
     pub fn body_str(&self) -> String {
         // Bytes that are not UTF-8 kept as themselves (crate::bytes)

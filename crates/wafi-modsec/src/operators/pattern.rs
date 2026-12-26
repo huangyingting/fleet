@@ -813,12 +813,26 @@ impl PmOperator {
         Self::from_phrases(patterns)
     }
 
+    /// The operator of `patterns`. A phrase that is not ASCII is also
+    /// looked for in lower case, as Coraza adds it: the matcher folds only
+    /// ASCII letters, so `@pm Админ` would otherwise miss `админ`, which a
+    /// backend comparing without case takes for it (v3 misses it).
     fn from_phrases(patterns: Vec<Box<[u8]>>) -> Result<Self> {
         let mut seen = std::collections::HashSet::with_capacity(patterns.len());
         let mut deduped = Vec::with_capacity(patterns.len());
         for phrase in patterns {
+            let lower = std::str::from_utf8(&phrase)
+                .ok()
+                .filter(|text| !text.is_ascii())
+                .map(str::to_lowercase)
+                .filter(|lower| lower.as_bytes() != &phrase[..]);
             if seen.insert(phrase.to_ascii_lowercase()) {
                 deduped.push(phrase);
+            }
+            if let Some(lower) = lower {
+                if seen.insert(lower.as_bytes().to_ascii_lowercase()) {
+                    deduped.push(lower.into_bytes().into_boxed_slice());
+                }
             }
         }
         let automaton = MultiLiteral::with_budget(&deduped, true, DFA_BUDGET);
@@ -831,9 +845,8 @@ impl PmOperator {
 
     /// Create a phrase match operator from a `SecDataset` list (Coraza's
     /// `@pmFromDataset`): the entries, a line each, with their `|hex|` runs
-    /// decoded and ASCII white space trimmed; an entry that is not ASCII
-    /// also in lower case, as Coraza adds it (its matcher, as this one,
-    /// folds only ASCII letters).
+    /// decoded and ASCII white space trimmed (an entry that is not ASCII
+    /// also in lower case, as for every phrase).
     pub fn from_dataset(entries: &str) -> Result<Self> {
         let mut patterns: Vec<Box<[u8]>> = Vec::new();
         for entry in entries.split('\n') {
@@ -843,12 +856,6 @@ impl PmOperator {
                 continue;
             }
             patterns.push(Box::from(phrase));
-            if let Ok(text) = std::str::from_utf8(phrase) {
-                let lower = text.to_lowercase();
-                if !text.is_ascii() && lower != text {
-                    patterns.push(lower.into_bytes().into_boxed_slice());
-                }
-            }
         }
         Self::from_phrases(patterns)
     }

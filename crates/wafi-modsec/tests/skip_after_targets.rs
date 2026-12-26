@@ -136,3 +136,29 @@ fn the_last_of_two_skip_after_actions_decides() {
         vec!["1", "4"]
     );
 }
+
+#[test]
+fn a_rule_id_resumes_after_that_rule() {
+    // Coraza's reading: after the rule and its chain; in another phase where
+    // the rule would be; where a rule removed at load was. v3 would skip
+    // the rest of the phase.
+    assert_eq!(
+        matched(
+            "SecAction \"id:1,phase:1,pass,nolog,skipAfter:3\"\n\
+             SecAction \"id:2,phase:1,pass,nolog\"\n\
+             SecRule REQUEST_URI \"@contains api\" \"id:3,phase:1,pass,nolog,chain\"\n\
+             SecRule REQUEST_URI \"@contains q\" \"\"\n\
+             SecAction \"id:4,phase:1,pass,nolog\"\n\
+             SecAction \"id:10,phase:1,pass,nolog,skipAfter:12\"\n\
+             SecAction \"id:11,phase:1,pass,nolog\"\n\
+             SecAction \"id:12,phase:2,pass,nolog\"\n\
+             SecAction \"id:13,phase:1,pass,nolog\"\n\
+             SecAction \"id:20,phase:1,pass,nolog,skipAfter:22\"\n\
+             SecAction \"id:21,phase:1,pass,nolog\"\n\
+             SecAction \"id:22,phase:1,pass,nolog\"\n\
+             SecAction \"id:23,phase:1,pass,nolog\"\n\
+             SecRuleRemoveById 22"
+        ),
+        vec!["1", "4", "10", "13", "20", "23", "12"]
+    );
+}

@@ -18,22 +18,20 @@ fn contains_pair(input: &str, pair: &[u8; 2]) -> bool {
 /// Lowercase transformation.
 pub struct Lowercase;
 
+/// As v3 and Coraza lower case a value: `A-Z` only, byte by byte (C's
+/// `tolower`); every other byte stays, so a pattern written for the bytes of
+/// a character still finds them.
 impl Transformation for Lowercase {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let lower = input.to_lowercase();
-        if lower == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(lower)
+        if !input.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(input);
         }
+        Cow::Owned(input.to_ascii_lowercase())
     }
 
-    // ASCII lowercases byte for byte, and only `A-Z` change. Text with
-    // anything else in it goes through `to_lowercase`.
+    // Only `A-Z` change.
     fn leaves_unchanged(&self, input: &str) -> bool {
-        input
-            .bytes()
-            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+        !input.bytes().any(|b| b.is_ascii_uppercase())
     }
 
     fn name(&self) -> &'static str {
@@ -44,21 +42,18 @@ impl Transformation for Lowercase {
 /// Uppercase transformation.
 pub struct Uppercase;
 
+/// `a-z` only, as [`Lowercase`] (v3's `toupper`).
 impl Transformation for Uppercase {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let upper = input.to_uppercase();
-        if upper == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(upper)
+        if !input.bytes().any(|b| b.is_ascii_lowercase()) {
+            return Cow::Borrowed(input);
         }
+        Cow::Owned(input.to_ascii_uppercase())
     }
 
     // As for `lowercase`: in ASCII text only `a-z` change.
     fn leaves_unchanged(&self, input: &str) -> bool {
-        input
-            .bytes()
-            .all(|b| b.is_ascii() && !b.is_ascii_lowercase())
+        !input.bytes().any(|b| b.is_ascii_lowercase())
     }
 
     fn name(&self) -> &'static str {
@@ -118,13 +113,44 @@ impl Transformation for CompressWhitespace {
 /// Remove whitespace transformation.
 pub struct RemoveWhitespace;
 
+/// The length of the Unicode space of three bytes `bytes` starts with, if
+/// any: U+1680, U+2000..=U+200A, U+2028, U+2029, U+202F, U+205F, U+3000.
+fn unicode_space_len(bytes: &[u8]) -> Option<usize> {
+    match bytes {
+        [0xE1, 0x9A, 0x80, ..]
+        | [0xE2, 0x80, 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF, ..]
+        | [0xE2, 0x81, 0x9F, ..]
+        | [0xE3, 0x80, 0x80, ..] => Some(3),
+        _ => None,
+    }
+}
+
+/// v3's removeWhitespace, on the request's bytes: C's `isspace` and the
+/// bytes 0xA0 and 0xC2 (the two of a UTF-8 no-break space, and the lead byte
+/// of U+0080..=U+00BF, which v3 drops wherever it is). The other Unicode
+/// spaces go too, as Coraza drops them.
 impl Transformation for RemoveWhitespace {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let result: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-        if result == input {
+        if self.leaves_unchanged(input) {
+            return Cow::Borrowed(input);
+        }
+        let bytes = crate::bytes::request_bytes(input);
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            if is_ascii_whitespace_char(b) || b == 0xA0 || b == 0xC2 {
+                i += 1;
+            } else if let Some(n) = unicode_space_len(&bytes[i..]) {
+                i += n;
+            } else {
+                out.push(b);
+                i += 1;
+            }
+        }
+        if out.len() == bytes.len() {
             Cow::Borrowed(input)
         } else {
-            Cow::Owned(result)
+            Cow::Owned(crate::bytes::text_from_vec(out))
         }
     }
 
@@ -304,9 +330,44 @@ fn normalize_path_inplace(val: &mut Vec<u8>, win: bool) -> bool {
     changed
 }
 
+/// `path` without the directory index stream suffix (`::$INDEX_ALLOCATION`
+/// or `:$I30:$INDEX_ALLOCATION`, in any case) of each segment a separator
+/// follows, or `None` when it has none. Windows opens the directory itself,
+/// so `.ssh::$INDEX_ALLOCATION\id_rsa` is `.ssh\id_rsa`, which a rule for
+/// `.ssh/id_rsa` should see (Coraza's normalizePathWin does the same).
+fn strip_directory_streams(path: &[u8]) -> Option<Vec<u8>> {
+    const SUFFIXES: [&[u8]; 2] = [b"::$INDEX_ALLOCATION", b":$I30:$INDEX_ALLOCATION"];
+    memchr::memchr(b'$', path)?;
+    let mut out: Option<Vec<u8>> = None;
+    let mut start = 0;
+    for sep in memchr::memchr2_iter(b'/', b'\\', path) {
+        let segment = &path[start..sep];
+        let cut = SUFFIXES.iter().find_map(|suffix| {
+            let keep = segment.len().checked_sub(suffix.len())?;
+            segment[keep..].eq_ignore_ascii_case(suffix).then_some(keep)
+        });
+        if let Some(keep) = cut {
+            let out = out.get_or_insert_with(|| path[..start].to_vec());
+            out.extend_from_slice(&segment[..keep]);
+        } else if let Some(out) = &mut out {
+            out.extend_from_slice(segment);
+        }
+        if let Some(out) = &mut out {
+            out.push(path[sep]);
+        }
+        start = sep + 1;
+    }
+    let mut out = out?;
+    out.extend_from_slice(&path[start..]);
+    Some(out)
+}
+
 fn normalize_path(input: &str, win: bool) -> Cow<'_, str> {
     let raw = crate::bytes::request_bytes(input);
-    let mut bytes = raw.to_vec();
+    let mut bytes = match win.then(|| strip_directory_streams(&raw)).flatten() {
+        Some(stripped) => stripped,
+        None => raw.to_vec(),
+    };
     // The value as v3 leaves it, whatever its `changed` says: a path ending
     // on a back-reference is normalized without setting it
     normalize_path_inplace(&mut bytes, win);
@@ -350,7 +411,7 @@ impl Transformation for NormalizePathWin {
     }
 
     fn leaves_unchanged(&self, input: &str) -> bool {
-        NormalizePath.leaves_unchanged(input)
+        !input.as_bytes().contains(&b'$') && NormalizePath.leaves_unchanged(input)
     }
 
     fn name(&self) -> &'static str {
@@ -361,8 +422,10 @@ impl Transformation for NormalizePathWin {
 /// The value with comments taken out, on its bytes: v3.0.19's
 /// `remove_comments.cc` (`remove`) and `replace_comments.cc` (Apache-2.0,
 /// Copyright (c) 2015 - 2021 Trustwave Holdings, Inc.). A comment opens
-/// with `/*` (and for `remove`, `<!--`) and closes with `*/` (or `-->`,
-/// whichever opened it); one left open is a space. For `remove`, `--` and
+/// with `/*` (and for `remove`, `<!--`) and closes with `*/` (or `-->`);
+/// either closes either, as in v3: closing each only with its own would hide
+/// what follows `/* -->` from an HTML reading, or `<!-- */` from a SQL one
+/// (Coraza does; the v3 reading loses neither). One left open is a space. For `remove`, `--` and
 /// `#` comment to the line feed, which stays; `replace` puts a space where
 /// each closed comment was. Openers and closers are ASCII, so the bytes kept
 /// are whole characters (a stand-in is kept as it is).
@@ -1037,6 +1100,9 @@ mod tests {
         let t = Lowercase;
         assert_eq!(t.transform("Hello World"), "hello world");
         assert_eq!(t.transform("already lower"), "already lower");
+        // Bytes outside A-Z stay, as v3's `tolower` leaves them.
+        assert_eq!(t.transform("ÉCOLE \u{212A}"), "École \u{212A}");
+        assert_eq!(Uppercase.transform("école"), "éCOLE");
     }
 
     #[test]
@@ -1050,6 +1116,25 @@ mod tests {
     fn test_remove_whitespace() {
         let t = RemoveWhitespace;
         assert_eq!(t.transform("hello world"), "helloworld");
+        let bytes = |v: &[u8]| {
+            let out = t.transform(&crate::bytes::text(v)).into_owned();
+            crate::bytes::request_bytes(&out).into_owned()
+        };
+        // v3 drops the bytes 0xA0 and 0xC2 wherever they are.
+        assert_eq!(bytes(b"union\xa0select"), b"unionselect");
+        assert_eq!(bytes("union\u{a0}select".as_bytes()), b"unionselect");
+        assert_eq!(bytes("\u{a9}".as_bytes()), b"\xa9");
+        // Other Unicode spaces go as well.
+        assert_eq!(t.transform("a\u{2003}b\u{3000}c"), "abc");
+        assert_eq!(t.transform("\u{2010}"), "\u{2010}");
+    }
+
+    /// Either terminator ends either comment (v3): what an HTML reading of
+    /// `/* -->` shows stays.
+    #[test]
+    fn either_terminator_ends_a_comment() {
+        assert_eq!(RemoveComments.transform("<b>/* --><script>"), "<b><script>");
+        assert_eq!(RemoveComments.transform("<!-- */SELECT"), "SELECT");
     }
 
     #[test]
@@ -1061,6 +1146,35 @@ mod tests {
         // ModSecurity
         assert_eq!(t.transform("a\\b\\c"), "a\\b\\c");
         assert_eq!(NormalizePathWin.transform("a\\b\\c"), "a/b/c");
+    }
+
+    /// A directory stream suffix is the directory itself (Coraza's cases).
+    #[test]
+    fn normalize_path_win_drops_directory_streams() {
+        let t = NormalizePathWin;
+        assert_eq!(
+            t.transform(r".ssh::$INDEX_ALLOCATION\id_rsa"),
+            ".ssh/id_rsa"
+        );
+        assert_eq!(t.transform(".ssh::$index_allocation/id_rsa"), ".ssh/id_rsa");
+        assert_eq!(
+            t.transform(r"C:\windows::$INDEX_ALLOCATION\repair\setup.log"),
+            "C:/windows/repair/setup.log"
+        );
+        assert_eq!(
+            t.transform(r"ab:s1\b:$I30:$INDEX_ALLOCATION\c"),
+            "ab:s1/b/c"
+        );
+        // Only a segment a separator follows, and only for normalizePathWin.
+        assert_eq!(
+            t.transform("a/b::$INDEX_ALLOCATION"),
+            "a/b::$INDEX_ALLOCATION"
+        );
+        assert_eq!(t.transform("a/$x/b"), "a/$x/b");
+        assert_eq!(
+            NormalizePath.transform("b::$INDEX_ALLOCATION/c"),
+            "b::$INDEX_ALLOCATION/c"
+        );
     }
 
     #[test]
