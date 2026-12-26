@@ -1383,15 +1383,15 @@ fn report_invalid_exclusion(exclusion: &crate::parser::TargetExclusion, rule_id:
     }
 }
 
-/// The `ctl:ruleRemoveTargetById` / `ctl:ruleRemoveTargetByTag` actions whose
-/// target can name no value of a rule, as `directive=selector;target` with the
-/// reason.
+/// The `ctl:ruleRemoveTarget{ById,ByTag,ByMsg}` actions whose target can name
+/// no value of a rule, as `directive=selector;target` with the reason.
 ///
 /// ModSecurity v3 compares the target as written with each value's
 /// `COLLECTION:key` (`RuleWithOperator::evaluate`, `src/rule_with_operator.cc`),
-/// so a target that is no variable, selects keys with a regular expression or
-/// lists several targets takes nothing out there either; here such a target is
-/// refused (`target_matches_resolved` in `src/engine/control.rs`).
+/// so a target that is no variable or lists several targets takes nothing out
+/// there either; here such a target is refused (`target_matches_resolved` in
+/// `src/engine/control.rs`). A key regex is taken, as Coraza takes it, unless
+/// it does not compile.
 fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String, String)> {
     use super::control::CtlDirective;
     let mut found = Vec::new();
@@ -1406,6 +1406,9 @@ fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String
             CtlDirective::RuleRemoveTargetByTag { tag, target } => {
                 ("ruleRemoveTargetByTag", tag, target)
             }
+            CtlDirective::RuleRemoveTargetByMsg { msg, target } => {
+                ("ruleRemoveTargetByMsg", msg, target)
+            }
             _ => continue,
         };
         let reason = match crate::parser::parse_single_variable(&target) {
@@ -1416,9 +1419,8 @@ fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String
                         "the target selects keys with a regular expression that \
                          does not compile: {error}"
                     ),
-                    None => "the target selects keys with a regular expression, \
-                             which a ctl: target exclusion does not take"
-                        .to_string(),
+                    // Taken as Coraza takes it (v3 takes no regex here).
+                    None => continue,
                 },
                 Some(Selection::Key(key)) if key.contains('|') => {
                     "the target is a list; a ctl: target exclusion names one target".to_string()

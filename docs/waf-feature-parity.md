@@ -41,7 +41,8 @@ Suites:
 | `@rxGlobal`, `@verifySVNR`, `%{COLLECTION:key}` macros | `be0bc3b` |
 | Persistent collections: IP, SESSION, USER, GLOBAL, RESOURCE; `initcol`, `setsid`, `setuid`, `setrsc`, `expirevar`; SESSIONID, USERID, WEBAPPID; SecWebAppId, SecCollectionTimeout | `a941ccc` |
 | Coraza's `SecDataset` with `@pmFromDataset` and `@ipMatchFromDataset`; `@validateNid`; `@restpath` with ARGS_PATH (also in ARGS, ARGS_NAMES, ARGS_COMBINED_SIZE); blanks around an action's value (`id: 2`) as Coraza reads them | `befc4d2` |
-| Coraza's ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR and REQUEST_XML | this change |
+| Coraza's ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR and REQUEST_XML | `a5b946d` |
+| Coraza's `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg`, `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`; key regexes in `ctl:` target removals; target removals that reach a chain's links | this change |
 
 ## Missing
 
@@ -54,7 +55,6 @@ Coraza adds these to SecLang; v3 has none of them.
 | Feature | What it does |
 | --- | --- |
 | Response body processors: RESPONSE_ARGS, RESPONSE_XML, RES_BODY_PROCESSOR(_ERROR(_MSG)), RES_BODY_ERROR(_MSG); `ctl:responseBodyProcessor`; SecResponseBodyJsonDepthLimit | response JSON and XML parsed into variables, as request bodies are |
-| `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`, `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg` | per-transaction overrides. Accepted today with no effect |
 | SecIgnoreRuleCompilationErrors | load a rule set with broken rules (Coraza warns it is unsafe) |
 
 ### 2. GEO and `@geoLookup`, `@rbl` (#102)
@@ -126,6 +126,8 @@ Each is in the `.known` ratchets with its reason.
 | SecArgumentsLimit counts the query's and the body's arguments together | Coraza counts each source apart | as v3; a long query leaves less room for the body, which then errs |
 | A raw `#` ends the request target (URI_PARSE_ERROR is set) | Coraza keeps the query after it | rules written for v3 match the values without it; a rule can reject on the flag |
 | REQBODY_PROCESSOR_ERROR is REQBODY_ERROR | Coraza leaves it 0 for arguments over the limit | a rule blocking on it keeps blocking |
+| A `ctl:ruleEngine=On` after `Off` turns the engine back on | Coraza keeps it off for the transaction | the rules after it still run |
+| A body with no Content-Type has no REQBODY_PROCESSOR | Coraza names it URLENCODED | as v3 |
 
 ## Regenerating
 

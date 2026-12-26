@@ -1086,7 +1086,9 @@ impl Transaction {
                             .iter()
                             .any(|t| t.eq_ignore_ascii_case(&media))
                     }));
-        config.response_access && mime_allowed
+        self.controls
+            .response_body_access_with_default(config.response_access)
+            && (mime_allowed || self.controls.force_response_body_variable())
     }
 
     fn append_limited_body(&mut self, data: &[u8], request: bool) {
@@ -1102,7 +1104,9 @@ impl Transaction {
             (
                 &mut self.request.body,
                 &mut self.request.inbound_data_error,
-                config.request_limit,
+                self.controls
+                    .request_body_limit()
+                    .unwrap_or(config.request_limit),
                 config.request_limit_action,
                 Phase::RequestBody,
             )
@@ -1113,7 +1117,9 @@ impl Transaction {
             (
                 &mut self.response.body,
                 &mut self.response.outbound_data_error,
-                config.response_limit,
+                self.controls
+                    .response_body_limit()
+                    .unwrap_or(config.response_limit),
                 config.response_limit_action,
                 Phase::ResponseBody,
             )
@@ -1388,9 +1394,13 @@ impl Transaction {
             // starter. A removal selects a chain by its starter: the id or a
             // tag of a link takes nothing out of a chain that is running.
             if !chain_state.in_chain
-                && self
-                    .controls
-                    .removes_rule(rule.id_number, rule.tag_bloom, rule.tags())
+                && self.controls.removes_rules()
+                && self.controls.removes_rule(
+                    rule.id_number,
+                    rule.tag_bloom,
+                    rule.tags(),
+                    rule.metadata.msg.as_deref(),
+                )
             {
                 if rule.is_chain {
                     chain_state.reset();
@@ -1427,9 +1437,13 @@ impl Transaction {
                         && self.ruleset.initial_state().is_some_and(|initial| {
                             self.tx.uses_default(initial.tx(), comparison.position)
                         })
-                        && !self.controls.has_target_removals(rule.id.as_deref())
-                        && !(self.controls.may_remove_targets_by_tag(rule.tag_bloom)
-                            && self.controls.has_tag_target_removals(rule.tags()))
+                        && !(self.controls.removes_targets()
+                            && (self.controls.has_target_removals(rule.id.as_deref())
+                                || self.controls.may_remove_targets_by_tag(rule.tag_bloom)
+                                    && self.controls.has_tag_target_removals(rule.tags())
+                                || self
+                                    .controls
+                                    .has_msg_target_removals(rule.metadata.msg.as_deref())))
                 });
             if comparison.is_none() && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths)) {
                 // `%{rule.*}` in the operator's argument names this rule; a
@@ -1437,7 +1451,12 @@ impl Transaction {
                 if rule.operand_has_macro {
                     self.running_rule = Some(RuleAt { phase, index: idx });
                 }
-                self.evaluate_rule(rule, plan, &mut matches, values)?;
+                // A link's exclusions are its starter's.
+                let owner = match chain_state.chain_start {
+                    Some(start) if chain_state.in_chain => &rules[start],
+                    _ => rule,
+                };
+                self.evaluate_rule(rule, owner, plan, &mut matches, values)?;
                 if rule.operator_spec.name == crate::parser::OperatorName::RestPath {
                     self.store_path_args(values);
                 }
@@ -1660,22 +1679,12 @@ impl Transaction {
                 // in chain order.
                 if pending_chain_links.is_empty() {
                     for ctl in &on_match.control_ops {
-                        let directive = CtlDirective::parse(ctl);
-                        // v3's ctl:requestBodyProcessor sets REQBODY_PROCESSOR at
-                        // once, so later phase-1 rules see the choice.
-                        if let CtlDirective::RequestBodyProcessor(processor) = &directive {
-                            self.request.body_processor = processor.to_string();
-                        }
-                        self.controls.apply(directive);
+                        self.apply_control(CtlDirective::parse(ctl));
                     }
                 } else {
                     for link_idx in pending_chain_links.drain(..) {
                         for ctl in &rules[link_idx].on_match.control_ops {
-                            let directive = CtlDirective::parse(ctl);
-                            if let CtlDirective::RequestBodyProcessor(processor) = &directive {
-                                self.request.body_processor = processor.to_string();
-                            }
-                            self.controls.apply(directive);
+                            self.apply_control(CtlDirective::parse(ctl));
                         }
                     }
                 }
@@ -1807,6 +1816,7 @@ impl Transaction {
     fn evaluate_rule(
         &self,
         rule: &CompiledRule,
+        owner: &CompiledRule,
         plan: Option<&RulePlan>,
         matches: &mut Vec<RuleMatch>,
         values: &mut ValueCache,
@@ -2106,14 +2116,19 @@ impl Transaction {
         // semantics and is what CRS's `SecRule &TX:x "@eq 0"` initialization
         // relies on.
         //
-        // ctl:ruleRemoveTargetById and ctl:ruleRemoveTargetByTag drop
-        // individual targets from this rule for this transaction. Both checks
-        // are hoisted so rules with no exclusion -- effectively all of them --
-        // pay one comparison rather than a scan per variable.
-        let filter_by_id = self.controls.has_target_removals(rule.id.as_deref());
-        let filter_by_tag = self.controls.may_remove_targets_by_tag(rule.tag_bloom)
-            && self.controls.has_tag_target_removals(rule.tags());
-        let rule_has_removals = filter_by_id || filter_by_tag;
+        // ctl:ruleRemoveTargetById, ByTag and ByMsg drop individual targets
+        // from this rule for this transaction; a chain's links are named by
+        // its starter (`owner`), as Coraza names them. The checks are hoisted
+        // so rules with no exclusion -- effectively all of them -- pay one
+        // comparison rather than a scan per variable.
+        let owner_msg = owner.metadata.msg.as_deref();
+        let removes = self.controls.removes_targets();
+        let filter_by_id = removes && self.controls.has_target_removals(owner.id.as_deref());
+        let filter_by_tag = removes
+            && self.controls.may_remove_targets_by_tag(owner.tag_bloom)
+            && self.controls.has_tag_target_removals(owner.tags());
+        let filter_by_msg = removes && self.controls.has_msg_target_removals(owner_msg);
+        let rule_has_removals = filter_by_id || filter_by_tag || filter_by_msg;
 
         for (position, spec) in rule.variables.iter().enumerate() {
             // An exclusion reduces the count, which is what a rule like
@@ -2125,9 +2140,12 @@ impl Transaction {
             // An exclusion names one variable, so it can only take values of
             // a target with that variable: the others are not filtered.
             let filter_targets = rule_has_removals
-                && self
-                    .controls
-                    .removes_from_variable(rule.id.as_deref(), rule.tags(), spec);
+                && self.controls.removes_from_variable(
+                    owner.id.as_deref(),
+                    owner.tags(),
+                    owner_msg,
+                    spec,
+                );
             let cacheable = chain != 0 && super::values::holds_request_data(spec.name);
             // A rule that no value of the target can match, by what the
             // values hold together, passes over the whole target: its
@@ -2157,20 +2175,9 @@ impl Transaction {
                 }
             }
             let each = |name: ResolvedName<'_>, value: Cow<'_, str>| {
-                if filter_targets {
-                    // Rendered only for a target a `ctl:` exclusion can concern.
-                    let name = &name.rendered();
-                    let removed_by_id = filter_by_id
-                        && self
-                            .controls
-                            .is_target_removed(rule.id.as_deref(), spec, name);
-                    let removed_by_tag = filter_by_tag
-                        && self
-                            .controls
-                            .is_target_removed_by_tag(rule.tags(), spec, name);
-                    if removed_by_id || removed_by_tag {
-                        return;
-                    }
+                // Rendered only for a target a `ctl:` exclusion can concern.
+                if filter_targets && self.removes_value(owner, spec, &name.rendered()) {
+                    return;
                 }
                 if spec.count_mode {
                     count += 1;
@@ -2211,6 +2218,40 @@ impl Transaction {
         }
 
         Ok(())
+    }
+
+    /// Whether a `ctl:` target removal by the id, a tag or the message of
+    /// `owner` (a rule, or the starter of the chain a link is in) takes the
+    /// value named `name` of target `spec`.
+    #[inline(never)]
+    fn removes_value(&self, owner: &CompiledRule, spec: &VariableSpec, name: &str) -> bool {
+        let controls = &self.controls;
+        controls.is_target_removed(owner.id.as_deref(), spec, name)
+            || controls.may_remove_targets_by_tag(owner.tag_bloom)
+                && controls.is_target_removed_by_tag(owner.tags(), spec, name)
+            || controls.is_target_removed_by_msg(owner.metadata.msg.as_deref(), spec, name)
+    }
+
+    /// Apply a `ctl:` action. v3's `ctl:requestBodyProcessor` sets
+    /// REQBODY_PROCESSOR at once, so later phase-1 rules see the choice. A
+    /// body setting changes only before its body is read, as Coraza takes
+    /// it: the request's in phase 1, the response's up to phase 3.
+    fn apply_control(&mut self, directive: CtlDirective) {
+        let too_late = match directive {
+            CtlDirective::RequestBodyLimit(_) => self.phase > Phase::RequestHeaders,
+            CtlDirective::ResponseBodyAccess(_) | CtlDirective::ResponseBodyLimit(_) => {
+                self.phase > Phase::ResponseHeaders
+            }
+            _ => false,
+        };
+        if too_late {
+            tracing::debug!(?directive, "a body ctl: after its body was read is ignored");
+            return;
+        }
+        if let CtlDirective::RequestBodyProcessor(processor) = &directive {
+            self.request.body_processor = processor.to_string();
+        }
+        self.controls.apply(directive);
     }
 
     /// Add to `ARGS_PATH` what `@restpath` found in the rule just run. The

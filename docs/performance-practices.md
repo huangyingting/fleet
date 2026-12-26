@@ -168,7 +168,22 @@ timings lie.
    on a match, a byte compare for the common case (`tx`), borrowing instead
    of cloning, and recording state only where it is read brought the batch
    back below where it started.
-9. **Lay out an automaton for where it spends its time.** The WAF's
+9. **Watch what a hot closure captures.** Adding `ctl:` removals by
+   message to the WAF cost 1–2% per request though no request used them.
+   The cost had two parts:
+   - The closure the resolver is handed for every target grew three
+     captures, and moving it became a `memcpy` call per target.
+   - A larger per-transaction struct shifted glibc's allocation paths.
+
+   The fix:
+   - Capture one reference and call an `#[inline(never)]` helper on the
+     rare path.
+   - Box the rarely used state.
+   - Gate the checks on two flags set when a removal is applied.
+
+   Measure the allocator's share apart: callgrind totals that exclude
+   `malloc`/`free` separate the code's cost from the heap's state.
+10. **Lay out an automaton for where it spends its time.** The WAF's
    multi-literal matcher (`wafi_common::multi_literal`) replaced
    aho-corasick at 1.5–2.2× its speed:
    - A full DFA with premultiplied state ids and the matching states

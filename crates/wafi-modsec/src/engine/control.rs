@@ -95,6 +95,25 @@ pub enum CtlDirective {
         /// Target to drop from those rules, e.g. `REQUEST_FILENAME`.
         target: String,
     },
+    /// `ctl:ruleRemoveByMsg=MSG` (rules whose `msg` is exactly MSG, as
+    /// written, macros unexpanded)
+    RuleRemoveByMsg(String),
+    /// `ctl:ruleRemoveTargetByMsg=MSG;TARGET`
+    RuleRemoveTargetByMsg {
+        /// Message of the rules the exclusion applies to.
+        msg: String,
+        /// Target to drop from those rules.
+        target: String,
+    },
+    /// `ctl:requestBodyLimit=BYTES` (Coraza), before the body is read.
+    RequestBodyLimit(usize),
+    /// `ctl:responseBodyAccess=On|Off` (Coraza), before the response body.
+    ResponseBodyAccess(bool),
+    /// `ctl:responseBodyLimit=BYTES` (Coraza), before the response body.
+    ResponseBodyLimit(usize),
+    /// `ctl:forceResponseBodyVariable=On|Off` (Coraza): the response body is
+    /// inspected whatever its media type.
+    ForceResponseBodyVariable(bool),
     /// `ctl:requestBodyAccess=On|Off`
     RequestBodyAccess(bool),
     /// `ctl:requestBodyProcessor=URLENCODED|MULTIPART|JSON|XML`
@@ -192,6 +211,54 @@ impl CtlDirective {
                      xss-perf-disable;REQUEST_FILENAME",
                 ),
             },
+
+            "ruleremovebymsg" if !value.is_empty() => {
+                CtlDirective::RuleRemoveByMsg(value.to_string())
+            }
+            "ruleremovebymsg" => {
+                CtlDirective::unsupported(directive, value, "ruleRemoveByMsg expects a message")
+            }
+            // A message may hold `;`: the target follows the last one.
+            "ruleremovetargetbymsg" => match value.rsplit_once(';') {
+                Some((msg, target)) if !msg.is_empty() && !target.is_empty() => {
+                    CtlDirective::RuleRemoveTargetByMsg {
+                        msg: msg.to_string(),
+                        target: target.to_string(),
+                    }
+                }
+                _ => CtlDirective::unsupported(
+                    directive,
+                    value,
+                    "ruleRemoveTargetByMsg expects MSG;TARGET",
+                ),
+            },
+            // Zero is refused: a limit of 0 means none to the body buffer.
+            "requestbodylimit" | "responsebodylimit" => match value.trim().parse::<usize>() {
+                Ok(limit) if limit > 0 => {
+                    if directive.eq_ignore_ascii_case("requestBodyLimit") {
+                        CtlDirective::RequestBodyLimit(limit)
+                    } else {
+                        CtlDirective::ResponseBodyLimit(limit)
+                    }
+                }
+                _ => CtlDirective::unsupported(
+                    directive,
+                    value,
+                    "a body limit is a number of bytes above 0",
+                ),
+            },
+            "responsebodyaccess" | "forceresponsebodyvariable" => {
+                match value.to_ascii_lowercase().as_str() {
+                    on @ ("on" | "off") => {
+                        if directive.eq_ignore_ascii_case("responseBodyAccess") {
+                            CtlDirective::ResponseBodyAccess(on == "on")
+                        } else {
+                            CtlDirective::ForceResponseBodyVariable(on == "on")
+                        }
+                    }
+                    _ => CtlDirective::unsupported(directive, value, "expects On or Off"),
+                }
+            }
 
             "requestbodyaccess" => match value.to_ascii_lowercase().as_str() {
                 "on" => CtlDirective::RequestBodyAccess(true),
@@ -321,6 +388,14 @@ pub struct TransactionControls {
     /// `ctl:ruleRemoveTargetByTag`. Parsed once for the same reason as
     /// `removed_targets`; the text is kept to recognise a repeat.
     removed_targets_by_tag: Vec<(String, String, VariableSpec)>,
+    /// The controls Coraza adds, rarely used: allocated by the first, so
+    /// a transaction without them stays as small as it was.
+    more: Option<Box<MoreControls>>,
+    /// Whether any `ctl:` removed rules (by id, tag or message), and any
+    /// removed targets: most transactions do neither, and pay one test per
+    /// rule for both.
+    removes_rules: bool,
+    removes_targets: bool,
     request_body_access: Option<bool>,
     request_body_processor: Option<String>,
     force_request_body_variable: Option<bool>,
@@ -332,6 +407,20 @@ pub struct TransactionControls {
     /// `removed_targets_by_tag`.
     removed_tags_bloom: u64,
     target_tags_bloom: u64,
+}
+
+/// The `ctl:` state of [`TransactionControls`] that Coraza adds.
+#[derive(Debug, Default, Clone)]
+struct MoreControls {
+    /// Messages named by `ctl:ruleRemoveByMsg`.
+    removed_msgs: Vec<String>,
+    /// `(msg, target as written, parsed target)` from
+    /// `ctl:ruleRemoveTargetByMsg`.
+    removed_targets_by_msg: Vec<(String, String, VariableSpec)>,
+    request_body_limit: Option<usize>,
+    response_body_access: Option<bool>,
+    response_body_limit: Option<usize>,
+    force_response_body_variable: Option<bool>,
 }
 
 /// A bit for `tag`, of 64, from a hash of it. A rule's tags give it a word
@@ -375,6 +464,15 @@ impl TransactionControls {
     /// removals accumulate, since `ctl:ruleRemoveById` is additive in
     /// ModSecurity.
     pub fn apply(&mut self, directive: CtlDirective) {
+        match &directive {
+            CtlDirective::RuleRemoveById(_)
+            | CtlDirective::RuleRemoveByTag(_)
+            | CtlDirective::RuleRemoveByMsg(_) => self.removes_rules = true,
+            CtlDirective::RuleRemoveTargetById { .. }
+            | CtlDirective::RuleRemoveTargetByTag { .. }
+            | CtlDirective::RuleRemoveTargetByMsg { .. } => self.removes_targets = true,
+            _ => {}
+        }
         match directive {
             CtlDirective::AuditEngine(mode) => self.audit_engine = Some(mode),
             CtlDirective::AuditLogParts { add, parts } => self.audit_parts.push((add, parts)),
@@ -405,6 +503,40 @@ impl TransactionControls {
                     self.target_tags_bloom |= tag_bloom(&tag);
                     self.removed_targets_by_tag.push((tag, target, spec));
                 }
+            }
+            CtlDirective::RuleRemoveByMsg(msg) => {
+                let more = self.more.get_or_insert_default();
+                if !more.removed_msgs.contains(&msg) {
+                    more.removed_msgs.push(msg);
+                }
+            }
+            CtlDirective::RuleRemoveTargetByMsg { msg, target } => {
+                let duplicate = self.more.as_ref().is_some_and(|more| {
+                    more.removed_targets_by_msg
+                        .iter()
+                        .any(|(m, raw, _)| *m == msg && *raw == target)
+                });
+                if duplicate {
+                    return;
+                }
+                if let Some(spec) = self.parse_target("ruleRemoveTargetByMsg", &msg, &target) {
+                    let more = self.more.get_or_insert_default();
+                    more.removed_targets_by_msg.push((msg, target, spec));
+                }
+            }
+            CtlDirective::RequestBodyLimit(limit) => {
+                self.more.get_or_insert_default().request_body_limit = Some(limit)
+            }
+            CtlDirective::ResponseBodyAccess(on) => {
+                self.more.get_or_insert_default().response_body_access = Some(on)
+            }
+            CtlDirective::ResponseBodyLimit(limit) => {
+                self.more.get_or_insert_default().response_body_limit = Some(limit)
+            }
+            CtlDirective::ForceResponseBodyVariable(on) => {
+                self.more
+                    .get_or_insert_default()
+                    .force_response_body_variable = Some(on)
             }
             CtlDirective::RequestBodyAccess(on) => self.request_body_access = Some(on),
             CtlDirective::RequestBodyProcessor(p) => self.request_body_processor = Some(p),
@@ -479,9 +611,74 @@ impl TransactionControls {
         id_number: Option<u64>,
         tag_bloom: u64,
         tags: impl IntoIterator<Item = &'a str>,
+        msg: Option<&str>,
     ) -> bool {
         id_number.is_some_and(|id| self.removed_rules.iter().any(|r| r.holds(id)))
             || self.removed_tags_bloom & tag_bloom != 0 && self.is_rule_removed_by_tag(tags)
+            || self.more.as_ref().is_some_and(|more| {
+                msg.is_some_and(|msg| more.removed_msgs.iter().any(|m| m == msg))
+            })
+    }
+
+    /// Whether any `ctl:` removed rules from this transaction.
+    #[inline]
+    pub(crate) fn removes_rules(&self) -> bool {
+        self.removes_rules
+    }
+
+    /// Whether any `ctl:` removed targets from rules of this transaction.
+    #[inline]
+    pub(crate) fn removes_targets(&self) -> bool {
+        self.removes_targets
+    }
+
+    /// Whether a `ctl:ruleRemoveTargetByMsg` applies to a rule with `msg`.
+    #[inline]
+    pub(crate) fn has_msg_target_removals(&self, msg: Option<&str>) -> bool {
+        self.more.as_ref().is_some_and(|more| {
+            msg.is_some_and(|msg| more.removed_targets_by_msg.iter().any(|(m, _, _)| m == msg))
+        })
+    }
+
+    /// Whether one resolved value was excluded from a rule with `msg` by
+    /// `ctl:ruleRemoveTargetByMsg`.
+    pub(crate) fn is_target_removed_by_msg(
+        &self,
+        msg: Option<&str>,
+        var: &VariableSpec,
+        resolved_name: &str,
+    ) -> bool {
+        let (Some(msg), Some(more)) = (msg, self.more.as_ref()) else {
+            return false;
+        };
+        more.removed_targets_by_msg
+            .iter()
+            .any(|(m, _, target)| m == msg && target_matches_resolved(var, target, resolved_name))
+    }
+
+    /// `ctl:requestBodyLimit`, if a rule set it.
+    pub(crate) fn request_body_limit(&self) -> Option<usize> {
+        self.more.as_ref()?.request_body_limit
+    }
+
+    /// `ctl:responseBodyLimit`, if a rule set it.
+    pub(crate) fn response_body_limit(&self) -> Option<usize> {
+        self.more.as_ref()?.response_body_limit
+    }
+
+    /// `ctl:responseBodyAccess` if a rule set it, else `default`.
+    pub(crate) fn response_body_access_with_default(&self, default: bool) -> bool {
+        self.more
+            .as_ref()
+            .and_then(|more| more.response_body_access)
+            .unwrap_or(default)
+    }
+
+    /// `ctl:forceResponseBodyVariable`, if a rule set it on.
+    pub(crate) fn force_response_body_variable(&self) -> bool {
+        self.more
+            .as_ref()
+            .is_some_and(|more| more.force_response_body_variable == Some(true))
     }
 
     /// Whether a `ctl:ruleRemoveTargetByTag` may concern a rule whose tags
@@ -563,6 +760,7 @@ impl TransactionControls {
         &self,
         rule_id: Option<&str>,
         rule_tags: T,
+        msg: Option<&str>,
         var: &VariableSpec,
     ) -> bool
     where
@@ -575,6 +773,11 @@ impl TransactionControls {
                 .removed_targets_by_tag
                 .iter()
                 .any(|(tag, _, target)| target.name == var.name && has_tag(rule_tags.clone(), tag))
+            || self.more.as_ref().is_some_and(|more| {
+                more.removed_targets_by_msg
+                    .iter()
+                    .any(|(m, _, target)| target.name == var.name && Some(m.as_str()) == msg)
+            })
     }
 
     /// Whether any target exclusion applies to this rule.
@@ -678,9 +881,11 @@ fn target_matches_resolved(var: &VariableSpec, target: &VariableSpec, resolved_n
                 key == wanted.as_str()
             }
         }
-        // A regex selection in a ctl: target is not something ModSecurity
-        // accepts here; refuse rather than guess.
-        Some(Selection::Regex(_)) => false,
+        // A key matched by a regular expression, as Coraza takes it (v3 takes
+        // none): read as a rule's own regex selection reads keys.
+        Some(Selection::Regex(re)) => resolved_name
+            .split_once(':')
+            .is_some_and(|(_, key)| re.is_match(key)),
     }
 }
 

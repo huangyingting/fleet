@@ -55,7 +55,7 @@ impl InitialState {
             // A rule that does not match does nothing, whatever its actions.
             matches.clear();
             if scratch
-                .evaluate_rule(rule, None, &mut matches, &mut values)
+                .evaluate_rule(rule, rule, None, &mut matches, &mut values)
                 .is_err()
             {
                 break;
