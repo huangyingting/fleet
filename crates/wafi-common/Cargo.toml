@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# JSON Schema `pattern`s (linear time); in-house replacement planned.
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true

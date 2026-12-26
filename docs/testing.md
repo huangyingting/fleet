@@ -27,7 +27,7 @@ tests don't think of.
 
 | Suite | Code under test | Variable | Where |
 | --- | --- | --- | --- |
-| JSON-Schema-Test-Suite, required and optional | JSON Schema validator | `WAFI_TEST_JSON_SCHEMA` | `crates/wafi-core/src/json_schema/mod.rs` |
+| JSON-Schema-Test-Suite, required and optional | JSON Schema validator | `WAFI_TEST_JSON_SCHEMA` | `crates/wafi-common/src/json_schema/mod.rs` |
 | Unicode 18 data: IdnaTestV2, NormalizationTest, GraphemeBreakTest | IDNA, NFC, grapheme segmentation | `WAFI_TEST_UCD` | `crates/wafi-common/src/{idna,unicode}.rs`, `crates/wafi-guard/src/tokenizer/graphemes.rs` |
 | PyTorch outputs of the model; Hugging Face tokenizer ids | the classifier and its tokenizer | `WAFI_TEST_GUARD_MODEL` | `crates/wafi-guard/tests/{reference,tokenizer}.rs` |
 | OWASP CRS regression corpus (5463 cases) | the WAF engine with CRS | — | `scripts/crs-conformance.sh` (in CI) |

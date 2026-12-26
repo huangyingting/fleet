@@ -27,7 +27,8 @@ pub mod guard;
 #[cfg(unix)]
 pub mod handoff;
 pub mod http3;
-pub mod json_schema;
+/// Moved to `wafi_common` so the WAF engine can use it (`@validateSchema`).
+pub use wafi_common::json_schema;
 pub mod jws;
 pub mod metrics;
 pub mod origin;

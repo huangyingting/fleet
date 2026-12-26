@@ -1140,7 +1140,7 @@ fn string_run(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
-/// Vector kernels where the CPU has them (`wafi_common::simd`), chosen
+/// Vector kernels where the CPU has them (`crate::simd`), chosen
 /// once; `WAFI_SIMD=portable` keeps to the plain code.
 ///
 /// - The end of a string's plain run: 32 bytes at a time with AVX2
@@ -1182,7 +1182,7 @@ mod scan {
             let mut paths = Vec::new();
             #[cfg(target_arch = "x86_64")]
             {
-                use wafi_common::simd::{Level, allows};
+                use crate::simd::{Level, allows};
                 if allows(Level::X86V3) && is_x86_feature_detected!("avx2") {
                     paths.push(Path::Avx2);
                 }
@@ -1191,7 +1191,7 @@ mod scan {
                 }
             }
             #[cfg(target_arch = "aarch64")]
-            if wafi_common::simd::allows(wafi_common::simd::Level::Neon) {
+            if crate::simd::allows(crate::simd::Level::Neon) {
                 paths.push(Path::Neon);
             }
             paths.push(Path::Portable);

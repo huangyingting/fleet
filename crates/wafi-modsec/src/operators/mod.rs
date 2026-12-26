@@ -8,6 +8,7 @@ mod network;
 mod pattern;
 pub(crate) mod requirements;
 pub(crate) mod restpath;
+mod schema;
 pub(crate) use requirements::{is_dotted, is_token};
 mod traits;
 mod validation;
@@ -89,6 +90,10 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::RestPath => Ok(Arc::new(restpath::RestPathOperator::new(argument)?)),
         OperatorName::ValidateNid => Ok(Arc::new(verify::ValidateNidOperator::new(argument)?)),
         // Placeholder operators - acknowledge but don't match
+        OperatorName::ValidateSchema if schema::JsonSchemaOperator::takes(argument) => {
+            Ok(Arc::new(schema::JsonSchemaOperator::new(argument)?))
+        }
+        // v3's XML Schema and DTD validation is not implemented.
         OperatorName::ValidateHash | OperatorName::ValidateDtd | OperatorName::ValidateSchema => {
             Ok(Arc::new(NoMatchOperator))
         }

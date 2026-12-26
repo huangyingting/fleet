@@ -47,7 +47,8 @@ Suites:
 | Uploads on disk: SecUploadDir, SecUploadKeepFiles, SecTmpSaveUploadedFiles, SecUploadFileLimit, SecUploadFileMode, FILES_TMPNAMES, FILES_TMP_CONTENT, MULTIPART_FILE_LIMIT_EXCEEDED; `@inspectFile` | `863efb3` |
 | A key selector matches regardless of case (v3; it matched exactly); PCRE's octal escapes; cookie values kept as sent (v3); response header values trimmed as request ones | `44b5c61` |
 | Arguments and cookies found under their PHP names; `@pm` phrases that are not ASCII also in lower case; `lowercase`/`uppercase` change `A-Z`/`a-z` only and `removeWhitespace` drops v3's bytes (0xA0, 0xC2); `normalizePathWin` drops directory streams; `skipAfter` to a rule id; a `,` separates rule targets as v3's scanner reads it (`ARGS:a,ARGS:b` was one key) | `4b72d51` |
-| A cookie pair without `=` is also a value | this change |
+| A cookie pair without `=` is also a value | `09d10b0` |
+| Coraza's `@validateSchema` with a JSON Schema; the JSON Schema validator moved to `wafi_common::json_schema` | this change |
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
@@ -85,7 +86,7 @@ and unused (v3 uses it only for its own temporary files).
 
 ### 4. Validation and fuzzy hashing (#104)
 
-- **`@validateSchema`:** v3 validates XML against an XSD; Coraza validates JSON against a JSON Schema. The gateway has a JSON Schema validator (`wafi-core::json_schema`).
+- **`@validateSchema`:** Coraza's JSON Schema form is done: a `.json` operand is a schema file, compiled at load by `wafi_common::json_schema` (drafts 4 to 2020-12, `$ref`s to files, none fetched); a value that is not JSON, repeats a member name, or violates the schema matches. v3's form, an XML Schema (`.xsd`), is not implemented (the operator does not match).
 - **`@validateDTD`:** v3 only.
 - **`@fuzzyHash`:** v3 only (ssdeep).
 - **SecXmlExternalEntity:** not planned. This engine never fetches external entities, and that stays so.

@@ -885,6 +885,8 @@ impl Parser {
                 | OperatorName::IpMatchFromFile
                 | OperatorName::IpMatchF
                 | OperatorName::InspectFile
+                | OperatorName::ValidateSchema
+                | OperatorName::ValidateDtd
         ) {
             return Ok(());
         }

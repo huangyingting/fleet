@@ -133,7 +133,7 @@ scripts/testdata/fetch.sh                                # into ~/wafi-work/test
 WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*'
 WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-common --test 'ext_*'
 WAFI_TEST_JSON_SCHEMA=~/wafi-work/testdata/jsts/JSON-Schema-Test-Suite-main/validation \
-  cargo test --release -p wafi-core --lib json_schema -- --nocapture
+  cargo test --release -p wafi-common --lib json_schema -- --nocapture
 
 # Security-invariant, adversarial-matrix & deterministic-fuzz audit suites (all crates)
 scripts/security-audit-tests.sh

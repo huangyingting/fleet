@@ -11,8 +11,8 @@
 //!   as the specification has it; unknown formats pass, and a format a
 //!   later draft brought (`uuid` in draft 7, `date` in draft 6) is unknown
 //!   to the drafts before it. Host names follow
-//!   IDNA2008 and UTS #46 (`wafi_common::idna`), `regex` is ECMA-262's
-//!   syntax (`wafi_common::ecma_regex`).
+//!   IDNA2008 and UTS #46 (`crate::idna`), `regex` is ECMA-262's
+//!   syntax (`crate::ecma_regex`).
 //! - `pattern` and `patternProperties` use the `regex` crate: matching
 //!   takes linear time whatever the pattern (no ReDoS from a schema), and
 //!   patterns it cannot run (lookaround, backreferences) refuse the
@@ -122,7 +122,7 @@ pub fn file_loader(uri: &str) -> anyhow::Result<Value> {
 /// A URI part with its %XX escapes decoded.
 fn unescape(s: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8(
-        wafi_common::percent::decode(s.as_bytes()).into_owned(),
+        crate::percent::decode(s.as_bytes()).into_owned(),
     )?)
 }
 
@@ -3926,7 +3926,7 @@ fn holds_rare(check: &Check, instance: &Value) -> bool {
                 return true;
             };
             let bytes = if *base64 {
-                match wafi_common::base64::decode(s) {
+                match crate::base64::decode(s) {
                     Ok(b) => std::borrow::Cow::Owned(b),
                     Err(_) => return false,
                 }
@@ -4013,7 +4013,7 @@ fn explain(check: &Check, instance: &Value, ctx: &mut Ctx<'_>) {
             format!("{} does not match {:?}", short(instance), re.as_str())
         }),
         (Check::Content { base64, .. }, Value::String(s)) => {
-            if *base64 && wafi_common::base64::decode(s).is_err() {
+            if *base64 && crate::base64::decode(s).is_err() {
                 ctx.fail(report, &|| format!("{} is not base64", short(instance)));
             } else {
                 ctx.fail(report, &|| {
@@ -4056,8 +4056,8 @@ mod formats {
             Format::Date => date(s),
             Format::Time => time(s),
             Format::Email => email(s),
-            Format::Hostname { idna } => wafi_common::idna::hostname(s, *idna),
-            Format::IdnHostname => wafi_common::idna::idn_hostname(s),
+            Format::Hostname { idna } => crate::idna::hostname(s, *idna),
+            Format::IdnHostname => crate::idna::idn_hostname(s),
             Format::Ipv4 => ipv4(s),
             Format::Ipv6 => s.parse::<std::net::Ipv6Addr>().is_ok() && !s.contains('%'),
             Format::Uri => uri(s, true),
@@ -4069,13 +4069,13 @@ mod formats {
             // is an internationalized host name.
             Format::IdnEmail => match s.rsplit_once('@') {
                 Some((local, domain)) if !domain.starts_with('[') => {
-                    email(&format!("{}@a", ascii(local))) && wafi_common::idna::idn_hostname(domain)
+                    email(&format!("{}@a", ascii(local))) && crate::idna::idn_hostname(domain)
                 }
                 _ => email(&ascii(s)),
             },
             Format::UriTemplate => uri_template(s),
             Format::Uuid => uuid(s),
-            Format::Regex => wafi_common::ecma_regex::is_valid(s),
+            Format::Regex => crate::ecma_regex::is_valid(s),
             Format::JsonPointer => json_pointer(s),
             Format::RelativeJsonPointer => relative_json_pointer(s),
             Format::Duration => duration(s),
@@ -4208,7 +4208,7 @@ mod formats {
                 Some(_) => literal[5..].parse::<std::net::Ipv6Addr>().is_ok(),
                 None => ipv4(literal),
             },
-            None => wafi_common::idna::hostname(domain, true),
+            None => crate::idna::hostname(domain, true),
         }
     }
 
