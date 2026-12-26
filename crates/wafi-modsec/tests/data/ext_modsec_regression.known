@@ -38,8 +38,9 @@ modsecurity	issue-1943.json	1	deviation	block without SecDefaultAction denies (v
 modsecurity	issue-2099.json	3	deviation	drop answers 444 (v3.0.14 runner expected 403)
 modsecurity	misc-escaped-quote-after-macro-expansion.json	3	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	operator-negation-blank.json	3	low	configuration errors v3 reports are not reported (or valid ones refused)
-modsecurity	operator-rx.json	5	low	@rx: macro-expanded patterns, MSC_PCRE_* and block without SecDefaultAction
-modsecurity	operator-verify-pcre-limits.json	7	deviation	no PCRE match limits: the regex engine runs in linear time; MSC_PCRE_* never set
+modsecurity	operator-rx.json	6	deviation	@rx: regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_* stay 0; macro-expanded patterns; block without SecDefaultAction
+modsecurity	operator-rxGlobal.json	2	deviation	regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_LIMITS_EXCEEDED stays 0; PCRE-only syntax (\K, look-around, backreferences) is refused at load
+modsecurity	operator-verify-pcre-limits.json	9	deviation	regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_LIMITS_EXCEEDED stays 0; PCRE-only syntax (\K, look-around, backreferences) is refused at load
 modsecurity	request-body-parser-argument-budget.json	1	low	XML namespace declarations are not ARGS here (SecParseXmlIntoArgs), so they are not charged
 modsecurity	request-body-parser-multipart-arguments-limit.json	1	low	SecArgumentsLimit / NoFilesLimit not applied to multipart fields, JSON or part headers
 modsecurity	request-body-parser-multipart-files-tmpnames.json	6	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
@@ -50,14 +51,11 @@ modsecurity	request-body-parser-xml-args-entities.json	1	low	XML (SecParseXmlInt
 modsecurity	request-body-parser-xml-internal-subset.json	2	deviation	an undeclared entity with an external DTD identifier is a body error with SecParseXmlIntoArgs Off too (v3 drops its text silently)
 modsecurity	rule-920120.json	1	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
 modsecurity	transformation-normalise-path.json	4	deviation	multiMatch: setvar and logging run once, for the first stage that matches; v3 runs them for every matching stage (v3-compatibility.md)
-modsecurity	variable-HIGHEST_SEVERITY.json	2	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	variable-MULTIPART_INVALID_HEADER_FOLDING.json	1	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
 modsecurity	variable-REQUEST_HEADERS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	variable-REQUEST_HEADERS_NAMES.json	6	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
-modsecurity	variable-RESPONSE_CONTENT_LENGTH.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	variable-RESPONSE_HEADERS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	variable-RESPONSE_HEADERS_NAMES.json	3	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
-modsecurity	variable-RESPONSE_PROTOCOL.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	variable-STATUS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	variable-UNIQUE_ID.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	variable-XML.json	1	low	JSON depth directive, empty XML, response body access, nested Include paths, non-UTF-8 phrase files, XPath
@@ -78,18 +76,15 @@ modsecurity-v3.0.14	issue-1960.json	1	deviation	a quoted string the rule file ne
 modsecurity-v3.0.14	issue-1941.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	issue-1943.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
 modsecurity-v3.0.14	issue-2099.json	3	deviation	drop answers 444 (v3.0.14 runner expected 403)
-modsecurity-v3.0.14	operator-rx.json	2	low	@rx: macro-expanded patterns, MSC_PCRE_* and block without SecDefaultAction
+modsecurity-v3.0.14	operator-rx.json	4	deviation	@rx: regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_* stay 0; macro-expanded patterns; block without SecDefaultAction
 modsecurity-v3.0.14	request-body-parser-multipart.json	2	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
 modsecurity-v3.0.14	rule-920120.json	1	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
 modsecurity-v3.0.14	variable-FULL_REQUEST_LENGTH.json	1	deviation	FULL_REQUEST is laid out as v3.0.19 lays it out (a blank line after the request line), so v3.0.14's length differs
-modsecurity-v3.0.14	variable-HIGHEST_SEVERITY.json	2	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	variable-MULTIPART_INVALID_HEADER_FOLDING.json	1	low	multipart strictness flags (C-D syntax, quoting, boundaries, charsets) not set; they matter only with MULTIPART_STRICT_ERROR/REQBODY_ERROR rules
 modsecurity-v3.0.14	variable-REQUEST_HEADERS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	variable-REQUEST_HEADERS_NAMES.json	6	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
-modsecurity-v3.0.14	variable-RESPONSE_CONTENT_LENGTH.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	variable-RESPONSE_HEADERS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	variable-RESPONSE_HEADERS_NAMES.json	3	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
-modsecurity-v3.0.14	variable-RESPONSE_PROTOCOL.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	variable-STATUS.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	variable-UNIQUE_ID.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	variable-XML.json	1	low	JSON depth directive, empty XML, response body access, nested Include paths, non-UTF-8 phrase files, XPath

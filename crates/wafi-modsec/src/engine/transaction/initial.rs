@@ -147,6 +147,9 @@ fn acts_on_tx(rule: &CompiledRule) -> bool {
     let on_match = &rule.on_match;
     let only_tx = operand_macro::reads_only_tx;
     on_match.control_ops.is_empty()
+        && on_match.env_ops.is_empty()
+        // HIGHEST_SEVERITY is transaction state too.
+        && rule.metadata.severity.is_none()
         && rule.full_match_setvars.is_empty()
         && on_match.flow == FlowOutcome::Continue
         && matches!(on_match.disruptive, None | Some(DisruptiveOutcome::Pass))

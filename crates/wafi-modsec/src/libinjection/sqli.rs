@@ -136,24 +136,52 @@ pub fn detect_sqli_bytes(input: &[u8]) -> DetectionResult {
 }
 
 /// `strchr(set, ch) != NULL`: the terminating NUL is part of every set.
-fn in_set(set: &[u8], ch: u8) -> bool {
-    ch == 0 || set.contains(&ch)
+/// A set of bytes for `strlenspn` and `strlencspn`: a table, so a byte is
+/// one load (a `contains` over the set was a search per byte, its speed at
+/// the mercy of how the compiler inlined it). NUL is always a member, as
+/// C's `strchr` finds a string's terminator.
+struct ByteSet([bool; 256]);
+
+impl ByteSet {
+    const fn new(bytes: &[u8]) -> Self {
+        let mut table = [false; 256];
+        table[0] = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            table[bytes[i] as usize] = true;
+            i += 1;
+        }
+        Self(table)
+    }
+
+    #[inline]
+    fn has(&self, byte: u8) -> bool {
+        self.0[byte as usize]
+    }
 }
 
+/// What ends a bare word.
+const WORD_END: ByteSet = ByteSet::new(b" []{}<>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r\"\xa0");
+/// What ends a variable name.
+const VARIABLE_END: ByteSet = ByteSet::new(b" <>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r'`\"");
+const WHITE: ByteSet = ByteSet::new(b" \t\n\x0b\x0c\r\xa0");
+const BINARY_DIGITS: ByteSet = ByteSet::new(b"01");
+const HEX_DIGITS: ByteSet = ByteSet::new(b"0123456789ABCDEFabcdef");
+const MONEY: ByteSet = ByteSet::new(b"0123456789.,");
+const LETTERS: ByteSet = ByteSet::new(b"abcdefghjiklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+
 /// `strlenspn`: length of the prefix made only of bytes in `accept`.
-fn strlenspn(s: &[u8], accept: &[u8]) -> usize {
-    s.iter()
-        .position(|&c| !in_set(accept, c))
-        .unwrap_or(s.len())
+fn strlenspn(s: &[u8], accept: &ByteSet) -> usize {
+    s.iter().position(|&c| !accept.has(c)).unwrap_or(s.len())
 }
 
 /// `strlencspn`: length of the prefix made only of bytes not in `reject`.
-fn strlencspn(s: &[u8], reject: &[u8]) -> usize {
-    s.iter().position(|&c| in_set(reject, c)).unwrap_or(s.len())
+fn strlencspn(s: &[u8], reject: &ByteSet) -> usize {
+    s.iter().position(|&c| reject.has(c)).unwrap_or(s.len())
 }
 
 fn char_is_white(ch: u8) -> bool {
-    in_set(b" \t\n\x0b\x0c\r\xa0", ch)
+    WHITE.has(ch)
 }
 
 /// `memchr2`: position of the two-byte sequence `c0 c1` in `hay`.
@@ -669,7 +697,7 @@ impl<'a> State<'a> {
     }
 
     /// b'0101' and x'ABCD' literals.
-    fn parse_radix_string(&mut self, digits: &[u8]) -> usize {
+    fn parse_radix_string(&mut self, digits: &ByteSet) -> usize {
         let s = self.s;
         let slen = s.len();
         let pos = self.pos;
@@ -685,11 +713,11 @@ impl<'a> State<'a> {
     }
 
     fn parse_bstring(&mut self) -> usize {
-        self.parse_radix_string(b"01")
+        self.parse_radix_string(&BINARY_DIGITS)
     }
 
     fn parse_xstring(&mut self) -> usize {
-        self.parse_radix_string(b"0123456789ABCDEFabcdef")
+        self.parse_radix_string(&HEX_DIGITS)
     }
 
     /// SQL Server [bracket words].
@@ -712,10 +740,7 @@ impl<'a> State<'a> {
     fn parse_word(&mut self) -> usize {
         let s = self.s;
         let pos = self.pos;
-        let wlen = strlencspn(
-            &s[pos..],
-            b" []{}<>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r\"\xa0",
-        );
+        let wlen = strlencspn(&s[pos..], &WORD_END);
         self.cur().assign(TYPE_BAREWORD, pos, wlen, &s[pos..]);
 
         // "SELECT.1" or SELECT`column`: split at a '.' or '`' that follows a
@@ -783,7 +808,7 @@ impl<'a> State<'a> {
             }
         }
 
-        let xlen = strlencspn(&s[pos..], b" <>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r'`\"");
+        let xlen = strlencspn(&s[pos..], &VARIABLE_END);
         self.cur().assign(TYPE_VARIABLE, pos, xlen, &s[pos..]);
         pos + xlen
     }
@@ -799,7 +824,7 @@ impl<'a> State<'a> {
         }
 
         // $1,000.00 or $1.000,00
-        let xlen = strlenspn(&s[pos + 1..], b"0123456789.,");
+        let xlen = strlenspn(&s[pos + 1..], &MONEY);
         if xlen == 0 {
             if s[pos + 1] == b'$' {
                 // $$ ... $$ string
@@ -820,10 +845,7 @@ impl<'a> State<'a> {
                 };
             }
             // Maybe a PostgreSQL $tag$ ... $tag$ string.
-            let xlen = strlenspn(
-                &s[pos + 1..],
-                b"abcdefghjiklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-            );
+            let xlen = strlenspn(&s[pos + 1..], &LETTERS);
             if xlen == 0 || pos + xlen + 1 == slen || s[pos + xlen + 1] != b'$' {
                 self.cur().assign_char(TYPE_BAREWORD, pos, b'$');
                 return pos + 1;
@@ -860,9 +882,9 @@ impl<'a> State<'a> {
         let mut pos = self.pos;
 
         if s[pos] == b'0' && pos + 1 < slen {
-            let digits: Option<&[u8]> = match s[pos + 1] {
-                b'X' | b'x' => Some(b"0123456789ABCDEFabcdef"),
-                b'B' | b'b' => Some(b"01"),
+            let digits: Option<&ByteSet> = match s[pos + 1] {
+                b'X' | b'x' => Some(&HEX_DIGITS),
+                b'B' | b'b' => Some(&BINARY_DIGITS),
                 _ => None,
             };
             if let Some(digits) = digits {

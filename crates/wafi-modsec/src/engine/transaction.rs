@@ -30,7 +30,7 @@ use crate::parser::{
 use crate::transformations::TransformationPipeline;
 use crate::variables::{
     since_epoch, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
-    TxCollection, VariableResolver, CAPTURE_KEYS,
+    RuleContext, TransactionVars, TxCollection, VariableResolver, CAPTURE_KEYS,
 };
 
 fn is_media_type_char(b: u8) -> bool {
@@ -190,6 +190,14 @@ pub struct Transaction {
     messages: Records<MessageRecord>,
     /// Regex captures from last match.
     captures: Vec<String>,
+    /// ENV (what `setenv` set) and HIGHEST_SEVERITY.
+    vars: TransactionVars,
+    /// The rule being evaluated, or acting for its chain (`RULE`,
+    /// `%{rule.id}`).
+    running_rule: Option<RuleAt>,
+    /// A rule's `msg` or `logdata` is being expanded for `%{rule.msg}`:
+    /// a macro in it naming them again expands to the text as written.
+    expanding_rule_text: std::cell::Cell<bool>,
     /// Per-transaction `ctl:` overrides.
     controls: TransactionControls,
     /// Every variable that caused a rule to match, in order.
@@ -389,6 +397,9 @@ impl Transaction {
             matched_vars: Vec::new(),
             messages: Records::default(),
             captures: Vec::new(),
+            vars: TransactionVars::default(),
+            running_rule: None,
+            expanding_rule_text: std::cell::Cell::new(false),
             controls: TransactionControls::default(),
             matched_data: MatchDataLog::default(),
             setvar_effects: Vec::new(),
@@ -784,6 +795,36 @@ impl Transaction {
         Ok(())
     }
 
+    /// Whether the response body is inspected: SecResponseBodyAccess, and
+    /// a media type SecResponseBodyMimeType lists (or none listed, or one
+    /// that cannot be told: several Content-Types, or one not UTF-8).
+    fn inspects_response_body(&self) -> bool {
+        let config = self.ruleset.body_config();
+        let mime_allowed = config.response_mime_types.is_empty()
+            || self.response.has_invalid_content_type
+            || self.response.content_types.len() > 1
+            || self.response.content_types.iter().any(|ct| {
+                if has_unquoted_comma(ct) {
+                    return true;
+                }
+                let media = media_type_essence(ct);
+                config
+                    .response_mime_types
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&media))
+            })
+            || (self.response.content_types.is_empty()
+                && !self.response.content_type.is_empty()
+                && (has_unquoted_comma(&self.response.content_type) || {
+                    let media = media_type_essence(&self.response.content_type);
+                    config
+                        .response_mime_types
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&media))
+                }));
+        config.response_access && mime_allowed
+    }
+
     fn append_limited_body(&mut self, data: &[u8], request: bool) {
         use super::body::BodyLimitAction;
         let config = self.ruleset.body_config();
@@ -802,29 +843,7 @@ impl Transaction {
                 Phase::RequestBody,
             )
         } else {
-            let mime_allowed = config.response_mime_types.is_empty()
-                || self.response.has_invalid_content_type
-                || self.response.content_types.len() > 1
-                || self.response.content_types.iter().any(|ct| {
-                    if has_unquoted_comma(ct) {
-                        return true;
-                    }
-                    let media = media_type_essence(ct);
-                    config
-                        .response_mime_types
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&media))
-                })
-                || (self.response.content_types.is_empty()
-                    && !self.response.content_type.is_empty()
-                    && (has_unquoted_comma(&self.response.content_type) || {
-                        let media = media_type_essence(&self.response.content_type);
-                        config
-                            .response_mime_types
-                            .iter()
-                            .any(|t| t.eq_ignore_ascii_case(&media))
-                    }));
-            if !config.response_access || !mime_allowed {
+            if !self.inspects_response_body() {
                 return;
             }
             (
@@ -868,6 +887,10 @@ impl Transaction {
     /// Process response body (Phase 4).
     pub fn process_response_body(&mut self) -> Result<()> {
         self.phase = Phase::ResponseBody;
+        // RESPONSE_CONTENT_LENGTH is the inspected body's, as v3 sets it.
+        self.response.inspected_length = self
+            .inspects_response_body()
+            .then_some(self.response.body.len());
         self.run_phase(Phase::ResponseBody)?;
         Ok(())
     }
@@ -1143,7 +1166,15 @@ impl Transaction {
                             && self.controls.has_tag_target_removals(rule.tags()))
                 });
             if comparison.is_none() && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths)) {
+                // `%{rule.*}` in the operator's argument names this rule; a
+                // match records the acting rule itself (below).
+                if rule.operand_has_macro {
+                    self.running_rule = Some(RuleAt { phase, index: idx });
+                }
                 self.evaluate_rule(rule, plan, &mut matches, values)?;
+                if rule.operand_has_macro && self.vars.regex_error.get() {
+                    self.tx.set_str("MSC_PCRE_ERROR", "1".to_string());
+                }
             }
             let prepared = comparison.and_then(|comparison| comparison.record.as_ref());
             let matched = prepared.is_some() || !matches.is_empty();
@@ -1241,6 +1272,10 @@ impl Transaction {
                     if capture {
                         self.store_captures(whole, &m.captures);
                     }
+                    if !on_match.setvar_ops.is_empty() {
+                        // `%{rule.*}` in a setvar names this rule.
+                        self.running_rule = Some(RuleAt { phase, index: idx });
+                    }
                     for op in &on_match.setvar_ops {
                         self.apply_setvar(op, link_rule_id);
                     }
@@ -1290,6 +1325,7 @@ impl Transaction {
                 if record_id && acting_rule.id.is_some() {
                     self.matched_rules.push(acting_at, &self.ruleset);
                 }
+                self.after_full_match(acting_at, acting_rule);
                 // An update's setvar runs once the rule has matched, before
                 // its message is expanded (`executeActionsAfterFullMatch`,
                 // `src/rule_with_actions.cc`).
@@ -1484,6 +1520,10 @@ impl Transaction {
         matches: &mut Vec<RuleMatch>,
         values: &mut ValueCache,
     ) -> Result<()> {
+        let context = RuleContext {
+            vars: &self.vars,
+            rule: Some(&rule.metadata),
+        };
         let resolver = VariableResolver::new(
             &self.request,
             &self.response,
@@ -1494,7 +1534,8 @@ impl Transaction {
             self.matched_vars.last().map(|(_, value)| value.as_str()),
             &self.matched_vars,
             &self.captures,
-        );
+        )
+        .with_context(&context);
 
         // A rule with no variable specs at all (i.e. SecAction) runs its
         // operator unconditionally — this is how CRS sets up TX thresholds.
@@ -1592,6 +1633,9 @@ impl Transaction {
                     // this one, the blocking evaluation among them, would
                     // never run.
                     .map_err(|err| {
+                        // MSC_PCRE_ERROR, and TX:MSC_PCRE_ERROR after the
+                        // rule (v3's reportRegexCompileError).
+                        self.vars.regex_error.set(true);
                         tracing::debug!(
                             rule_id = rule.id.as_deref().unwrap_or("-"),
                             error = %err,
@@ -1881,6 +1925,9 @@ impl Transaction {
                     .first()
                     .map_or("", String::as_str),
             ),
+            OperandMacro::Member(collection, name) if collection.eq_ignore_ascii_case("rule") => {
+                Cow::Owned(self.rule_field(name))
+            }
             OperandMacro::Member(collection, name) => Cow::Owned(
                 self.macro_variable(&format!("{}:{}", collection.to_ascii_uppercase(), name))
                     .unwrap_or_default(),
@@ -1896,6 +1943,10 @@ impl Transaction {
         if !spec.name.is_implemented() {
             return None;
         }
+        let context = RuleContext {
+            vars: &self.vars,
+            rule: self.running_metadata(),
+        };
         let resolver = VariableResolver::new(
             &self.request,
             &self.response,
@@ -1903,7 +1954,8 @@ impl Transaction {
             self.matched_vars.last().map(|(_, value)| value.as_str()),
             &self.matched_vars,
             &self.captures,
-        );
+        )
+        .with_context(&context);
         Some(
             resolver
                 .resolve(&spec)
@@ -1934,6 +1986,69 @@ impl Transaction {
         }
         for (i, g) in groups.iter().take(9).enumerate() {
             self.tx.set(CAPTURE_KEYS[i + 1].to_owned(), g.clone());
+        }
+    }
+
+    /// v3's actions after a full match that this engine keeps on the
+    /// transaction: the running rule (for `%{rule.*}`), the severity (so
+    /// the rule's own message sees HIGHEST_SEVERITY with it), then
+    /// `setenv`. Out of line: the rule loop stays as small as it was.
+    #[inline(never)]
+    fn after_full_match(&mut self, at: RuleAt, rule: &CompiledRule) {
+        self.running_rule = Some(at);
+        if let Some(severity) = rule.metadata.severity {
+            self.vars.highest_severity = self.vars.highest_severity.min(severity);
+        }
+        for text in &rule.on_match.env_ops {
+            self.apply_setenv(text);
+        }
+    }
+
+    /// The running rule's metadata, if a rule is running.
+    fn running_metadata(&self) -> Option<&crate::actions::RuleMetadata> {
+        let at = self.running_rule?;
+        self.ruleset
+            .rules_for_phase(at.phase)
+            .get(at.index)
+            .map(|rule| &rule.metadata)
+    }
+
+    /// `%{rule.<name>}`: the running rule's `id`, `rev`, `severity`, and its
+    /// `msg` and `logdata` with their own macros expanded, as v3 gives them.
+    fn rule_field(&self, name: &str) -> String {
+        let Some(meta) = self.running_metadata() else {
+            return String::new();
+        };
+        let text = match name.to_ascii_lowercase().as_str() {
+            "id" => return meta.id.clone().unwrap_or_default(),
+            "rev" => return meta.rev.clone().unwrap_or_default(),
+            "severity" => return meta.severity.map(|s| s.to_string()).unwrap_or_default(),
+            "msg" => meta.msg.as_deref(),
+            "logdata" => meta.logdata.as_deref(),
+            _ => return String::new(),
+        };
+        let text = text.unwrap_or_default();
+        if !text.contains("%{") || self.expanding_rule_text.replace(true) {
+            return text.to_string();
+        }
+        let expanded = self.expand_operator_macros(text).into_owned();
+        self.expanding_rule_text.set(false);
+        expanded
+    }
+
+    /// `setenv:name=value`: `ENV:name` for the rest of the transaction.
+    /// Without a `=` nothing is set (v3 returns early too).
+    fn apply_setenv(&mut self, text: &str) {
+        let text = if text.contains("%{") {
+            self.expand_operator_macros(text).into_owned()
+        } else {
+            text.to_string()
+        };
+        if let Some((name, value)) = text.split_once('=') {
+            self.vars
+                .env
+                .get_or_insert_default()
+                .set(name.to_string(), value.to_string());
         }
     }
 

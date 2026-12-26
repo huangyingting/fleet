@@ -6,6 +6,51 @@ use crate::parser::{Selection, VariableName, VariableSpec, XmlTarget};
 use std::borrow::Cow;
 use std::fmt;
 
+/// `MODSEC_BUILD`: the ModSecurity release this engine follows, laid out as
+/// v3's `MODSECURITY_VERSION_NUM` (major, minor, patch level, tag number).
+pub const MODSEC_BUILD: &str = "030019100";
+
+/// What some variables read from the transaction rather than the request or
+/// the response.
+#[derive(Debug, Clone)]
+pub struct TransactionVars {
+    /// `ENV`: what `setenv` set in this transaction (none until then). The
+    /// process environment is not exposed (v3 exposes it, Coraza does not):
+    /// it holds the gateway's secrets, which `%{ENV...}` would put into
+    /// logs.
+    pub env: Option<Box<HashMapCollection>>,
+    /// `HIGHEST_SEVERITY`: the lowest (most severe) severity of the rules
+    /// that matched, `NO_SEVERITY` before any.
+    pub highest_severity: u8,
+    /// `MSC_PCRE_ERROR`: a pattern a macro made did not compile (the only
+    /// regex error here: matching has no limit to reach).
+    pub regex_error: std::cell::Cell<bool>,
+}
+
+/// What a resolver reads from the transaction besides the request and the
+/// response: its own variables, and the rule running (`RULE`).
+pub struct RuleContext<'a> {
+    /// ENV and HIGHEST_SEVERITY.
+    pub vars: &'a TransactionVars,
+    /// The running rule, if any.
+    pub rule: Option<&'a crate::actions::RuleMetadata>,
+}
+
+impl TransactionVars {
+    /// `HIGHEST_SEVERITY` before a rule with a severity matched, as v3.
+    pub const NO_SEVERITY: u8 = 255;
+}
+
+impl Default for TransactionVars {
+    fn default() -> Self {
+        Self {
+            env: None,
+            highest_severity: Self::NO_SEVERITY,
+            regex_error: std::cell::Cell::new(false),
+        }
+    }
+}
+
 /// The name of one resolved value, kept in parts until someone needs the text.
 ///
 /// Most values a rule resolves never match, so their names are never read.
@@ -172,6 +217,9 @@ fn multipart_flag<'s>(
 
 /// Variable resolver for transaction context.
 pub struct VariableResolver<'a> {
+    /// ENV, HIGHEST_SEVERITY and the running rule, when the transaction
+    /// gives them (one pointer: the resolver is built for every rule).
+    context: Option<&'a RuleContext<'a>>,
     request: &'a RequestData,
     response: &'a ResponseData,
     tx: &'a TxCollection,
@@ -194,6 +242,7 @@ impl<'a> VariableResolver<'a> {
         captures: &'a [String],
     ) -> Self {
         Self {
+            context: None,
             request,
             response,
             tx,
@@ -201,6 +250,12 @@ impl<'a> VariableResolver<'a> {
             matched_vars,
             captures,
         }
+    }
+
+    /// With the transaction's own variables and the running rule.
+    pub fn with_context(mut self, context: &'a RuleContext<'a>) -> Self {
+        self.context = Some(context);
+        self
     }
 
     /// Resolve a variable specification to owned name and value pairs.
@@ -543,6 +598,11 @@ impl<'a> VariableResolver<'a> {
                     (f.crlf_line && f.lf_line).into()
                 })
             }
+            VariableName::MultipartSemicolonMissing => {
+                multipart_flag(visit, request, "MULTIPART_SEMICOLON_MISSING", |f| {
+                    f.missing_semicolon.into()
+                })
+            }
             VariableName::MultipartMissingSemicolon => {
                 multipart_flag(visit, request, "MULTIPART_MISSING_SEMICOLON", |f| {
                     f.missing_semicolon.into()
@@ -638,6 +698,83 @@ impl<'a> VariableResolver<'a> {
             VariableName::ResponseStatus => {
                 scalar(visit, "RESPONSE_STATUS", response.status.to_string())
             }
+            // v3 gives STATUS and STATUS_LINE the status code too, once the
+            // response headers are known.
+            VariableName::Status | VariableName::StatusLine if response.status != 0 => {
+                let label = if name == VariableName::Status {
+                    "STATUS"
+                } else {
+                    "STATUS_LINE"
+                };
+                scalar(visit, label, response.status.to_string())
+            }
+            VariableName::ResponseProtocol if !response.protocol.is_empty() => {
+                scalar(visit, "RESPONSE_PROTOCOL", &response.protocol)
+            }
+            VariableName::ResponseContentLength => {
+                if let Some(length) = response.inspected_length {
+                    scalar(visit, "RESPONSE_CONTENT_LENGTH", length.to_string())
+                }
+            }
+            VariableName::RemoteUser => {
+                if let Some(user) = request.remote_user() {
+                    scalar(visit, "REMOTE_USER", user)
+                }
+            }
+            VariableName::UrlencodedError => scalar(
+                visit,
+                "URLENCODED_ERROR",
+                if request.urlencoded_error { "1" } else { "0" },
+            ),
+            VariableName::ModsecBuild => scalar(visit, "MODSEC_BUILD", MODSEC_BUILD),
+            VariableName::MscPcreError => scalar(
+                visit,
+                "MSC_PCRE_ERROR",
+                if self.context.is_some_and(|c| c.vars.regex_error.get()) {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
+            // Regexes here run in linear time with no match limit to reach.
+            VariableName::MscPcreLimitsExceeded => scalar(visit, "MSC_PCRE_LIMITS_EXCEEDED", "0"),
+            VariableName::HighestSeverity => scalar(
+                visit,
+                "HIGHEST_SEVERITY",
+                self.context
+                    .map_or(TransactionVars::NO_SEVERITY, |c| c.vars.highest_severity)
+                    .to_string(),
+            ),
+            VariableName::Env => {
+                if let Some(env) = self.context.and_then(|c| c.vars.env.as_deref()) {
+                    visit_collection(visit, env, "ENV", selection, false)
+                }
+            }
+            VariableName::Rule => {
+                if let Some(rule) = self.context.and_then(|c| c.rule) {
+                    let severity = rule.severity.map(|s| s.to_string());
+                    let fields = [
+                        ("id", rule.id.as_deref().map(Cow::Borrowed)),
+                        ("rev", rule.rev.as_deref().map(Cow::Borrowed)),
+                        ("severity", severity.map(Cow::Owned)),
+                        ("logdata", rule.logdata.as_deref().map(Cow::Borrowed)),
+                        ("msg", rule.msg.as_deref().map(Cow::Borrowed)),
+                    ];
+                    for (key, value) in fields {
+                        let Some(value) = value else { continue };
+                        let selected = match selection {
+                            Some(Selection::Key(k)) => k.eq_ignore_ascii_case(key),
+                            Some(Selection::Regex(pattern)) => pattern.is_match(key),
+                            None => true,
+                        };
+                        if selected {
+                            visit(ResolvedName::member("RULE", key), value);
+                        }
+                    }
+                }
+            }
+            // Nothing here is a web server that logs.
+            VariableName::WebserverErrorLog => {}
             VariableName::ResponseBody => scalar(visit, "RESPONSE_BODY", response.body_str()),
             VariableName::ResponseContentType => {
                 scalar(visit, "RESPONSE_CONTENT_TYPE", &response.content_type)

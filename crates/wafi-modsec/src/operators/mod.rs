@@ -44,6 +44,7 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
     let argument = &spec.argument;
     match name {
         OperatorName::Rx => Ok(Arc::new(RxOperator::new(argument)?)),
+        OperatorName::RxGlobal => Ok(Arc::new(pattern::RxGlobalOperator::new(argument)?)),
         OperatorName::Pm => Ok(Arc::new(PmOperator::new(argument)?)),
         OperatorName::PmFromFile | OperatorName::Pmf => {
             Ok(Arc::new(PmOperator::from_file(argument)?))
@@ -75,6 +76,7 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::VerifyCc => Ok(Arc::new(VerifyCcOperator::new(argument)?)),
         OperatorName::VerifySsn => Ok(Arc::new(VerifySsnOperator::new(argument)?)),
         OperatorName::VerifyCpf => Ok(Arc::new(VerifyCpfOperator::new(argument)?)),
+        OperatorName::VerifySvnr => Ok(Arc::new(verify::VerifySvnrOperator::new(argument)?)),
         // Placeholder operators - acknowledge but don't match
         OperatorName::ValidateHash | OperatorName::ValidateDtd | OperatorName::ValidateSchema => {
             Ok(Arc::new(NoMatchOperator))

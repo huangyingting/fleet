@@ -1,0 +1,14 @@
+# The configuration all three engines load: the engine settings of
+# ModSecurity's modsecurity.conf-recommended that matter for a request
+# (bodies on, the XML/JSON body processor rules, logs off), then the CRS.
+SecRuleEngine On
+SecRequestBodyAccess On
+SecResponseBodyAccess Off
+SecRequestBodyLimit 13107200
+SecRequestBodyNoFilesLimit 131072
+SecRequestBodyLimitAction Reject
+SecAuditEngine Off
+SecRule REQUEST_HEADERS:Content-Type "^(?:application(?:/soap\+|/)|text/)xml" "id:'200000',phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"
+SecRule REQUEST_HEADERS:Content-Type "^application/json" "id:'200001',phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
+Include @CRS@/crs-setup.conf.example
+Include @CRS@/rules/*.conf

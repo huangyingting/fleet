@@ -490,6 +490,82 @@ impl RxOperator {
     }
 }
 
+/// `@rxGlobal` (ModSecurity v3, `operators/rx_global.cc`): `@rx`'s pattern,
+/// flags and prefilter, searching on after each match to the end of the
+/// value. The captures are every match's groups in turn, the whole match
+/// first (as `Regex::searchGlobal` numbers them: TX:0 the first match, TX:1
+/// its first group, then the next match), up to the ten TX keys `@rx`
+/// fills. An empty match moves the search on by one byte.
+pub struct RxGlobalOperator {
+    rx: RxOperator,
+}
+
+impl RxGlobalOperator {
+    /// Create the operator, validating the pattern as `@rx` does.
+    pub fn new(pattern: &str) -> Result<Self> {
+        Ok(Self {
+            rx: RxOperator::new(pattern)?,
+        })
+    }
+}
+
+/// The most captures a match records: TX:0 to TX:9.
+const GLOBAL_CAPTURES: usize = 10;
+
+impl Operator for RxGlobalOperator {
+    fn minimum_match_widths(&self) -> Option<(usize, usize, usize)> {
+        self.rx.minimum_match_widths()
+    }
+
+    fn execute(&self, value: &str) -> OperatorResult {
+        let haystack = crate::bytes::request_bytes(value);
+        let haystack = &*haystack;
+        if self.rx.requirements.rule_out(haystack) {
+            return OperatorResult::no_match();
+        }
+        let Some(regex) = self.rx.get_regex() else {
+            return OperatorResult::no_match();
+        };
+        let regex = regex.for_haystack(haystack);
+        let mut locations = regex.capture_locations();
+        let mut flat: Vec<String> = Vec::new();
+        let mut start = 0;
+        while start <= haystack.len() {
+            let Some(found) = regex.captures_read_at(&mut locations, haystack, start) else {
+                break;
+            };
+            for group in 0..locations.len() {
+                if flat.len() == GLOBAL_CAPTURES {
+                    break;
+                }
+                let text = locations
+                    .get(group)
+                    .map(|(from, to)| crate::bytes::text(&haystack[from..to]));
+                flat.push(text.unwrap_or_default());
+            }
+            start = if found.end() > found.start() {
+                found.end()
+            } else {
+                found.end() + 1
+            };
+        }
+        if flat.is_empty() {
+            return OperatorResult::no_match();
+        }
+        let mut flat = flat.into_iter();
+        let whole = flat.next();
+        OperatorResult {
+            matched: true,
+            captures: flat.collect(),
+            matched_value: whole,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "rxGlobal"
+    }
+}
+
 /// Phrase match operator (@pm, @pmFromFile): the phrases as bytes, found in
 /// the value's bytes (crate::bytes), ASCII case ignored, as v3's Aho-Corasick
 /// (`acmp`) finds them.

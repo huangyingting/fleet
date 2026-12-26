@@ -33,6 +33,9 @@ pub struct ActionResult {
     /// Collected rather than applied here: they change engine state that lives
     /// on the transaction, which this function has no access to.
     pub control_ops: Vec<ControlAction>,
+    /// `setenv` texts (`name=value`, macros not yet expanded), applied once
+    /// the rule (its whole chain) has matched.
+    pub env_ops: Vec<String>,
 }
 
 impl Default for ActionResult {
@@ -44,6 +47,7 @@ impl Default for ActionResult {
             captures: Vec::new(),
             metadata: RuleMetadata::default(),
             control_ops: Vec::new(),
+            env_ops: Vec::new(),
         }
     }
 }
@@ -302,6 +306,7 @@ fn execute_data(action: &DataAction, result: &mut ActionResult, _matched_value: 
         DataAction::Prepend(_) | DataAction::Append(_) => {
             // Response body modification not implemented
         }
+        DataAction::SetEnv(text) => result.env_ops.push(text.clone()),
     }
 }
 

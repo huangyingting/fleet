@@ -21,6 +21,9 @@ pub enum OperatorName {
     // Pattern matching
     /// Regular expression match.
     Rx,
+    /// Every match of a regular expression (`@rxGlobal`, v3): all the
+    /// matches' groups are the captures.
+    RxGlobal,
     /// Phrase match (Aho-Corasick).
     Pm,
     /// Phrase match from file.
@@ -85,6 +88,8 @@ pub enum OperatorName {
     VerifySsn,
     /// Verify CPF (Brazilian ID).
     VerifyCpf,
+    /// Austrian social insurance number (`@verifySVNR`, v3).
+    VerifySvnr,
 
     // Network
     /// IP address match.
@@ -121,6 +126,7 @@ pub enum OperatorName {
 fn operator_named(name: &str) -> Option<OperatorName> {
     match name {
         "rx" => Some(OperatorName::Rx),
+        "rxglobal" => Some(OperatorName::RxGlobal),
         "pm" => Some(OperatorName::Pm),
         "pmfromfile" => Some(OperatorName::PmFromFile),
         "pmf" => Some(OperatorName::Pmf),
@@ -148,6 +154,7 @@ fn operator_named(name: &str) -> Option<OperatorName> {
         "verifycc" => Some(OperatorName::VerifyCc),
         "verifyssn" => Some(OperatorName::VerifySsn),
         "verifycpf" => Some(OperatorName::VerifyCpf),
+        "verifysvnr" => Some(OperatorName::VerifySvnr),
         "ipmatch" => Some(OperatorName::IpMatch),
         "ipmatchfromfile" => Some(OperatorName::IpMatchFromFile),
         "ipmatchf" => Some(OperatorName::IpMatchF),

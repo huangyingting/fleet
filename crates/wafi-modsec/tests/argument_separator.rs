@@ -61,9 +61,9 @@ fn more_than_one_character_fails_the_load() {
         "SecArgumentSeparator \"\"",
         "SecArgumentSeparator é",
     ] {
-        let err = ModSecurity::from_string(line)
-            .err()
-            .unwrap_or_else(|| panic!("{line:?}"));
+        let Err(err) = ModSecurity::from_string(line) else {
+            panic!("loaded");
+        };
         assert!(
             err.to_string()
                 .contains("Argument separator should be set to a single character."),

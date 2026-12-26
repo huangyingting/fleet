@@ -176,6 +176,11 @@ impl<'h> Found<'h> {
     }
 
     #[inline]
+    pub(crate) fn end(&self) -> usize {
+        self.end
+    }
+
+    #[inline]
     pub(crate) fn as_bytes(&self) -> &'h [u8] {
         &self.haystack[self.start..self.end]
     }

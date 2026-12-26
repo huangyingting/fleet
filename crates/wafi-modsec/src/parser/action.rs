@@ -115,6 +115,9 @@ pub enum DataAction {
     Prepend(String),
     /// Append response body.
     Append(String),
+    /// `setenv:name=value`: set `ENV:name` for this transaction (macros in
+    /// the text expanded when the rule matches).
+    SetEnv(String),
 }
 
 /// SetVar specification.
@@ -574,6 +577,16 @@ fn parse_action(input: &str) -> Result<Action> {
                 (spec, String::new())
             };
             Ok(Action::Data(DataAction::InitCol { collection, key }))
+        }
+
+        "setenv" => {
+            let text = argument.ok_or_else(|| Error::InvalidActionArgument {
+                action: "setenv".to_string(),
+                message: "missing name=value".to_string(),
+            })?;
+            Ok(Action::Data(DataAction::SetEnv(
+                single_quoted(&text).to_string(),
+            )))
         }
 
         // setsid/setuid - set session/user ID (acknowledged, not executed)

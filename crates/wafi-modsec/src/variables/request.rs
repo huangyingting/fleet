@@ -90,6 +90,9 @@ pub struct RequestData {
     /// Phase 2 has begun: `Some(whether the body is part of FULL_REQUEST)`
     /// (it is when body access is on, as v3 keeps no body otherwise).
     pub(crate) full_request: Option<bool>,
+    /// An argument of the query string or a urlencoded body has a `%` not
+    /// followed by two hex digits (`URLENCODED_ERROR`).
+    pub urlencoded_error: bool,
     /// Whether acquisition exceeded the configured body limit.
     pub inbound_data_error: bool,
     /// Client IP address.
@@ -214,6 +217,16 @@ impl RequestData {
         Some(self.request_line().len() + 2 + headers + 1 + body)
     }
 
+    /// `REMOTE_USER`: the user name of a `Basic` Authorization header, as v3
+    /// reads it (the decoded credentials up to the first `:`).
+    pub fn remote_user(&self) -> Option<String> {
+        let header = self.headers.get("authorization")?.first()?.to_string();
+        let encoded = header.strip_prefix("Basic ")?;
+        let decoded = wafi_common::base64::decode(encoded.trim().as_bytes()).ok()?;
+        let user = &decoded[..decoded.iter().position(|&b| b == b':')?];
+        Some(crate::bytes::text_from_vec(user.to_vec()))
+    }
+
     /// Add a request header. Spaces and tabs around the value are not part
     /// of it (RFC 9110 §5.5) and are dropped before it is stored or used,
     /// as v3.0.19 does.
@@ -258,6 +271,7 @@ impl RequestData {
 
     /// Parse query string into args_get.
     fn parse_query_string(&mut self, qs: &str) {
+        self.urlencoded_error |= has_invalid_escape(qs.as_bytes());
         let mut room = self.argument_room();
         let separator = self.argument_separator();
         for pair in qs.split(separator) {
@@ -406,6 +420,7 @@ impl RequestData {
         if enforce_no_files_limit && self.over_no_files_limit() {
             return;
         }
+        self.urlencoded_error |= has_invalid_escape(&self.body);
         let body_str = self.body_str();
         let mut room = self.argument_room();
         let separator = self.argument_separator();
@@ -1332,6 +1347,22 @@ fn origin_form(target: &str, asterisk: bool) -> Cow<'_, str> {
 ///
 /// The `+` substitution happens *before* percent-decoding, so a plus that was
 /// genuinely sent as `%2B` survives as a plus instead of becoming a space.
+/// Whether `text` has a `%` not followed by two hex digits: what v3 counts
+/// as invalid in an argument (`urldecode_nonstrict_inplace`) and reports as
+/// `URLENCODED_ERROR`. The separators (`&`, `=`) are not hex digits, so
+/// checking the whole text is checking each argument.
+fn has_invalid_escape(text: &[u8]) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.iter().position(|&b| b == b'%') {
+        let hex = rest.get(at + 1..at + 3);
+        if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
+            return true;
+        }
+        rest = &rest[at + 3..];
+    }
+    false
+}
+
 fn form_decode(component: &str) -> String {
     let plus_decoded: Cow<'_, str> = if component.as_bytes().contains(&b'+') {
         Cow::Owned(component.replace('+', " "))

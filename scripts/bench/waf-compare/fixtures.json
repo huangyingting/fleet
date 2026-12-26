@@ -1,0 +1,93 @@
+[
+  {
+    "name": "get",
+    "method": "GET",
+    "uri": "/products?category=books&page=2&sort=price",
+    "headers": [
+      ["Host", "shop.example"],
+      ["User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"],
+      ["Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"],
+      ["Accept-Language", "en-US,en;q=0.9"],
+      ["Accept-Encoding", "gzip, deflate, br"],
+      ["Cookie", "session=8f3a2c1d9e7b6a5f; theme=dark"],
+      ["Referer", "https://shop.example/"]
+    ],
+    "body": "",
+    "expect": 0
+  },
+  {
+    "name": "form",
+    "method": "POST",
+    "uri": "/checkout",
+    "headers": [
+      ["Host", "shop.example"],
+      ["User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"],
+      ["Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"],
+      ["Content-Type", "application/x-www-form-urlencoded"]
+    ],
+    "body": "item=notebook&qty=2&address=12+Main+St&city=Springfield&note=please+deliver+after+5pm",
+    "expect": 0
+  },
+  {
+    "name": "json",
+    "method": "POST",
+    "uri": "/api/cart",
+    "headers": [
+      ["Host", "shop.example"],
+      ["User-Agent", "shop-app/3.2 (iOS 18.1)"],
+      ["Accept", "application/json"],
+      ["Content-Type", "application/json"]
+    ],
+    "body": "{\"items\":[{\"sku\":\"notebook\",\"qty\":2},{\"sku\":\"pen\",\"qty\":10}],\"coupon\":\"WINTER10\"}",
+    "expect": 0
+  },
+  {
+    "name": "json_2k",
+    "method": "POST",
+    "uri": "/api/orders",
+    "headers": [
+      ["Host", "shop.example"],
+      ["User-Agent", "shop-app/3.2 (iOS 18.1)"],
+      ["Accept", "application/json"],
+      ["Content-Type", "application/json"]
+    ],
+    "body": "{\"order\":{\"id\":\"A-1029384756\",\"customer\":{\"name\":\"Alex Morgan\",\"email\":\"alex.morgan@example.com\",\"phone\":\"+1 555 0100\",\"address\":{\"street\":\"12 Main St\",\"city\":\"Springfield\",\"zip\":\"12345\",\"country\":\"US\"}},\"lines\":[{\"sku\":\"notebook-a5\",\"title\":\"Notebook A5, dotted\",\"qty\":2,\"price\":4.5},{\"sku\":\"pen-blue\",\"title\":\"Gel pen, blue\",\"qty\":10,\"price\":1.2},{\"sku\":\"bag-canvas\",\"title\":\"Canvas tote bag\",\"qty\":1,\"price\":12.0},{\"sku\":\"stickers\",\"title\":\"Sticker pack (40)\",\"qty\":3,\"price\":3.0},{\"sku\":\"lamp-desk\",\"title\":\"Desk lamp, warm white\",\"qty\":1,\"price\":29.9}],\"shipping\":{\"method\":\"standard\",\"instructions\":\"Leave the parcel with the neighbour at number 14 if nobody answers the door.\"},\"payment\":{\"type\":\"card\",\"last4\":\"4242\",\"token\":\"tok_1QdZ8kLzQ0Xq9mN2pR4sT6uV\"},\"notes\":[\"gift wrap the lamp\",\"no invoice in the box\"],\"tags\":[\"web\",\"returning\",\"newsletter\"],\"metadata\":{\"campaign\":\"winter-sale\",\"source\":\"email\",\"medium\":\"newsletter\",\"experiment\":\"checkout-v2\",\"session\":\"8f3a2c1d9e7b6a5f\"}}}",
+    "expect": 0
+  },
+  {
+    "name": "multipart",
+    "method": "POST",
+    "uri": "/account/avatar",
+    "headers": [
+      ["Host", "shop.example"],
+      ["User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"],
+      ["Content-Type", "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW"]
+    ],
+    "body": "------WebKitFormBoundary7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name=\"display_name\"\r\n\r\nAlex Morgan\r\n------WebKitFormBoundary7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nReader, walker, tea drinker.\r\n------WebKitFormBoundary7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nshopping list: notebook, pens, tote bag\r\n------WebKitFormBoundary7MA4YWxkTrZu0gW--\r\n",
+    "expect": 0
+  },
+  {
+    "name": "sqli",
+    "method": "GET",
+    "uri": "/products?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users--",
+    "headers": [
+      ["Host", "shop.example"],
+      ["User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"],
+      ["Accept", "*/*"]
+    ],
+    "body": "",
+    "expect": 403
+  },
+  {
+    "name": "xss",
+    "method": "POST",
+    "uri": "/reviews",
+    "headers": [
+      ["Host", "shop.example"],
+      ["User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"],
+      ["Content-Type", "application/x-www-form-urlencoded"]
+    ],
+    "body": "rating=5&comment=%3Cscript%3Ealert(document.cookie)%3C%2Fscript%3E",
+    "expect": 403
+  }
+]

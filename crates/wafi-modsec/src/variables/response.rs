@@ -22,6 +22,9 @@ pub struct ResponseData {
     pub content_types: Vec<String>,
     /// Whether any `Content-Type` header contained non-UTF-8 bytes.
     pub has_invalid_content_type: bool,
+    /// The inspected body's length, from phase 4 on, when the body is
+    /// inspected (`RESPONSE_CONTENT_LENGTH`).
+    pub inspected_length: Option<usize>,
 }
 
 impl ResponseData {

@@ -324,8 +324,28 @@ pub enum VariableName {
     WebserverErrorLog,
     /// `HIGHEST_SEVERITY`
     HighestSeverity,
-    /// `STATUS_LINE`
+    /// `STATUS_LINE`: the response status, as v3 gives it.
     StatusLine,
+    /// `STATUS`: the response status (v3).
+    Status,
+    /// `RULE`: the running rule's `id`, `rev`, `severity`, `msg` and
+    /// `logdata`.
+    Rule,
+    /// `URLENCODED_ERROR`: `1` when an argument of the query string or a
+    /// urlencoded body has a `%` not followed by two hex digits.
+    UrlencodedError,
+    /// `MODSEC_BUILD`: the ModSecurity version this engine follows, as a
+    /// number (v3's `MODSECURITY_VERSION_NUM` layout).
+    ModsecBuild,
+    /// `MSC_PCRE_ERROR`: a regex match failed (never: regexes here run in
+    /// linear time, with no match limit to reach).
+    MscPcreError,
+    /// `MSC_PCRE_LIMITS_EXCEEDED`: a regex match hit PCRE's limits (never,
+    /// as above).
+    MscPcreLimitsExceeded,
+    /// `MULTIPART_SEMICOLON_MISSING`: v3's other name for
+    /// `MULTIPART_MISSING_SEMICOLON`.
+    MultipartSemicolonMissing,
     /// `FULL_REQUEST`
     FullRequest,
     /// `FULL_REQUEST_LENGTH`
@@ -485,13 +505,23 @@ impl VariableName {
             | VariableName::TimeYear
             | VariableName::Duration
             | VariableName::RemoteHost
-            | VariableName::AuthType => true,
-
-            VariableName::ResponseProtocol
+            | VariableName::AuthType
+            | VariableName::ResponseProtocol
             | VariableName::ResponseContentLength
             | VariableName::RemoteUser
-            | VariableName::Session
             | VariableName::Env
+            | VariableName::WebserverErrorLog
+            | VariableName::HighestSeverity
+            | VariableName::StatusLine
+            | VariableName::Status
+            | VariableName::Rule
+            | VariableName::UrlencodedError
+            | VariableName::ModsecBuild
+            | VariableName::MscPcreError
+            | VariableName::MscPcreLimitsExceeded
+            | VariableName::MultipartSemicolonMissing => true,
+
+            VariableName::Session
             | VariableName::Ip
             | VariableName::Global
             | VariableName::Resource
@@ -499,10 +529,7 @@ impl VariableName {
             | VariableName::Geo
             | VariableName::FilesTmpnames
             | VariableName::InboundAnomalyScore
-            | VariableName::OutboundAnomalyScore
-            | VariableName::WebserverErrorLog
-            | VariableName::HighestSeverity
-            | VariableName::StatusLine => false,
+            | VariableName::OutboundAnomalyScore => false,
         }
     }
 }
@@ -528,7 +555,6 @@ macro_rules! variable_names {
                     Self::InboundAnomalyScore => "INBOUND_ANOMALY_SCORE",
                     Self::MultipartStrictCheck => "MULTIPART_STRICT_ERROR",
                     Self::OutboundAnomalyScore => "OUTBOUND_ANOMALY_SCORE",
-                    Self::WebserverErrorLog => "WEBSERVER_ERROR_LOG",
                 }
             }
         }
@@ -604,6 +630,14 @@ variable_names! {
     "DURATION" => VariableName::Duration,
     "HIGHEST_SEVERITY" => VariableName::HighestSeverity,
     "STATUS_LINE" => VariableName::StatusLine,
+    "STATUS" => VariableName::Status,
+    "RULE" => VariableName::Rule,
+    "URLENCODED_ERROR" => VariableName::UrlencodedError,
+    "MODSEC_BUILD" => VariableName::ModsecBuild,
+    "MSC_PCRE_ERROR" => VariableName::MscPcreError,
+    "MSC_PCRE_LIMITS_EXCEEDED" => VariableName::MscPcreLimitsExceeded,
+    "MULTIPART_SEMICOLON_MISSING" => VariableName::MultipartSemicolonMissing,
+    "WEBSERVER_ERROR_LOG" => VariableName::WebserverErrorLog,
     "FULL_REQUEST" => VariableName::FullRequest,
     "FULL_REQUEST_LENGTH" => VariableName::FullRequestLength,
     "AUTH_TYPE" => VariableName::AuthType,
@@ -675,6 +709,8 @@ impl VariableName {
                 | Self::Tx
                 | Self::Session
                 | Self::Env
+                | Self::Rule
+                | Self::WebserverErrorLog
                 | Self::Ip
                 | Self::Global
                 | Self::Resource
@@ -843,6 +879,14 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
     let name = VariableName::from_str(name_str).ok_or_else(|| Error::UnknownVariable {
         name: name_str.to_string(),
     })?;
+    if name == VariableName::WebserverErrorLog {
+        // v3 refuses it at load, Coraza does not know it; nothing here is a
+        // web server that logs.
+        return Err(Error::Config {
+            message: "Variable VARIABLE_WEBSERVER_ERROR_LOG is not supported by libModSecurity"
+                .to_string(),
+        });
+    }
 
     Ok(VariableSpec {
         name,

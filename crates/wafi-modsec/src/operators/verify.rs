@@ -103,6 +103,81 @@ impl Operator for VerifyCpfOperator {
     }
 }
 
+/// Austrian social insurance number operator (`@verifySVNR`), after
+/// `VerifySVNR` in v3's operators/verify_svnr.cc; its candidates are found
+/// as `@verifyCPF`'s are (the two `evaluate`s are the same).
+pub struct VerifySvnrOperator {
+    candidates: Candidates,
+}
+
+impl VerifySvnrOperator {
+    /// Create the operator, compiling the pattern that finds candidates.
+    pub fn new(pattern: &str) -> Result<Self> {
+        Ok(Self {
+            candidates: Candidates::new(pattern)?,
+        })
+    }
+}
+
+impl Operator for VerifySvnrOperator {
+    fn execute(&self, value: &str) -> OperatorResult {
+        self.candidates.first_passing(value, svnr_verify)
+    }
+
+    fn name(&self) -> &'static str {
+        "verifySVNR"
+    }
+}
+
+/// Numbers `VerifySVNR` rejects although their check digit holds
+/// (`bad_svnr` in v3's operators/verify_svnr.h). v3 compares a number with
+/// the first ten of its twelve only, so 8888888888 and 9999999999 pass;
+/// that is kept.
+const PLACEHOLDER_SVNRS: [&[u8; 10]; 10] = [
+    b"0000000000",
+    b"0123456789",
+    b"1234567890",
+    b"1111111111",
+    b"2222222222",
+    b"3333333333",
+    b"4444444444",
+    b"5555555555",
+    b"6666666666",
+    b"7777777777",
+];
+
+/// Whether `number` holds an Austrian social insurance number
+/// (`VerifySVNR::verify`): its first ten digits (others, and anything after
+/// a NUL, skipped; fewer than ten fail), not a placeholder, and the fourth
+/// digit the check digit: 3, 7, 9, 5, 8, 4, 2, 1 and 6 times the others,
+/// modulo 11, with 10 read as 0.
+fn svnr_verify(number: &[u8]) -> bool {
+    let mut svnr = [0u8; 10];
+    let mut count = 0;
+    for &byte in number.iter().take_while(|&&b| b != 0) {
+        if count < svnr.len() && byte.is_ascii_digit() {
+            svnr[count] = byte;
+            count += 1;
+        }
+    }
+    if count != svnr.len() || PLACEHOLDER_SVNRS.contains(&&svnr) {
+        return false;
+    }
+    let d = svnr.map(|b| u32::from(b - b'0'));
+    let sum = (d[0] * 3
+        + d[1] * 7
+        + d[2] * 9
+        + d[4] * 5
+        + d[5] * 8
+        + d[6] * 4
+        + d[7] * 2
+        + d[8]
+        + d[9] * 6)
+        % 11;
+    let check = if sum == 10 { 0 } else { sum };
+    check == d[3]
+}
+
 /// The candidates `VerifySSN::evaluate` and `VerifyCPF::evaluate` check, as
 /// v3.0.19 finds them: the value searched from each offset in turn, the
 /// whole value the subject, so that anchors and look-behinds see its real
