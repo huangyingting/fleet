@@ -673,6 +673,27 @@ impl<'a> Parser<'a> {
                 filenames.push(crate::bytes::text(&c.filename));
             }
         }
+        // A form field sent quoted-printable or base64 is also inspected
+        // decoded, as a backend that decodes it reads it (as Coraza does):
+        // RFC 7578 deprecates the header, and it still sets the strict error.
+        let decoded = if filenames.is_empty() {
+            transfer_decoded(&c.headers, &c.value)
+        } else {
+            None
+        };
+        if let Some(decoded) = decoded {
+            self.mp.parts.push(Part {
+                name: c.name.clone(),
+                filenames: Vec::new(),
+                value: c.value,
+            });
+            self.mp.parts.push(Part {
+                name: c.name,
+                filenames,
+                value: decoded,
+            });
+            return;
+        }
         self.mp.parts.push(Part {
             name: c.name,
             filenames,
@@ -931,6 +952,63 @@ fn is_token_char(c: u8) -> bool {
 /// backends end or drop a value at.
 fn is_unquoted_value_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"!#$%&+-.^_`|~".contains(&c)
+}
+
+/// A part's value as its `Content-Transfer-Encoding` (quoted-printable or
+/// base64) decodes it, when it says one and that changes the value.
+fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Option<Vec<u8>> {
+    let encoding = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(b"content-transfer-encoding"))?
+        .1
+        .trim_ascii()
+        .to_ascii_lowercase();
+    let decoded = match encoding.as_slice() {
+        b"quoted-printable" => quoted_printable(value),
+        b"base64" => {
+            let compact: Vec<u8> = value
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            wafi_common::base64::decode(&compact).ok()?
+        }
+        _ => return None,
+    };
+    (decoded != value).then_some(decoded)
+}
+
+/// Quoted-printable decoded (RFC 2045 6.7): `=XX` a byte, `=` at the end of
+/// a line a soft break, anything else as it is.
+fn quoted_printable(value: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        if value[i] == b'=' {
+            if let (Some(&h), Some(&l)) = (value.get(i + 1), value.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex(h), hex(l)) {
+                    out.push(h << 4 | l);
+                    i += 3;
+                    continue;
+                }
+            }
+            match &value[i + 1..] {
+                [b'\r', b'\n', ..] => {
+                    i += 3;
+                    continue;
+                }
+                [b'\n', ..] => {
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(value[i]);
+        i += 1;
+    }
+    out
 }
 
 /// v3's `contains_rfc2047_encoded_word`: `=?charset?B?text?=` or `?Q?`, the

@@ -361,7 +361,11 @@ pub(super) fn compile_multi_line(pattern: &str) -> Result<LineRegex> {
 /// `\x{e2}\x80[\x98\x99]`). The `regex` crate reads the braced form as the
 /// code point U+00E2 even with Unicode mode off, which is two bytes of UTF-8.
 fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
-    if !pattern.contains("\\x{") {
+    let octal = pattern
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'\\' && w[1].is_ascii_digit() && w[2].is_ascii_digit());
+    if !pattern.contains("\\x{") && !octal {
         return std::borrow::Cow::Borrowed(pattern);
     }
     let b = pattern.as_bytes();
@@ -384,6 +388,17 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
                         continue;
                     }
                 }
+            }
+        }
+        // PCRE's octal escapes: `\0` and up to two more octal digits, or
+        // two or three octal digits from 1 (a single digit, or one starting
+        // with 8 or 9, would be a back-reference, which this engine refuses).
+        if let Some(len) = octal_escape(&b[i + 1..]) {
+            let digits = &pattern[i + 1..i + 1 + len];
+            if let Ok(byte) = u8::from_str_radix(digits, 8) {
+                out.push_str(&format!("\\x{byte:02x}"));
+                i += 1 + len;
+                continue;
             }
         }
         // Any other escape: both characters as they are, so an escaped
@@ -414,6 +429,11 @@ impl Operator for RxOperator {
         Self::search(regex.for_haystack(haystack), haystack)
     }
 
+    /// A negated `@rx` (an allowlist: the value must match) reads `^` and
+    /// `$` as the start and end of the whole value, unless the pattern
+    /// writes `(?m)` itself: in v3's multi-line mode one clean line would
+    /// let any other line through (`!@rx ^[0-9]+$` passing `12\nattack`).
+    /// Stricter than v3, as Coraza is.
     fn execute_for_rule(&self, value: &str, negated: bool) -> OperatorResult {
         if !negated {
             return self.execute(value);
@@ -424,7 +444,7 @@ impl Operator for RxOperator {
             matched: !self.requirements.rule_out(haystack)
                 && self
                     .get_regex()
-                    .is_some_and(|regex| regex.for_haystack(haystack).is_match(haystack)),
+                    .is_some_and(|regex| regex.for_lines(false).is_match(haystack)),
             ..OperatorResult::default()
         }
     }
@@ -442,13 +462,14 @@ impl Operator for RxOperator {
             return OperatorResult::no_match();
         };
         let haystack = profile.bytes(value);
-        let program = regex.for_lines(profile.has(b'\n'));
         if negated {
+            // The whole value, as `execute_for_rule` says.
             return OperatorResult {
-                matched: program.is_match(&haystack),
+                matched: regex.for_lines(false).is_match(&haystack),
                 ..OperatorResult::default()
             };
         }
+        let program = regex.for_lines(profile.has(b'\n'));
         Self::search(program, &haystack)
     }
 
@@ -715,6 +736,19 @@ fn decode_hex_phrase(phrase: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         return Cow::Borrowed(phrase);
     }
     Cow::Owned(out)
+}
+
+/// The length of the octal escape at the start of `after` (what follows a
+/// backslash), as PCRE reads one: `0` with up to two more octal digits, or
+/// two or three octal digits starting from 1 to 7. `None` for none.
+fn octal_escape(after: &[u8]) -> Option<usize> {
+    let octal = |b: &u8| (b'0'..=b'7').contains(b);
+    let run = after.iter().take(3).take_while(|b| octal(b)).count();
+    match after.first()? {
+        b'0' => Some(run.max(1)),
+        b'1'..=b'7' if run >= 2 => Some(run),
+        _ => None,
+    }
 }
 
 /// Whether `c` separates phrases, as C's `isspace` (the `>>` of v3's

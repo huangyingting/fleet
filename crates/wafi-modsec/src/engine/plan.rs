@@ -991,10 +991,11 @@ mod tests {
             SecRule ARGS "@rx ^[a-z]{6,}$" "id:10,phase:1,pass"
             SecRule ARGS "@rx ^[a-z]{3,}$" "id:11,phase:1,pass,t:lowercase,log,logdata:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR}'"
             SecRule ARGS "!@rx ^[a-z]{6,}$" "id:12,phase:1,pass"
+            # A key selects regardless of case: item and ITEM both.
             SecRule ARGS:ITEM "@rx ^[0-9a-f]{6}$" "id:13,phase:1,pass,t:hexEncode"
             SecRule ARGS:p "@rx ^[A-Z]{6}$" "id:14,phase:1,pass,t:urlDecodeUni"
             SecRule ARGS:p "@rx ^[a-z]{6}$" "id:15,phase:1,pass,t:urlDecodeUni,t:lowercase,multiMatch"
-            SecRule &ARGS:item "@rx ^1$" "id:16,phase:1,pass"
+            SecRule &ARGS:item "@rx ^2$" "id:16,phase:1,pass"
             SecRule &ARGS:item "@rx ^[0-9]{2}$" "id:17,phase:1,pass"
             SecRule ARGS_NAMES|REQUEST_HEADERS:User-Agent "@rx ^[a-z/0-9]{6}$" "id:18,phase:2,pass"
             SecRule ARGS "@rx ^(\w)\w{3}$" "id:19,phase:2,pass,capture,chain"

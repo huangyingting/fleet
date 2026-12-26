@@ -350,16 +350,20 @@ impl RequestData {
         self.headers.add(lower, value.to_string());
     }
 
-    /// Parse a `Cookie` request header into the cookies collection.
+    /// Parse a `Cookie` request header into the cookies collection, as v3
+    /// does (`Transaction::addRequestHeader`): pairs parted by `;`, the
+    /// name's leading blanks dropped, the value kept as sent (a leading
+    /// blank is the value's, and a rule anchored at it sees it).
     fn parse_cookie_header(&mut self, value: &str) {
         for pair in value.split(';') {
-            let pair = pair.trim();
-            if pair.is_empty() {
+            if pair.trim().is_empty() {
                 continue;
             }
             match pair.split_once('=') {
-                Some((k, v)) => self.cookies.add(k.trim().to_string(), v.trim().to_string()),
-                None => self.cookies.add(pair.to_string(), String::new()),
+                Some((k, v)) => self.cookies.add(k.trim_start().to_string(), v.to_string()),
+                None => self
+                    .cookies
+                    .add(pair.trim_start().to_string(), String::new()),
             }
         }
     }

@@ -44,7 +44,8 @@ Suites:
 | Coraza's ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR and REQUEST_XML | `a5b946d` |
 | Coraza's `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg`, `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`; key regexes in `ctl:` target removals; target removals that reach a chain's links | `ed3be41` |
 | `@geoLookup`, GEO, SecGeoLookupDb (MaxMind DB); `@rbl`, SecHttpBlKey; the MaxMind reader moved to `wafi_common::mmdb` | `f3b6d03` |
-| Uploads on disk: SecUploadDir, SecUploadKeepFiles, SecTmpSaveUploadedFiles, SecUploadFileLimit, SecUploadFileMode, FILES_TMPNAMES, FILES_TMP_CONTENT, MULTIPART_FILE_LIMIT_EXCEEDED; `@inspectFile` | this change |
+| Uploads on disk: SecUploadDir, SecUploadKeepFiles, SecTmpSaveUploadedFiles, SecUploadFileLimit, SecUploadFileMode, FILES_TMPNAMES, FILES_TMP_CONTENT, MULTIPART_FILE_LIMIT_EXCEEDED; `@inspectFile` | `863efb3` |
+| A key selector matches regardless of case (v3; it matched exactly); PCRE's octal escapes; cookie values kept as sent (v3); response header values trimmed as request ones | this change |
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
@@ -134,6 +135,9 @@ Each is in the `.known` ratchets with its reason.
 | `drop` reports 444 | v3 reports 403 | nginx's close-the-connection status |
 | A quoted string a rule file never closes is refused | v3 reads to the end of the file | a silent half-rule is worse |
 | Exclusions match argument keys exactly | v3 ignores case | never widens past what was written |
+| A negated `@rx` reads `^` and `$` as the start and end of the whole value (unless the pattern writes `(?m)`) | v3 compiles every `@rx` multi-line | an allowlist (`!@rx ^[0-9]+$`) would pass `12\nattack` on its clean first line (as Coraza) |
+| A key selector also folds Unicode case (`ARGS:is_admin` takes `iſ_admin`) | v3 folds ASCII case only | a backend comparing names that way reads it as `is_admin` (as Coraza) |
+| A multipart field sent quoted-printable or base64 is inspected decoded as well as raw | v3 inspects the raw value | a backend that decodes it reads the decoded one (as Coraza) |
 | Urlencoded body arguments over SecArgumentsLimit are a body error (REQBODY_ERROR) | v3 drops them unreported; Coraza as here | they would go uninspected |
 | SecArgumentsLimit counts the query's and the body's arguments together | Coraza counts each source apart | as v3; a long query leaves less room for the body, which then errs |
 | `@inspectFile` kills a program after 10 s (a match) | v3 waits for it | a request is not held forever |

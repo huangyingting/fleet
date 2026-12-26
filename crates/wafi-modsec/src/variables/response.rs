@@ -88,6 +88,9 @@ impl ResponseData {
 
     /// Add a response header, recording whether the raw wire value was invalid UTF-8.
     pub fn add_header_raw(&mut self, name: &str, value: &str, invalid_utf8: bool) {
+        // Blanks around the value are not the value's, as for a request
+        // header (`RequestData::add_header`).
+        let value = value.trim_matches([' ', '\t']);
         self.headers.add(name.to_lowercase(), value.to_string());
 
         // RESPONSE_CONTENT_TYPE is the media type alone, without its

@@ -59,11 +59,13 @@ fn args_is_the_query_string_followed_by_the_body() {
     assert_eq!(resolved("ARGS:/^[ac]$/"), "ARGS:a=2;ARGS:a=5;ARGS:c=6;");
 }
 
+/// A key selects regardless of case, as in v3: a backend that reads names
+/// without case takes `Ab` for `ab`. Each value is named by its own key.
 #[test]
-fn a_key_selects_its_values_and_argument_names_are_case_sensitive() {
+fn a_key_selects_its_values_whatever_their_case() {
     assert_eq!(resolved("ARGS_GET:b"), "ARGS_GET:b=1;ARGS_GET:b=3;");
-    assert_eq!(resolved("ARGS_GET:ab"), "");
-    assert_eq!(resolved("ARGS_GET:Ab"), "ARGS_GET:Ab=4;");
+    assert_eq!(resolved("ARGS_GET:ab"), "ARGS_GET:Ab=4;");
+    assert_eq!(resolved("ARGS_GET:AB"), "ARGS_GET:Ab=4;");
     assert_eq!(resolved("ARGS_GET:missing"), "");
 }
 

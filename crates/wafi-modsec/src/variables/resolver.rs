@@ -1062,13 +1062,25 @@ fn visit_collection<'s>(
     lowercase_key: bool,
 ) {
     match selection {
-        Some(Selection::Key(key)) => {
-            let lookup = if lowercase_key && key.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Selection::Key(key)) if lowercase_key => {
+            let lookup = if key.bytes().any(|b| b.is_ascii_uppercase()) {
                 Cow::Owned(key.to_ascii_lowercase())
             } else {
                 Cow::Borrowed(key.as_str())
             };
             keyed(visit, prefix, key, collection.values(&lookup));
+        }
+        // A key selects regardless of case, as in v3 (and Coraza): a
+        // backend that reads names without case (ASP.NET's `Request["id"]`)
+        // takes `ID=` for `id`. Each key found is named as it is.
+        Some(Selection::Key(key)) => {
+            for (name, values) in collection.entries() {
+                if same_key(name, key) {
+                    for value in values {
+                        visit(ResolvedName::member(prefix, name), Cow::Borrowed(value));
+                    }
+                }
+            }
         }
         Some(Selection::Regex(pattern)) => members(visit, prefix, collection.iter_regex(pattern)),
         None => members(visit, prefix, collection.iter()),
@@ -1107,6 +1119,18 @@ fn members<'s>(
     for (k, v) in entries {
         visit(ResolvedName::member(prefix, k), Cow::Borrowed(v));
     }
+}
+
+/// Whether a collection's key `name` is the key `selected`, case aside:
+/// ASCII case as v3 ignores it, and Unicode's simple case folding for a key
+/// that is not ASCII (`iſ_admin` is `IS_ADMIN` to a backend comparing
+/// names that way, as .NET's `OrdinalIgnoreCase` does).
+pub(crate) fn same_key(name: &str, selected: &str) -> bool {
+    if name.is_ascii() && selected.is_ascii() {
+        return name.eq_ignore_ascii_case(selected);
+    }
+    let fold = |s: &str| -> String { s.to_uppercase().to_lowercase() };
+    fold(name) == fold(selected)
 }
 
 /// Visit every value a `PREFIX:key` selection found, named as the rule wrote
