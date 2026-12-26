@@ -35,13 +35,45 @@ pub const DEFAULT_DFA_BUDGET: usize = 8 << 20;
 pub struct MultiLiteral {
     /// Byte to class, after case folding.
     classes: [u8; 256],
-    /// The strings' ids of each output, output `o`'s in
+    /// Each output's own ending string ids (longest-first by trie depth, then
+    /// in the order given): output `o`'s own ids are
     /// `output_ids[output_starts[o]..output_starts[o + 1]]`.
     output_ids: Vec<u32>,
     output_starts: Vec<u32>,
+    /// Dictionary-suffix link: output id of `o`'s longest matching proper
+    /// suffix (`NONE` if none). Always strictly smaller than `o` (BFS order).
+    output_parent: Vec<u32>,
     /// The ids of the empty strings among the strings (found everywhere).
     empty: Vec<u32>,
     engine: Engine,
+}
+
+/// Iterator over the pattern ids of an output, longest first, then in the
+/// order given.
+#[derive(Clone, Debug)]
+pub struct OutputIter<'a> {
+    automaton: &'a MultiLiteral,
+    slice: std::slice::Iter<'a, u32>,
+    next_parent: u32,
+}
+
+impl<'a> Iterator for OutputIter<'a> {
+    type Item = &'a u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(id) = self.slice.next() {
+                return Some(id);
+            }
+            if self.next_parent == NONE {
+                return None;
+            }
+            let parent = self.next_parent;
+            self.slice = self.automaton.output_own(parent).iter();
+            self.next_parent = self.automaton.output_parent[parent as usize];
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +174,10 @@ impl MultiLiteral {
             }
         };
         let patterns: Vec<P> = patterns.into_iter().collect();
+        assert!(
+            patterns.len() < NONE as usize,
+            "MultiLiteral pattern count exceeds u32::MAX - 1"
+        );
 
         // A class for each byte the strings use (folded), class 0 for the
         // rest.
@@ -192,7 +228,10 @@ impl MultiLiteral {
                 node = match trie.child(node, class) {
                     Some(next) => next,
                     None => {
-                        let next = trie.first_child.len() as u32;
+                        let next = u32::try_from(trie.first_child.len())
+                            .ok()
+                            .filter(|&x| x != NONE)
+                            .expect("MultiLiteral trie node count exceeds u32::MAX - 1");
                         trie.first_child.push(NONE);
                         trie.next_sibling.push(trie.first_child[node as usize]);
                         trie.class.push(class);
@@ -236,12 +275,16 @@ impl MultiLiteral {
         }
 
         // Outputs. A node ending no string has its failure node's; one
-        // ending strings has its own: those strings (all alike, in the
-        // order given), then its failure node's, all shorter. So each
-        // output lists its strings longest first, then in the order given
-        // (what `find` reports first), and no two are alike.
+        // ending strings has its own: its own strings (all alike, in the
+        // order given), plus a dictionary-suffix link (`output_parent`) to
+        // its failure node's output (all shorter, assigned earlier in BFS
+        // order). Each pattern id is stored once (`output_ids.len() <=
+        // patterns.len()`), avoiding quadratic output expansion on
+        // duplicate patterns or nested suffixes while keeping `output()`
+        // longest-first, then order-given.
         let mut output_ids = Vec::new();
         let mut output_starts = vec![0u32];
+        let mut output_parent = Vec::new();
         let mut output_of_node = vec![NONE; n];
         for &node in &trie.order[1..] {
             let inherited = output_of_node[trie.fail[node as usize] as usize];
@@ -256,15 +299,16 @@ impl MultiLiteral {
                 id = next_end[id as usize];
             }
             output_ids[from..].reverse();
-            if inherited != NONE {
-                let (start, end) = (
-                    output_starts[inherited as usize] as usize,
-                    output_starts[inherited as usize + 1] as usize,
-                );
-                output_ids.extend_from_within(start..end);
-            }
-            output_of_node[node as usize] = output_starts.len() as u32 - 1;
-            output_starts.push(output_ids.len() as u32);
+            let out_id = u32::try_from(output_parent.len())
+                .ok()
+                .filter(|&x| x != NONE)
+                .expect("MultiLiteral output count exceeds u32::MAX - 1");
+            debug_assert!(inherited == NONE || inherited < out_id);
+            output_of_node[node as usize] = out_id;
+            output_parent.push(inherited);
+            let next_start =
+                u32::try_from(output_ids.len()).expect("MultiLiteral output ids exceed u32::MAX");
+            output_starts.push(next_start);
         }
 
         // Premultiplied states must fit a u32.
@@ -285,6 +329,7 @@ impl MultiLiteral {
             classes,
             output_ids,
             output_starts,
+            output_parent,
             empty,
             engine,
         }
@@ -292,16 +337,36 @@ impl MultiLiteral {
 
     /// How many outputs there are (their ids are `0..output_count()`).
     pub fn output_count(&self) -> usize {
-        self.output_starts.len() - 1
+        self.output_parent.len()
     }
 
     /// The strings (by their position in the list given) output `output`
     /// stands for, the longest first, then in the order given.
     #[inline]
-    pub fn output(&self, output: u32) -> &[u32] {
+    pub fn output(&self, output: u32) -> OutputIter<'_> {
+        OutputIter {
+            automaton: self,
+            slice: self.output_own(output).iter(),
+            next_parent: self.output_parent[output as usize],
+        }
+    }
+
+    /// The strings ending directly at `output`'s trie node (excluding
+    /// shorter suffixes inherited via [`Self::output_parent`]), in the
+    /// order given.
+    #[inline]
+    pub fn output_own(&self, output: u32) -> &[u32] {
         let output = output as usize;
         &self.output_ids
             [self.output_starts[output] as usize..self.output_starts[output + 1] as usize]
+    }
+
+    /// The output of `output`'s longest matching proper suffix, if any
+    /// (always strictly smaller than `output`).
+    #[inline]
+    pub fn output_parent(&self, output: u32) -> Option<u32> {
+        let parent = self.output_parent[output as usize];
+        (parent != NONE).then_some(parent)
     }
 
     /// Whether the automaton is a DFA (else an NFA, over budget).
@@ -311,7 +376,8 @@ impl MultiLiteral {
 
     /// Bytes the automaton takes, about.
     pub fn memory_usage(&self) -> usize {
-        let outputs = self.output_ids.len() * 4 + self.output_starts.len() * 4;
+        let outputs =
+            self.output_ids.len() * 4 + self.output_starts.len() * 4 + self.output_parent.len() * 4;
         outputs
             + match &self.engine {
                 Engine::Dfa(d) => d.transitions.len() * 4,
@@ -350,7 +416,7 @@ impl MultiLiteral {
             first = Some(out);
             true
         });
-        first.map(|out| self.output(out)[0])
+        first.map(|out| self.output_own(out)[0])
     }
 
     /// Whether `haystack` holds any of the strings.
@@ -402,11 +468,18 @@ impl MultiLiteral {
     pub fn find_all(&self, haystack: &[u8]) -> Vec<u32> {
         let mut seen = vec![false; self.output_count()];
         self.scan(haystack, |out| seen[out as usize] = true);
+        for out in (0..self.output_count()).rev() {
+            if seen[out]
+                && let Some(parent) = self.output_parent(out as u32)
+            {
+                seen[parent as usize] = true;
+            }
+        }
         let mut ids: Vec<u32> = seen
             .iter()
             .enumerate()
             .filter(|(_, s)| **s)
-            .flat_map(|(out, _)| self.output(out as u32).iter().copied())
+            .flat_map(|(out, _)| self.output_own(out as u32).iter().copied())
             .chain(self.empty.iter().copied())
             .collect();
         ids.sort_unstable();
@@ -528,7 +601,7 @@ impl Nfa {
     fn next(&self, mut state: u32, class: u8) -> u32 {
         loop {
             if state < self.dense_count {
-                return self.dense[((state << self.shift) + u32::from(class)) as usize];
+                return self.dense[((state as usize) << self.shift) + usize::from(class)];
             }
             let sparse = (state - self.dense_count) as usize;
             let (from, to) = (

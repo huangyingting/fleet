@@ -145,7 +145,11 @@ pub(super) fn prepare<'a>(
             let searcher = MultiLiteral::with_budget(strings.iter().map(|(s, _)| s), true, MAX_DFA);
             let mut serves = vec![0u64; searcher.output_count() * words];
             for output in 0..searcher.output_count() {
-                for &id in searcher.output(output as u32) {
+                if let Some(parent) = searcher.output_parent(output as u32) {
+                    let (src, dst) = (parent as usize * words, output * words);
+                    serves.copy_within(src..src + words, dst);
+                }
+                for &id in searcher.output_own(output as u32) {
                     for &slot in &strings[id as usize].1 {
                         serves[output * words + slot as usize / 64] |= 1 << (slot % 64);
                     }

@@ -504,4 +504,48 @@ fn validate_inline_secrule_dangerous_directive_and_action_matrix() {
         validate_inline_secrule(valid).expect("valid virtual patch should pass"),
         100999
     );
+
+    // Adversarial `@pm` with thousands of duplicate + suffix-sharing phrases must
+    // compile quickly in bounded memory and preserve first-seen case semantics.
+    let mut phrases = String::with_capacity(64 * 1024);
+    for i in 0..5_000usize {
+        if i > 0 {
+            phrases.push(' ');
+        }
+        phrases.push_str(if i == 0 {
+            "FirstCase"
+        } else if i % 2 == 0 {
+            "firstcase"
+        } else {
+            "FIRSTCASE"
+        });
+    }
+    for i in 0..5_000usize {
+        phrases.push(' ');
+        phrases.push_str(&format!("p{i:04}firstcase"));
+    }
+    let pm_rule = format!(
+        "SecRule REQUEST_URI \"@pm {phrases}\" \"id:101000,phase:1,deny,status:403,capture,msg:'pm dedup'\""
+    );
+    assert_eq!(
+        validate_inline_secrule(&pm_rule)
+            .expect("large duplicate @pm rule should validate cleanly"),
+        101000
+    );
+    // Verify first-seen phrase casing is preserved in TX:0 after case-folded dedup.
+    let pm_chain = format!(
+        "SecRuleEngine On\n\
+         SecRule REQUEST_URI \"@pm {phrases}\" \"id:101000,phase:1,pass,capture,msg:'pm dedup'\"\n\
+         SecRule TX:0 \"@streq FirstCase\" \"id:101001,phase:1,deny,status:403,msg:'first-seen case'\""
+    );
+    let ms = ModSecurity::from_string(&pm_chain).expect("load large duplicate @pm");
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/hit/FIRSTCASE", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    let iv = tx.intervention();
+    assert!(
+        iv.is_some(),
+        "@pm must match after case-folded dedup and preserve first-seen casing in TX:0"
+    );
+    assert_eq!(iv.unwrap().status, 403);
 }

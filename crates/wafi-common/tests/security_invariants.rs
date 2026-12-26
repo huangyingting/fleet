@@ -541,3 +541,94 @@ f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
         );
     }
 }
+
+/// 5. `MultiLiteral` memory-bound, duplicate-suffix, and DFA/NFA equivalence invariants:
+///    - Duplicate patterns + many distinct suffix-sharing patterns must stay O(N) in memory
+///      (never triggering quadratic output flattening or u32 offset wraparound).
+///    - `output()` must preserve longest-first, order-given ordering across dictionary-suffix
+///      chains, and DFA vs NFA (`budget = 0`, `1024`, `usize::MAX`) must agree identically.
+#[test]
+fn multi_literal_memory_bound_duplicate_suffix_and_dfa_nfa_equivalence_invariants() {
+    use wafi_common::multi_literal::MultiLiteral;
+
+    // (a) Adversarial quadratic-amplification payload: 20_000 copies of "a"/"A"
+    //     plus 20_000 distinct 5-byte phrases ending in "a". Previously allocated
+    //     ~1.60 GB in `output_ids`; with dictionary-suffix links it stays strictly O(N).
+    let mut patterns: Vec<String> = Vec::with_capacity(40_000);
+    for i in 0..20_000usize {
+        patterns.push(if i % 2 == 0 {
+            "a".to_string()
+        } else {
+            "A".to_string()
+        });
+    }
+    for i in 0..20_000usize {
+        patterns.push(format!("{i:05}a"));
+    }
+    let m = MultiLiteral::with_budget(&patterns, true, 1 << 20);
+    assert!(
+        m.memory_usage() < 8 << 20,
+        "MultiLiteral memory blew up on duplicate+suffix patterns: {} bytes",
+        m.memory_usage()
+    );
+    assert_eq!(m.find(b"xx00042A"), Some(20_042));
+    assert_eq!(m.find(b"xxA"), Some(0));
+    let all = m.find_all(b"00042a");
+    assert_eq!(all.len(), 20_001);
+    assert_eq!(all[0], 0);
+    assert_eq!(all[19_999], 19_999);
+    assert_eq!(all[20_000], 20_042);
+
+    // (b) Multi-level dictionary-suffix chain preserves longest-first, order-given output order.
+    let chain = ["a", "BA", "ba", "cba", "dcba", "A"];
+    for budget in [0usize, 128, usize::MAX] {
+        let m = MultiLiteral::with_budget(chain, true, budget);
+        let mut last_out = None;
+        m.scan(b"dcba", |out| last_out = Some(out));
+        let ids: Vec<u32> = m.output(last_out.unwrap()).copied().collect();
+        assert_eq!(ids, vec![4, 3, 1, 2, 0, 5], "budget={budget}");
+        assert_eq!(m.find(b"DCBA"), Some(4), "budget={budget}");
+        assert_eq!(
+            m.find_all(b"DCBA"),
+            vec![0, 1, 2, 3, 4, 5],
+            "budget={budget}"
+        );
+    }
+
+    // (c) Deterministic DFA vs NFA differential across small/overlapping alphabets & empty patterns.
+    let mut rng = Rng(0x5e71_b001_cafe_4242);
+    let alphabet = b"abAB0\x00\xff";
+    for case in 0..200 {
+        let n_pat = 1 + (rng.next_u64() as usize % 24);
+        let pats: Vec<Vec<u8>> = (0..n_pat)
+            .map(|_| {
+                let len = match rng.next_u64() % 10 {
+                    0 => 0,
+                    1 => 1 + (rng.next_u64() as usize % 18),
+                    _ => 1 + (rng.next_u64() as usize % 5),
+                };
+                (0..len)
+                    .map(|_| alphabet[rng.next_u64() as usize % alphabet.len()])
+                    .collect()
+            })
+            .collect();
+        let ci = (case & 1) == 0;
+        let dfa = MultiLiteral::with_budget(&pats, ci, usize::MAX);
+        let nfa_root = MultiLiteral::with_budget(&pats, ci, 0);
+        let nfa_mid = MultiLiteral::with_budget(&pats, ci, 512);
+        for _ in 0..8 {
+            let hlen = rng.next_u64() as usize % 48;
+            let hay: Vec<u8> = (0..hlen)
+                .map(|_| alphabet[rng.next_u64() as usize % alphabet.len()])
+                .collect();
+            let want_all = dfa.find_all(&hay);
+            let want_first = dfa.find(&hay);
+            let want_any = dfa.is_match(&hay);
+            for other in [&nfa_root, &nfa_mid] {
+                assert_eq!(other.find_all(&hay), want_all, "case={case} ci={ci}");
+                assert_eq!(other.find(&hay), want_first, "case={case} ci={ci}");
+                assert_eq!(other.is_match(&hay), want_any, "case={case} ci={ci}");
+            }
+        }
+    }
+}

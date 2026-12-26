@@ -296,10 +296,10 @@ fn literal_set(hir: &Hir, depth: usize) -> Option<(usize, Vec<Box<[u8]>>)> {
                     Some(search) => {
                         let mut redundant = false;
                         search.scan(literal, |output| {
-                            redundant |= search
-                                .output(output)
-                                .iter()
-                                .any(|&other| kept[other as usize]);
+                            if !redundant {
+                                redundant =
+                                    search.output(output).any(|&other| kept[other as usize]);
+                            }
                         });
                         redundant
                     }
@@ -736,11 +736,18 @@ impl PmOperator {
     }
 
     fn from_phrases(patterns: Vec<Box<[u8]>>) -> Result<Self> {
-        let automaton = MultiLiteral::with_budget(&patterns, true, DFA_BUDGET);
+        let mut seen = std::collections::HashSet::with_capacity(patterns.len());
+        let mut deduped = Vec::with_capacity(patterns.len());
+        for phrase in patterns {
+            if seen.insert(phrase.to_ascii_lowercase()) {
+                deduped.push(phrase);
+            }
+        }
+        let automaton = MultiLiteral::with_budget(&deduped, true, DFA_BUDGET);
         Ok(Self {
             automaton,
-            literals: phrase_literals(&patterns),
-            patterns,
+            literals: phrase_literals(&deduped),
+            patterns: deduped,
         })
     }
 
