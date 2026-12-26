@@ -17,6 +17,10 @@ pub struct ResponseData {
     pub outbound_data_error: bool,
     /// Content type.
     pub content_type: String,
+    /// All observed `Content-Type` header values (preserving duplicates).
+    pub content_types: Vec<String>,
+    /// Whether any `Content-Type` header contained non-UTF-8 bytes.
+    pub has_invalid_content_type: bool,
 }
 
 impl ResponseData {
@@ -37,11 +41,21 @@ impl ResponseData {
 
     /// Add a response header.
     pub fn add_header(&mut self, name: &str, value: &str) {
+        self.add_header_raw(name, value, false);
+    }
+
+    /// Add a response header, recording whether the raw wire value was invalid UTF-8.
+    pub fn add_header_raw(&mut self, name: &str, value: &str, invalid_utf8: bool) {
         self.headers.add(name.to_lowercase(), value.to_string());
 
-        // Track content-type
+        // Track content-type (retain every value so duplicate or non-UTF-8
+        // Content-Type headers cannot mask an inspectable MIME type).
         if name.eq_ignore_ascii_case("content-type") {
             self.content_type = value.to_string();
+            self.content_types.push(value.to_string());
+            if invalid_utf8 {
+                self.has_invalid_content_type = true;
+            }
         }
     }
 

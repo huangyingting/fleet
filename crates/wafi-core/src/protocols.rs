@@ -2043,55 +2043,48 @@ impl ProtocolInspector for PostgresInspector {
             }
             let total = 1 + msg_len;
             if total > MAX_INSPECT_FRAME {
-                // Never allow oversized query/extended-protocol frames before
-                // the server has emitted its startup ReadyForQuery.
-                if self.policy.has_sql_policy()
-                    && !self.seen_startup_ready
-                    && matches!(
-                        msg_type,
-                        b'Q' | b'P' | b'B' | b'E' | b'D' | b'C' | b'H' | b'S' | b'F'
-                    )
-                {
-                    return self.close_blocked(
-                        "premature_query",
-                        "PostgreSQL query sent before server ReadyForQuery",
-                    );
-                }
-                // Never fail open on oversized SQL query, fast-path, or small
-                // fixed/identifier-bounded Extended Query control frames
-                // (Execute/Describe/Close/Sync/Flush can never legitimately
-                // exceed 1 MiB under 63-byte NAMEDATALEN). Only COPY data ('d')
-                // and benign Bind ('B') with large parameter values may stream
-                // in skip-mode, and Bind is still blocked whenever state-change
-                // tracking or the parameter barrier is active.
-                let block_oversized = self.policy.has_sql_policy()
-                    && (matches!(
-                        msg_type,
-                        b'Q' | b'P' | b'F' | b'C' | b'E' | b'D' | b'S' | b'H'
-                    ) || (msg_type == b'B'
-                        && (self.param_barrier_active()
-                            || !self.state_changing_stmts.is_empty()
-                            || !self.state_changing_portals.is_empty())));
-                if block_oversized {
-                    return self.close_blocked(
-                        "oversized_query",
-                        "SQL query exceeds gateway inspection size limit",
-                    );
-                }
-                // Keep pending_bind_clears and unsynced-batch tracking aligned
-                // with PostgreSQL's BindComplete reply when an oversized Bind
-                // streams through in skip-mode.
-                if self.policy.has_sql_policy() && msg_type == b'B' {
-                    if self.pending_bind_clears.len() >= MAX_PENDING_PG_EXT_OPS {
-                        return self
-                            .close_blocked("command", "too many pipelined PostgreSQL Bind frames");
+                if self.policy.has_sql_policy() {
+                    // Before the server emits startup ReadyForQuery, reject all
+                    // oversized frames (valid auth frames 'p'/'X' fit well under 1 MiB).
+                    if !self.seen_startup_ready {
+                        return self.close_blocked(
+                            "premature_query",
+                            "Oversized PostgreSQL frame sent before server ReadyForQuery",
+                        );
                     }
-                    self.has_unsynced_ext_ops = true;
-                    self.pending_bind_clears
-                        .push_back((self.client_ready_epoch, None));
+                    // Allowlist-only skip-mode: ONLY COPY data ('d', when COPY is
+                    // permitted by policy) and benign Bind ('B' when no parameter
+                    // barrier or state-changing objects are tracked) may stream
+                    // oversized payloads. Every other tag 0x00..=0xFF fails closed.
+                    let allow_oversized = (msg_type == b'd'
+                        && !self.policy.sql_verb_blocked("COPY"))
+                        || (msg_type == b'B'
+                            && !self.param_barrier_active()
+                            && self.state_changing_stmts.is_empty()
+                            && self.state_changing_portals.is_empty());
+                    if !allow_oversized {
+                        return self.close_blocked(
+                            "oversized_query",
+                            "PostgreSQL frame exceeds gateway inspection size limit",
+                        );
+                    }
+                    // Keep pending_bind_clears and unsynced-batch tracking aligned
+                    // with PostgreSQL's BindComplete reply when an oversized Bind
+                    // streams through in skip-mode.
+                    if msg_type == b'B' {
+                        if self.pending_bind_clears.len() >= MAX_PENDING_PG_EXT_OPS {
+                            return self.close_blocked(
+                                "command",
+                                "too many pipelined PostgreSQL Bind frames",
+                            );
+                        }
+                        self.has_unsynced_ext_ops = true;
+                        self.pending_bind_clears
+                            .push_back((self.client_ready_epoch, None));
+                    }
                 }
-                // Non-query frames (e.g., COPY data 'd' or large benign Bind
-                // parameter payloads) stream through in skip-mode.
+                // Permitted oversized frames (or passthrough when no SQL policy is
+                // active) stream through in skip-mode.
                 let avail = self.client_buf.len();
                 forward.put_slice(&self.client_buf.split());
                 self.client_skip = total.saturating_sub(avail);
@@ -2105,14 +2098,11 @@ impl ProtocolInspector for PostgresInspector {
 
             if self.policy.has_sql_policy()
                 && !self.seen_startup_ready
-                && matches!(
-                    msg_type,
-                    b'Q' | b'P' | b'B' | b'E' | b'D' | b'C' | b'H' | b'S' | b'F'
-                )
+                && !matches!(msg_type, b'p' | b'X')
             {
                 return self.close_blocked(
                     "premature_query",
-                    "PostgreSQL query sent before server ReadyForQuery",
+                    "PostgreSQL frame sent before server ReadyForQuery",
                 );
             }
 
@@ -2425,7 +2415,41 @@ impl ProtocolInspector for PostgresInspector {
                     }
                     forward.put_slice(&frame);
                 }
-                _ => forward.put_slice(&frame),
+                b'X' => {
+                    // Terminate
+                    forward.put_slice(&frame);
+                }
+                b'p' => {
+                    // PasswordMessage / SASLInitialResponse / SASLResponse / GSSResponse
+                    // is only valid during startup authentication (before ReadyForQuery).
+                    if self.policy.has_sql_policy() && self.seen_startup_ready {
+                        return self.close_blocked(
+                            "command",
+                            "PostgreSQL auth message 'p' rejected after startup",
+                        );
+                    }
+                    forward.put_slice(&frame);
+                }
+                b'd' | b'c' | b'f' => {
+                    // CopyData ('d'), CopyDone ('c'), CopyFail ('f'): only allowed when
+                    // COPY is permitted by SQL policy.
+                    if self.policy.has_sql_policy() && self.policy.sql_verb_blocked("COPY") {
+                        return self.close_blocked(
+                            "command",
+                            "PostgreSQL COPY stream frame blocked by gateway policy",
+                        );
+                    }
+                    forward.put_slice(&frame);
+                }
+                other => {
+                    if self.policy.has_sql_policy() {
+                        let msg = format!(
+                            "PostgreSQL frontend tag 0x{other:02x} blocked by gateway policy"
+                        );
+                        return self.close_blocked("command", &msg);
+                    }
+                    forward.put_slice(&frame);
+                }
             }
         }
 
@@ -8423,5 +8447,264 @@ mod tests {
             !a_ok.close && a_ok.forward.as_ref() == ok_hdr,
             "oversized COM_STMT_SEND_LONG_DATA (0x18) should be allowed to stream"
         );
+    }
+
+    #[test]
+    fn exhaustive_256_opcode_and_tag_sweep_mysql_and_postgres() {
+        let peer: SocketAddr = "127.0.0.1:41415".parse().unwrap();
+        let metrics = crate::metrics::Metrics::new();
+
+        // ── 1. Exhaustive MySQL 0x00..=0xFF sweep (normal + oversized) ──────
+        let my_pol = CompiledProtocolPolicy::compile(
+            "my-sweep",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let mut hs = Vec::new();
+        let flags = MYSQL_CLIENT_PROTOCOL_41 | MYSQL_CLIENT_SECURE_CONNECTION;
+        hs.extend_from_slice(&flags.to_le_bytes());
+        hs.extend_from_slice(&16_777_216u32.to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&[0u8; 23]);
+        hs.extend_from_slice(b"app\0");
+        hs.push(0);
+        let mut hs_pkt = vec![hs.len() as u8, 0, 0, 1];
+        hs_pkt.extend_from_slice(&hs);
+
+        let make_mysql = || {
+            let mut my = MysqlInspector::new(
+                peer,
+                my_pol.clone(),
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            assert!(!my.on_client(&hs_pkt).close);
+            let _ = my.on_upstream(&[7, 0, 0, 2, 0x00, 0, 0, 2, 0, 0, 0]);
+            my
+        };
+
+        // Explicit normal-size safe read-only / connection-control opcodes.
+        // Note: 0x03 (COM_QUERY) & 0x16 (COM_STMT_PREPARE) are tested with a
+        // write statement ("INSERT INTO t VALUES (1)") so they MUST also block;
+        // 0x17 (COM_STMT_EXECUTE) is tested with an unknown stmt_id so it fails
+        // closed too unless prepared.
+        let allowed_normal_mysql: &[u8] = &[
+            0x01, // COM_QUIT
+            0x02, // COM_INIT_DB (valid db name)
+            0x04, // COM_FIELD_LIST
+            0x09, // COM_STATISTICS
+            0x0e, // COM_PING
+            0x11, // COM_CHANGE_USER (ACL + safe charset checked, resets auth state)
+            0x17, // COM_STMT_EXECUTE (executes only statements vetted by COM_STMT_PREPARE 0x16)
+            0x18, // COM_STMT_SEND_LONG_DATA
+            0x19, // COM_STMT_CLOSE
+            0x1a, // COM_STMT_RESET
+            0x1b, // COM_SET_OPTION (toggles multi-statements; parser inspects all `;`-separated statements)
+            0x1c, // COM_STMT_FETCH
+            0x1f, // COM_RESET_CONNECTION
+        ];
+        // Explicit oversized (> MAX_INSPECT_FRAME) allowlist under read_only policy.
+        let allowed_oversized_mysql: &[u8] = &[
+            0x17, // COM_STMT_EXECUTE (only when prepared stmt_id is known/safe or checked)
+            0x18, // COM_STMT_SEND_LONG_DATA
+        ];
+
+        let oversized_len: u32 = (MAX_INSPECT_FRAME + 64) as u32;
+        let len_le = oversized_len.to_le_bytes();
+
+        for op in 0x00u8..=0xFF {
+            // Normal frame with write-like payload (or minimal valid payload).
+            let mut my = make_mysql();
+            let payload: Vec<u8> = match op {
+                0x03 | 0x16 => {
+                    let mut v = vec![op];
+                    v.extend_from_slice(b"INSERT INTO t VALUES (1)");
+                    v
+                }
+                0x02 => vec![op, b'd', b'b'],
+                _ => vec![op, 1, 0, 0, 0, 0, 0, 0, 0],
+            };
+            let mut pkt = vec![payload.len() as u8, 0, 0, 0];
+            pkt.extend_from_slice(&payload);
+            let act = my.on_client(&pkt);
+            if !allowed_normal_mysql.contains(&op) {
+                assert!(
+                    act.forward.is_empty() && (act.close || !act.reply_to_client.is_empty()),
+                    "MySQL normal opcode 0x{op:02x} bypassed read_only allowlist (close={}, fwd={}, reply={})",
+                    act.close,
+                    act.forward.len(),
+                    act.reply_to_client.len()
+                );
+            }
+
+            // Oversized frame (> MAX_INSPECT_FRAME).
+            let mut my_big = make_mysql();
+            let hdr = [len_le[0], len_le[1], len_le[2], 0, op, 9, 0, 0, 0, 0, 0];
+            let act_big = my_big.on_client(&hdr);
+            if !allowed_oversized_mysql.contains(&op) {
+                assert!(
+                    act_big.forward.is_empty()
+                        && (act_big.close || !act_big.reply_to_client.is_empty()),
+                    "MySQL oversized opcode 0x{op:02x} bypassed read_only allowlist (close={}, fwd={}, reply={})",
+                    act_big.close,
+                    act_big.forward.len(),
+                    act_big.reply_to_client.len()
+                );
+            }
+        }
+
+        // Verify MySQL 0x11 (COM_CHANGE_USER) STILL blocks unsafe GBK charset (28).
+        {
+            let mut m = make_mysql();
+            let mut payload = vec![0x11u8];
+            payload.extend_from_slice(b"app\0"); // user
+            payload.push(0); // auth_len = 0
+            payload.extend_from_slice(b"mydb\0"); // db
+            payload.extend_from_slice(&28u16.to_le_bytes()); // GBK (unsafe multibyte charset)
+            let mut pkt = Vec::with_capacity(4 + payload.len());
+            let len = payload.len();
+            pkt.push((len & 0xff) as u8);
+            pkt.push(((len >> 8) & 0xff) as u8);
+            pkt.push(((len >> 16) & 0xff) as u8);
+            pkt.push(0);
+            pkt.extend_from_slice(&payload);
+            let act = m.on_client(&pkt);
+            assert!(
+                act.forward.is_empty() && (act.close || !act.reply_to_client.is_empty()),
+                "MySQL COM_CHANGE_USER with unsafe GBK charset 28 must be blocked"
+            );
+        }
+
+        // ── 2. Exhaustive PostgreSQL 0x00..=0xFF tag sweep (normal + oversized) ─
+        let pg_pol = CompiledProtocolPolicy::compile(
+            "pg-sweep",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let make_pg = || {
+            let mut pg = PostgresInspector::new(
+                peer,
+                "app".into(),
+                "mydb".into(),
+                pg_pol.clone(),
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            assert!(!pg.on_upstream(b"Z\x00\x00\x00\x05I").close);
+            pg
+        };
+
+        // Normal PG frontend tags allowed with minimal benign/framing payload
+        // under read_only policy (Note: 'Q' and 'P' are tested with INSERT SQL
+        // so they MUST block; 'E' with unknown portal, 'F' function call, 'd'/'c'/'f'
+        // CopyData outside COPY must block).
+        let allowed_normal_pg: &[u8] = &[
+            b'B', // Bind
+            b'C', // Close
+            b'D', // Describe
+            b'E', // Execute (if empty/benign)
+            b'H', // Flush
+            b'S', // Sync
+            b'X', // Terminate
+        ];
+        // Oversized (> MAX_INSPECT_FRAME) PG frontend tags: ONLY 'B' (Bind) may
+        // enter skip mode (with pending_bind_clears alignment); EVERY other tag
+        // 0x00..=0xFF MUST fail closed!
+        let allowed_oversized_pg: &[u8] = b"B";
+
+        for tag in 0x00u8..=0xFF {
+            // Normal frame
+            let mut pg = make_pg();
+            let mut body: Vec<u8> = match tag {
+                b'Q' => b"INSERT INTO t VALUES (1)\0".to_vec(),
+                b'P' => b"s1\0INSERT INTO t VALUES (1)\0\x00\x00".to_vec(),
+                _ => vec![0u8; 8],
+            };
+            let len = (body.len() + 4) as u32;
+            let mut frame = Vec::with_capacity(5 + body.len());
+            frame.push(tag);
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.append(&mut body);
+            let act = pg.on_client(&frame);
+            if !allowed_normal_pg.contains(&tag) {
+                assert!(
+                    act.forward.is_empty() && (act.close || !act.reply_to_client.is_empty()),
+                    "PG normal tag 0x{tag:02x} ({:?}) bypassed read_only allowlist (close={}, fwd={}, reply={})",
+                    tag as char,
+                    act.close,
+                    act.forward.len(),
+                    act.reply_to_client.len()
+                );
+            }
+
+            // Oversized frame
+            let mut pg_big = make_pg();
+            let mut big_frame = Vec::with_capacity(37);
+            big_frame.push(tag);
+            big_frame.extend_from_slice(&((MAX_INSPECT_FRAME + 64) as u32).to_be_bytes());
+            big_frame.extend_from_slice(&[0u8; 32]);
+            let act_big = pg_big.on_client(&big_frame);
+            if !allowed_oversized_pg.contains(&tag) {
+                assert!(
+                    act_big.forward.is_empty()
+                        && (act_big.close || !act_big.reply_to_client.is_empty()),
+                    "PG oversized tag 0x{tag:02x} ({:?}) bypassed read_only allowlist (close={}, fwd={}, reply={})",
+                    tag as char,
+                    act_big.close,
+                    act_big.forward.len(),
+                    act_big.reply_to_client.len()
+                );
+            }
+        }
+
+        // Verify PG pre-auth 'p' (PasswordMessage) IS still allowed before ReadyForQuery,
+        // and non-read-only policies allowing COPY still permit 'd'/'c'/'f' (including oversized 'd').
+        {
+            let mut pg_pre = PostgresInspector::new(
+                peer,
+                "app".into(),
+                "mydb".into(),
+                pg_pol.clone(),
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            let pw = b"p\x00\x00\x00\x09pass\0";
+            let act_pw = pg_pre.on_client(pw);
+            assert!(
+                !act_pw.close && act_pw.forward.as_ref() == pw,
+                "PG pre-auth PasswordMessage 'p' must remain allowed"
+            );
+            // Any non-auth tag before ReadyForQuery must fail closed.
+            let bad_pre = b"Z\x00\x00\x00\x05I";
+            let act_bad = pg_pre.on_client(bad_pre);
+            assert!(act_bad.close && act_bad.forward.is_empty());
+
+            let copy_pol = CompiledProtocolPolicy::compile(
+                "pg-copy",
+                TcpProtocol::Postgres,
+                &ProtocolPolicy {
+                    blocked_commands: vec!["DROP".into()],
+                    ..Default::default()
+                },
+            );
+            let mut pg_copy = PostgresInspector::new(
+                peer,
+                "app".into(),
+                "mydb".into(),
+                copy_pol,
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            assert!(!pg_copy.on_upstream(b"Z\x00\x00\x00\x05I").close);
+            let copy_data = b"d\x00\x00\x00\x08row\n";
+            assert!(!pg_copy.on_client(copy_data).close);
+            let mut big_copy = Vec::with_capacity(37);
+            big_copy.push(b'd');
+            big_copy.extend_from_slice(&((MAX_INSPECT_FRAME + 64) as u32).to_be_bytes());
+            big_copy.extend_from_slice(&[b'a'; 32]);
+            assert!(!pg_copy.on_client(&big_copy).close);
+        }
     }
 }

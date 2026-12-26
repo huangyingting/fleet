@@ -31,6 +31,9 @@ impl Usage {
 
 pub struct SseProcessor {
     buffer: BytesMut,
+    /// Whether the single optional leading UTF-8 BOM (WHATWG EventSource) has
+    /// been checked/stripped at the start of the stream.
+    bom_checked: bool,
     forward_usage_chunk: bool,
     pub usage: Option<Usage>,
     /// Conservative fallback completion-token estimate accumulated as chunks
@@ -45,11 +48,38 @@ impl SseProcessor {
     pub fn new(forward_usage_chunk: bool) -> Self {
         Self {
             buffer: BytesMut::new(),
+            bom_checked: false,
             forward_usage_chunk,
             usage: None,
             estimated_completion_tokens: 0,
             filter: None,
         }
+    }
+
+    /// Strip a single leading UTF-8 BOM (`EF BB BF`) per WHATWG EventSource.
+    /// Returns `false` if we have 1-2 bytes that might still complete a BOM
+    /// and EOF has not been reached yet.
+    fn strip_leading_bom(&mut self, eof: bool) -> bool {
+        if self.bom_checked {
+            return true;
+        }
+        const BOM: &[u8; 3] = b"\xEF\xBB\xBF";
+        if self.buffer.len() >= 3 {
+            if self.buffer.starts_with(BOM) {
+                let _ = self.buffer.split_to(3);
+            }
+            self.bom_checked = true;
+            return true;
+        }
+        if eof {
+            self.bom_checked = true;
+            return true;
+        }
+        if !self.buffer.is_empty() && !BOM.starts_with(&self.buffer) {
+            self.bom_checked = true;
+            return true;
+        }
+        false
     }
 
     pub fn estimated_completion_tokens(&self) -> u64 {
@@ -71,6 +101,22 @@ impl SseProcessor {
             return;
         }
         let parsed = parse_sse_event(&event[..body_len]);
+        // Fail closed on unrecognized non-SSE lines (e.g. raw JSON returned
+        // without `data:` framing) or non-UTF-8/sensitive metadata lines when
+        // output filtering is active.
+        if !parsed.unknown_lines.is_empty() {
+            filter.fail_closed("uninspectable_sse_event");
+            return;
+        }
+        for line in parsed.other_lines.iter().chain(parsed.comment_lines.iter()) {
+            let Ok(text) = std::str::from_utf8(line) else {
+                filter.fail_closed("uninspectable_sse_event");
+                return;
+            };
+            if !filter.inspect_sse_control_line(text) {
+                return;
+            }
+        }
         if parsed.data_lines.is_empty() {
             out.extend_from_slice(event);
             return;
@@ -99,6 +145,9 @@ impl SseProcessor {
     /// Feed upstream bytes; returns complete events to forward (may be empty).
     pub fn push(&mut self, chunk: &[u8]) -> Option<Bytes> {
         self.buffer.extend_from_slice(chunk);
+        if !self.strip_leading_bom(false) {
+            return None;
+        }
         let mut out = BytesMut::new();
         while let Some(end) = find_event_end(&self.buffer) {
             let event = self.buffer.split_to(end.0 + end.1);
@@ -111,6 +160,7 @@ impl SseProcessor {
 
     /// Remaining bytes at end of stream (an unterminated final event).
     pub fn finish(&mut self) -> Option<Bytes> {
+        self.strip_leading_bom(true);
         let mut out = BytesMut::new();
         if !self.buffer.is_empty() {
             let rest = self.buffer.split().freeze();
@@ -166,6 +216,8 @@ impl SseProcessor {
 struct ParsedSseEvent<'a> {
     data_lines: Vec<&'a [u8]>,
     other_lines: Vec<&'a [u8]>,
+    comment_lines: Vec<&'a [u8]>,
+    unknown_lines: Vec<&'a [u8]>,
 }
 
 impl ParsedSseEvent<'_> {
@@ -189,6 +241,8 @@ impl ParsedSseEvent<'_> {
 fn parse_sse_event(body: &[u8]) -> ParsedSseEvent<'_> {
     let mut data_lines = Vec::new();
     let mut other_lines = Vec::new();
+    let mut comment_lines = Vec::new();
+    let mut unknown_lines = Vec::new();
     let mut i = 0;
     while i < body.len() {
         let start = i;
@@ -203,7 +257,11 @@ fn parse_sse_event(body: &[u8]) -> ParsedSseEvent<'_> {
                 i += 1;
             }
         }
-        if line.is_empty() || line.starts_with(b":") {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(b":") {
+            comment_lines.push(line);
             continue;
         }
         let (field, value) = match line.iter().position(|&b| b == b':') {
@@ -218,13 +276,17 @@ fn parse_sse_event(body: &[u8]) -> ParsedSseEvent<'_> {
         };
         if field == b"data" {
             data_lines.push(value);
-        } else {
+        } else if matches!(field, b"event" | b"id" | b"retry") {
             other_lines.push(line);
+        } else {
+            unknown_lines.push(line);
         }
     }
     ParsedSseEvent {
         data_lines,
         other_lines,
+        comment_lines,
+        unknown_lines,
     }
 }
 

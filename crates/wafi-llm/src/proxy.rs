@@ -906,7 +906,36 @@ async fn attempt(
         return Ok(out.body(Body::from(body)).unwrap());
     }
 
-    if !stream {
+    // When output guardrails are active on a streaming request, verify the
+    // upstream actually responded with `text/event-stream`. If the backend
+    // returned a non-streaming JSON completion (`application/json`), route it
+    // through the buffered `inspect_completion` path; otherwise fail closed so
+    // non-SSE or duplicate-Content-Type payloads cannot bypass `SseProcessor`.
+    let output_guarded = guard.is_some_and(|g| g.inspects_output());
+    let upstream_kind = classify_upstream_stream_content_type(response.headers());
+    if stream && output_guarded && upstream_kind == UpstreamStreamContentType::Other {
+        audit_llm(
+            app,
+            &fin.record,
+            "llm_output",
+            "block",
+            "block:uninspectable_output",
+        );
+        note_security(&mut fin.record, "output:block:uninspectable_output".into());
+        fin.record.status = StatusCode::BAD_GATEWAY.as_u16();
+        fin.record.outcome = "content_filter".into();
+        drop(upstream);
+        return Ok(openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "uninspectable_output",
+            "the model backend returned an uninspectable response",
+        ));
+    }
+    let effective_stream =
+        stream && (!output_guarded || upstream_kind == UpstreamStreamContentType::Sse);
+
+    if !effective_stream {
         let remaining = timeouts.total().saturating_sub(fin.started.elapsed());
         let body = match timeout(remaining, read_limited(response, MAX_NON_STREAM_RESPONSE)).await {
             Ok(Ok(body)) => body,
@@ -1154,9 +1183,44 @@ async fn read_limited(
     Ok(out.freeze())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamStreamContentType {
+    Sse,
+    Json,
+    Other,
+}
+
+fn classify_upstream_stream_content_type(headers: &http::HeaderMap) -> UpstreamStreamContentType {
+    let mut iter = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(first) = iter.next() else {
+        return UpstreamStreamContentType::Other;
+    };
+    // Duplicate Content-Type headers are ambiguous (response-splitting / parser
+    // differential); fail closed.
+    if iter.next().is_some() {
+        return UpstreamStreamContentType::Other;
+    }
+    let Ok(raw) = first.to_str() else {
+        return UpstreamStreamContentType::Other;
+    };
+    let media = raw.split(';').next().map(str::trim).unwrap_or("");
+    if media.eq_ignore_ascii_case("text/event-stream") {
+        UpstreamStreamContentType::Sse
+    } else if media.eq_ignore_ascii_case("application/json")
+        || (media.len() > 5
+            && media[..media.len() - 5].contains('/')
+            && media[media.len() - 5..].eq_ignore_ascii_case("+json"))
+    {
+        UpstreamStreamContentType::Json
+    } else {
+        UpstreamStreamContentType::Other
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderValue;
     use serde_json::json;
 
     #[test]
@@ -1169,5 +1233,65 @@ mod tests {
 
         let vllm_ids = json!({ "prompt_token_ids": [10, 20, 30, 40] });
         assert_eq!(estimate_prompt_tokens(&vllm_ids), 4);
+    }
+
+    #[test]
+    fn upstream_stream_content_type_rejects_ambiguous_or_non_sse_headers() {
+        let mut h = http::HeaderMap::new();
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Sse
+        );
+
+        // Duplicate Content-Type (even if first is text/event-stream) must fail closed.
+        h.append(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Json
+        );
+
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Json
+        );
+
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        // Non-UTF-8 Content-Type fails closed.
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_bytes(b"text/event-stream\xff").unwrap(),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
     }
 }

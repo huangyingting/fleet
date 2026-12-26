@@ -1928,13 +1928,6 @@ async fn handle_inner(
         );
         std::mem::take(&mut parts.headers)
     };
-    if inspect_responses {
-        // Compressed responses cannot be inspected.
-        headers.insert(
-            header::ACCEPT_ENCODING,
-            HeaderValue::from_static("identity"),
-        );
-    }
     let path_and_query = uri.path_and_query().map_or("/", |p| p.as_str());
     let (target, stripped) = route.upstream_target(path_and_query);
     forwarded_prefix(&mut headers, stripped);
@@ -1942,6 +1935,14 @@ async fn handle_inner(
         crate::guard::ensure_request_id(&mut ctx);
     }
     prepare(&app, &site, route, &ctx, &ctx.host, &parts, &mut headers);
+    if inspect_responses {
+        // Enforce after request header rules so site/route header rules cannot
+        // re-enable upstream compression when response inspection is active.
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
 
     let track_in_flight = route.balancer.tracks_in_flight(route.upstreams.len());
     let first_byte = route.first_byte.unwrap_or(app.config.timeouts.first_byte());
@@ -2527,24 +2528,64 @@ async fn inspect_response(
     }
     let prefix = prefix.freeze();
     // Even though `Accept-Encoding: identity` is sent upstream, some origins
-    // still return compressed responses; decode complete responses under
-    // `limit` (accounting against `app.body_budget`) before Phase 4 scanning.
+    // still return compressed responses; decode up to `limit` output bytes
+    // (honoring `ProcessPartial` and `app.body_budget`) before Phase 4
+    // scanning, and strip `Content-Encoding` from the header copy passed to
+    // the WAF so OWASP CRS rule 950020 does not skip Phase 4 rules on the
+    // already-decompressed body.
+    let mut waf_headers_owned: Option<HeaderMap> = None;
     let (_resp_decoded_permit, inspected_resp_body): (
         Option<crate::bulkhead::MemoryPermit>,
         std::borrow::Cow<'_, [u8]>,
-    ) = if complete && !crate::coding::codings(headers).is_empty() {
-        match crate::coding::decoded_with_budget(headers, &prefix, limit, Some(&app.body_budget)) {
-            Ok((cow, permit)) => (permit, cow),
-            Err(_) => (None, std::borrow::Cow::Borrowed(&prefix)),
+    ) = if !prefix.is_empty() && !crate::coding::codings(headers).is_empty() {
+        match crate::coding::decoded_prefix_with_budget(
+            headers,
+            &prefix,
+            limit,
+            complete,
+            Some(&app.body_budget),
+        ) {
+            Ok((cow, permit)) => {
+                let mut cloned = headers.clone();
+                cloned.remove(header::CONTENT_ENCODING);
+                waf_headers_owned = Some(cloned);
+                (permit, cow)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ip = %ctx.ip,
+                    site = ?ctx.site,
+                    mode = mode.as_str(),
+                    error = ?err,
+                    request_id = %ctx.request_id,
+                    "upstream compressed response could not be decoded for WAF inspection"
+                );
+                if mode == WafMode::Block {
+                    let status = if matches!(err, crate::coding::CodingError::BudgetExceeded) {
+                        StatusCode::SERVICE_UNAVAILABLE.as_u16()
+                    } else {
+                        StatusCode::BAD_GATEWAY.as_u16()
+                    };
+                    return Err(crate::security::Denial {
+                        status,
+                        source: "waf_response",
+                        rule: Some("uninspectable_response_encoding".into()),
+                        action: "block",
+                        retry_after: None,
+                    });
+                }
+                (None, std::borrow::Cow::Borrowed(&[]))
+            }
         }
     } else {
         (None, std::borrow::Cow::Borrowed(&prefix))
     };
+    let waf_headers = waf_headers_owned.as_ref().unwrap_or(headers);
     if let Some(verdict) = waf.check_response(
         head,
         request_body,
         status_code,
-        headers,
+        waf_headers,
         &inspected_resp_body,
     ) {
         let (_, denial) = crate::guard::waf_verdict(
@@ -2689,21 +2730,22 @@ async fn websocket(
         && site_inspection
             .as_ref()
             .is_some_and(|i| i.inspect_responses);
+    forwarded_prefix(&mut headers, stripped);
+    let (parts, body) = req.into_parts();
+    prepare(&app, &site, route, ctx, &host, &parts, &mut headers);
     if inspect_responses {
-        // Ensure a non-101 rejection response is uncompressed for WAF inspection.
+        // Enforce after request header rules so a non-101 rejection response is
+        // uncompressed for WAF inspection.
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
         );
     }
     if inspect.is_some() {
-        // Messages are read as they cross: no compression (permessage-
-        // deflate) may be negotiated, or they would cross unreadable.
+        // Enforce after request header rules so permessage-deflate cannot be
+        // re-enabled when WebSocket message inspection is active.
         headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
     }
-    forwarded_prefix(&mut headers, stripped);
-    let (parts, body) = req.into_parts();
-    prepare(&app, &site, route, ctx, &host, &parts, &mut headers);
     let req = Request::from_parts(parts, body);
     let url = format!("{}{}", upstream.base, target);
     if !add_credentials(&app, &site, route, ("GET", &url), &mut headers).await {

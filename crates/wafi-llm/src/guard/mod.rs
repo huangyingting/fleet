@@ -216,7 +216,7 @@ impl Stage {
 
 #[inline]
 fn is_tool_arg_name(name: &str) -> bool {
-    name == "function_call" || name.starts_with("tool:")
+    name == "function_call" || name.starts_with("tool:") || name.starts_with("tool_custom:")
 }
 
 /// Unescape JSON string escape sequences (`\uXXXX` including UTF-16 surrogate
@@ -635,7 +635,22 @@ const SAFE_RESPONSE_METADATA_KEYS: &[&str] = &[
 
 /// Fields of a chat message (or a streamed delta) that carry generated
 /// text besides tool calls.
-const MESSAGE_TEXTS: &[&str] = &["content", "reasoning_content", "reasoning", "refusal"];
+const MESSAGE_TEXTS: &[&str] = &[
+    "content",
+    "reasoning_content",
+    "reasoning",
+    "thinking",
+    "refusal",
+];
+
+/// Choice-level metadata keys that carry framing rather than generated prose.
+const SAFE_CHOICE_METADATA_KEYS: &[&str] = &[
+    "index",
+    "finish_reason",
+    "logprobs",
+    "token_ids",
+    "content_filter_results",
+];
 
 fn has_uninspectable_output_audio(message: &Value) -> bool {
     message
@@ -680,14 +695,26 @@ fn message_texts(message: &mut Value) -> Vec<(String, &mut String)> {
                         .get("index")
                         .and_then(Value::as_u64)
                         .unwrap_or(position as u64);
-                    if let Some(Value::Object(func)) = call.get_mut("function") {
-                        for (k, v) in func.iter_mut() {
-                            match (k.as_str(), v) {
-                                ("name", Value::String(name)) => {
-                                    out.push((format!("tool_name:{index}"), name));
+                    if let Value::Object(call_map) = call {
+                        for (ck, cv) in call_map.iter_mut() {
+                            match (ck.as_str(), cv) {
+                                ("function", Value::Object(func)) => {
+                                    for (k, v) in func.iter_mut() {
+                                        match (k.as_str(), v) {
+                                            ("name", Value::String(name)) => {
+                                                out.push((format!("tool_name:{index}"), name));
+                                            }
+                                            ("arguments", Value::String(arguments)) => {
+                                                out.push((format!("tool:{index}"), arguments));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                 }
-                                ("arguments", Value::String(arguments)) => {
-                                    out.push((format!("tool:{index}"), arguments));
+                                ("custom", Value::Object(custom)) => {
+                                    if let Some(Value::String(input)) = custom.get_mut("input") {
+                                        out.push((format!("tool_custom:{index}"), input));
+                                    }
                                 }
                                 _ => {}
                             }
@@ -766,6 +793,26 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
             }
         };
         call["function"]["arguments"] = Value::String(text);
+    } else if let Some(index) = name.strip_prefix("tool_custom:") {
+        let index: u64 = index.parse().unwrap_or(0);
+        if !message["tool_calls"].is_array() {
+            message["tool_calls"] = Value::Array(Vec::new());
+        }
+        let calls = message["tool_calls"].as_array_mut().expect("an array");
+        let position = calls
+            .iter()
+            .position(|c| c.get("index").and_then(Value::as_u64) == Some(index));
+        let call = match position {
+            Some(p) => &mut calls[p],
+            None => {
+                calls.push(serde_json::json!({"index": index, "custom": {}}));
+                calls.last_mut().expect("just pushed")
+            }
+        };
+        if !call["custom"].is_object() {
+            call["custom"] = Value::Object(Default::default());
+        }
+        call["custom"]["input"] = Value::String(text);
     } else if let Some(index) = name.strip_prefix("tool_name:") {
         let index: u64 = index.parse().unwrap_or(0);
         if text.is_empty() {
@@ -918,20 +965,28 @@ fn choice_texts(choice: &mut Value, chat: bool) -> Vec<(String, &mut String)> {
     }
 }
 
-/// Empty a blocked choice: no text, and no tool call/audio/annotation/token_ids to act on.
+/// Empty a blocked choice: keep only safe framing keys so no text, tool call,
+/// audio, annotation, citation context, or vendor extension can leak.
 fn withhold(choice: &mut Value, chat: bool) {
     drop_logprobs(choice);
-    for (_, text) in choice_texts(choice, chat) {
-        text.clear();
+    if let Some(obj) = choice.as_object_mut() {
+        obj.retain(|k, _| {
+            matches!(k.as_str(), "index" | "finish_reason" | "message" | "text")
+                && ((chat && k != "text") || (!chat && k != "message"))
+        });
     }
-    if let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) {
-        message.remove("tool_calls");
-        message.remove("function_call");
-        message.remove("audio");
-        message.remove("annotations");
-        if matches!(message.get("content"), Some(Value::Array(_))) {
+    if chat {
+        if let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) {
+            message.retain(|k, _| k == "role" || MESSAGE_TEXTS.contains(&k.as_str()));
+            for (k, v) in message.iter_mut() {
+                if MESSAGE_TEXTS.contains(&k.as_str()) {
+                    *v = Value::String(String::new());
+                }
+            }
             message.insert("content".into(), Value::String(String::new()));
         }
+    } else if let Some(obj) = choice.as_object_mut() {
+        obj.insert("text".into(), Value::String(String::new()));
     }
     choice["finish_reason"] = Value::String("content_filter".into());
 }
@@ -1413,10 +1468,44 @@ impl LlmGuard {
                     "model" => {}
                     "messages" => {
                         let Value::Array(messages) = value else {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                value,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                false,
+                            );
+                            let combined = collected.join("\n");
+                            if collected.len() > 1 {
+                                self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                            }
+                            if !combined.is_empty() {
+                                model_texts.push(combined.clone());
+                                all_transcript.push(combined.clone());
+                                documents.push(combined);
+                            }
                             continue;
                         };
                         for message in messages {
                             let Value::Object(msg) = message else {
+                                let mut collected = Vec::new();
+                                self.inspect_json_tree(
+                                    message,
+                                    &mut report,
+                                    &mut blocked,
+                                    &mut collected,
+                                    false,
+                                );
+                                let combined = collected.join("\n");
+                                if collected.len() > 1 {
+                                    self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                }
+                                if !combined.is_empty() {
+                                    model_texts.push(combined.clone());
+                                    all_transcript.push(combined.clone());
+                                    documents.push(combined);
+                                }
                                 continue;
                             };
                             let role = msg
@@ -1553,6 +1642,18 @@ impl LlmGuard {
                             }
                         }
                         Value::Array(items) => {
+                            let mut non_string_collected = Vec::new();
+                            for item in items.iter_mut() {
+                                if !item.is_string() {
+                                    self.inspect_json_tree(
+                                        item,
+                                        &mut report,
+                                        &mut blocked,
+                                        &mut non_string_collected,
+                                        false,
+                                    );
+                                }
+                            }
                             let mut part_strs: Vec<&mut String> = items
                                 .iter_mut()
                                 .filter_map(|v| match v {
@@ -1574,8 +1675,37 @@ impl LlmGuard {
                                 all_transcript.push(cs_entry.clone());
                                 user_texts.push(cs_entry);
                             }
+                            if !non_string_collected.is_empty() {
+                                let extra = non_string_collected.join("\n");
+                                if non_string_collected.len() > 1 {
+                                    self.scan_readonly_text(&extra, &mut report, &mut blocked);
+                                }
+                                if !has_fim && !extra.is_empty() {
+                                    model_texts.push(extra.clone());
+                                    all_transcript.push(extra.clone());
+                                    user_texts.push(extra);
+                                }
+                            }
                         }
-                        _ => {}
+                        other => {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                other,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                false,
+                            );
+                            let combined = collected.join("\n");
+                            if collected.len() > 1 {
+                                self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                            }
+                            if !has_fim && !combined.is_empty() {
+                                model_texts.push(combined.clone());
+                                all_transcript.push(combined.clone());
+                                user_texts.push(combined);
+                            }
+                        }
                     },
                     "suffix" => {
                         if let Value::String(text) = value {
@@ -1974,6 +2104,283 @@ impl LlmGuard {
         Ok(report)
     }
 
+    fn scan_output_object_keys(
+        &self,
+        map: &mut serde_json::Map<String, Value>,
+        skip: impl Fn(&str) -> bool,
+        report: &mut Report,
+        blocked: &mut bool,
+        collected: &mut String,
+    ) {
+        let mut renames: Vec<(String, String)> = Vec::new();
+        for k in map.keys() {
+            if skip(k.as_str()) {
+                continue;
+            }
+            let findings = self.output.scan(k);
+            for (f, mode) in &findings {
+                report.add(*mode, &f.kind);
+                *blocked |= *mode == Mode::Block;
+            }
+            let redactions: Vec<Finding> = findings
+                .into_iter()
+                .filter(|(_, m)| *m == Mode::Redact)
+                .map(|(f, _)| f)
+                .collect();
+            let new_k = if redactions.is_empty() {
+                k.clone()
+            } else {
+                detectors::redact(k, &redactions)
+            };
+            if !new_k.is_empty() {
+                if !collected.is_empty() {
+                    collected.push('\n');
+                }
+                collected.push_str(&new_k);
+            }
+            if new_k != *k {
+                renames.push((k.clone(), new_k));
+            }
+        }
+        for (old_k, new_k) in renames {
+            if let Some(v) = map.remove(&old_k) {
+                map.insert(new_k, v);
+            }
+        }
+    }
+
+    /// Recursively inspect every field inside a choice object that is not
+    /// already handled by `choice_texts` / `message_texts` (including Azure
+    /// RAG `context.citations`, `reasoning_details`, object-typed tool
+    /// arguments, nested `content[]` parts, and cross-shape sibling fields like
+    /// `choice.text` on chat completions or `choice.message` on streams).
+    fn scan_choice_extra_fields(
+        &self,
+        choice: &mut Value,
+        primary_field: &str,
+        report: &mut Report,
+        block: &mut bool,
+        all: &mut String,
+    ) {
+        let Some(obj) = choice.as_object_mut() else {
+            self.scan_output_json_tree(choice, report, block, all);
+            return;
+        };
+        self.scan_output_object_keys(
+            obj,
+            |k| SAFE_CHOICE_METADATA_KEYS.contains(&k) || k == primary_field,
+            report,
+            block,
+            all,
+        );
+        for (k, v) in obj.iter_mut() {
+            if SAFE_CHOICE_METADATA_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            if k == primary_field {
+                if primary_field == "text" {
+                    if !v.is_string() {
+                        self.scan_output_json_tree(v, report, block, all);
+                    }
+                } else {
+                    self.scan_message_extra_fields(v, report, block, all);
+                }
+            } else {
+                self.scan_output_json_tree(v, report, block, all);
+            }
+        }
+    }
+
+    fn scan_message_extra_fields(
+        &self,
+        message: &mut Value,
+        report: &mut Report,
+        block: &mut bool,
+        all: &mut String,
+    ) {
+        let Some(fields) = message.as_object_mut() else {
+            self.scan_output_json_tree(message, report, block, all);
+            return;
+        };
+        self.scan_output_object_keys(
+            fields,
+            |k| {
+                matches!(
+                    k,
+                    "role" | "tool_calls" | "function_call" | "audio" | "annotations"
+                ) || MESSAGE_TEXTS.contains(&k)
+            },
+            report,
+            block,
+            all,
+        );
+        for (k, v) in fields.iter_mut() {
+            match k.as_str() {
+                "role" => {
+                    let safe_role = v.as_str().is_some_and(|r| {
+                        matches!(
+                            r,
+                            "assistant" | "user" | "system" | "developer" | "tool" | "function"
+                        )
+                    });
+                    if !safe_role && !v.is_null() {
+                        self.scan_output_json_tree(v, report, block, all);
+                    }
+                }
+                name if MESSAGE_TEXTS.contains(&name) => {
+                    if v.is_string() || v.is_null() {
+                        continue;
+                    }
+                    if name == "content"
+                        && let Value::Array(parts) = v
+                    {
+                        for part in parts.iter_mut() {
+                            if let Value::Object(map) = part {
+                                for (pk, pv) in map.iter_mut() {
+                                    if pk == "type" && pv.is_string() {
+                                        continue;
+                                    }
+                                    if matches!(
+                                        pk.as_str(),
+                                        "text" | "refusal" | "thinking" | "transcript"
+                                    ) && pv.is_string()
+                                    {
+                                        continue;
+                                    }
+                                    self.scan_output_json_tree(pv, report, block, all);
+                                }
+                            } else {
+                                self.scan_output_json_tree(part, report, block, all);
+                            }
+                        }
+                    } else {
+                        self.scan_output_json_tree(v, report, block, all);
+                    }
+                }
+                "tool_calls" => {
+                    if let Value::Array(calls) = v {
+                        for call in calls.iter_mut() {
+                            if let Value::Object(cm) = call {
+                                for (ck, cv) in cm.iter_mut() {
+                                    match ck.as_str() {
+                                        "index" if cv.is_number() || cv.is_null() => {}
+                                        "type"
+                                            if cv.is_null()
+                                                || matches!(
+                                                    cv.as_str(),
+                                                    Some("function" | "custom")
+                                                ) => {}
+                                        "function" => {
+                                            if let Value::Object(fm) = cv {
+                                                for (fk, fv) in fm.iter_mut() {
+                                                    if matches!(fk.as_str(), "name" | "arguments")
+                                                        && (fv.is_string() || fv.is_null())
+                                                    {
+                                                        continue;
+                                                    }
+                                                    self.scan_output_json_tree(
+                                                        fv, report, block, all,
+                                                    );
+                                                }
+                                            } else if !cv.is_null() {
+                                                self.scan_output_json_tree(cv, report, block, all);
+                                            }
+                                        }
+                                        "custom" => {
+                                            if let Value::Object(cust) = cv {
+                                                for (fk, fv) in cust.iter_mut() {
+                                                    if fk == "input"
+                                                        && (fv.is_string() || fv.is_null())
+                                                    {
+                                                        continue;
+                                                    }
+                                                    self.scan_output_json_tree(
+                                                        fv, report, block, all,
+                                                    );
+                                                }
+                                            } else if !cv.is_null() {
+                                                self.scan_output_json_tree(cv, report, block, all);
+                                            }
+                                        }
+                                        _ => {
+                                            self.scan_output_json_tree(cv, report, block, all);
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.scan_output_json_tree(call, report, block, all);
+                            }
+                        }
+                    } else if !v.is_null() {
+                        self.scan_output_json_tree(v, report, block, all);
+                    }
+                }
+                "function_call" => {
+                    if let Value::Object(fm) = v {
+                        for (fk, fv) in fm.iter_mut() {
+                            if matches!(fk.as_str(), "name" | "arguments")
+                                && (fv.is_string() || fv.is_null())
+                            {
+                                continue;
+                            }
+                            self.scan_output_json_tree(fv, report, block, all);
+                        }
+                    } else if !v.is_null() {
+                        self.scan_output_json_tree(v, report, block, all);
+                    }
+                }
+                "audio" => {
+                    if let Value::Object(am) = v {
+                        for (ak, av) in am.iter_mut() {
+                            if (ak == "expires_at" && (av.is_number() || av.is_null()))
+                                || (ak == "transcript" && (av.is_string() || av.is_null()))
+                                || (ak == "data" && (av.is_null() || av.as_str() == Some("")))
+                            {
+                                continue;
+                            }
+                            self.scan_output_json_tree(av, report, block, all);
+                        }
+                    } else if !v.is_null() {
+                        self.scan_output_json_tree(v, report, block, all);
+                    }
+                }
+                "annotations" => {
+                    if let Value::Array(anns) = v {
+                        for ann in anns.iter_mut() {
+                            if let Value::Object(am) = ann {
+                                for (ak, av) in am.iter_mut() {
+                                    if ak == "type" && av.is_string() {
+                                        continue;
+                                    }
+                                    if ak == "url_citation"
+                                        && let Value::Object(cit) = av
+                                    {
+                                        for (_, cv) in cit.iter_mut() {
+                                            if !cv.is_string() {
+                                                self.scan_output_json_tree(cv, report, block, all);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    if !av.is_string() {
+                                        self.scan_output_json_tree(av, report, block, all);
+                                    }
+                                }
+                            } else {
+                                self.scan_output_json_tree(ann, report, block, all);
+                            }
+                        }
+                    } else if !v.is_null() {
+                        self.scan_output_json_tree(v, report, block, all);
+                    }
+                }
+                _ => {
+                    self.scan_output_json_tree(v, report, block, all);
+                }
+            }
+        }
+    }
+
     /// Recursively scan/redact output strings and object keys in non-standard
     /// response fields (or parsed JSON tool arguments) so alternative schemas
     /// and escaped JSON strings cannot leak secrets or PII unfiltered.
@@ -2154,6 +2561,10 @@ impl LlmGuard {
                 }
                 all.push_str(text);
             }
+            if !block {
+                let primary = if chat { "message" } else { "text" };
+                self.scan_choice_extra_fields(choice, primary, &mut report, &mut block, &mut all);
+            }
             if !block
                 && !all.is_empty()
                 && let Some(cs) = check_harm
@@ -2193,6 +2604,13 @@ impl LlmGuard {
         let mut extra_text = String::new();
         let mut extra_keys: Vec<String> = Vec::new();
         if let Some(obj) = json.as_object_mut() {
+            self.scan_output_object_keys(
+                obj,
+                |k| SAFE_RESPONSE_METADATA_KEYS.contains(&k),
+                &mut report,
+                &mut extra_blocked,
+                &mut extra_text,
+            );
             for (k, v) in obj.iter_mut() {
                 if !SAFE_RESPONSE_METADATA_KEYS.contains(&k.as_str()) {
                     extra_keys.push(k.clone());
@@ -2401,6 +2819,31 @@ pub struct StreamFilter {
 }
 
 impl StreamFilter {
+    /// Inspect a non-`data:` SSE comment or control line (`event:`, `id:`,
+    /// `retry:`). Returns `false` if output guardrails matched a Block/Redact
+    /// finding (failing closed).
+    pub(crate) fn inspect_sse_control_line(&mut self, line: &str) -> bool {
+        let mut safe = true;
+        for (f, mode) in self.guard.output.scan(line) {
+            match mode {
+                Mode::Block | Mode::Redact => {
+                    self.report.add(Mode::Block, &f.kind);
+                    self.stopped = true;
+                    safe = false;
+                }
+                Mode::Log => self.report.add(Mode::Log, &f.kind),
+                Mode::Off => {}
+            }
+        }
+        safe
+    }
+
+    /// Halt the stream fail-closed with an audit reason.
+    pub(crate) fn fail_closed(&mut self, reason: &str) {
+        self.stopped = true;
+        self.report.add(Mode::Block, reason);
+    }
+
     /// Release what is safe of a pending text (all of it when `last`),
     /// redacted.
     fn release(&mut self, index: u64, name: &str, last: bool) -> String {
@@ -2412,7 +2855,7 @@ impl StreamFilter {
             let (unescaped, byte_map) = unescape_json_with_map(&pending);
             let dec_findings = self.guard.output.scan(&unescaped);
             let mapped: Vec<(Finding, Mode)> = dec_findings
-                .into_iter()
+                .iter()
                 .map(|(df, mode)| {
                     let raw_start = byte_map.get(df.start).copied().unwrap_or(pending.len());
                     let raw_end = byte_map.get(df.end).copied().unwrap_or(pending.len());
@@ -2420,19 +2863,19 @@ impl StreamFilter {
                         Finding {
                             start: raw_start,
                             end: raw_end,
-                            kind: df.kind,
+                            kind: df.kind.clone(),
                             class: df.class,
                         },
-                        mode,
+                        *mode,
                     )
                 })
                 .collect();
-            Some((unescaped, byte_map, mapped))
+            Some((unescaped, byte_map, dec_findings, mapped))
         } else {
             None
         };
         let mut all_findings = findings.clone();
-        if let Some((_, _, ref mapped)) = decoded {
+        if let Some((_, _, _, ref mapped)) = decoded {
             all_findings.extend(mapped.iter().cloned());
         }
 
@@ -2440,24 +2883,47 @@ impl StreamFilter {
         let mut cut = if last {
             pending.len()
         } else {
-            match release_point(&pending, &all_findings) {
-                Some(c) => {
-                    if is_tool_arg {
-                        trailing_incomplete_json_escape(&pending[..c])
+            let raw_rp = release_point(&pending, &all_findings);
+            let dec_rp = decoded
+                .as_ref()
+                .map(|(unescaped, byte_map, dec_findings, _)| {
+                    release_point(unescaped, dec_findings)
+                        .map(|u_cut| byte_map.get(u_cut).copied().unwrap_or(pending.len()))
+                });
+            match (raw_rp, dec_rp) {
+                (Some(raw_cut), None) => {
+                    let c = if is_tool_arg {
+                        trailing_incomplete_json_escape(&pending[..raw_cut])
                     } else {
-                        c
-                    }
+                        raw_cut
+                    };
+                    clamp_release_cut(&pending, c, &all_findings)
                 }
-                None => {
+                (Some(raw_cut), Some(Some(mapped_dec_cut))) => {
+                    let c =
+                        trailing_incomplete_json_escape(&pending[..raw_cut.min(mapped_dec_cut)]);
+                    clamp_release_cut(&pending, c, &all_findings)
+                }
+                _ => {
                     // Fail closed when an unbroken non-delimiter run exceeds
-                    // MAX_RUN so an attacker cannot push a secret past the
-                    // holdback boundary with padding. Clamp the prefix cut so
-                    // no Redact/Block finding or incomplete PEM/IBAN crossing
-                    // the run boundary leaks unredacted.
+                    // MAX_RUN (in either raw or JSON-decoded form) so an
+                    // attacker cannot push a secret past the holdback boundary
+                    // with padding. Clamp the prefix cut so no Redact/Block
+                    // finding or incomplete PEM/IBAN crossing the run boundary
+                    // leaks unredacted.
                     self.stopped = true;
                     buffer_exceeded = true;
                     self.report.add(Mode::Block, "stream_buffer_exceeded");
-                    clamp_release_cut(&pending, last_run_start(&pending), &all_findings)
+                    let mut safe =
+                        clamp_release_cut(&pending, last_run_start(&pending), &all_findings);
+                    if let Some((unescaped, byte_map, dec_findings, _)) = decoded.as_ref() {
+                        let u_safe =
+                            clamp_release_cut(unescaped, last_run_start(unescaped), dec_findings);
+                        if let Some(&raw_safe) = byte_map.get(u_safe) {
+                            safe = safe.min(raw_safe);
+                        }
+                    }
+                    safe
                 }
             }
         };
@@ -2479,10 +2945,11 @@ impl StreamFilter {
         }
         if self.stopped {
             cut = self.guard.output.earliest_crossing_span(&pending, cut);
-            if let Some((ref unescaped, ref byte_map, _)) = decoded
+            if let Some((ref unescaped, ref byte_map, ref dec_findings, _)) = decoded
                 && let Some(u_cut) = byte_map.iter().position(|&raw_pos| raw_pos >= cut)
             {
                 let u_safe = self.guard.output.earliest_crossing_span(unescaped, u_cut);
+                let u_safe = clamp_release_cut(unescaped, u_safe, dec_findings);
                 if let Some(&raw_safe) = byte_map.get(u_safe) {
                     cut = cut.min(raw_safe);
                 }
@@ -2500,7 +2967,7 @@ impl StreamFilter {
             }
         }
         let mut fail_closed_tool_escape: Option<String> = None;
-        if let Some((_, _, ref mapped)) = decoded {
+        if let Some((_, _, _, ref mapped)) = decoded {
             for (mf, mode) in mapped {
                 if mf.end <= cut {
                     if *mode == Mode::Redact {
@@ -2584,6 +3051,13 @@ impl StreamFilter {
         let mut extra_blocked = false;
         let mut extra_text = String::new();
         if let Some(obj) = json.as_object_mut() {
+            self.guard.scan_output_object_keys(
+                obj,
+                |k| SAFE_RESPONSE_METADATA_KEYS.contains(&k),
+                &mut self.report,
+                &mut extra_blocked,
+                &mut extra_text,
+            );
             for (k, v) in obj.iter_mut() {
                 if !SAFE_RESPONSE_METADATA_KEYS.contains(&k.as_str()) {
                     self.guard.scan_output_json_tree(
@@ -2626,9 +3100,12 @@ impl StreamFilter {
                 continue;
             }
             if chat
-                && choice
+                && (choice
                     .get("delta")
                     .is_some_and(has_uninspectable_output_audio)
+                    || choice
+                        .get("message")
+                        .is_some_and(has_uninspectable_output_audio))
             {
                 self.stopped = true;
                 self.report.add(Mode::Block, "uninspectable_output_audio");
@@ -2637,6 +3114,30 @@ impl StreamFilter {
                 }
                 clear_stream_choice(choice, chat);
                 continue;
+            }
+            let primary = if chat { "delta" } else { "text" };
+            let mut choice_extra_blocked = false;
+            let mut choice_extra_text = String::new();
+            self.guard.scan_choice_extra_fields(
+                choice,
+                primary,
+                &mut self.report,
+                &mut choice_extra_blocked,
+                &mut choice_extra_text,
+            );
+            if choice_extra_blocked {
+                self.stopped = true;
+                for name in self.pending_names(index) {
+                    self.pending.remove(&(index, name));
+                }
+                clear_stream_choice(choice, chat);
+                continue;
+            }
+            if !choice_extra_text.is_empty() {
+                if !self.released.is_empty() {
+                    self.released.push('\n');
+                }
+                self.released.push_str(&choice_extra_text);
             }
             let finished = choice.get("finish_reason").is_some_and(|f| !f.is_null());
             // This chunk's texts join what is pending.
@@ -2678,12 +3179,15 @@ impl StreamFilter {
         }
         if self.stopped {
             for choice in choices.iter_mut() {
+                if let Some(obj) = choice.as_object_mut() {
+                    obj.retain(|k, _| {
+                        matches!(k.as_str(), "index" | "finish_reason" | "delta" | "text")
+                            && ((chat && k != "text") || (!chat && k != "delta"))
+                    });
+                }
                 if chat && let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut)
                 {
-                    delta.remove("tool_calls");
-                    delta.remove("function_call");
-                    delta.remove("audio");
-                    delta.remove("annotations");
+                    delta.retain(|k, _| k == "role" || MESSAGE_TEXTS.contains(&k.as_str()));
                 }
                 choice["finish_reason"] = Value::String("content_filter".into());
             }

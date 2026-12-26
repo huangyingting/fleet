@@ -670,9 +670,11 @@ impl Transaction {
     /// does not change the engine's internal string-based collections.
     pub fn add_response_header_bytes(&mut self, name: &[u8], value: &[u8]) -> Result<()> {
         // Made text once: add_response_header would escape the stand-ins again
-        self.response.add_header(
+        let invalid_utf8 = std::str::from_utf8(value).is_err();
+        self.response.add_header_raw(
             &crate::bytes::text_cow(name),
             &crate::bytes::text_cow(value),
+            invalid_utf8,
         );
         Ok(())
     }
@@ -708,20 +710,32 @@ impl Transaction {
                 Phase::RequestBody,
             )
         } else {
-            let media = self
-                .response
-                .content_type
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !config.response_access
-                || (!config.response_mime_types.is_empty()
-                    && !config
+            let mime_allowed = config.response_mime_types.is_empty()
+                || self.response.has_invalid_content_type
+                || self.response.content_types.len() > 1
+                || self.response.content_types.iter().any(|ct| {
+                    let media = ct.split(';').next().unwrap_or("").trim();
+                    config
                         .response_mime_types
                         .iter()
-                        .any(|t| t.eq_ignore_ascii_case(media)))
-            {
+                        .any(|t| t.eq_ignore_ascii_case(media))
+                })
+                || (self.response.content_types.is_empty()
+                    && !self.response.content_type.is_empty()
+                    && {
+                        let media = self
+                            .response
+                            .content_type
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        config
+                            .response_mime_types
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(media))
+                    });
+            if !config.response_access || !mime_allowed {
                 return;
             }
             (
