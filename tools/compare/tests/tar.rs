@@ -75,7 +75,11 @@ fn ours(input: &[u8]) -> (Vec<Seen>, Option<String>) {
             Err(e) => return (seen, Some(e.to_string())),
             Ok(Some(e)) => {
                 let mut data = Vec::new();
-                let data = archive.data().read_to_end(&mut data).ok().map(|_| digest(data));
+                let data = archive
+                    .data()
+                    .read_to_end(&mut data)
+                    .ok()
+                    .map(|_| digest(data));
                 seen.push((
                     flag(e.kind) as char,
                     text(e.path.as_os_str().as_bytes()),
@@ -191,9 +195,7 @@ fn archive(rng: &mut Rng) -> Vec<u8> {
                 let _ = builder.append_link(&mut header, name(rng), name(rng));
                 continue;
             }
-            4 => header.set_entry_type(tar::EntryType::new(
-                b"0123467LKSV"[rng.usize(..11)],
-            )),
+            4 => header.set_entry_type(tar::EntryType::new(b"0123467LKSV"[rng.usize(..11)])),
             _ => header.set_entry_type(tar::EntryType::Regular),
         }
         header.set_size(data.len() as u64);
@@ -225,8 +227,14 @@ fn mutated(rng: &mut Rng, mut tar: Vec<u8>) -> Vec<u8> {
                 tar.splice(at..at, [0u8; 512]);
             }
             _ => {
-                let fields: [(usize, usize); 6] =
-                    [(0, 100), (124, 12), (156, 1), (157, 100), (257, 8), (345, 155)];
+                let fields: [(usize, usize); 6] = [
+                    (0, 100),
+                    (124, 12),
+                    (156, 1),
+                    (157, 100),
+                    (257, 8),
+                    (345, 155),
+                ];
                 let (start, len) = fields[rng.usize(..fields.len())];
                 let i = block + start + rng.usize(..len);
                 if i < tar.len() {
@@ -256,7 +264,11 @@ fn entries_agree() {
         30_000,
         |rng: &mut Rng, _| {
             let tar = archive(rng);
-            if rng.u8(..3) == 0 { tar } else { mutated(rng, tar) }
+            if rng.u8(..3) == 0 {
+                tar
+            } else {
+                mutated(rng, tar)
+            }
         },
         |tar: &Vec<u8>| {
             let (a, a_err_msg) = ours(tar);

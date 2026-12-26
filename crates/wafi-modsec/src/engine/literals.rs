@@ -18,28 +18,29 @@
 //!
 //! [`ValueCache`]: super::values::ValueCache
 
-use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use std::collections::HashMap;
+
+use wafi_common::multi_literal::MultiLiteral;
 
 use super::plan::RulePlan;
 use super::ruleset::CompiledRule;
 
-/// Values longer than this are taken to hold every string: an overlapping
-/// search of a long value can report a great many occurrences, and a regex
+/// Values longer than this are taken to hold every string: a long value can
+/// end strings at a great many positions, each marking rules, and a regex
 /// prefilter handles a long value well on its own.
 const MAX_HAYSTACK: usize = 16 << 10;
 
-/// The largest DFA a group gets, in bytes. The CRS's groups (CRS 4.32) take
-/// about 25 MB with this, all DFAs, the largest 6.4 MB; with 2 MB the two
-/// largest are NFAs and the rest take 13 MB.
+/// The largest DFA a group gets, in bytes; a larger one is an NFA. The CRS's
+/// groups (CRS 4.32) take about 19.5 MB with this, all DFAs.
 const MAX_DFA: usize = 8 << 20;
 
 /// The strings of the rules with one transformation chain.
 pub(crate) struct ChainLiterals {
     group: u32,
-    searcher: AhoCorasick,
-    /// For each string, the slots of the rules it serves: a bit per slot,
-    /// [`words`](Self::words) words per string.
+    searcher: MultiLiteral,
+    /// For each of the searcher's outputs, the slots of the rules its
+    /// strings serve: a bit per slot, [`words`](Self::words) words per
+    /// output.
     serves: Vec<u64>,
     words: usize,
 }
@@ -64,12 +65,19 @@ impl ChainLiterals {
             marks.fill(!0);
             return;
         }
-        for found in self.searcher.find_overlapping_iter(haystack) {
-            let at = found.pattern().as_usize() * self.words;
-            for (mark, serves) in marks.iter_mut().zip(&self.serves[at..at + self.words]) {
+        let words = self.words;
+        // A string repeated (`aaa` holding `a`) reports its output in a row.
+        let mut last = u32::MAX;
+        self.searcher.scan(haystack, |output| {
+            if output == last {
+                return;
+            }
+            last = output;
+            let at = output as usize * words;
+            for (mark, serves) in marks.iter_mut().zip(&self.serves[at..at + words]) {
                 *mark |= serves;
             }
-        }
+        });
     }
 }
 
@@ -102,7 +110,12 @@ pub(super) fn prepare<'a>(
             {
                 continue;
             }
-            let Some(literals) = rule.operator.required_literals() else {
+            // An empty string is in every value: such a rule marks nothing.
+            let Some(literals) = rule
+                .operator
+                .required_literals()
+                .filter(|literals| literals.iter().all(|literal| !literal.is_empty()))
+            else {
                 continue;
             };
             let group = *of_chain.entry(chain).or_insert_with(|| {
@@ -127,27 +140,17 @@ pub(super) fn prepare<'a>(
         .enumerate()
         .map(|(group, Gathered { strings, slots, .. })| {
             let words = (slots as usize).div_ceil(64);
-            let mut serves = vec![0u64; strings.len() * words];
-            for (i, (_, rules)) in strings.iter().enumerate() {
-                for &slot in rules {
-                    serves[i * words + slot as usize / 64] |= 1 << (slot % 64);
+            // A DFA: a pass over a value costs a table lookup a byte. One
+            // larger than MAX_DFA is an NFA, slower and much smaller.
+            let searcher = MultiLiteral::with_budget(strings.iter().map(|(s, _)| s), true, MAX_DFA);
+            let mut serves = vec![0u64; searcher.outputs().len() * words];
+            for (output, ids) in searcher.outputs().iter().enumerate() {
+                for &id in ids {
+                    for &slot in &strings[id as usize].1 {
+                        serves[output * words + slot as usize / 64] |= 1 << (slot % 64);
+                    }
                 }
             }
-            // A DFA: a pass over a value costs a table lookup a byte. One
-            // larger than MAX_DFA is replaced by an NFA, slower and much
-            // smaller, as is one that cannot be built. Without either the
-            // group's rules run their operators.
-            let builder = |kind| {
-                AhoCorasick::builder()
-                    .ascii_case_insensitive(true)
-                    .match_kind(MatchKind::Standard)
-                    .kind(kind)
-                    .build(strings.iter().map(|(s, _)| s))
-            };
-            let searcher = builder(Some(AhoCorasickKind::DFA))
-                .ok()
-                .filter(|dfa| dfa.memory_usage() <= MAX_DFA)
-                .or_else(|| builder(Some(AhoCorasickKind::ContiguousNFA)).ok())?;
             Some(ChainLiterals {
                 group: group as u32,
                 searcher,

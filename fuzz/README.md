@@ -44,6 +44,7 @@ nothing hangs or exhausts memory). Each also checks:
 | `glob` | glob patterns and names, split at NUL | an escaped name matches itself |
 | `html_entities` | `t:htmlEntityDecode` | `leaves_unchanged` keeps its promise |
 | `waf_transformations` | chains of the WAF's transformations (chosen by the first bytes) on a value | each keeps its `leaves_unchanged` promise; the pipeline gives what they give one after another |
+| `multi_literal` | string sets and a text (NUL-separated; the first byte picks case folding and DFA, NFA or a hybrid) | all strings found and the first one found are what a naive search finds |
 | `waf_request` | whole requests (request line, headers, body) through the gateway's rules (OWASP CRS, `third_party/coreruleset`, the gateway's tuning) | an intervention's status is a status |
 | `diff_codecs` | against hex, base64, percent-encoding, form_urlencoded | |
 | `diff_json` | against serde_json | |

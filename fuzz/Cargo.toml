@@ -224,3 +224,10 @@ path = "fuzz_targets/form.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "multi_literal"
+path = "fuzz_targets/multi_literal.rs"
+test = false
+doc = false
+bench = false

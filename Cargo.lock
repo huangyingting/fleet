@@ -3210,7 +3210,6 @@ dependencies = [
 name = "wafi-modsec"
 version = "0.20.0"
 dependencies = [
- "aho-corasick",
  "libc",
  "memchr",
  "regex",

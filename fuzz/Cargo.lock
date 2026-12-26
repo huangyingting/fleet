@@ -3248,6 +3248,7 @@ dependencies = [
 name = "wafi-compare"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "base64 0.22.1",
  "bytes",
@@ -3394,7 +3395,6 @@ dependencies = [
 name = "wafi-modsec"
 version = "0.20.0"
 dependencies = [
- "aho-corasick",
  "libc",
  "memchr",
  "regex",

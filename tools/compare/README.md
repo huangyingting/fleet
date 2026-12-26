@@ -32,6 +32,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::ordered` (the WAF's collections: ARGS, headers, TX) | indexmap 2.15.0 with foldhash 0.2.0 | `ordered.rs` | `cache` |
 | `wafi_http::Body::from_channel` (bodies fed by a task) | tokio-stream 0.1.19 (`ReceiverStream`) | `crates/wafi-http/src/body.rs` | `http_client` |
 | `wafi_common::tar` (reading CRS releases) | tar 0.4.47 | `tar.rs` | `io` |
+| `wafi_common::multi_literal` (the WAF's literal prefilter, `@pm`, `@rx`'s required strings) | aho-corasick 1.1.5 | `multi_literal.rs` (random sets; the CRS's groups on captured values, `benches/data/`) | `modsec` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 
 ## Running the differential tests

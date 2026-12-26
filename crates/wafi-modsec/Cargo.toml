@@ -31,9 +31,8 @@ regex-syntax = "0.8"
 # The engine under `regex`, for searching with a cache of our own per thread
 # (src/line_regex.rs). Already in the tree through regex.
 regex-automata = "0.4"
-aho-corasick = "1.1"
 # Substring search over raw bytes (multipart boundaries). Already in the tree
-# through regex and aho-corasick.
+# through regex.
 memchr = "2.7"
 
 # SHA-256 for t:sha256 (MD5 and SHA-1, for t:md5 and t:sha1, are ours:

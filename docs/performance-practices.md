@@ -168,6 +168,19 @@ timings lie.
    on a match, a byte compare for the common case (`tx`), borrowing instead
    of cloning, and recording state only where it is read brought the batch
    back below where it started.
+9. **Lay out an automaton for where it spends its time.** The WAF's
+   multi-literal matcher (`wafi_common::multi_literal`) replaced
+   aho-corasick at 1.5–2.2× its speed:
+   - A full DFA with premultiplied state ids and the matching states
+     numbered last, so a byte costs two loads and an add, and "did this
+     byte end a string" is one comparison.
+   - Its NFA (used past the memory budget) first lost to aho-corasick's by
+     up to 1.85×, because it binary-searched sparse rows from the root
+     down. Numbering states breadth first and giving the shallow ones,
+     those that fit the budget, full DFA rows fixed it: a state's failure
+     link is always shallower, so any breadth-first prefix is closed under
+     failure and needs no failure walk. Most bytes of a value never leave
+     those states.
 
 ## 5. CPU instructions second
 

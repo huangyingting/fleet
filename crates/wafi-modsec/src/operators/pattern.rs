@@ -6,9 +6,14 @@ use super::requirements::MatchRequirements;
 use super::traits::{Operator, OperatorResult};
 use crate::error::{Error, Result};
 use crate::line_regex::{LineAnchors, LineRegex, Syntax};
-use aho_corasick::AhoCorasick;
 use regex_syntax::hir::Hir;
 use std::sync::OnceLock;
+use wafi_common::multi_literal::MultiLiteral;
+
+/// The largest DFA an operator's strings get, in bytes; a larger one is an
+/// NFA. Phrase files can hold thousands of phrases, and every `@pm` has its
+/// own automaton.
+const DFA_BUDGET: usize = 1 << 20;
 
 /// Regex operator (@rx) with lazy compilation.
 ///
@@ -53,7 +58,7 @@ pub struct RxOperator {
     literals: Option<Box<[Box<[u8]>]>>,
     /// An automaton of `literals`, built at first use
     /// ([`Operator::rules_out_bytes`]).
-    literal_search: OnceLock<Option<AhoCorasick>>,
+    literal_search: OnceLock<Option<MultiLiteral>>,
 }
 
 impl RxOperator {
@@ -425,10 +430,8 @@ impl Operator for RxOperator {
     fn rules_out_bytes(&self, bytes: &[u8]) -> bool {
         self.literal_search
             .get_or_init(|| {
-                AhoCorasick::builder()
-                    .ascii_case_insensitive(true)
-                    .build(self.literals.as_deref()?)
-                    .ok()
+                let literals = self.literals.as_deref()?;
+                Some(MultiLiteral::with_budget(literals, true, DFA_BUDGET))
             })
             .as_ref()
             .is_some_and(|search| !search.is_match(bytes))
@@ -570,7 +573,7 @@ impl Operator for RxGlobalOperator {
 /// the value's bytes (crate::bytes), ASCII case ignored, as v3's Aho-Corasick
 /// (`acmp`) finds them.
 pub struct PmOperator {
-    automaton: AhoCorasick,
+    automaton: MultiLiteral,
     patterns: Vec<Box<[u8]>>,
     /// The phrases in lower case, when they are all ASCII
     /// ([`Operator::required_literals`]).
@@ -704,12 +707,7 @@ impl PmOperator {
     }
 
     fn from_phrases(patterns: Vec<Box<[u8]>>) -> Result<Self> {
-        let automaton = AhoCorasick::builder()
-            .ascii_case_insensitive(true)
-            .build(&patterns)
-            .map_err(|e| Error::PatternSet {
-                message: e.to_string(),
-            })?;
+        let automaton = MultiLiteral::with_budget(&patterns, true, DFA_BUDGET);
         Ok(Self {
             automaton,
             literals: phrase_literals(&patterns),
@@ -751,10 +749,10 @@ impl Operator for PmOperator {
     fn execute(&self, value: &str) -> OperatorResult {
         // The request's bytes: a byte that was not UTF-8 as itself
         let haystack = crate::bytes::request_bytes(value);
-        match self.automaton.find(&*haystack) {
-            Some(mat) => OperatorResult::matched(crate::bytes::text(
-                &self.patterns[mat.pattern().as_usize()],
-            )),
+        match self.automaton.find(&haystack) {
+            Some(phrase) => {
+                OperatorResult::matched(crate::bytes::text(&self.patterns[phrase as usize]))
+            }
             None => OperatorResult::no_match(),
         }
     }
