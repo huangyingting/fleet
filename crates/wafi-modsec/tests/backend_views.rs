@@ -94,6 +94,17 @@ SecRule REQUEST_COOKIES_NAMES "@streq theme" "id:2,phase:1,pass""#;
 }
 
 #[test]
+fn a_cookie_without_a_value_is_a_value_too() {
+    let rules = r#"SecRule REQUEST_COOKIES "@contains {{" "id:1,phase:1,pass"
+SecRule REQUEST_COOKIES_NAMES "@contains {{" "id:2,phase:1,pass""#;
+    assert_eq!(
+        get(rules, "/", &[("Cookie", "theme=dark; {{payload}}")]),
+        ["1", "2"]
+    );
+    assert_eq!(get(rules, "/", &[("Cookie", "lang={{payload}}")]), ["1"]);
+}
+
+#[test]
 fn a_response_header_loses_its_blanks() {
     let waf = ModSecurity::from_string(
         r#"SecRule RESPONSE_HEADERS:X-Served-By "@rx ^backend$" "id:1,phase:3,pass""#,

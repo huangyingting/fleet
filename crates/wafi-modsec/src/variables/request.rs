@@ -361,9 +361,14 @@ impl RequestData {
             }
             match pair.split_once('=') {
                 Some((k, v)) => self.cookies.add(k.trim_start().to_string(), v.to_string()),
-                None => self
-                    .cookies
-                    .add(pair.trim_start().to_string(), String::new()),
+                // A name with no value (v3), and also a value under no name:
+                // backends disagree, and some read `{{payload}}` in
+                // `a=1; {{payload}}` as a value (as Coraza keeps it).
+                None => {
+                    self.cookies
+                        .add(pair.trim_start().to_string(), String::new());
+                    self.cookies.add(String::new(), pair.trim().to_string());
+                }
             }
         }
     }

@@ -46,7 +46,8 @@ Suites:
 | `@geoLookup`, GEO, SecGeoLookupDb (MaxMind DB); `@rbl`, SecHttpBlKey; the MaxMind reader moved to `wafi_common::mmdb` | `f3b6d03` |
 | Uploads on disk: SecUploadDir, SecUploadKeepFiles, SecTmpSaveUploadedFiles, SecUploadFileLimit, SecUploadFileMode, FILES_TMPNAMES, FILES_TMP_CONTENT, MULTIPART_FILE_LIMIT_EXCEEDED; `@inspectFile` | `863efb3` |
 | A key selector matches regardless of case (v3; it matched exactly); PCRE's octal escapes; cookie values kept as sent (v3); response header values trimmed as request ones | `44b5c61` |
-| Arguments and cookies found under their PHP names; `@pm` phrases that are not ASCII also in lower case; `lowercase`/`uppercase` change `A-Z`/`a-z` only and `removeWhitespace` drops v3's bytes (0xA0, 0xC2); `normalizePathWin` drops directory streams; `skipAfter` to a rule id; a `,` separates rule targets as v3's scanner reads it (`ARGS:a,ARGS:b` was one key) | this change |
+| Arguments and cookies found under their PHP names; `@pm` phrases that are not ASCII also in lower case; `lowercase`/`uppercase` change `A-Z`/`a-z` only and `removeWhitespace` drops v3's bytes (0xA0, 0xC2); `normalizePathWin` drops directory streams; `skipAfter` to a rule id; a `,` separates rule targets as v3's scanner reads it (`ARGS:a,ARGS:b` was one key) | `4b72d51` |
+| A cookie pair without `=` is also a value | this change |
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
@@ -148,6 +149,7 @@ Each is in the `.known` ratchets with its reason.
 | A body with no Content-Type has no REQBODY_PROCESSOR | Coraza names it URLENCODED | as v3 |
 | `@geoLookup` without a database, or for an address it lacks, does not match | Coraza's always matches and fills nothing | as v3 |
 | A key or regex selector on ARGS, ARGS_GET, ARGS_POST (a form, not JSON or XML), REQUEST_COOKIES or the FILES collections also finds what was sent under a name PHP files under it (`user.id`, ` user id`, `user[id` are `user_id`); the `*_NAMES` lists hold both names | v3 knows the name as sent | a PHP backend reads `$_GET['user_id']` (as Coraza, which does not do it for cookies) |
+| A cookie pair without `=` is also a value (under an empty name), besides a name with an empty value | v3 keeps the name only | some backends read `{{payload}}` in `a=1; {{payload}}` as a value (as Coraza) |
 | `@pm` also looks for a phrase that is not ASCII in lower case (`Админ`, `админ`) | v3 folds ASCII case only | as Coraza |
 | `removeWhitespace` also drops the Unicode spaces of three bytes (U+2000 to U+200A, U+3000 and others) | v3 drops `isspace`, 0xA0 and 0xC2 bytes | as Coraza; both v3's bytes and these go |
 | `normalizePathWin` drops a directory stream (`::$INDEX_ALLOCATION`, `:$I30:$INDEX_ALLOCATION`) from a segment a separator follows | v3 keeps it | Windows opens the directory: `.ssh::$INDEX_ALLOCATION\id_rsa` is `.ssh/id_rsa` (as Coraza; its other Windows rewrites, trailing dots and streams on the last segment, would hide `wp-config.` from CRS's file lists, so they are left out) |
