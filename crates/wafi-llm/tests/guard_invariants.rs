@@ -2484,3 +2484,311 @@ async fn pass21_numeric_segments_head_tail_long_secrets_and_triple_budget_invari
         );
     }
 }
+
+#[tokio::test]
+async fn pass22_partial_tool_numbers_multipart_input_quad_fail_closed_and_stream_pinned_meta_invariants()
+ {
+    let guard = compile_guard(
+        r#"
+        input = { secrets = "block", pii = "block" }
+        output = { pii = "redact", secrets = "block" }
+        "#,
+    );
+    let imds = wafi_http::client::Client::new();
+
+    // 1. Alert 2: Partial (unclosed) streamed tool JSON with bare numeric
+    //    bridges must strip JSON punctuation cleanly so numbers bridge adjacent
+    //    string segments (AWS key + split numeric credit card).
+    for (label, partial_args, forbidden) in [
+        (
+            "partial tool JSON numeric bridge AWS key",
+            r#"{"a":"AKIAIOSFODNN","b":7,"c":"EXAMPLE""#,
+            "EXAMPLE",
+        ),
+        (
+            "partial tool JSON split numeric credit card",
+            r#"{"a":45320151,"b":12830366"#,
+            "12830366",
+        ),
+    ] {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut emitted = String::new();
+        let mut c = json!({
+            "id": "1",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": {"name": "f", "arguments": partial_args}
+                    }]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        if filter.chunk(&mut c) {
+            emitted.push_str(&c.to_string());
+        }
+        if let Some(f) = filter.flush() {
+            emitted.push_str(&f.to_string());
+        }
+        assert!(filter.stopped, "Alert 2 stream missed ({label}): {emitted}");
+        assert!(
+            !emitted.contains(forbidden),
+            "Alert 2 stream leaked ({label}): {emitted}"
+        );
+    }
+
+    // 2. Alert 3: Input `content` array parts, `name` + `content` with >512B
+    //    benign tail, and custom tool `"input"` JSON must preserve per-part
+    //    segments for cross-segment scanning.
+    let pad_600 = "x".repeat(600);
+    for (label, mut req) in [
+        (
+            "input content array parts with >512B trailing benign part",
+            json!({
+                "model": "gpt-4o",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "AKIAIOSFOD"},
+                        {"type": "text", "text": "NN7EXAMPLE"},
+                        {"type": "text", "text": pad_600}
+                    ]
+                }]
+            }),
+        ),
+        (
+            "input message content + name with >512B benign tail",
+            json!({
+                "model": "gpt-4o",
+                "messages": [{
+                    "role": "user",
+                    "name": "NN7EXAMPLE",
+                    "content": [
+                        {"type": "text", "text": "AKIAIOSFOD"},
+                        {"type": "text", "text": pad_600}
+                    ]
+                }]
+            }),
+        ),
+        (
+            "input custom tool call input JSON split",
+            json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "custom",
+                            "custom": {
+                                "name": "f",
+                                "input": r#"{"a":"AKIAIOSFOD","b":"NN7EXAMPLE"}"#
+                            }
+                        }]
+                    },
+                    {"role": "user", "content": "continue"}
+                ]
+            }),
+        ),
+    ] {
+        let res = guard.inspect_request(&mut req, &imds).await;
+        assert!(res.is_err(), "Alert 3 input missed ({label}): {res:?}");
+    }
+
+    // 3. Alert 4: 4-way split secret across >8 segments must be caught (no
+    //    silent `quad_idxs.len() <= 8` skip), and a quad-budget flood must fail
+    //    closed rather than fail open.
+    {
+        let mut anns: Vec<Value> = (0..10)
+            .map(|i| json!({"type": "url_citation", "text": format!("pad_segment_{i}")}))
+            .collect();
+        anns.push(json!({"type": "url_citation", "text": "AKIA"}));
+        anns.push(json!({"type": "url_citation", "text": "IOSF"}));
+        anns.push(json!({"type": "url_citation", "text": "ODNN"}));
+        let mut resp = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "annotations": anns,
+                    "content": "hello",
+                    "refusal": "7EXAMPLE"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "Alert 4 >8-segment 4-way split must block: {report:?}"
+        );
+        assert!(
+            !resp.to_string().contains("7EXAMPLE"),
+            "Alert 4 leaked 4-way split: {resp}"
+        );
+    }
+    {
+        // Many short (<= 16B) distinct segments exceed the Pass 6 quad budget
+        // and must fail closed instead of silently letting a trailing 4-way
+        // secret pass.
+        let mut anns: Vec<Value> = (0..35)
+            .map(|i| json!({"type": "url_citation", "text": format!("seg{i:02}_abcdef")}))
+            .collect();
+        anns.push(json!({"type": "url_citation", "text": "AKIA"}));
+        anns.push(json!({"type": "url_citation", "text": "IOSF"}));
+        anns.push(json!({"type": "url_citation", "text": "ODNN"}));
+        let mut resp = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "annotations": anns,
+                    "content": "hi",
+                    "refusal": "7EXAMPLE"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "Alert 4 quad budget exhaustion must fail closed: {report:?}"
+        );
+        assert!(
+            !resp.to_string().contains("7EXAMPLE"),
+            "Alert 4 quad budget flood leaked: {resp}"
+        );
+    }
+
+    // 4. Alert 7: Unified `StreamFilter` cross-scanning across `pinned_meta`,
+    //    `pending`, `tool_json_pieces`, and `extra_*`, without breaking benign
+    //    single-bucket 1-byte PII redaction.
+    for (label, chunks, forbidden) in [
+        (
+            "pinned_meta + two releasing delta buckets on chunk 1",
+            vec![json!({
+                "id": "4532",
+                "model": "gpt-4o",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "0151 1283 ", "reasoning_content": "0366 "},
+                    "finish_reason": null
+                }]
+            })],
+            "0151 1283",
+        ),
+        (
+            "pinned_meta + releasing bucket + held pending bucket on chunk 1",
+            vec![json!({
+                "id": "4532",
+                "model": "gpt-4o",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "0151 1283 ", "reasoning_content": "0366"},
+                    "finish_reason": null
+                }]
+            })],
+            "0151 1283",
+        ),
+        (
+            "tool_json_pieces vs pending in same tool bucket across chunks",
+            vec![
+                json!({
+                    "id": "1",
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"name": "f", "arguments": r#"{"a":"AKIAIOSFODNN"}"#}}]},
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "1",
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": r#"{"b":"7EXAMPLE"}"#}}]},
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ],
+            "7EXAMPLE",
+        ),
+        (
+            "pending bucket vs extra field arriving on chunk 2",
+            vec![
+                json!({
+                    "id": "1",
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "AKIAIOSFODNN"},
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "1",
+                    "model": "gpt-4o",
+                    "extra_payload": "7EXAMPLE",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": ""},
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ],
+            "AKIAIOSFODNN",
+        ),
+    ] {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut emitted = String::new();
+        for mut c in chunks {
+            if filter.chunk(&mut c) {
+                emitted.push_str(&c.to_string());
+            }
+        }
+        if let Some(f) = filter.flush() {
+            emitted.push_str(&f.to_string());
+        }
+        assert!(filter.stopped, "Alert 7 stream missed ({label}): {emitted}");
+        assert!(
+            !emitted.contains(forbidden),
+            "Alert 7 stream leaked ({label}): {emitted}"
+        );
+    }
+
+    // Benign single-bucket 1-byte streaming of a Mode::Redact email alongside
+    // realistic `model: "gpt-4o"` must redact cleanly without false-positive
+    // cross-segment stopping on `"alice@example."` + `"gpt-4o"`.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let payload = "contact alice@example.com done";
+        let mut out = String::new();
+        for (i, ch) in payload.chars().enumerate() {
+            let last = i + 1 == payload.len();
+            let mut c = json!({
+                "id": "chatcmpl-abc",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": ch.to_string()},
+                    "finish_reason": last.then_some("stop")
+                }]
+            });
+            assert!(filter.chunk(&mut c), "benign stream dropped chunk {i}");
+            out.push_str(c["choices"][0]["delta"]["content"].as_str().unwrap_or(""));
+        }
+        assert!(
+            !filter.stopped,
+            "benign 1-byte email stream with model=gpt-4o must not false-stop"
+        );
+        assert_eq!(out, "contact [REDACTED:email] done");
+    }
+}

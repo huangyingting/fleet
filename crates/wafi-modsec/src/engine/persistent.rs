@@ -114,6 +114,8 @@ struct Record {
     variables: HashMap<String, Variable>,
     /// When it was last written: past `timeout` it is gone.
     written: Instant,
+    /// When the record's LRU slot TTL was last refreshed.
+    ttl_refreshed_at: Instant,
 }
 
 /// The records of an engine's persistent collections.
@@ -174,6 +176,13 @@ impl CollectionStore {
         }
     }
 
+    /// LRU slot TTL with headroom (`1.5 * timeout`) so records written up to
+    /// `timeout / 2` after the last LRU refresh still live a full `timeout`
+    /// after their last write while `existing()` enforces the exact `timeout`.
+    fn lru_ttl(&self) -> Duration {
+        self.timeout.saturating_add(self.timeout / 2)
+    }
+
     /// The record, if there is a live one.
     fn existing(&self, key: &RecordKey, now: Instant) -> Option<Arc<Mutex<Record>>> {
         let record = self.records.get(key)?;
@@ -193,9 +202,10 @@ impl CollectionStore {
         let record = Arc::new(Mutex::new(Record {
             variables: HashMap::new(),
             written: now,
+            ttl_refreshed_at: now,
         }));
         self.records
-            .insert(key.clone(), Arc::clone(&record), 1, Some(self.timeout));
+            .insert(key.clone(), Arc::clone(&record), 1, Some(self.lru_ttl()));
         record
     }
 
@@ -236,50 +246,56 @@ impl CollectionStore {
         let record_key = Self::key(collection, web_app, key);
         let record = self.record(&record_key, now);
         let mut guard = record.lock().ok()?;
-        let fresh = now.duration_since(guard.written) >= self.timeout / 2;
+        let fresh = now.duration_since(guard.ttl_refreshed_at) >= self.timeout / 2;
         guard.written = now;
-        let full = guard.variables.len() >= MAX_VARIABLES;
+        if fresh {
+            guard.ttl_refreshed_at = now;
+        }
         let result = match change {
             Change::Delete => {
                 guard.variables.remove(name);
                 None
             }
             change => {
-                if full && !guard.variables.contains_key(name) {
-                    return None;
+                if guard.variables.len() >= MAX_VARIABLES && !guard.variables.contains_key(name) {
+                    guard.variables.retain(|_, v| v.live(now));
                 }
-                let variable = guard.variables.entry(name.to_string()).or_default();
-                if !variable.live(now) {
-                    *variable = Variable::default();
-                }
-                let mut value = match change {
-                    Change::Set(value) => value,
-                    Change::Add(delta) => {
-                        let current = variable
-                            .value
-                            .as_deref()
-                            .map_or(0, crate::engine::transaction::leading_int);
-                        current.saturating_add(delta).to_string()
+                if guard.variables.len() >= MAX_VARIABLES && !guard.variables.contains_key(name) {
+                    None
+                } else {
+                    let variable = guard.variables.entry(name.to_string()).or_default();
+                    if !variable.live(now) {
+                        *variable = Variable::default();
                     }
-                    Change::Delete => unreachable!(),
-                };
-                if value.len() > MAX_VALUE {
-                    let mut end = MAX_VALUE;
-                    while !value.is_char_boundary(end) {
-                        end -= 1;
+                    let mut value = match change {
+                        Change::Set(value) => value,
+                        Change::Add(delta) => {
+                            let current = variable
+                                .value
+                                .as_deref()
+                                .map_or(0, crate::engine::transaction::leading_int);
+                            current.saturating_add(delta).to_string()
+                        }
+                        Change::Delete => unreachable!(),
+                    };
+                    if value.len() > MAX_VALUE {
+                        let mut end = MAX_VALUE;
+                        while !value.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        value.truncate(end);
                     }
-                    value.truncate(end);
+                    variable.value = Some(value.clone());
+                    Some(value)
                 }
-                variable.value = Some(value.clone());
-                Some(value)
             }
         };
         drop(guard);
-        // Written: its timeout starts again (re-inserted now and then, not
-        // on every write).
+        // Written: refresh the LRU slot TTL periodically based on the last
+        // refresh timestamp so frequent writes never starve TTL renewal.
         if fresh {
             self.records
-                .insert(record_key, record, 1, Some(self.timeout));
+                .insert(record_key, record, 1, Some(self.lru_ttl()));
         }
         result
     }
@@ -294,18 +310,28 @@ impl CollectionStore {
         seconds: u64,
     ) {
         let now = Instant::now();
-        let record = self.record(&Self::key(collection, web_app, key), now);
-        let Ok(mut record) = record.lock() else {
+        let record_key = Self::key(collection, web_app, key);
+        let record = self.record(&record_key, now);
+        let Ok(mut guard) = record.lock() else {
             return;
         };
-        if record.variables.len() >= MAX_VARIABLES && !record.variables.contains_key(name) {
-            return;
+        let fresh = now.duration_since(guard.ttl_refreshed_at) >= self.timeout / 2;
+        guard.written = now;
+        if fresh {
+            guard.ttl_refreshed_at = now;
         }
-        record
-            .variables
-            .entry(name.to_string())
-            .or_default()
-            .expires = Some(now + Duration::from_secs(seconds));
+        if guard.variables.len() >= MAX_VARIABLES && !guard.variables.contains_key(name) {
+            guard.variables.retain(|_, v| v.live(now));
+        }
+        if guard.variables.len() < MAX_VARIABLES || guard.variables.contains_key(name) {
+            guard.variables.entry(name.to_string()).or_default().expires =
+                now.checked_add(Duration::from_secs(seconds));
+        }
+        drop(guard);
+        if fresh {
+            self.records
+                .insert(record_key, record, 1, Some(self.lru_ttl()));
+        }
     }
 }
 
@@ -414,6 +440,68 @@ mod tests {
         assert_eq!(
             store.load(Persistent::Ip, &app(), "a"),
             [("n".to_string(), "8000".to_string())]
+        );
+    }
+
+    #[test]
+    fn frequent_writes_keep_record_alive_past_timeout() {
+        let store = CollectionStore::new(10, Duration::from_millis(80));
+        for i in 1..=8 {
+            let v = store.apply(Persistent::Ip, &app(), "10.0.0.1", "hits", Change::Add(1));
+            assert_eq!(v.as_deref(), Some(i.to_string().as_str()));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            store.load(Persistent::Ip, &app(), "10.0.0.1"),
+            [("hits".to_string(), "8".to_string())]
+        );
+    }
+
+    #[test]
+    fn expired_variables_do_not_starve_max_variables_cap() {
+        let store = CollectionStore::new(10, Duration::from_secs(60));
+        for i in 0..MAX_VARIABLES {
+            let name = format!("v{i}");
+            store.apply(
+                Persistent::Ip,
+                &app(),
+                "10.0.0.2",
+                &name,
+                Change::Set("1".into()),
+            );
+            store.expire(Persistent::Ip, &app(), "10.0.0.2", &name, 0);
+        }
+        let fresh = store.apply(
+            Persistent::Ip,
+            &app(),
+            "10.0.0.2",
+            "new_var",
+            Change::Set("ok".into()),
+        );
+        assert_eq!(fresh.as_deref(), Some("ok"));
+        assert_eq!(
+            store.load(Persistent::Ip, &app(), "10.0.0.2"),
+            [("new_var".to_string(), "ok".to_string())]
+        );
+    }
+
+    #[test]
+    fn huge_expire_seconds_does_not_panic_or_poison_record() {
+        let store = CollectionStore::new(10, Duration::from_secs(60));
+        store.apply(
+            Persistent::Ip,
+            &app(),
+            "10.0.0.3",
+            "hits",
+            Change::Set("1".into()),
+        );
+        store.expire(Persistent::Ip, &app(), "10.0.0.3", "hits", i64::MAX as u64);
+        store.expire(Persistent::Ip, &app(), "10.0.0.3", "hits", u64::MAX);
+        assert_eq!(
+            store
+                .apply(Persistent::Ip, &app(), "10.0.0.3", "hits", Change::Add(1))
+                .as_deref(),
+            Some("2")
         );
     }
 }

@@ -24,9 +24,7 @@ use crate::actions::{
 };
 use crate::error::Result;
 use crate::operators::{compile_operator, Operator};
-use crate::parser::{
-    Action, ControlAction, DataAction, DisruptiveAction, OperatorSpec, VariableSpec,
-};
+use crate::parser::{Action, DataAction, DisruptiveAction, OperatorSpec, VariableSpec};
 use crate::transformations::TransformationPipeline;
 use crate::variables::{
     since_epoch, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
@@ -1317,10 +1315,11 @@ impl Transaction {
     ) -> Result<()> {
         let mut chain_state = ChainState::new();
         // A chain is one logical rule: the starter's actions fire only when
-        // every link matches, so they are held here until the chain completes.
-        // Held as the starter itself, whose disruptive action, flow and
-        // metadata the chain takes, with the `ctl:` of every link so far.
-        let mut pending_chain_actions: Option<(usize, Vec<&ControlAction>)> = None;
+        // every link matches, so matched link indices are held here until the
+        // chain completes. The starter provides the disruptive action, flow and
+        // metadata, while `setenv`, `expirevar`, and `ctl:` run for every link
+        // in chain order.
+        let mut pending_chain_links: Vec<usize> = Vec::new();
         // What each link matched, held with the starter's id: a chain that
         // fails part-way did not match, so it leaves nothing in matched_data.
         let mut pending_chain_data: Vec<DataRecord> = Vec::new();
@@ -1391,7 +1390,7 @@ impl Transaction {
             {
                 if rule.is_chain {
                     chain_state.reset();
-                    pending_chain_actions = None;
+                    pending_chain_links.clear();
                     pending_chain_data.clear();
                     open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     idx += 1;
@@ -1409,6 +1408,7 @@ impl Transaction {
                 // End of chain, check if previous rules in chain matched
                 if !chain_state.chain_matched {
                     chain_state.reset();
+                    pending_chain_links.clear();
                     idx += 1;
                     continue;
                 }
@@ -1461,18 +1461,19 @@ impl Transaction {
                     .iter()
                     .any(|a| matches!(a, Action::Data(DataAction::Capture)));
                 let link_rule_id = rule.id.as_deref().or_else(|| {
-                    pending_chain_actions
-                        .as_ref()
-                        .and_then(|(start, _)| rules[*start].id.as_deref())
+                    pending_chain_links
+                        .first()
+                        .and_then(|&start| rules[start].id.as_deref())
                 });
                 // The rule whose id that is, for the records.
                 let link_rule = if rule.id.is_some() {
                     Some(RuleAt { phase, index: idx })
                 } else {
-                    pending_chain_actions
-                        .as_ref()
-                        .filter(|(start, _)| rules[*start].id.is_some())
-                        .map(|&(start, _)| RuleAt {
+                    pending_chain_links
+                        .first()
+                        .copied()
+                        .filter(|&start| rules[start].id.is_some())
+                        .map(|start| RuleAt {
                             phase,
                             index: start,
                         })
@@ -1557,11 +1558,9 @@ impl Transaction {
                     // a match.
                     if !chain_state.in_chain {
                         chain_state.start_chain(idx);
-                        pending_chain_actions = Some((idx, on_match.control_ops.iter().collect()));
-                    } else if let Some((_, held_controls)) = pending_chain_actions.as_mut() {
-                        // A middle link: its ctl runs with the chain.
-                        held_controls.extend(&on_match.control_ops);
+                        pending_chain_links.clear();
                     }
+                    pending_chain_links.push(idx);
                     chain_state.continue_chain(true, &captures);
                     idx += 1;
                     continue;
@@ -1570,9 +1569,9 @@ impl Transaction {
                 // Either a standalone rule, or the final link of a chain that
                 // has now matched in full. A completed chain keeps the
                 // starter's disruptive action, flow and metadata, and runs the
-                // ctl of every link.
-                let record_id = !chain_state.in_chain || pending_chain_actions.is_some();
-                let (acting_index, held_controls) = if chain_state.in_chain {
+                // `setenv`, `expirevar`, and `ctl:` of every link.
+                let record_id = !chain_state.in_chain || !pending_chain_links.is_empty();
+                let acting_index = if chain_state.in_chain {
                     chain_state.reset();
                     let base = self.matched_data.len();
                     self.matched_data
@@ -1580,9 +1579,10 @@ impl Transaction {
                     if let Some(OpenRecord::Held(at)) = *open_record {
                         *open_record = Some(OpenRecord::Recorded(base + at));
                     }
-                    pending_chain_actions.take().unwrap_or((idx, Vec::new()))
+                    pending_chain_links.push(idx);
+                    pending_chain_links[0]
                 } else {
-                    (idx, Vec::new())
+                    idx
                 };
                 let acting_rule = &rules[acting_index];
                 let acting_at = RuleAt {
@@ -1593,6 +1593,11 @@ impl Transaction {
                     self.matched_rules.push(acting_at, &self.ruleset);
                 }
                 self.after_full_match(acting_at, acting_rule);
+                if !pending_chain_links.is_empty() {
+                    for &link_idx in &pending_chain_links[1..] {
+                        self.after_full_match_link(&rules[link_idx]);
+                    }
+                }
                 // An update's setvar runs once the rule has matched, before
                 // its message is expanded (`executeActionsAfterFullMatch`,
                 // `src/rule_with_actions.cc`).
@@ -1644,16 +1649,28 @@ impl Transaction {
 
                 // Apply ctl: overrides before the disruptive action below, so
                 // that ctl:ruleEngine=DetectionOnly on the same rule governs
-                // whether that rule blocks. The links' ctl held so far, then
-                // this rule's own.
-                for ctl in held_controls.into_iter().chain(&on_match.control_ops) {
-                    let directive = CtlDirective::parse(ctl);
-                    // v3's ctl:requestBodyProcessor sets REQBODY_PROCESSOR at
-                    // once, so later phase-1 rules see the choice.
-                    if let CtlDirective::RequestBodyProcessor(processor) = &directive {
-                        self.request.body_processor = processor.to_string();
+                // whether that rule blocks. For a chain, run every link's ctl
+                // in chain order.
+                if pending_chain_links.is_empty() {
+                    for ctl in &on_match.control_ops {
+                        let directive = CtlDirective::parse(ctl);
+                        // v3's ctl:requestBodyProcessor sets REQBODY_PROCESSOR at
+                        // once, so later phase-1 rules see the choice.
+                        if let CtlDirective::RequestBodyProcessor(processor) = &directive {
+                            self.request.body_processor = processor.to_string();
+                        }
+                        self.controls.apply(directive);
                     }
-                    self.controls.apply(directive);
+                } else {
+                    for link_idx in pending_chain_links.drain(..) {
+                        for ctl in &rules[link_idx].on_match.control_ops {
+                            let directive = CtlDirective::parse(ctl);
+                            if let CtlDirective::RequestBodyProcessor(processor) = &directive {
+                                self.request.body_processor = processor.to_string();
+                            }
+                            self.controls.apply(directive);
+                        }
+                    }
                 }
 
                 // Handle flow control
@@ -1752,7 +1769,7 @@ impl Transaction {
                 // their own.
                 if chain_state.in_chain || rule.is_chain {
                     chain_state.reset();
-                    pending_chain_actions = None;
+                    pending_chain_links.clear();
                     pending_chain_data.clear();
                     open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     while idx < rules.len() && rules[idx].is_chain {
@@ -2268,6 +2285,11 @@ impl Transaction {
         if let Some(severity) = rule.metadata.severity {
             self.vars.highest_severity = self.vars.highest_severity.min(severity);
         }
+        self.after_full_match_link(rule);
+    }
+
+    #[inline(never)]
+    fn after_full_match_link(&mut self, rule: &CompiledRule) {
         for text in &rule.on_match.env_ops {
             self.apply_setenv(text);
         }

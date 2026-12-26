@@ -111,3 +111,54 @@ SecRule WEBAPPID "!@streq {app}" "id:3,phase:1,deny,status:500""#
     assert_eq!(request(&blog, "10.0.0.7", ""), None);
     assert_eq!(request(&shop, "10.0.0.7", ""), Some(403));
 }
+
+#[test]
+fn huge_macro_expirevar_does_not_panic_or_wipe_collection() {
+    let waf = ModSecurity::from_string(
+        r#"SecRuleEngine On
+SecAction "id:1,phase:1,pass,nolog,initcol:ip=%{REMOTE_ADDR},setvar:ip.hits=+1,expirevar:ip.hits=%{ARGS:ttl}"
+SecRule IP:hits "@gt 2" "id:2,phase:1,deny,status:429""#,
+    )
+    .unwrap();
+    let req_with_ttl = |ttl: &str| -> Option<u16> {
+        let mut tx = waf.new_transaction();
+        tx.set_client_addr("10.0.0.8", 40000);
+        tx.process_uri(&format!("/login?ttl={ttl}"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.intervention().map(|i| i.status)
+    };
+    assert_eq!(req_with_ttl("9223372036854775807"), None);
+    assert_eq!(req_with_ttl("9223372036854775807"), None);
+    assert_eq!(req_with_ttl("9223372036854775807"), Some(429));
+}
+
+#[test]
+fn chained_continuation_link_runs_expirevar_and_setenv() {
+    let waf = ModSecurity::from_string(
+        r#"SecRuleEngine On
+SecAction "id:1,phase:1,pass,nolog,initcol:ip=%{REMOTE_ADDR},setvar:ip.hits=+1"
+SecRule REQUEST_URI "@beginsWith /reset" "id:2,phase:1,pass,nolog,chain"
+  SecRule ARGS:confirm "@streq yes" "expirevar:ip.hits=0,setenv:chain_tag=ok"
+SecRule ENV:chain_tag "@streq ok" "id:3,phase:1,deny,status:418"
+SecRule IP:hits "@gt 1" "id:4,phase:1,deny,status:429""#,
+    )
+    .unwrap();
+    let run = |uri: &str| -> Option<u16> {
+        let mut tx = waf.new_transaction();
+        tx.set_client_addr("10.0.0.10", 40000);
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.intervention().map(|i| i.status)
+    };
+    // Full chain match: continuation link sets ENV:chain_tag=ok (rule 3 -> 418)
+    // AND expires ip.hits=0 so the next request starts fresh instead of hitting 429.
+    assert_eq!(run("/reset?confirm=yes"), Some(418));
+    // Chain continuation does NOT match: neither setenv nor expirevar runs;
+    // ip.hits was expired by the previous request so it is 1 now (allowed).
+    assert_eq!(run("/reset?confirm=no"), None);
+    // Next request increments ip.hits to 2 -> rule 4 denies with 429.
+    assert_eq!(run("/reset?confirm=no"), Some(429));
+}
