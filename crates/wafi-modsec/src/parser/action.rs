@@ -102,11 +102,14 @@ pub enum DataAction {
     SetSid(String),
     /// Expire variable.
     ExpireVar {
-        /// Variable to expire, as written in the rule.
+        /// Variable to expire, as written in the rule (`ip.hits`).
         var: String,
-        /// Seconds from now at which it expires.
-        seconds: u64,
+        /// Seconds from now at which it expires, as written (a number or a
+        /// macro, expanded when the rule matches).
+        seconds: String,
     },
+    /// `setrsc`: name the RESOURCE collection's record.
+    SetRsc(String),
     /// Deprecate variable.
     DeprecateVar(String),
     /// Execute script.
@@ -326,8 +329,6 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
     };
     if let Some(name) = match &action {
         None => Some(name.as_str()),
-        Some(Action::Data(DataAction::SetSid(_))) => Some("setsid"),
-        Some(Action::Data(DataAction::SetUid(_))) => Some("setuid"),
         Some(Action::Data(DataAction::DeprecateVar(_))) => Some("deprecatevar"),
         Some(Action::Data(DataAction::Exec(_))) => Some("exec"),
         Some(Action::Data(DataAction::Append(_))) => Some("append"),
@@ -571,6 +572,7 @@ fn parse_action(input: &str) -> Result<Action> {
                 action: "initcol".to_string(),
                 message: "missing collection specification".to_string(),
             })?;
+            let spec = single_quoted(&spec).to_string();
             let (collection, key) = if let Some(pos) = spec.find('=') {
                 (spec[..pos].to_string(), spec[pos + 1..].to_string())
             } else {
@@ -591,10 +593,13 @@ fn parse_action(input: &str) -> Result<Action> {
 
         // setsid/setuid - set session/user ID (acknowledged, not executed)
         "setsid" => Ok(Action::Data(DataAction::SetSid(
-            argument.unwrap_or_default(),
+            single_quoted(&argument.unwrap_or_default()).to_string(),
         ))),
         "setuid" => Ok(Action::Data(DataAction::SetUid(
-            argument.unwrap_or_default(),
+            single_quoted(&argument.unwrap_or_default()).to_string(),
+        ))),
+        "setrsc" => Ok(Action::Data(DataAction::SetRsc(
+            single_quoted(&argument.unwrap_or_default()).to_string(),
         ))),
 
         // deprecatevar - deprecated variable handling (acknowledged)
@@ -605,14 +610,12 @@ fn parse_action(input: &str) -> Result<Action> {
         // expirevar - set variable expiration
         "expirevar" => {
             let spec = argument.unwrap_or_default();
-            let (var, seconds) = if let Some(pos) = spec.find('=') {
-                let var = spec[..pos].to_string();
-                let secs: u64 = spec[pos + 1..].parse().unwrap_or(0);
-                (var, secs)
-            } else {
-                (spec, 0)
-            };
-            Ok(Action::Data(DataAction::ExpireVar { var, seconds }))
+            let spec = single_quoted(&spec);
+            let (var, seconds) = spec.split_once('=').unwrap_or((spec, "0"));
+            Ok(Action::Data(DataAction::ExpireVar {
+                var: var.to_string(),
+                seconds: seconds.to_string(),
+            }))
         }
 
         // multimatch - run operator multiple times for each value

@@ -565,9 +565,20 @@ impl Parser {
             // rule evaluation — skip quietly rather than warning.
             "seccomponentsignature" => self.parse_component_signature(lexer),
             "seccollectiontimeout" => {
-                self.skip_to_end_of_line(lexer);
-                Ok(Directive::Unknown(name.to_string()))
+                let value = lexer.remaining_argument();
+                value
+                    .parse::<u64>()
+                    .map(Directive::SecCollectionTimeout)
+                    .map_err(|_| {
+                        Error::parse(
+                            format!(
+                                "SecCollectionTimeout takes a number of seconds, not '{value}'"
+                            ),
+                            self.location.to_string(),
+                        )
+                    })
             }
+            "secwebappid" => Ok(Directive::SecWebAppId(lexer.remaining_argument())),
             _ => {
                 if let Some(host) = &self.host {
                     host.unknown_directive(name, &lexer.remaining_argument(), &self.location)?;

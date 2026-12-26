@@ -285,5 +285,7 @@ fn an_unimplemented_variable_is_classified_as_such() {
     assert!(VariableName::FilesCombinedSize.is_implemented());
     // Still unimplemented; a rule targeting only these is reported at load time.
     assert!(!VariableName::FilesTmpnames.is_implemented());
-    assert!(!VariableName::Session.is_implemented());
+    assert!(!VariableName::Geo.is_implemented());
+    // Persistent collections are (tests/persistent_collections.rs).
+    assert!(VariableName::Session.is_implemented());
 }

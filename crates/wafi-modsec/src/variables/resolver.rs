@@ -25,6 +25,20 @@ pub struct TransactionVars {
     /// `MSC_PCRE_ERROR`: a pattern a macro made did not compile (the only
     /// regex error here: matching has no limit to reach).
     pub regex_error: std::cell::Cell<bool>,
+    /// The persistent collections this transaction named (none until a
+    /// rule does).
+    pub persistent: Option<Box<PersistentVars>>,
+}
+
+/// The records of the persistent collections a transaction named: each
+/// one's key and its variables as loaded and written since.
+#[derive(Debug, Clone, Default)]
+pub struct PersistentVars {
+    /// Each collection's key, by `Persistent::index` (SESSIONID and USERID
+    /// are the SESSION and USER keys).
+    pub keys: [Option<String>; 5],
+    /// Each collection's variables, by name, lower case.
+    pub values: [HashMapCollection; 5],
 }
 
 /// What a resolver reads from the transaction besides the request and the
@@ -34,6 +48,8 @@ pub struct RuleContext<'a> {
     pub vars: &'a TransactionVars,
     /// The running rule, if any.
     pub rule: Option<&'a crate::actions::RuleMetadata>,
+    /// `WEBAPPID`: the rule set's `SecWebAppId`.
+    pub web_app: &'a str,
 }
 
 impl TransactionVars {
@@ -47,6 +63,7 @@ impl Default for TransactionVars {
             env: None,
             highest_severity: Self::NO_SEVERITY,
             regex_error: std::cell::Cell::new(false),
+            persistent: None,
         }
     }
 }
@@ -771,6 +788,49 @@ impl<'a> VariableResolver<'a> {
                             visit(ResolvedName::member("RULE", key), value);
                         }
                     }
+                }
+            }
+            VariableName::Ip
+            | VariableName::Session
+            | VariableName::User
+            | VariableName::Global
+            | VariableName::Resource => {
+                use crate::engine::persistent::Persistent;
+                let collection = match name {
+                    VariableName::Ip => Persistent::Ip,
+                    VariableName::Session => Persistent::Session,
+                    VariableName::User => Persistent::User,
+                    VariableName::Global => Persistent::Global,
+                    _ => Persistent::Resource,
+                };
+                if let Some(vars) = self.context.and_then(|c| c.vars.persistent.as_deref()) {
+                    visit_collection(
+                        visit,
+                        &vars.values[collection.index()],
+                        collection.name(),
+                        selection,
+                        true,
+                    )
+                }
+            }
+            VariableName::SessionId | VariableName::UserId => {
+                use crate::engine::persistent::Persistent;
+                let (label, collection) = if name == VariableName::SessionId {
+                    ("SESSIONID", Persistent::Session)
+                } else {
+                    ("USERID", Persistent::User)
+                };
+                let key = self
+                    .context
+                    .and_then(|c| c.vars.persistent.as_deref())
+                    .and_then(|p| p.keys[collection.index()].as_deref());
+                if let Some(key) = key {
+                    scalar(visit, label, key)
+                }
+            }
+            VariableName::WebAppId => {
+                if let Some(context) = self.context {
+                    scalar(visit, "WEBAPPID", context.web_app)
                 }
             }
             // Nothing here is a web server that logs.

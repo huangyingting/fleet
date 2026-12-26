@@ -298,6 +298,10 @@ pub struct CompiledRuleset {
     chain_literals: Vec<Option<ChainLiterals>>,
     /// The `SecComponentSignature` names, in the order written.
     components: Vec<String>,
+    /// `SecWebAppId` (empty unless set, as in v3).
+    web_app_id: Arc<str>,
+    /// `SecCollectionTimeout`, if set.
+    collection_timeout: Option<u64>,
 }
 
 /// Rule engine operating mode.
@@ -328,6 +332,8 @@ impl CompiledRuleset {
             plans: HashMap::new(),
             chain_literals: Vec::new(),
             components: Vec::new(),
+            web_app_id: Arc::from(""),
+            collection_timeout: None,
         }
     }
 
@@ -397,6 +403,10 @@ impl CompiledRuleset {
                     };
                 }
                 Directive::SecComponentSignature(name) => ruleset.components.push(name),
+                Directive::SecWebAppId(name) => ruleset.web_app_id = Arc::from(name),
+                Directive::SecCollectionTimeout(seconds) => {
+                    ruleset.collection_timeout = Some(seconds)
+                }
                 Directive::SecRequestBodyAccess(value) => {
                     ruleset.body_config.request_access = value
                 }
@@ -720,6 +730,16 @@ impl CompiledRuleset {
     /// it (`Transaction::toJSON` in `src/transaction.cc`).
     pub fn components(&self) -> &[String] {
         &self.components
+    }
+
+    /// `SecWebAppId`: what persistent collections are kept under.
+    pub fn web_app_id(&self) -> &Arc<str> {
+        &self.web_app_id
+    }
+
+    /// `SecCollectionTimeout`, if set.
+    pub fn collection_timeout(&self) -> Option<u64> {
+        self.collection_timeout
     }
 
     /// Get a marker's position within one phase.
@@ -1624,7 +1644,10 @@ fn skip_unsupported_setvars(directives: &mut [Directive]) {
             _ => continue,
         };
         actions.retain(|action| match action {
-            Action::Data(DataAction::SetVar(spec)) if spec.collection != "tx" => {
+            Action::Data(DataAction::SetVar(spec))
+                if spec.collection != "tx"
+                    && super::persistent::Persistent::named(&spec.collection).is_none() =>
+            {
                 *skipped.entry(spec.collection.clone()).or_default() += 1;
                 false
             }
@@ -1637,7 +1660,7 @@ fn skip_unsupported_setvars(directives: &mut [Directive]) {
             collection = %collection,
             setvars_skipped = count,
             "setvar writes to a collection this engine does not implement and \
-             was skipped; only TX is supported"
+             was skipped; setvar writes TX, IP, SESSION, USER, GLOBAL and RESOURCE"
         );
     }
 }

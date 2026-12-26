@@ -18,7 +18,8 @@ pub use multipart::{parse as parse_multipart, Multipart, MultipartFlags, Part};
 pub use request::{BodyLimits, RequestData};
 pub(crate) use resolver::since_epoch;
 pub use resolver::{
-    ResolvedName, ResolvedValue, RuleContext, TransactionVars, VariableResolver, MODSEC_BUILD,
+    PersistentVars, ResolvedName, ResolvedValue, RuleContext, TransactionVars, VariableResolver,
+    MODSEC_BUILD,
 };
 pub use response::ResponseData;
 pub use tx::TxCollection;

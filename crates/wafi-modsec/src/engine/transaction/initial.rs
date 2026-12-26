@@ -148,6 +148,8 @@ fn acts_on_tx(rule: &CompiledRule) -> bool {
     let only_tx = operand_macro::reads_only_tx;
     on_match.control_ops.is_empty()
         && on_match.env_ops.is_empty()
+        // initcol, setsid, expirevar: persistent collections, not TX.
+        && on_match.collection_ops.is_empty()
         // HIGHEST_SEVERITY is transaction state too.
         && rule.metadata.severity.is_none()
         && rule.full_match_setvars.is_empty()

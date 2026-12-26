@@ -343,6 +343,12 @@ pub enum VariableName {
     /// `MSC_PCRE_LIMITS_EXCEEDED`: a regex match hit PCRE's limits (never,
     /// as above).
     MscPcreLimitsExceeded,
+    /// `SESSIONID`: the SESSION collection's key (`setsid`).
+    SessionId,
+    /// `USERID`: the USER collection's key (`setuid`).
+    UserId,
+    /// `WEBAPPID`: `SecWebAppId`.
+    WebAppId,
     /// `MULTIPART_SEMICOLON_MISSING`: v3's other name for
     /// `MULTIPART_MISSING_SEMICOLON`.
     MultipartSemicolonMissing,
@@ -519,14 +525,17 @@ impl VariableName {
             | VariableName::ModsecBuild
             | VariableName::MscPcreError
             | VariableName::MscPcreLimitsExceeded
-            | VariableName::MultipartSemicolonMissing => true,
-
-            VariableName::Session
+            | VariableName::MultipartSemicolonMissing
+            | VariableName::Session
             | VariableName::Ip
             | VariableName::Global
             | VariableName::Resource
             | VariableName::User
-            | VariableName::Geo
+            | VariableName::SessionId
+            | VariableName::UserId
+            | VariableName::WebAppId => true,
+
+            VariableName::Geo
             | VariableName::FilesTmpnames
             | VariableName::InboundAnomalyScore
             | VariableName::OutboundAnomalyScore => false,
@@ -632,6 +641,9 @@ variable_names! {
     "STATUS_LINE" => VariableName::StatusLine,
     "STATUS" => VariableName::Status,
     "RULE" => VariableName::Rule,
+    "SESSIONID" => VariableName::SessionId,
+    "USERID" => VariableName::UserId,
+    "WEBAPPID" => VariableName::WebAppId,
     "URLENCODED_ERROR" => VariableName::UrlencodedError,
     "MODSEC_BUILD" => VariableName::ModsecBuild,
     "MSC_PCRE_ERROR" => VariableName::MscPcreError,

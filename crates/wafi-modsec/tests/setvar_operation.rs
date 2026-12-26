@@ -158,16 +158,17 @@ fn load_capturing_warnings(rules: &str) -> (ModSecurity, String) {
 const UNSUPPORTED_COLLECTION_WARNING: &str =
     "setvar writes to a collection this engine does not implement and was skipped";
 
-/// libmodsecurity keeps IP, SESSION, USER, GLOBAL and RESOURCE as persistent
-/// collections. This engine has only TX, and a write to any other collection
-/// used to land in TX under the same member name.
+/// setvar writes TX and the persistent collections (IP, SESSION, USER,
+/// GLOBAL, RESOURCE; tests/persistent_collections.rs), as libmodsecurity's
+/// does. A write to any other collection is skipped at load with one
+/// warning; it used to land in TX under the same member name.
 #[test]
 fn a_write_to_an_unimplemented_collection_is_skipped_with_one_warning() {
     let (msc, logged) = load_capturing_warnings(
         r#"SecRuleEngine On
-SecAction "id:1,phase:1,pass,nolog,setvar:tx.x=5,setvar:ip.x=1,setvar:tx.kept=1"
-SecAction "id:2,phase:1,pass,nolog,setvar:IP.x=+1,setvar:!ip.kept"
-SecRule TX:x "@eq 5" "id:3,phase:1,deny,setvar:ip.y=1""#,
+SecAction "id:1,phase:1,pass,nolog,setvar:tx.x=5,setvar:env.x=1,setvar:tx.kept=1"
+SecAction "id:2,phase:1,pass,nolog,setvar:ENV.x=+1,setvar:!env.kept"
+SecRule TX:x "@eq 5" "id:3,phase:1,deny,setvar:env.y=1""#,
     );
 
     assert_eq!(
@@ -175,7 +176,7 @@ SecRule TX:x "@eq 5" "id:3,phase:1,deny,setvar:ip.y=1""#,
         1,
         "{logged}"
     );
-    assert!(logged.contains("collection=ip"), "{logged}");
+    assert!(logged.contains("collection=env"), "{logged}");
     assert!(logged.contains("setvars_skipped=4"), "{logged}");
 
     let mut tx = msc.new_transaction();
@@ -187,24 +188,15 @@ SecRule TX:x "@eq 5" "id:3,phase:1,deny,setvar:ip.y=1""#,
     assert!(tx.has_intervention());
 }
 
+/// A write to a persistent collection never lands in TX, whether a rule
+/// named the collection's record or not.
 #[test]
-fn each_unimplemented_collection_is_reported_once() {
+fn a_write_to_a_persistent_collection_stays_out_of_tx() {
     let (msc, logged) = load_capturing_warnings(
         r#"SecAction "id:1,phase:1,pass,nolog,setvar:session.a=1,setvar:user.a=1,setvar:global.a=1"
-SecAction "id:2,phase:1,pass,nolog,setvar:resource.a=1,setvar:session.b=1""#,
+SecAction "id:2,phase:1,pass,nolog,initcol:resource=r,setvar:resource.a=1,setvar:ip.b=1""#,
     );
-
-    assert_eq!(
-        logged.matches(UNSUPPORTED_COLLECTION_WARNING).count(),
-        4,
-        "{logged}"
-    );
-    for collection in ["session", "user", "global", "resource"] {
-        assert!(
-            logged.contains(&format!("collection={collection} ")),
-            "{logged}"
-        );
-    }
+    assert!(!logged.contains(UNSUPPORTED_COLLECTION_WARNING), "{logged}");
 
     let mut tx = msc.new_transaction();
     tx.process_uri("/", "GET", "HTTP/1.1").unwrap();

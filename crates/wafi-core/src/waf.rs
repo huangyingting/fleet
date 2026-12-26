@@ -151,6 +151,14 @@ impl Waf {
         }
         let engine = ModSecurity::from_string(&directives)
             .map_err(|e| anyhow::anyhow!("loading WAF rules: {e}"))?;
+        // The persistent collections (IP, SESSION, ...) outlive a rule
+        // reload: every engine this process loads keeps them in one store,
+        // made with the first rule set's SecCollectionTimeout.
+        static COLLECTIONS: std::sync::OnceLock<
+            std::sync::Arc<wafi_modsec::engine::persistent::CollectionStore>,
+        > = std::sync::OnceLock::new();
+        let store = COLLECTIONS.get_or_init(|| std::sync::Arc::clone(engine.collections()));
+        let engine = engine.with_collections(std::sync::Arc::clone(store));
         anyhow::ensure!(engine.rule_count() > 0, "WAF rule set is empty");
         tracing::info!(
             rules = engine.rule_count(),

@@ -36,6 +36,18 @@ pub struct ActionResult {
     /// `setenv` texts (`name=value`, macros not yet expanded), applied once
     /// the rule (its whole chain) has matched.
     pub env_ops: Vec<String>,
+    /// `initcol`, `setsid`, `setuid`, `setrsc` and `expirevar`, macros not
+    /// yet expanded.
+    pub collection_ops: Vec<CollectionOp>,
+}
+
+/// An action on the persistent collections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectionOp {
+    /// Name the record a collection uses from now on (its key, as written).
+    Name(crate::engine::persistent::Persistent, String),
+    /// `expirevar`: the variable (`ip.hits`) and seconds, as written.
+    Expire(String, String),
 }
 
 impl Default for ActionResult {
@@ -48,6 +60,7 @@ impl Default for ActionResult {
             metadata: RuleMetadata::default(),
             control_ops: Vec::new(),
             env_ops: Vec::new(),
+            collection_ops: Vec::new(),
         }
     }
 }
@@ -285,18 +298,35 @@ fn execute_data(action: &DataAction, result: &mut ActionResult, _matched_value: 
                 operation: op,
             });
         }
-        DataAction::InitCol { .. } => {
-            // Collection initialization not implemented yet
+        DataAction::InitCol { collection, key } => {
+            use crate::engine::persistent::Persistent;
+            // v3 names IP, GLOBAL and RESOURCE this way; SESSION and USER
+            // only through setsid and setuid.
+            match Persistent::named(collection) {
+                Some(c @ (Persistent::Ip | Persistent::Global | Persistent::Resource)) => result
+                    .collection_ops
+                    .push(CollectionOp::Name(c, key.clone())),
+                _ => tracing::warn!(
+                    collection = %collection,
+                    "initcol names IP, GLOBAL or RESOURCE (SESSION and USER: setsid, setuid); ignored"
+                ),
+            }
         }
-        DataAction::SetUid(_) => {
-            // User ID setting not implemented yet
-        }
-        DataAction::SetSid(_) => {
-            // Session ID setting not implemented yet
-        }
-        DataAction::ExpireVar { .. } => {
-            // Variable expiration not implemented yet
-        }
+        DataAction::SetUid(key) => result.collection_ops.push(CollectionOp::Name(
+            crate::engine::persistent::Persistent::User,
+            key.clone(),
+        )),
+        DataAction::SetSid(key) => result.collection_ops.push(CollectionOp::Name(
+            crate::engine::persistent::Persistent::Session,
+            key.clone(),
+        )),
+        DataAction::SetRsc(key) => result.collection_ops.push(CollectionOp::Name(
+            crate::engine::persistent::Persistent::Resource,
+            key.clone(),
+        )),
+        DataAction::ExpireVar { var, seconds } => result
+            .collection_ops
+            .push(CollectionOp::Expire(var.clone(), seconds.clone())),
         DataAction::DeprecateVar(_) => {
             // Variable deprecation not implemented yet
         }

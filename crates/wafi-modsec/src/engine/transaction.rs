@@ -284,8 +284,11 @@ pub struct Transaction {
     messages: Records<MessageRecord>,
     /// Regex captures from last match.
     captures: Vec<String>,
-    /// ENV (what `setenv` set) and HIGHEST_SEVERITY.
+    /// ENV (what `setenv` set), HIGHEST_SEVERITY and the persistent
+    /// collections named.
     vars: TransactionVars,
+    /// Where the persistent collections are kept: the engine's.
+    store: Option<Arc<super::persistent::CollectionStore>>,
     /// The rule being evaluated, or acting for its chain (`RULE`,
     /// `%{rule.id}`).
     running_rule: Option<RuleAt>,
@@ -492,6 +495,7 @@ impl Transaction {
             messages: Records::default(),
             captures: Vec::new(),
             vars: TransactionVars::default(),
+            store: None,
             running_rule: None,
             expanding_rule_text: std::cell::Cell::new(false),
             controls: TransactionControls::default(),
@@ -1391,6 +1395,11 @@ impl Transaction {
                         // `%{rule.*}` in a setvar names this rule.
                         self.running_rule = Some(RuleAt { phase, index: idx });
                     }
+                    // A rule's initcol and setsid name the records its own
+                    // setvars write to.
+                    if !on_match.collection_ops.is_empty() {
+                        self.name_collections(&on_match.collection_ops);
+                    }
                     for op in &on_match.setvar_ops {
                         self.apply_setvar(op, link_rule_id);
                     }
@@ -1638,6 +1647,7 @@ impl Transaction {
         let context = RuleContext {
             vars: &self.vars,
             rule: Some(&rule.metadata),
+            web_app: self.ruleset.web_app_id(),
         };
         let resolver = VariableResolver::new(
             &self.request,
@@ -2061,6 +2071,7 @@ impl Transaction {
         let context = RuleContext {
             vars: &self.vars,
             rule: self.running_metadata(),
+            web_app: self.ruleset.web_app_id(),
         };
         let resolver = VariableResolver::new(
             &self.request,
@@ -2116,6 +2127,152 @@ impl Transaction {
         }
         for text in &rule.on_match.env_ops {
             self.apply_setenv(text);
+        }
+        if !rule.on_match.collection_ops.is_empty() {
+            self.name_collections(&rule.on_match.collection_ops);
+            self.expire_variables(&rule.on_match.collection_ops);
+        }
+    }
+
+    /// Give the transaction the engine's store of persistent collections.
+    pub(crate) fn set_collection_store(&mut self, store: Arc<super::persistent::CollectionStore>) {
+        self.store = Some(store);
+    }
+
+    /// `initcol`, `setsid`, `setuid`, `setrsc`: the record each collection
+    /// uses from now on, its variables loaded. Naming the record it already
+    /// uses does nothing.
+    fn name_collections(&mut self, ops: &[crate::actions::CollectionOp]) {
+        use crate::actions::CollectionOp;
+        for op in ops {
+            let CollectionOp::Name(collection, raw) = op else {
+                continue;
+            };
+            let key = if raw.contains("%{") {
+                self.expand_operator_macros(raw).into_owned()
+            } else {
+                raw.clone()
+            };
+            let persistent = self.vars.persistent.get_or_insert_default();
+            let slot = collection.index();
+            if persistent.keys[slot].as_deref() == Some(key.as_str()) {
+                continue;
+            }
+            let mut values = crate::variables::HashMapCollection::default();
+            if let Some(store) = &self.store {
+                for (name, value) in store.load(*collection, self.ruleset.web_app_id(), &key) {
+                    values.add(name, value);
+                }
+            }
+            let persistent = self.vars.persistent.get_or_insert_default();
+            persistent.keys[slot] = Some(key);
+            persistent.values[slot] = values;
+        }
+    }
+
+    /// `expirevar:ip.hits=60`: in a collection this transaction named.
+    fn expire_variables(&mut self, ops: &[crate::actions::CollectionOp]) {
+        use crate::actions::CollectionOp;
+        for op in ops {
+            let CollectionOp::Expire(var, seconds) = op else {
+                continue;
+            };
+            let expand = |text: &str| {
+                if text.contains("%{") {
+                    self.expand_operator_macros(text).into_owned()
+                } else {
+                    text.to_string()
+                }
+            };
+            let (var, seconds) = (expand(var), expand(seconds));
+            let Some((collection, name)) = var.split_once('.') else {
+                continue;
+            };
+            let Some(collection) = super::persistent::Persistent::named(collection) else {
+                continue;
+            };
+            let seconds = leading_int(&seconds).max(0) as u64;
+            let (Some(store), Some(key)) = (
+                &self.store,
+                self.vars
+                    .persistent
+                    .as_deref()
+                    .and_then(|p| p.keys[collection.index()].as_deref()),
+            ) else {
+                continue;
+            };
+            store.expire(
+                collection,
+                self.ruleset.web_app_id(),
+                key,
+                &name.to_ascii_lowercase(),
+                seconds,
+            );
+        }
+    }
+
+    /// A setvar on a persistent collection: applied to its record in the
+    /// store, under the record's lock, and to this transaction's copy. A
+    /// collection no rule named takes nothing (as ModSecurity v2; v3 would
+    /// write to one record every request shares).
+    fn apply_persistent_setvar(
+        &mut self,
+        collection: super::persistent::Persistent,
+        name: &str,
+        change: SetVarChange,
+    ) {
+        use super::persistent::Change;
+        let slot = collection.index();
+        let Some(key) = self
+            .vars
+            .persistent
+            .as_deref()
+            .and_then(|p| p.keys[slot].clone())
+        else {
+            tracing::debug!(
+                collection = collection.name(),
+                variable = name,
+                "setvar on a collection no rule named (initcol, setsid, setuid); skipped"
+            );
+            return;
+        };
+        let name = name.to_ascii_lowercase();
+        let change = match change {
+            SetVarChange::Set(value) => Change::Set(value),
+            SetVarChange::Increment(n) => Change::Add(n),
+            SetVarChange::Decrement(n) => Change::Add(n.saturating_neg()),
+            SetVarChange::Delete => Change::Delete,
+        };
+        let value = match &self.store {
+            Some(store) => store.apply(collection, self.ruleset.web_app_id(), &key, &name, change),
+            // A transaction made without an engine: kept in the
+            // transaction.
+            None => {
+                let current = self
+                    .vars
+                    .persistent
+                    .as_deref()
+                    .and_then(|p| p.values[slot].values(&name).first().cloned());
+                match change {
+                    Change::Set(value) => Some(value),
+                    Change::Add(n) => Some(
+                        current
+                            .as_deref()
+                            .map_or(0, leading_int)
+                            .saturating_add(n)
+                            .to_string(),
+                    ),
+                    Change::Delete => None,
+                }
+            }
+        };
+        let Some(persistent) = self.vars.persistent.as_deref_mut() else {
+            return;
+        };
+        let values = &mut persistent.values[slot];
+        match value {
+            Some(value) => values.set(name, value),
+            None => values.delete(&name),
         }
     }
 
@@ -2205,6 +2362,13 @@ impl Transaction {
             });
         }
 
+        // Collection names are lower case from the parser.
+        if op.collection != "tx" {
+            if let Some(collection) = super::persistent::Persistent::named(&op.collection) {
+                self.apply_persistent_setvar(collection, &name, change);
+            }
+            return;
+        }
         // The rule's own text is copied only where TX has to own it.
         match change {
             SetVarChange::Set(value) => self.tx.set_str(&name, value),
@@ -2325,7 +2489,7 @@ fn split_setvar_rhs(raw: &str) -> (SetVarKind, &str) {
 /// and a sign belongs to the number: `=+%{tx.0}` with `TX:0` = `-7` adds -7.
 /// (Not identical to `stoi`: that is 32-bit, this is 64-bit, and `trim_start`
 /// skips Unicode whitespace where `stoi` skips the C locale's `isspace`.)
-fn leading_int(s: &str) -> i64 {
+pub(crate) fn leading_int(s: &str) -> i64 {
     let s = s.trim_start();
     let digits = s
         .strip_prefix(['+', '-'])

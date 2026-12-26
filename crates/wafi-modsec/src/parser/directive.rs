@@ -49,6 +49,12 @@ pub enum Directive {
     SecRequestBodyNoFilesLimit(usize),
     /// SecArgumentsLimit: most arguments, query and body together.
     SecArgumentsLimit(usize),
+    /// SecWebAppId: the application name persistent collections are kept
+    /// under (`WEBAPPID`).
+    SecWebAppId(String),
+    /// SecCollectionTimeout: seconds a persistent collection's record lives
+    /// after it was last written.
+    SecCollectionTimeout(u64),
     /// SecArgumentSeparator: the byte between arguments of a query string
     /// or a urlencoded body (`&` unless set).
     SecArgumentSeparator(u8),
