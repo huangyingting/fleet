@@ -335,13 +335,8 @@ impl RequestData {
         // The transaction also reads bodies of no known type this way; v3
         // applies the limit to urlencoded ones only.
         let urlencoded = self.headers.get("content-type").is_some_and(|v| {
-            v.first().is_some_and(|ct| {
-                ct.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-            })
+            v.first()
+                .is_some_and(|ct| crate::engine::transaction::is_urlencoded_content_type(ct))
         });
         self.parse_form_body_with_limit(urlencoded);
     }
@@ -467,7 +462,7 @@ impl RequestData {
     /// UTF-16 and UCS-4, which v3 decodes, are refused too: this parser
     /// reads UTF-8 only.
     pub fn parse_xml_body(&mut self, mode: crate::parser::XmlArgsMode) -> Result<(), String> {
-        use quick_xml::events::Event;
+        use crate::xml::{Event, Reader, ValueError};
 
         self.body_processor = "XML".to_string();
 
@@ -496,11 +491,9 @@ impl RequestData {
         // reports it.
         let mut refusal: Option<&str> = None;
 
-        let mut reader = quick_xml::Reader::from_reader(self.body.as_slice());
-        reader.config_mut().check_end_names = true;
         // `<item/>` arrives as an opening and a closing tag, so that it is
-        // closed like any other element.
-        reader.config_mut().expand_empty_elements = true;
+        // closed like any other element; end tags are checked against it.
+        let mut reader = Reader::new(&self.body);
 
         let into_xml = mode != crate::parser::XmlArgsMode::OnlyArgs;
         let into_args = mode != crate::parser::XmlArgsMode::Off;
@@ -522,7 +515,6 @@ impl RequestData {
         let mut xml_budget = ArgumentBudget::new(self.body.len());
         let mut args_budget = ArgumentBudget::new(self.body.len());
         let mut unresolved_entity: Option<String> = None;
-        let mut buf = Vec::new();
 
         macro_rules! cap {
             ($into:ident, $budget:ident, $name:expr, $value:expr) => {{
@@ -549,9 +541,9 @@ impl RequestData {
         }
 
         loop {
-            let event = reader.read_event_into(&mut buf);
+            let event = reader.next_event();
             match &event {
-                Ok(Event::Decl(_) | Event::DocType(_) | Event::Comment(_) | Event::PI(_)) => {}
+                Ok(Event::Decl { .. } | Event::DocType(_) | Event::Comment | Event::Pi) => {}
                 Ok(Event::Text(t)) if path.is_empty() && t.iter().all(u8::is_ascii_whitespace) => {}
                 _ => {
                     if let Some(refusal) = refusal {
@@ -560,17 +552,16 @@ impl RequestData {
                 }
             }
             match event {
-                Ok(Event::Decl(decl)) => {
-                    let ascii = |e: &[u8]| xml_encoding_name(e) == XmlEncoding::Ascii;
-                    if decl.encoding().is_some_and(|e| !e.is_ok_and(|e| ascii(&e))) {
+                Ok(Event::Decl { version, encoding }) => {
+                    if encoding.is_some_and(|e| xml_encoding_name(e) != XmlEncoding::Ascii) {
                         refusal = Some(XML_ENCODING_REFUSED);
                     }
-                    if !decl.version().is_ok_and(|v| v.as_ref() == b"1.0") {
+                    if version != Some(b"1.0") {
                         refusal.get_or_insert(XML_VERSION_REFUSED);
                     }
                 }
                 Ok(Event::DocType(doctype)) => {
-                    if has_internal_subset(&doctype) {
+                    if has_internal_subset(doctype) {
                         refuse!(XML_INTERNAL_SUBSET);
                     }
                 }
@@ -583,8 +574,8 @@ impl RequestData {
                         self.body_error = Some(msg.clone());
                         return Err(msg);
                     }
-                    path.push(decode_name(e.name().as_ref()));
-                    local_path.push(decode_name(e.local_name().as_ref()));
+                    path.push(decode_name(e.name()));
+                    local_path.push(decode_name(e.local_name()));
                     if let Some(parent) = has_child.last_mut() {
                         *parent = true;
                     }
@@ -600,7 +591,7 @@ impl RequestData {
                             Ok(attr) => attr,
                             Err(error) => parse_error!(error),
                         };
-                        let attr_name = decode_name(attr.key.as_ref());
+                        let attr_name = decode_name(attr.key);
                         // A namespace declaration (`xmlns`, `xmlns:p`) is
                         // document structure, not data (Namespaces in XML
                         // 1.0, section 3). Flattening it put `xmlns` into
@@ -610,23 +601,18 @@ impl RequestData {
                         if is_namespace_declaration(&attr_name) {
                             continue;
                         }
-                        let value = match attr.decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            reader.decoder(),
-                        ) {
+                        let value = match attr.normalized_value() {
                             // The document's own text (crate::bytes)
                             Ok(value) => crate::bytes::text_str(&value).into_owned(),
                             // A custom entity, as in text below: not
                             // expanded, and reported; the value is
                             // inspected as written. Dropping the value
                             // hid it from every rule.
-                            Err(quick_xml::Error::Escape(
-                                quick_xml::escape::EscapeError::UnrecognizedEntity(_, name),
-                            )) => {
+                            Err(ValueError::UnknownEntity(name)) => {
                                 unresolved_entity.get_or_insert(name);
-                                crate::bytes::text(&attr.value)
+                                crate::bytes::text(attr.value)
                             }
-                            Err(error) => parse_error!(error),
+                            Err(error) => parse_error!(format!("{error:?}")),
                         };
                         if into_xml {
                             let name = format!("xml.{}.@{}", path.join("."), attr_name);
@@ -660,13 +646,13 @@ impl RequestData {
                 }
                 Ok(Event::Text(e)) => {
                     if let Some(current) = text.last_mut() {
-                        match e.decode() {
-                            Ok(t) => current.push_str(&crate::bytes::text_str(&t)),
+                        match std::str::from_utf8(e) {
+                            Ok(t) => current.push_str(&crate::bytes::text_str(t)),
                             // Preserve non-UTF-8 bytes (e.g. ISO-8859-1 /
                             // Windows-1252 declared in the XML prolog) using
                             // stand-in characters rather than silently dropping
                             // the text node from XML:/* and ARGS.
-                            Err(_) => current.push_str(&crate::bytes::text_cow(e.as_ref())),
+                            Err(_) => current.push_str(&crate::bytes::text_cow(e)),
                         }
                     }
                 }
@@ -674,11 +660,11 @@ impl RequestData {
                     // CDATA is text that is deliberately not markup, and a
                     // classic place to hide a payload.
                     if let Some(current) = text.last_mut() {
-                        current.push_str(&crate::bytes::text_cow(e.as_ref()));
+                        current.push_str(&crate::bytes::text_cow(e));
                     }
                 }
-                Ok(Event::GeneralRef(e)) => {
-                    let name = e.decode().map(|n| n.into_owned()).unwrap_or_default();
+                Ok(Event::Ref(e)) => {
+                    let name = String::from_utf8_lossy(e).into_owned();
                     match resolve_entity(&name) {
                         Some(resolved) => {
                             if let Some(current) = text.last_mut() {
@@ -700,11 +686,10 @@ impl RequestData {
                 Ok(_) => {}
                 Err(e) => parse_error!(e),
             }
-            buf.clear();
         }
 
         // Elements left open at end of input mean the document was cut short.
-        // quick-xml reports EOF rather than an error for this, so a truncated
+        // The reader reports EOF rather than an error for this, so a truncated
         // body would otherwise look like a complete one that simply had less
         // in it.
         if !path.is_empty() {
@@ -892,7 +877,7 @@ fn has_internal_subset(doctype: &[u8]) -> bool {
 
 /// Deepest element nesting the XML processor will descend.
 ///
-/// quick-xml is a pull parser and does not recurse, so this bounds work and
+/// The reader (crate::xml) does not recurse, so this bounds work and
 /// argument-name length rather than stack depth.
 const MAX_XML_DEPTH: usize = 64;
 
@@ -904,28 +889,13 @@ const MAX_XML_DEPTH: usize = 64;
 /// billion-laughs, and no amount of care makes expanding attacker-supplied
 /// entity definitions safe.
 fn resolve_entity(name: &str) -> Option<String> {
-    if let Some(predefined) = quick_xml::escape::resolve_predefined_entity(name) {
+    if let Some(predefined) = crate::xml::predefined(name) {
         return Some(predefined.to_string());
     }
     // Numeric character references, as XML 1.0 writes them (CharRef):
-    // `&#65;` and `&#x41;`, digits only. `from_str_radix` and `parse` also
-    // take a sign (`&#+65;`), which libxml2 refuses, and `&#X41;` is not XML.
-    // A reference to a character XML does not allow (`&#0;`) is refused too.
-    let digits = name.strip_prefix('#')?;
-    let (digits, radix) = match digits.strip_prefix('x') {
-        Some(hex) => (hex, 16),
-        None => (digits, 10),
-    };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
-        return None;
-    }
-    let code = u32::from_str_radix(digits, radix).ok()?;
-    char::from_u32(code)
-        .filter(|&c| {
-            matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}')
-                || c >= '\u{10000}'
-        })
-        .map(|c| c.to_string())
+    // `&#65;` and `&#x41;`, digits only (no sign, which libxml2 refuses;
+    // `&#X41;` is not XML), to characters XML allows (not `&#0;`).
+    crate::xml::character(name).map(|c| c.to_string())
 }
 
 /// Element and attribute names are ASCII in practice; a malformed name is kept

@@ -21,5 +21,6 @@ pub mod router;
 pub mod simd;
 pub mod sse;
 pub mod url;
+pub mod ws;
 
 pub use body::{Body, Error};

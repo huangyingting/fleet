@@ -8,6 +8,7 @@ mod pipeline;
 mod unicode_map;
 
 pub use decode::*;
+pub use digest::sha1;
 pub use encode::*;
 pub use normalize::*;
 pub use pipeline::TransformationPipeline;

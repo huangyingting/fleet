@@ -140,6 +140,35 @@ pub fn validate_inline_secrule(rule: &str) -> Result<u64> {
         }
     }
 
+    // Every quoted value in the action list closed: a patch's actions are
+    // held to balanced quotes, which rule files are not (see
+    // `action::leaves_quote_open`).
+    let mut lexer = Lexer::new(rule);
+    while let Some(token) = lexer.next_token() {
+        if let TokenKind::QuotedString(text) = &token.kind {
+            if action::leaves_quote_open(text) {
+                return Err(Error::Parse {
+                    message: "inline SecRule has an unclosed quote in its actions".to_string(),
+                    location: format!("{}:{}", token.line, token.column),
+                    source_text: None,
+                });
+            }
+            // One `id` (the parsed rule keeps only the last of several).
+            let ids = action::parse_actions(text).map_or(0, |actions| {
+                actions
+                    .iter()
+                    .filter(|a| matches!(a, Action::Metadata(MetadataAction::Id(_))))
+                    .count()
+            });
+            if ids > 1 {
+                return Err(Error::Parse {
+                    message: "inline SecRule must declare only one id: action".to_string(),
+                    location: format!("{}:{}", token.line, token.column),
+                    source_text: None,
+                });
+            }
+        }
+    }
     let mut parser = Parser::new().with_host(Arc::new(NoFsHost));
     parser.parse(rule)?;
     let directives = parser.directives();

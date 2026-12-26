@@ -221,6 +221,23 @@ fn normalize_line_continuations(input: &str) -> String {
     result
 }
 
+/// Whether an action list (as the lexer gives it, unescaped) leaves a
+/// quote open, as the list splitter below reads quotes. Rule files may
+/// (`ARGS:foo\'bar` unescapes to a lone quote, which v3 loads); inline
+/// virtual patches, which come from the API, may not
+/// (`validate_inline_secrule`).
+pub(crate) fn leaves_quote_open(input: &str) -> bool {
+    let mut quote = None;
+    for c in normalize_line_continuations(input).chars() {
+        match quote {
+            None if c == '"' || c == '\'' => quote = Some(c),
+            Some(q) if c == q => quote = None,
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
 /// Parse an action list from a string.
 pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     // First, normalize line continuations (backslash followed by newline and optional whitespace)
@@ -264,28 +281,19 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
         }
     }
 
-    if in_quotes {
-        return Err(Error::InvalidActionArgument {
-            action: "actions".to_string(),
-            message: format!("unterminated quoted string ({quote_char}) in action list"),
-        });
-    }
+    // (A quote left open here is not an error: the lexer has already
+    // unescaped the list, so a value may hold a lone quote, as
+    // `ctl:ruleRemoveTargetById=1;ARGS:foo\'bar` does. A quoted string the
+    // rule file never closes is refused by the lexer.)
 
     // Don't forget the last action
     if !current.trim().is_empty() {
         actions.extend(parse_single_action(current.trim())?);
     }
 
-    let id_count = actions
-        .iter()
-        .filter(|a| matches!(a, Action::Metadata(MetadataAction::Id(_))))
-        .count();
-    if id_count > 1 {
-        return Err(Error::InvalidActionArgument {
-            action: "id".to_string(),
-            message: "duplicate id action in rule".to_string(),
-        });
-    }
+    // Several `id` actions: v3 loads the rule (the last one counts).
+    // Inline virtual patches, which come from the API, are held to one
+    // (`validate_inline_secrule`).
 
     Ok(actions)
 }

@@ -2667,7 +2667,7 @@ async fn websocket(
         return status(StatusCode::BAD_REQUEST, "invalid WebSocket upgrade key");
     };
     let expected_accept =
-        tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
+        wafi_http::ws::accept_key(ws_key.as_bytes(), wafi_modsec::transformations::sha1);
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -2906,9 +2906,9 @@ struct MessageInspection {
 fn message_violation(
     inspect: &MessageInspection,
     head: &RequestHead<'_>,
-    message: &tokio_tungstenite::tungstenite::Message,
+    message: &wafi_http::ws::Message,
 ) -> Option<(u16, String, Option<crate::waf::Verdict>)> {
-    use tokio_tungstenite::tungstenite::Message;
+    use wafi_http::ws::Message;
     let text = match message {
         Message::Text(text) => text.as_str(),
         Message::Binary(_) if !inspect.rules.allow_binary => {
@@ -2950,18 +2950,15 @@ where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::WebSocketStream;
-    use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
-    use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
-    use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+    use wafi_http::ws::{Error as WsError, Limits, Message, Role, WebSocket};
 
     let (uri, upgrade_headers) = request;
-    let limited = WebSocketConfig::default()
-        .max_message_size(Some(inspect.rules.max_message_bytes))
-        .max_frame_size(Some(inspect.rules.max_message_bytes));
-    let mut client = WebSocketStream::from_raw_socket(client, Role::Server, Some(limited)).await;
-    let mut upstream = WebSocketStream::from_raw_socket(upstream, Role::Client, None).await;
+    let limited = Limits {
+        max_message: inspect.rules.max_message_bytes,
+        max_frame: inspect.rules.max_message_bytes,
+    };
+    let mut client = WebSocket::new(client, Role::Server, limited);
+    let mut upstream = WebSocket::new(upstream, Role::Client, Limits::default());
 
     // Messages are judged as JSON request bodies to the upgrade URL.
     let mut headers = HeaderMap::new();
@@ -2989,17 +2986,14 @@ where
     let mut window = Instant::now();
     let mut count = 0u32;
     let close = |code: u16, reason: &str| {
-        Message::Close(Some(CloseFrame {
-            code: code.into(),
-            reason: reason.chars().take(100).collect::<String>().into(),
-        }))
+        Message::Close(Some((code, reason.chars().take(100).collect::<String>())))
     };
     loop {
         tokio::select! {
-            incoming = client.next() => {
+            incoming = client.recv() => {
                 let message = match incoming {
                     Some(Ok(message)) => message,
-                    Some(Err(WsError::Capacity(_))) => {
+                    Some(Err(WsError::Capacity)) => {
                         let _ = client.send(close(1009, "message too big")).await;
                         let _ = upstream.close(None).await;
                         audit_message(app, ctx, uri, upgrade_headers, "message exceeds max_message_bytes", false).await;
@@ -3044,7 +3038,7 @@ where
                     return "completed";
                 }
             }
-            outgoing = upstream.next() => match outgoing {
+            outgoing = upstream.recv() => match outgoing {
                 Some(Ok(message)) => {
                     if client.send(message).await.is_err() {
                         let _ = upstream.close(None).await;

@@ -43,23 +43,29 @@ fn media_type_essence(ct: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Whether `Content-Type` starts with `multipart/form-data` as its media type.
-///
-/// Accepts whitespace after `multipart/form-data` in addition to `;` or EOF so
-/// malformed headers like `multipart/form-data boundary=XyZ` still reach the
-/// multipart parser and raise `MULTIPART_MISSING_SEMICOLON` /
-/// `MULTIPART_STRICT_ERROR`, while parameter spoofing such as
-/// `application/json; note=multipart/form-data` does not.
+/// Whether `Content-Type` starts with `multipart/form-data`, as v3 decides
+/// it (`Transaction::addRequestHeader`: a case-insensitive prefix compare).
+/// Whatever follows, malformed headers such as `multipart/form-data
+/// boundary=XyZ` or `multipart/form-data, boundary=XyZ` reach the multipart
+/// parser and raise `MULTIPART_STRICT_ERROR`; parameter spoofing such as
+/// `application/json; note=multipart/form-data` does not start so.
 fn is_multipart_content_type(ct: &str) -> bool {
     const MIME: &str = "multipart/form-data";
     let trimmed = ct.trim_start();
-    if trimmed.len() < MIME.len() || !trimmed[..MIME.len()].eq_ignore_ascii_case(MIME) {
-        return false;
-    }
-    match trimmed.as_bytes().get(MIME.len()) {
-        None => true,
-        Some(&b) => b == b';' || b.is_ascii_whitespace(),
-    }
+    trimmed
+        .get(..MIME.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(MIME))
+}
+
+/// Whether `Content-Type` starts with `application/x-www-form-urlencoded`,
+/// as v3 decides it (a case-insensitive prefix compare, like multipart's):
+/// `application/x-www-form-urlencoded, x` is a form, which backends such as
+/// PHP read as one too, so `SecRequestBodyNoFilesLimit` applies to it.
+pub(crate) fn is_urlencoded_content_type(ct: &str) -> bool {
+    const MIME: &str = "application/x-www-form-urlencoded";
+    ct.trim_start()
+        .get(..MIME.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(MIME))
 }
 
 /// Whether a lowercased Content-Type denotes a JSON body.
@@ -480,7 +486,7 @@ impl Transaction {
                 .unwrap_or_default();
             if is_multipart_content_type(raw_ct) {
                 self.request.body_processor = "MULTIPART".to_string();
-            } else if media_type_essence(raw_ct) == "application/x-www-form-urlencoded" {
+            } else if is_urlencoded_content_type(raw_ct) {
                 self.request.body_processor = "URLENCODED".to_string();
             }
         }
@@ -557,7 +563,10 @@ impl Transaction {
             // to inspect. An injection payload was blocked in a form body and
             // passed unexamined in a JSON body.
             self.process_json_body();
-        } else if media_type == "application/x-www-form-urlencoded" {
+        } else if content_type
+            .as_deref()
+            .is_some_and(is_urlencoded_content_type)
+        {
             self.request.parse_form_body_with_limit(true);
             self.request.body_processor = "URLENCODED".to_string();
         } else {

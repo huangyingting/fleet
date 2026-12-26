@@ -32,7 +32,8 @@ modsecurity	config-update-target-by-id.json	1	low	persistent collections (initco
 modsecurity	config-update-target-by-tag.json	1	deviation	key regexes are RE2 syntax, as CRS 4 is: no lookahead or lookbehind (v3 uses PCRE)
 modsecurity	config-upload_file_mode.json	3	low	configuration errors v3 reports are not reported (or valid ones refused)
 modsecurity	issue-1528.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
-modsecurity	issue-1831.json	2	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
+modsecurity	issue-1831.json	3	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection; a quoted string the rule file never closes is refused at load (v3 reads to the end)
+modsecurity	issue-1960.json	1	deviation	a quoted string the rule file never closes is refused at load (v3 reads to the end)
 modsecurity	issue-1941.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	issue-1943.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
 modsecurity	issue-2099.json	3	deviation	drop answers 444 (v3.0.14 runner expected 403)
@@ -78,7 +79,8 @@ modsecurity-v3.0.14	config-update-target-by-id.json	1	low	persistent collections
 modsecurity-v3.0.14	config-update-target-by-tag.json	1	deviation	key regexes are RE2 syntax, as CRS 4 is: no lookahead or lookbehind (v3 uses PCRE)
 modsecurity-v3.0.14	config-xml_external_entity.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	issue-1528.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
-modsecurity-v3.0.14	issue-1831.json	2	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
+modsecurity-v3.0.14	issue-1831.json	3	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection; a quoted string the rule file never closes is refused at load (v3 reads to the end)
+modsecurity-v3.0.14	issue-1960.json	1	deviation	a quoted string the rule file never closes is refused at load (v3 reads to the end)
 modsecurity-v3.0.14	issue-1941.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity-v3.0.14	issue-1943.json	1	deviation	block without SecDefaultAction denies (v3 default action is pass); GLOBAL collection
 modsecurity-v3.0.14	issue-2099.json	3	deviation	drop answers 444 (v3.0.14 runner expected 403)

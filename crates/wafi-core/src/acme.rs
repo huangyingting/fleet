@@ -218,30 +218,18 @@ impl Acme {
             .context("certificate PEM")?;
         let key = PrivateKeyDer::from_pem_slice(pem).context("private key PEM")?;
         let leaf = chain.first().context("no certificate")?;
-        let (_, parsed) = x509_parser::parse_x509_certificate(leaf).context("certificate")?;
+        let parsed = crate::x509::parse(leaf).context("certificate")?;
         let names: Vec<String> = parsed
-            .subject_alternative_name()
-            .ok()
-            .flatten()
-            .map(|san| {
-                san.value
-                    .general_names
-                    .iter()
-                    .filter_map(|n| match n {
-                        x509_parser::extensions::GeneralName::DNSName(d) => {
-                            Some(d.to_ascii_lowercase())
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .dns_names()
+            .unwrap_or_default()
+            .iter()
+            .map(|d| d.to_ascii_lowercase())
+            .collect();
         ensure!(!names.is_empty(), "certificate without DNS names");
-        let validity = parsed.validity();
         let managed = Managed {
             names: names.clone(),
-            not_before: validity.not_before.timestamp(),
-            not_after: validity.not_after.timestamp(),
+            not_before: parsed.not_before,
+            not_after: parsed.not_after,
         };
         let certified = Arc::new(CertifiedKey::from_der(chain, key, &self.provider)?);
         for name in &names {
@@ -1122,12 +1110,11 @@ mod handshake_tests {
         let (_, session) = tls.get_ref();
         assert_eq!(session.alpn_protocol(), Some(ACME_TLS_ALPN));
         let presented = &session.peer_certificates().unwrap()[0];
-        let (_, parsed) = x509_parser::parse_x509_certificate(presented).unwrap();
+        let parsed = crate::x509::parse(presented).unwrap();
         assert!(
             parsed
-                .extensions()
-                .iter()
-                .any(|e| e.oid.to_id_string() == "1.3.6.1.5.5.7.1.31")
+                .extension_oids()
+                .any(|oid| oid == "1.3.6.1.5.5.7.1.31")
         );
         std::fs::remove_dir_all(dir).ok();
     }

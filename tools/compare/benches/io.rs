@@ -234,5 +234,52 @@ fn safetensors(c: &mut Criterion) {
     g.finish();
 }
 
-bench_group!(benches, resp, dns, mmdb, safetensors);
+/// A certificate's subject, DNS names and validity, as the gateway reads
+/// them (mTLS client certificates, ACME), ours against x509-parser 0.18.
+fn x509(c: &mut Criterion) {
+    let mut params = rcgen::CertificateParams::new(vec![
+        "api.example.com".to_string(),
+        "www.example.com".to_string(),
+        "*.cdn.example.com".to_string(),
+    ])
+    .unwrap();
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CountryName, "US");
+    dn.push(rcgen::DnType::OrganizationName, "Example Corp");
+    dn.push(rcgen::DnType::OrganizationalUnitName, "Payments");
+    dn.push(rcgen::DnType::CommonName, "client-0042");
+    params.distinguished_name = dn;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let der = params.self_signed(&key).unwrap().der().to_vec();
+    let mut g = c.benchmark_group("x509/subject, names, validity");
+    g.throughput(Throughput::Bytes(der.len() as u64));
+    g.bench_function("ours", |b| {
+        b.iter(|| {
+            let cert = wafi_core::x509::parse(black_box(&der)).unwrap();
+            (
+                cert.subject().len(),
+                cert.dns_names().unwrap().len(),
+                cert.not_after,
+            )
+        })
+    });
+    g.bench_function("x509-parser", |b| {
+        b.iter(|| {
+            let (_, cert) = x509_parser::parse_x509_certificate(black_box(&der)).unwrap();
+            let names = cert
+                .subject_alternative_name()
+                .ok()
+                .flatten()
+                .map_or(0, |s| s.value.general_names.len());
+            (
+                cert.subject().to_string().len(),
+                names,
+                cert.validity().not_after.timestamp(),
+            )
+        })
+    });
+    g.finish();
+}
+
+bench_group!(benches, resp, dns, mmdb, safetensors, x509);
 bench_main!(benches);

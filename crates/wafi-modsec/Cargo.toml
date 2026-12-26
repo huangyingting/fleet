@@ -47,7 +47,6 @@ serde_json = "1.0"
 # XML request body processor. Pull-based, and it does not resolve or expand
 # entities on its own — external entity references arrive as raw tokens, so
 # XXE and entity-expansion attacks are not reachable through it.
-quick-xml = "0.41"
 
 # Logging
 tracing = "0.1"

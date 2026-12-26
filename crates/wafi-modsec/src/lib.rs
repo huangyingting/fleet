@@ -55,6 +55,7 @@ pub mod operators;
 pub mod parser;
 pub mod transformations;
 pub mod variables;
+pub mod xml;
 
 // Re-export main types at crate root
 pub use engine::ruleset::{CompiledRuleset, Rules};

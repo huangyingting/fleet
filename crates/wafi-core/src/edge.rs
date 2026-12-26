@@ -71,8 +71,8 @@ pub struct ClientCert {
 impl ClientCert {
     fn new(chain: &[CertificateDer<'_>]) -> Option<Self> {
         let leaf = chain.first()?;
-        let subject = x509_parser::parse_x509_certificate(leaf)
-            .map(|(_, c)| c.subject().to_string())
+        let subject = crate::x509::parse(leaf)
+            .map(|c| c.subject().to_string())
             .unwrap_or_default();
         Some(Self {
             chain: chain.iter().map(|c| c.clone().into_owned()).collect(),

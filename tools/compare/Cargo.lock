@@ -2059,6 +2059,7 @@ checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem",
+ "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -3237,6 +3238,7 @@ dependencies = [
  "clap",
  "fastrand",
  "form_urlencoded",
+ "futures-util",
  "glob",
  "hex",
  "hickory-proto",
@@ -3252,6 +3254,8 @@ dependencies = [
  "moka",
  "percent-encoding",
  "prometheus",
+ "quick-xml",
+ "rcgen",
  "redis",
  "reqwest",
  "safetensors",
@@ -3262,6 +3266,8 @@ dependencies = [
  "subtle",
  "tokenizers",
  "tokio",
+ "tokio-tungstenite",
+ "tungstenite",
  "unicode-normalization",
  "unicode-security",
  "url",
@@ -3270,6 +3276,7 @@ dependencies = [
  "wafi-guard",
  "wafi-http",
  "wafi-modsec",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3308,13 +3315,11 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
- "tokio-tungstenite",
  "toml",
  "tracing",
  "wafi-common",
  "wafi-http",
  "wafi-modsec",
- "x509-parser",
  "zstd",
 ]
 
@@ -3361,7 +3366,6 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "quick-xml",
  "regex",
  "regex-automata",
  "regex-syntax",
@@ -3628,6 +3632,7 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
+ "ring",
  "rusticata-macros",
  "thiserror",
  "time",

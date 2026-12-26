@@ -25,6 +25,9 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_modsec` `t:md5`, `t:sha1`, `t:htmlEntityDecode` | md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15 | `modsec.rs` | `modsec` |
 | `wafi_http::client` (outbound HTTP/1.1) | reqwest 0.13.5 | `crates/wafi-http/tests/client.rs` | `http_client` |
 | `wafi_http::url` (WHATWG http(s) URLs, for SSRF checks) | url 2.5.9 | `url.rs` | (none) |
+| `wafi_modsec::xml` (the WAF's XML body reader) | quick-xml 0.41.0 | `xml.rs` | `modsec` |
+| `wafi_http::ws` (WebSocket frames, the relay's) | tungstenite / tokio-tungstenite 0.28.0 | `websocket.rs` | `websocket` |
+| `wafi_core::x509` (certificate subject, SANs, validity) | x509-parser 0.18.1 | `x509.rs` | `io` |
 
 ## Running the differential tests
 
@@ -207,6 +210,26 @@ describes its own. All of them:
   html-escape on what both read alike.
 - Digests of some inputs differ in a rare encoding case, tracked separately.
   Inputs and digests holding the byte EF are left out until it is fixed.
+
+**XML (the WAF's body reader).** Ours refuses what XML forbids and
+quick-xml takes (libxml2, and so ModSecurity v3, refuse it too): `<` in an
+attribute value or name, attributes not separated by white space, an
+attribute or tag without a name, a character reference to a character XML
+does not allow, a PI without a name as its target, `<!DOCTYPE` without white
+space and a name, a malformed XML declaration (read as one without a version,
+so the processor refuses the document as quick-xml's reading also came to).
+Entity references quick-xml takes with odd names (`&;`, `&l t;`) ours
+refuses; the processor refused those documents for the unresolved entity
+anyway. A DOCTYPE with an internal subset is refused by the processor
+whichever reader reads it.
+
+**WebSocket.** The same messages, or both end the connection: a stream
+ending without a close (tungstenite reports a reset, ours ends), a frame cut
+off at the end, an invalid close frame (tungstenite answers with a close of
+its own, 1002) are the same outcome for the relay.
+
+**X.509.** None: the same subject text, DNS names, validity and extension
+OIDs for every system CA certificate and generated certificate.
 
 **Bugs these tests found** (all reported, most fixed the same day): see
 ~/wafi-work/reports/test-hardening.md. Fixed ones have regression tests in

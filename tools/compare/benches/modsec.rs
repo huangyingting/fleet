@@ -1,6 +1,6 @@
-//! wafi-modsec's digests and HTML entity decoding against the crates they
-//! replaced (md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15), as rules call
-//! them: `t:md5` and `t:sha1` on a value (the raw digest, as text; the
+//! wafi-modsec's digests, HTML entity decoding and XML body reader against
+//! the crates they replaced (md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15,
+//! quick-xml 0.41.0). The digests and decoding as rules call them: `t:md5` and `t:sha1` on a value (the raw digest, as text; the
 //! crates' side makes the text as the transformation did), and
 //! `t:htmlEntityDecode`; the sizes /tmp/perf-io's modsecbench measured.
 //! SHA-1 runs on the CPU's SHA instructions where it has them (ours and
@@ -88,5 +88,84 @@ fn html(c: &mut Criterion) {
     }
 }
 
-bench_group!(benches, digests, html);
+/// Every event and attribute value of a document, as the XML body
+/// processor reads them (empty elements expanded, end names checked,
+/// values normalized).
+fn xml(c: &mut Criterion) {
+    let soap = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><m:GetOrder xmlns:m=\"urn:shop\">{}</m:GetOrder></soap:Body></soap:Envelope>",
+        "<m:Item id=\"42\" kind=\"book\"><m:Name>Rust &amp; XML</m:Name><m:Price currency=\"EUR\">12.50</m:Price><m:Note><![CDATA[a < b]]></m:Note></m:Item>".repeat(12)
+    );
+    let orders = format!(
+        "<orders>{}</orders>",
+        "<order no=\"1001\" date=\"2026-12-25\"><customer>Jane Doe</customer><line sku=\"A-1\" qty=\"2\">Widget, blue</line><line sku=\"B-7\" qty=\"1\">Gadget&#32;XL</line><total>42.00</total></order>\n".repeat(330)
+    );
+    let attributes = format!(
+        "<r>{}</r>",
+        "<e a=\"1\" b=\"two words\" c=\"&lt;x&gt;\" d=\"line\nbreak\" e=\"&#65;&#x42;\"/>"
+            .repeat(200)
+    );
+    for (name, doc) in [
+        ("SOAP 2 KB", &soap),
+        ("orders 64 KB", &orders),
+        ("attributes", &attributes),
+    ] {
+        let mut g = c.benchmark_group(format!("xml/{name}"));
+        g.throughput(Throughput::Bytes(doc.len() as u64));
+        g.bench_function("ours", |b| {
+            b.iter(|| {
+                let mut reader = wafi_modsec::xml::Reader::new(black_box(doc.as_bytes()));
+                let mut n = 0usize;
+                loop {
+                    match reader.next_event().unwrap() {
+                        wafi_modsec::xml::Event::Eof => break,
+                        wafi_modsec::xml::Event::Start(tag) => {
+                            for attr in tag.attributes() {
+                                n += attr.unwrap().normalized_value().unwrap().len();
+                            }
+                        }
+                        wafi_modsec::xml::Event::Text(t) => {
+                            n += std::str::from_utf8(t).unwrap().len()
+                        }
+                        _ => n += 1,
+                    }
+                }
+                n
+            })
+        });
+        g.bench_function("quick-xml", |b| {
+            b.iter(|| {
+                let mut reader = quick_xml::Reader::from_reader(black_box(doc.as_bytes()));
+                reader.config_mut().check_end_names = true;
+                reader.config_mut().expand_empty_elements = true;
+                let mut buf = Vec::new();
+                let mut n = 0usize;
+                loop {
+                    match reader.read_event_into(&mut buf).unwrap() {
+                        quick_xml::events::Event::Eof => break,
+                        quick_xml::events::Event::Start(e) => {
+                            for attr in e.attributes() {
+                                n += attr
+                                    .unwrap()
+                                    .decoded_and_normalized_value(
+                                        quick_xml::XmlVersion::Implicit1_0,
+                                        reader.decoder(),
+                                    )
+                                    .unwrap()
+                                    .len();
+                            }
+                        }
+                        quick_xml::events::Event::Text(t) => n += t.decode().unwrap().len(),
+                        _ => n += 1,
+                    }
+                    buf.clear();
+                }
+                n
+            })
+        });
+        g.finish();
+    }
+}
+
+bench_group!(benches, digests, html, xml);
 bench_main!(benches);

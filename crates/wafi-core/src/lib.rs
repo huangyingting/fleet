@@ -50,6 +50,7 @@ pub mod upstream_auth;
 pub mod upstream_pool;
 pub mod upstream_tls;
 pub mod waf;
+pub mod x509;
 #[cfg(target_os = "linux")]
 pub mod xdp;
 
