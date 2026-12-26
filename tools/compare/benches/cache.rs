@@ -324,5 +324,84 @@ fn metrics(c: &mut Criterion) {
     g.finish();
 }
 
-bench_group!(benches, lru, metrics);
+/// The WAF's collections (ARGS, REQUEST_HEADERS, TX) as indexmap held
+/// them, with foldhash, against `wafi_common::ordered`: a request's 24
+/// arguments added (4 names repeated), each looked up as rules name them,
+/// and walked twice; TX's 40 variables set, then read and updated 400
+/// times, with one removed.
+fn ordered(c: &mut Criterion) {
+    type Theirs<V> = indexmap::IndexMap<String, V, foldhash::fast::RandomState>;
+    let names: Vec<String> = (0..24)
+        .map(|i| match i % 6 {
+            0 => format!("arg{}", i % 4),
+            _ => format!("parameter_{i}"),
+        })
+        .collect();
+    let mut g = c.benchmark_group("ordered map/request arguments");
+    g.throughput(Throughput::Elements(names.len() as u64));
+    g.bench_function("ours", |b| {
+        b.iter(|| {
+            let mut map = wafi_common::ordered::OrderedMap::<Vec<u32>>::default();
+            for (i, n) in names.iter().enumerate() {
+                map.get_or_insert_with(n.clone(), Vec::new).0.push(i as u32);
+            }
+            let mut found = 0;
+            for n in &names {
+                found += map.get(black_box(n)).map_or(0, Vec::len);
+            }
+            found + map.iter().count() + map.values().count()
+        })
+    });
+    g.bench_function("indexmap+foldhash", |b| {
+        b.iter(|| {
+            let mut map = Theirs::<Vec<u32>>::default();
+            for (i, n) in names.iter().enumerate() {
+                map.entry(n.clone()).or_default().push(i as u32);
+            }
+            let mut found = 0;
+            for n in &names {
+                found += map.get(black_box(n.as_str())).map_or(0, Vec::len);
+            }
+            found + map.iter().count() + map.values().count()
+        })
+    });
+    g.finish();
+
+    let tx: Vec<String> = (0..40).map(|i| format!("tx_variable_{i}")).collect();
+    let mut g = c.benchmark_group("ordered map/TX variables");
+    g.throughput(Throughput::Elements(440));
+    g.bench_function("ours", |b| {
+        b.iter(|| {
+            let mut map = wafi_common::ordered::OrderedMap::<i64>::default();
+            for n in &tx {
+                map.insert(n.clone(), 0);
+            }
+            for i in 0..400 {
+                if let Some(v) = map.get_mut(black_box(&tx[i * 7 % 40])) {
+                    *v += 1;
+                }
+            }
+            map.shift_remove(&tx[3]);
+            map.len()
+        })
+    });
+    g.bench_function("indexmap+foldhash", |b| {
+        b.iter(|| {
+            let mut map = Theirs::<i64>::default();
+            for n in &tx {
+                map.insert(n.clone(), 0);
+            }
+            for i in 0..400 {
+                if let Some(v) = map.get_mut(black_box(tx[i * 7 % 40].as_str())) {
+                    *v += 1;
+                }
+            }
+            map.shift_remove(tx[3].as_str());
+            map.len()
+        })
+    });
+    g.finish();
+}
+
+bench_group!(benches, lru, metrics, ordered);
 bench_main!(benches);

@@ -128,5 +128,67 @@ fn ct_eq(c: &mut Criterion) {
     }
 }
 
-bench_group!(benches, httpdate, glob, rand, ct_eq);
+/// Forms with serde, ours against serde_urlencoded 0.7.1: an admin query
+/// read into a struct, an OAuth token request written from pairs.
+fn form(c: &mut Criterion) {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Q {
+        site: Option<String>,
+        prefix: Option<String>,
+        #[serde(default)]
+        top: usize,
+        #[serde(default)]
+        bans: bool,
+    }
+    let query = "site=shop.example.com&prefix=%2Fapi%2Fv1%2Forders&top=50&bans=true";
+    let mut g = c.benchmark_group("form/read a query into a struct");
+    g.throughput(harness::Throughput::Bytes(query.len() as u64));
+    g.bench_function("ours", |b| {
+        b.iter(|| {
+            wafi_common::form::from_str::<Q>(black_box(query))
+                .unwrap()
+                .top
+        })
+    });
+    g.bench_function("serde_urlencoded", |b| {
+        b.iter(|| {
+            serde_urlencoded::from_str::<Q>(black_box(query))
+                .unwrap()
+                .top
+        })
+    });
+    g.finish();
+    let pairs = [
+        ("grant_type", "authorization_code"),
+        ("code", "SplxlOBeZQQYbYS6WxSbIA"),
+        (
+            "redirect_uri",
+            "https://gateway.example.com/.auth/callback?x=1",
+        ),
+        ("client_id", "s6BhdRkqt3"),
+        (
+            "code_verifier",
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        ),
+    ];
+    let mut g = c.benchmark_group("form/write a token request");
+    g.bench_function("ours", |b| {
+        b.iter(|| {
+            wafi_common::form::to_string(black_box(&pairs))
+                .unwrap()
+                .len()
+        })
+    });
+    g.bench_function("serde_urlencoded", |b| {
+        b.iter(|| {
+            serde_urlencoded::to_string(black_box(&pairs))
+                .unwrap()
+                .len()
+        })
+    });
+    g.finish();
+}
+
+bench_group!(benches, httpdate, glob, rand, ct_eq, form);
 bench_main!(benches);

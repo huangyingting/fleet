@@ -371,7 +371,7 @@ async fn login(State(auth): State<Arc<AdminAuth>>) -> Response {
         exp: wafi_common::util::unix_now() as u64 + 600,
     };
     let challenge = wafi_common::base64::encode_url(Sha256::digest(pending.verifier.as_bytes()));
-    let query = serde_urlencoded::to_string([
+    let query = wafi_common::form::to_string([
         ("client_id", auth.config.client_id.as_str()),
         ("response_type", "code"),
         (
@@ -455,7 +455,7 @@ async fn callback(
     if let Some(secret) = &auth.secret {
         form.push(("client_secret", secret.clone()));
     }
-    let body = serde_urlencoded::to_string(&form).unwrap_or_default();
+    let body = wafi_common::form::to_string(&form).unwrap_or_default();
     let tokens: Result<serde_json::Value, _> = async {
         auth.app
             .client

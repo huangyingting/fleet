@@ -296,7 +296,7 @@ async fn solve_challenge(app: &App, ctx: &RequestContext, req: Request) -> Respo
     } else {
         None
     };
-    let solution = body.and_then(|b| serde_urlencoded::from_bytes::<Solution>(&b).ok());
+    let solution = body.and_then(|b| wafi_common::form::from_bytes::<Solution>(&b).ok());
     let now = crate::security::state::now();
     let solved = solution.as_ref().is_some_and(|s| {
         app.security

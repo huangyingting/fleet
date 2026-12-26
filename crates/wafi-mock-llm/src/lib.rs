@@ -361,7 +361,7 @@ async fn generate(state: Shared, headers: HeaderMap, body: Value, kind: Kind) ->
                 json!({"index": 0, "text": piece, "finish_reason": if i + 1 == max_tokens { json!("length") } else { Value::Null }})
             };
             let chunk = json!({"id": id, "object": chunk_object, "created": created, "model": model, "choices": [choice]});
-            if tx.send(sse(&chunk)).await.is_err() {
+            if tx.send(Ok(sse(&chunk))).await.is_err() {
                 return;
             }
             if i + 1 < max_tokens {
@@ -370,12 +370,12 @@ async fn generate(state: Shared, headers: HeaderMap, body: Value, kind: Kind) ->
         }
         if include_usage {
             let chunk = json!({"id": id, "object": chunk_object, "created": created, "model": model, "choices": [], "usage": usage});
-            if tx.send(sse(&chunk)).await.is_err() {
+            if tx.send(Ok(sse(&chunk))).await.is_err() {
                 return;
             }
         }
         if tx
-            .send(Bytes::from_static(b"data: [DONE]\n\n"))
+            .send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
             .await
             .is_err()
         {
@@ -386,7 +386,7 @@ async fn generate(state: Shared, headers: HeaderMap, body: Value, kind: Kind) ->
     Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(events))
+        .body(events)
         .unwrap()
 }
 
@@ -398,17 +398,15 @@ fn sse(value: &Value) -> Bytes {
     Bytes::from(format!("data: {value}\n\n"))
 }
 
-/// Run `producer` in a task and expose what it sends as a body stream. When
-/// the client disconnects the receiver is dropped, `send` fails, and the
+/// Run `producer` in a task and expose what it sends as a body. When the
+/// client disconnects the receiver is dropped, `send` fails, and the
 /// producer stops — the same abort behaviour vLLM implements.
-fn async_stream<F, Fut>(
-    producer: F,
-) -> impl futures_util::Stream<Item = Result<Bytes, std::convert::Infallible>>
+fn async_stream<F, Fut>(producer: F) -> Body
 where
-    F: FnOnce(tokio::sync::mpsc::Sender<Bytes>) -> Fut,
+    F: FnOnce(tokio::sync::mpsc::Sender<Result<Bytes, std::convert::Infallible>>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(producer(tx));
-    futures_util::StreamExt::map(tokio_stream::wrappers::ReceiverStream::new(rx), Ok)
+    Body::from_channel(rx)
 }

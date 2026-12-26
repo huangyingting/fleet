@@ -134,6 +134,20 @@ impl Body {
         }
     }
 
+    /// A streaming body of what `rx`'s senders send, ending when they are
+    /// all gone. The receiver is polled directly, in one allocation
+    /// (tokio-stream's `ReceiverStream` through [`Body::from_stream`] took
+    /// two, and an adapter's poll).
+    pub fn from_channel<O, E>(rx: tokio::sync::mpsc::Receiver<Result<O, E>>) -> Self
+    where
+        O: Into<Bytes> + Send + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync + 'static>> + Send + 'static,
+    {
+        Self {
+            repr: Repr::Boxed(Box::pin(ChannelBody { rx })),
+        }
+    }
+
     /// Zero-copy fast path: if the body is empty or a single inline `Bytes`
     /// buffer, consume it immediately without polling.
     #[inline]
@@ -420,6 +434,31 @@ impl HttpBody for ChannelFrameBody {
     }
 }
 
+struct ChannelBody<O, E> {
+    rx: tokio::sync::mpsc::Receiver<Result<O, E>>,
+}
+
+impl<O, E> HttpBody for ChannelBody<O, E>
+where
+    O: Into<Bytes>,
+    E: Into<Box<dyn std::error::Error + Send + Sync + 'static>>,
+{
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Frame::data(chunk.into())))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Error::new(e)))),
+        }
+    }
+}
+
 struct StreamBody<S> {
     stream: Pin<Box<S>>,
 }
@@ -443,5 +482,34 @@ where
             Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Frame::data(chunk.into())))),
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Error::new(e)))),
         }
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_channel_body_yields_what_is_sent_then_ends() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        let body = Body::from_channel(rx);
+        tokio::spawn(async move {
+            for part in ["data: 1\n\n", "data: 2\n\n"] {
+                tx.send(Ok(Bytes::from_static(part.as_bytes())))
+                    .await
+                    .unwrap();
+            }
+        });
+        let all = to_bytes(body, 1024).await.unwrap();
+        assert_eq!(&all[..], b"data: 1\n\ndata: 2\n\n");
+
+        // A sent error ends the body with it.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+        tx.send(Err(std::io::Error::other("upstream reset")))
+            .await
+            .unwrap();
+        let error = to_bytes(Body::from_channel(rx), 1024).await.unwrap_err();
+        assert!(error.to_string().contains("upstream reset"), "{error}");
     }
 }

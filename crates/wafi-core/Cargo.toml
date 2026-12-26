@@ -22,7 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["process"] }
-tokio-stream.workspace = true
 toml.workspace = true
 tracing.workspace = true
 # Certificates (acme.rs): the ACME protocol; challenge certificates;
@@ -46,7 +45,6 @@ http-body-util = "0.1"
 # Static files (ServeDir) and response compression.
 ipnet = "2"
 regex = "1"
-serde_urlencoded = "0.7"
 # The response cache (cache.rs): size-bounded, per-entry expiry.
 
 flate2 = "1"
@@ -54,7 +52,6 @@ flate2 = "1"
 brotli-decompressor = "6"
 zstd = "0.14"
 brotli = "9"
-tar = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Loads the XDP guard (xdp/xdp_guard.c); pure Rust, no libbpf.
@@ -67,3 +64,6 @@ test-hooks = []
 
 [dev-dependencies]
 rcgen = "0.14"
+# Builds test archives for the CRS updater (which reads them with
+# wafi_common::tar).
+tar = "0.4"

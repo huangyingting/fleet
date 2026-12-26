@@ -203,5 +203,45 @@ fn client(c: &mut Criterion) {
     g.finish();
 }
 
-bench_group!(benches, client);
+/// A streamed body fed by a task through a channel (SSE completions, HTTP/3
+/// request bodies): 64 chunks of 1 KB, sent and read on one thread, through
+/// `Body::from_channel` and as before, tokio-stream 0.1.19's
+/// `ReceiverStream` through `Body::from_stream`.
+fn channel_body(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let chunk = bytes::Bytes::from(vec![b'z'; 1024]);
+    let run = |make: fn(
+        tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
+    ) -> wafi_http::Body| {
+        let chunk = chunk.clone();
+        runtime.block_on(async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let body = make(rx);
+            let send = async move {
+                for _ in 0..64 {
+                    tx.send(Ok(chunk.clone())).await.unwrap();
+                }
+            };
+            let (_, all) = tokio::join!(send, wafi_http::body::to_bytes(body, 1 << 20));
+            all.unwrap().len()
+        })
+    };
+    let mut g = c.benchmark_group("streamed body/64 x 1 KB through a channel");
+    g.throughput(Throughput::Bytes(64 * 1024));
+    g.bench_function("ours", |b| {
+        b.iter(|| black_box(run(wafi_http::Body::from_channel)))
+    });
+    g.bench_function("tokio-stream", |b| {
+        b.iter(|| {
+            black_box(run(|rx| {
+                wafi_http::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+            }))
+        })
+    });
+    g.finish();
+}
+
+bench_group!(benches, client, channel_body);
 bench_main!(benches);

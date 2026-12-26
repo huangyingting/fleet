@@ -652,7 +652,7 @@ async fn browsers_solve_the_challenge_and_get_a_clearance() {
             .header("user-agent", ua)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(
-                serde_urlencoded::to_string([
+                wafi_common::form::to_string([
                     ("token", token),
                     ("nonce", nonce),
                     ("return", "/shop/cart?item=7".into()),

@@ -326,7 +326,7 @@ pub struct Extension<T>(pub T);
 #[derive(Clone, Debug)]
 pub struct Path<T>(pub T);
 
-/// URL query string extractor deserialized via `serde_urlencoded`.
+/// URL query string extractor deserialized via `wafi_common::form`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Query<T>(pub T);
 
@@ -439,7 +439,7 @@ where
 {
     fn from_request_parts(parts: &mut http::request::Parts, _state: &S) -> Result<Self, Response> {
         let query = parts.uri.query().unwrap_or("");
-        serde_urlencoded::from_str(query)
+        wafi_common::form::from_str(query)
             .map(Query)
             .map_err(|_| (StatusCode::BAD_REQUEST, "invalid query string").into_response())
     }

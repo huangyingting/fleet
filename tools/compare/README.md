@@ -28,6 +28,11 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_modsec::xml` (the WAF's XML body reader) | quick-xml 0.41.0 | `xml.rs` | `modsec` |
 | `wafi_http::ws` (WebSocket frames, the relay's) | tungstenite / tokio-tungstenite 0.28.0 | `websocket.rs` | `websocket` |
 | `wafi_core::x509` (certificate subject, SANs, validity) | x509-parser 0.18.1 | `x509.rs` | `io` |
+| `wafi_common::form` (query strings and form bodies, serde) | serde_urlencoded 0.7.1 | `form.rs` | `tools` |
+| `wafi_common::ordered` (the WAF's collections: ARGS, headers, TX) | indexmap 2.15.0 with foldhash 0.2.0 | `ordered.rs` | `cache` |
+| `wafi_http::Body::from_channel` (bodies fed by a task) | tokio-stream 0.1.19 (`ReceiverStream`) | `crates/wafi-http/src/body.rs` | `http_client` |
+| `wafi_common::tar` (reading CRS releases) | tar 0.4.47 | `tar.rs` | `io` |
+| `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 
 ## Running the differential tests
 
@@ -230,6 +235,17 @@ its own, 1002) are the same outcome for the relay.
 
 **X.509.** None: the same subject text, DNS names, validity and extension
 OIDs for every system CA certificate and generated certificate.
+
+**Forms.** None: the same values and errors as serde_urlencoded for
+structs, maps and pairs, and the same text written.
+
+**Ordered map.** None: the same answers, order and lengths as indexmap
+through inserts, removals (`shift_remove`) and clears.
+
+**tar.** Ours refuses GNU sparse entries (`S`), which tar reads; the CRS
+updater refused them as a type anyway. Ours also bounds a pax header or
+GNU long name at 1 MiB, where tar reads any size. Otherwise the same
+entries, paths, links, sizes and data, and errors at the same entry.
 
 **Bugs these tests found** (all reported, most fixed the same day): see
 ~/wafi-work/reports/test-hardening.md. Fixed ones have regression tests in

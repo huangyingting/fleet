@@ -1021,7 +1021,14 @@ pub mod percent {
         table
     };
 
-    fn push_form_value(out: &mut Vec<u8>, mut bytes: &[u8]) {
+    /// One part of a form pair, decoded: `+` is a space, `%XX` a byte;
+    /// borrowed when there is nothing to decode.
+    pub fn decode_form_part(bytes: &[u8]) -> Cow<'_, [u8]> {
+        decode_with(bytes, true, Path::chosen())
+    }
+
+    /// `bytes` as a form value, appended to `out` (see [`form_value`]).
+    pub fn push_form_value(out: &mut Vec<u8>, mut bytes: &[u8]) {
         loop {
             let run = bytes.iter().position(|b| !KEPT[*b as usize]);
             let run = run.unwrap_or(bytes.len());

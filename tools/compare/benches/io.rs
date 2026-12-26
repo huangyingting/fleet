@@ -281,5 +281,60 @@ fn x509(c: &mut Criterion) {
     g.finish();
 }
 
-bench_group!(benches, resp, dns, mmdb, safetensors, x509);
+/// A CRS release's shape, read whole as the updater does: 200 rule and
+/// data files (2–40 KB) in 10 directories, ustar with some GNU long names.
+fn tar_archive(c: &mut Criterion) {
+    let mut builder = ::tar::Builder::new(Vec::new());
+    let mut total = 0u64;
+    for d in 0..10 {
+        let mut h = ::tar::Header::new_gnu();
+        h.set_entry_type(::tar::EntryType::Directory);
+        h.set_size(0);
+        builder
+            .append_data(&mut h, format!("coreruleset-4.0.0/rules-{d}/"), &[][..])
+            .unwrap();
+        for f in 0..20 {
+            let len = 2048 + (d * 20 + f) * 190;
+            let data = vec![b'a' + (f % 26) as u8; len];
+            total += len as u64;
+            let mut h = ::tar::Header::new_gnu();
+            h.set_size(len as u64);
+            let name = if f % 5 == 0 {
+                format!("coreruleset-4.0.0/rules-{d}/{}-{f}.data", "LONG".repeat(30))
+            } else {
+                format!("coreruleset-4.0.0/rules-{d}/REQUEST-9{f:02}.conf")
+            };
+            builder.append_data(&mut h, name, &data[..]).unwrap();
+        }
+    }
+    let archive = builder.into_inner().unwrap();
+    let mut g = c.benchmark_group("tar/read a CRS-sized archive (200 files)");
+    g.throughput(Throughput::Bytes(total));
+    g.bench_function("ours", |b| {
+        b.iter(|| {
+            let mut archive = wafi_common::tar::Archive::new(black_box(&archive[..]));
+            let mut n = 0;
+            while let Some(entry) = archive.next_entry().unwrap() {
+                n += entry.path.as_os_str().len() as u64;
+                n += std::io::copy(&mut archive.data(), &mut std::io::sink()).unwrap();
+            }
+            n
+        })
+    });
+    g.bench_function("tar", |b| {
+        b.iter(|| {
+            let mut archive = ::tar::Archive::new(black_box(&archive[..]));
+            let mut n = 0;
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                n += entry.path().unwrap().as_os_str().len() as u64;
+                n += std::io::copy(&mut entry, &mut std::io::sink()).unwrap();
+            }
+            n
+        })
+    });
+    g.finish();
+}
+
+bench_group!(benches, resp, dns, mmdb, safetensors, x509, tar_archive);
 bench_main!(benches);

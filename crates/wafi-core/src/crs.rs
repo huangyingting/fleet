@@ -141,19 +141,20 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
             flate2::read::GzDecoder::new(tarball),
             MAX_UNCOMPRESSED_STREAM_BYTES + 1,
         );
-        let mut archive = tar::Archive::new(decoder);
-        archive.set_preserve_permissions(false);
+        let mut archive = wafi_common::tar::Archive::new(decoder);
         let mut total_bytes: u64 = 0;
         let mut entry_count: usize = 0;
-        for entry in archive.entries().context("reading the CRS archive")? {
+        while let Some(entry) = archive
+            .next_entry()
+            .context("reading a CRS archive entry")?
+        {
             entry_count += 1;
             ensure!(
                 entry_count <= MAX_ENTRIES,
                 "CRS archive exceeds maximum entry count ({MAX_ENTRIES})"
             );
-            let mut entry = entry.context("reading a CRS archive entry")?;
-            let entry_type = entry.header().entry_type();
-            let raw_path = entry.path().context("reading CRS entry path")?;
+            let entry_type = entry.kind;
+            let raw_path = &entry.path;
             let mut rel = PathBuf::new();
             for comp in raw_path.components() {
                 match comp {
@@ -178,14 +179,14 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
             }
             let dest = staging.join(&rel);
             match entry_type {
-                tar::EntryType::Directory => {
+                wafi_common::tar::Kind::Directory => {
                     std::fs::create_dir_all(&dest)?;
                 }
-                tar::EntryType::Regular => {
+                wafi_common::tar::Kind::Regular => {
                     // Use PAX-aware `entry.size()` rather than USTAR `header().size()`,
                     // and enforce both declared size and actual copied bytes against the
                     // cumulative budget.
-                    let size = entry.size();
+                    let size = entry.size;
                     ensure!(
                         size <= MAX_ENTRY_BYTES,
                         "CRS archive entry {} exceeds size limit ({size} bytes)",
@@ -206,7 +207,8 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
                         .with_context(|| format!("creating {}", rel.display()))?;
                     let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
                     let entry_limit = MAX_ENTRY_BYTES.min(remaining);
-                    let mut limited = std::io::Read::take(&mut entry, entry_limit + 1);
+                    let mut data = archive.data();
+                    let mut limited = std::io::Read::take(&mut data, entry_limit + 1);
                     let written = std::io::copy(&mut limited, &mut out)?;
                     ensure!(
                         written <= MAX_ENTRY_BYTES,

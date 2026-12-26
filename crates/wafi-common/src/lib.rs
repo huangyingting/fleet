@@ -9,11 +9,14 @@ pub mod agent;
 pub mod cli;
 pub mod codec;
 pub mod ecma_regex;
+pub mod form;
 pub mod gateway;
 pub mod idna;
 pub mod lru;
 pub mod metrics;
+pub mod ordered;
 pub mod simd;
+pub mod tar;
 pub mod tools;
 pub mod unicode;
 #[allow(clippy::unreadable_literal)]

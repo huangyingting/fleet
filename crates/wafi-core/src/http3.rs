@@ -432,7 +432,7 @@ where
                     }
                 }
             });
-            wafi_http::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+            wafi_http::Body::from_channel(rx)
         }
     };
     let is_head = req.method() == http::Method::HEAD;

@@ -584,7 +584,7 @@ impl RequestBuilder {
         let Some(url) = &self.url else {
             return self;
         };
-        let pairs = match serde_urlencoded::to_string(query) {
+        let pairs = match wafi_common::form::to_string(query) {
             Ok(pairs) => pairs,
             Err(e) => return self.fail(e),
         };
@@ -621,7 +621,7 @@ impl RequestBuilder {
     }
 
     pub fn form<T: Serialize + ?Sized>(mut self, form: &T) -> Self {
-        match serde_urlencoded::to_string(form) {
+        match wafi_common::form::to_string(form) {
             Ok(body) => {
                 self.body = body.into();
                 self.headers.insert(

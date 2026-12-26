@@ -157,7 +157,7 @@ async fn token_endpoint(seen: Arc<Mutex<Vec<TokenRequest>>>) -> SocketAddr {
             let (seen, issued) = (seen.clone(), issued.clone());
             async move {
                 let header = |n: &str| headers.get(n).map(|v| v.to_str().unwrap().to_string());
-                let form: Vec<(String, String)> = serde_urlencoded::from_str(&body).unwrap();
+                let form: Vec<(String, String)> = wafi_common::form::from_str(&body).unwrap();
                 seen.lock().unwrap().push(TokenRequest {
                     authorization: header("authorization"),
                     content_type: header("content-type"),
@@ -171,7 +171,7 @@ async fn token_endpoint(seen: Arc<Mutex<Vec<TokenRequest>>>) -> SocketAddr {
                         // Form-encoded inside (RFC 6749 §2.3.1).
                         let id = raw.split(':').next().unwrap();
                         let decoded: Vec<(String, String)> =
-                            serde_urlencoded::from_str(&format!("id={id}")).unwrap();
+                            wafi_common::form::from_str(&format!("id={id}")).unwrap();
                         decoded[0].1.clone()
                     }
                     None => form

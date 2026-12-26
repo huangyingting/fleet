@@ -697,7 +697,7 @@ impl Validator {
             .header("content-type", "application/x-www-form-urlencoded")
             .header("accept", "application/json")
             .body(
-                serde_urlencoded::to_string([
+                wafi_common::form::to_string([
                     ("token", token),
                     ("token_type_hint", "access_token"),
                 ])

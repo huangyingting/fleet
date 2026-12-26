@@ -75,7 +75,7 @@ impl Idp {
                 wafi_http::router::post(move |body: String| {
                     let (challenge, roles, signer) = (challenge.clone(), roles.clone(), signer.clone());
                     async move {
-                        let form: Vec<(String, String)> = serde_urlencoded::from_str(&body).unwrap();
+                        let form: Vec<(String, String)> = wafi_common::form::from_str(&body).unwrap();
                         let get = |k: &str| form.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
                         assert_eq!(get("grant_type").as_deref(), Some("authorization_code"));
                         assert_eq!(get("client_id").as_deref(), Some(CLIENT));

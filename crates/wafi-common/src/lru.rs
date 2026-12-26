@@ -189,6 +189,38 @@ fn fold(a: u64, b: u64) -> u64 {
     (p as u64) ^ (p >> 64) as u64
 }
 
+/// All but the last 16 bytes of `bytes` folded into `state`, sixteen at a
+/// time; and the last (up to) 16, as two words.
+#[inline]
+fn absorb(bytes: &[u8], mut state: u64, k0: u64, k1: u64) -> (u64, u64, u64) {
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+    let half = |at: usize| {
+        u64::from(u32::from_le_bytes(
+            bytes[at..at + 4].try_into().expect("4 bytes"),
+        ))
+    };
+    let n = bytes.len();
+    let (a, b) = match n {
+        0 => (0, 0),
+        1..=3 => {
+            let small = u64::from(bytes[0]) << 16 | u64::from(bytes[n / 2]) << 8;
+            (small | u64::from(bytes[n - 1]), 0)
+        }
+        4..=7 => (half(0), half(n - 4)),
+        8..=16 => (word(0), word(n - 8)),
+        _ => {
+            // Sixteen bytes at a time, the last sixteen overlapping.
+            let mut at = 0;
+            while at + 16 < n {
+                state = fold(state ^ word(at) ^ k0, word(at + 8) ^ k1);
+                at += 16;
+            }
+            (word(n - 16), word(n - 8))
+        }
+    };
+    (state, a, b)
+}
+
 /// A fast keyed hash: each 16 bytes (or integer) xor-ed with the keys and
 /// folded into the state, which the keys fold once more at the end.
 struct Keyed {
@@ -200,34 +232,10 @@ impl Hasher for Keyed {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let [k0, k1, k2, k3] = self.keys.0;
-        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
-        let half = |at: usize| {
-            u64::from(u32::from_le_bytes(
-                bytes[at..at + 4].try_into().expect("4 bytes"),
-            ))
-        };
-        let n = bytes.len();
         // The length folded in first: xor-ed with data, it could cancel
         // with it whatever the keys.
-        let mut state = fold(self.state ^ n as u64 ^ k2, k3);
-        let (a, b) = match n {
-            0 => (0, 0),
-            1..=3 => {
-                let small = u64::from(bytes[0]) << 16 | u64::from(bytes[n / 2]) << 8;
-                (small | u64::from(bytes[n - 1]), 0)
-            }
-            4..=7 => (half(0), half(n - 4)),
-            8..=16 => (word(0), word(n - 8)),
-            _ => {
-                // Sixteen bytes at a time, the last sixteen overlapping.
-                let mut at = 0;
-                while at + 16 < n {
-                    state = fold(state ^ word(at) ^ k0, word(at + 8) ^ k1);
-                    at += 16;
-                }
-                (word(n - 16), word(n - 8))
-            }
-        };
+        let state = fold(self.state ^ bytes.len() as u64 ^ k2, k3);
+        let (state, a, b) = absorb(bytes, state, k0, k1);
         self.state = fold(state ^ a ^ k0, b ^ k1);
     }
 
@@ -256,6 +264,93 @@ impl Hasher for Keyed {
     fn finish(&self) -> u64 {
         let [.., k2, k3] = self.keys.0;
         fold(self.state ^ k2, k3)
+    }
+}
+
+/// A `BuildHasher` of the keyed hash above, for maps outside the cache
+/// (the WAF's collections, replacing foldhash's fast `RandomState`):
+/// quick for short keys, and keyed, so keys cannot be chosen to collide.
+/// The keys are drawn once per thread from the standard library's random
+/// hashing keys; each map varies them by a counter, so making one costs a
+/// few instructions.
+#[derive(Clone, Copy)]
+pub struct FastState(Keys);
+
+impl Default for FastState {
+    fn default() -> Self {
+        thread_local! {
+            static BASE: Keys = Keys::random();
+            static COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let n = COUNT.with(|c| {
+            let n = c.get().wrapping_add(1);
+            c.set(n);
+            n
+        });
+        let [k0, k1, k2, k3] = BASE.with(|b| b.0);
+        // (The keys stay odd: `| 1`, as `Keys::random` makes them.)
+        let k0 = (k0 ^ fold(n, 0x9e37_79b9_7f4a_7c15)) | 1;
+        Self(Keys([k0, k1, k2, k3]))
+    }
+}
+
+impl FastState {
+    /// The hash of `bytes` by themselves ([`Hash`](std::hash::Hash) for a
+    /// string adds a terminator, another fold). As foldhash does: the
+    /// length rotates a key (so data cannot cancel it, whatever the keys),
+    /// then one fold up to 16 bytes.
+    #[inline]
+    pub fn hash_bytes(&self, bytes: &[u8]) -> u64 {
+        let [k0, k1, k2, _] = self.0.0;
+        let (state, a, b) = absorb(bytes, k2.rotate_right(bytes.len() as u32), k0, k1);
+        fold(state ^ a, b ^ k1)
+    }
+}
+
+impl BuildHasher for FastState {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(Keyed {
+            keys: self.0,
+            state: 0,
+        })
+    }
+}
+
+/// [`FastState`]'s hasher.
+pub struct FastHasher(Keyed);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.write(bytes);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.0.write_u8(n);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.0.write_u32(n);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0.write_u64(n);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.0.write_usize(n);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.finish()
     }
 }
 

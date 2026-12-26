@@ -699,6 +699,6 @@ impl OAuth {
         }
         Ok(request
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(serde_urlencoded::to_string(&form)?))
+            .body(wafi_common::form::to_string(&form)?))
     }
 }

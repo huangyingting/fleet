@@ -164,7 +164,9 @@ fuzz/run.sh 60                          # every target, a minute each
   CI uses it).
 - For the WAF, compare instructions per transaction (callgrind) before and
   after a change.
-- Pitfalls and lessons: docs/performance-tuning.md, issue #93.
+- Best practices (read before optimising anything):
+  docs/performance-practices.md. Pitfalls and the gateway's lessons:
+  docs/performance-tuning.md, issue #93.
 
 ## 8. Azure test machines
 
@@ -209,4 +211,7 @@ check it before trusting a comparison.
   JSON Schema, Redis, codecs/LRU/metrics, the WAF, measuring, profiling,
   replacing crates, the optimisation policy, Azure CPUs, precision), and
   durable how-tos in `docs/`.
+- The distilled rules: docs/performance-practices.md (speed) and
+  docs/engineering-lessons.md (security fixes, differential tests, working
+  on one branch from several machines). Add to them when a lesson recurs.
 - Respect §5: write-ups of security bugs wait until the fix is pushed.

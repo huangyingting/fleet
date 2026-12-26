@@ -1125,7 +1125,7 @@ async fn attempt(
     if let Some(id) = request_id {
         out = out.header("x-request-id", id);
     }
-    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let body = Body::from_channel(rx);
     Ok(out.body(body).unwrap())
 }
 
