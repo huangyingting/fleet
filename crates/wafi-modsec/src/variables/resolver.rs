@@ -450,6 +450,20 @@ impl<'a> VariableResolver<'a> {
             }
             // The raw body, always, whichever body processor ran or none.
             // This is why ctl:forceRequestBodyVariable is accepted as a no-op.
+            VariableName::ArgumentsLimitReached => scalar(
+                visit,
+                "ARGUMENTS_LIMIT_REACHED",
+                if request.arguments_limit_reached {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
+            VariableName::UriParseError => scalar(
+                visit,
+                "URI_PARSE_ERROR",
+                if request.uri_parse_error { "1" } else { "0" },
+            ),
             VariableName::InboundDataError => scalar(
                 visit,
                 "INBOUND_DATA_ERROR",
@@ -857,7 +871,8 @@ impl<'a> VariableResolver<'a> {
             ),
 
             // TX collection
-            VariableName::Xml => self.visit_xml(selection, visit),
+            VariableName::Xml => self.visit_xml("XML", selection, visit),
+            VariableName::RequestXml => self.visit_xml("REQUEST_XML", selection, visit),
 
             VariableName::Tx => {
                 let tx: &'a TxCollection = self.tx;
@@ -940,6 +955,7 @@ impl<'a> VariableResolver<'a> {
     /// rule's `logdata` names the node the way the rule addressed it.
     fn visit_xml<'s>(
         &self,
+        variable: &'static str,
         selection: &Option<Selection>,
         visit: &mut impl FnMut(ResolvedName<'s>, Cow<'s, str>),
     ) where
@@ -966,7 +982,7 @@ impl<'a> VariableResolver<'a> {
             };
             if wanted {
                 visit(
-                    ResolvedName::member("XML", format!("/{}", path.replace('.', "/"))),
+                    ResolvedName::member(variable, format!("/{}", path.replace('.', "/"))),
                     Cow::Borrowed(value),
                 );
             }

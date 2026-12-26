@@ -40,7 +40,8 @@ Suites:
 | HIGHEST_SEVERITY, RULE and `%{rule.*}`, ENV + `setenv`, REMOTE_USER, URLENCODED_ERROR, STATUS(_LINE), RESPONSE_PROTOCOL, RESPONSE_CONTENT_LENGTH, MODSEC_BUILD, MSC_PCRE_ERROR | `be0bc3b` |
 | `@rxGlobal`, `@verifySVNR`, `%{COLLECTION:key}` macros | `be0bc3b` |
 | Persistent collections: IP, SESSION, USER, GLOBAL, RESOURCE; `initcol`, `setsid`, `setuid`, `setrsc`, `expirevar`; SESSIONID, USERID, WEBAPPID; SecWebAppId, SecCollectionTimeout | `a941ccc` |
-| Coraza's `SecDataset` with `@pmFromDataset` and `@ipMatchFromDataset`; `@validateNid`; `@restpath` with ARGS_PATH (also in ARGS, ARGS_NAMES, ARGS_COMBINED_SIZE); blanks around an action's value (`id: 2`) as Coraza reads them | this change |
+| Coraza's `SecDataset` with `@pmFromDataset` and `@ipMatchFromDataset`; `@validateNid`; `@restpath` with ARGS_PATH (also in ARGS, ARGS_NAMES, ARGS_COMBINED_SIZE); blanks around an action's value (`id: 2`) as Coraza reads them | `befc4d2` |
+| Coraza's ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR and REQUEST_XML | this change |
 
 ## Missing
 
@@ -53,7 +54,6 @@ Coraza adds these to SecLang; v3 has none of them.
 | Feature | What it does |
 | --- | --- |
 | Response body processors: RESPONSE_ARGS, RESPONSE_XML, RES_BODY_PROCESSOR(_ERROR(_MSG)), RES_BODY_ERROR(_MSG); `ctl:responseBodyProcessor`; SecResponseBodyJsonDepthLimit | response JSON and XML parsed into variables, as request bodies are |
-| ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR, REQUEST_XML (alias of XML) | flags and an alias |
 | `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`, `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg` | per-transaction overrides. Accepted today with no effect |
 | SecIgnoreRuleCompilationErrors | load a rule set with broken rules (Coraza warns it is unsafe) |
 
@@ -122,6 +122,10 @@ Each is in the `.known` ratchets with its reason.
 | `drop` reports 444 | v3 reports 403 | nginx's close-the-connection status |
 | A quoted string a rule file never closes is refused | v3 reads to the end of the file | a silent half-rule is worse |
 | Exclusions match argument keys exactly | v3 ignores case | never widens past what was written |
+| Urlencoded body arguments over SecArgumentsLimit are a body error (REQBODY_ERROR) | v3 drops them unreported; Coraza as here | they would go uninspected |
+| SecArgumentsLimit counts the query's and the body's arguments together | Coraza counts each source apart | as v3; a long query leaves less room for the body, which then errs |
+| A raw `#` ends the request target (URI_PARSE_ERROR is set) | Coraza keeps the query after it | rules written for v3 match the values without it; a rule can reject on the flag |
+| REQBODY_PROCESSOR_ERROR is REQBODY_ERROR | Coraza leaves it 0 for arguments over the limit | a rule blocking on it keeps blocking |
 
 ## Regenerating
 

@@ -125,3 +125,84 @@ SecRule ARGS_COMBINED_SIZE "@gt 20" "id:5,phase:1,pass""#;
     let hits = matched(rules, "/api/0123456789abcdefghij?q=1", "1.1.1.1");
     assert_eq!(hits, ["1", "2", "4", "5"]);
 }
+
+/// The statuses and rules of a request: `uri`, and `body` as a urlencoded
+/// POST when there is one.
+fn run(rules: &str, method: &str, uri: &str, body: &str) -> (Option<u16>, Vec<String>) {
+    let waf = ModSecurity::from_string(rules).unwrap();
+    let mut tx = waf.new_transaction();
+    tx.process_uri(uri, method, "HTTP/1.1").unwrap();
+    if !body.is_empty() {
+        tx.add_request_header("Content-Type", "application/x-www-form-urlencoded")
+            .unwrap();
+    }
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(body.as_bytes()).unwrap();
+    tx.process_request_body().unwrap();
+    (
+        tx.intervention().map(|i| i.status),
+        tx.matched_rules().to_vec(),
+    )
+}
+
+/// Arguments dropped over SecArgumentsLimit set ARGUMENTS_LIMIT_REACHED;
+/// urlencoded body arguments dropped are a body error, which the usual
+/// REQBODY_ERROR rule rejects (they would go uninspected).
+#[test]
+fn dropped_arguments_are_reported() {
+    let rules = r#"SecRuleEngine On
+SecRequestBodyAccess On
+SecArgumentsLimit 2
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:1,phase:2,pass"
+SecRule REQBODY_ERROR "!@eq 0" "id:200002,phase:2,deny,status:400""#;
+    assert_eq!(run(rules, "GET", "/?a=1&b=2", ""), (None, vec![]));
+    assert_eq!(
+        run(rules, "GET", "/?a=1&b=2&c=3", ""),
+        (None, vec!["1".into()])
+    );
+    assert_eq!(
+        run(rules, "POST", "/", "a=1&b=2&c=3"),
+        (Some(400), vec!["1".into(), "200002".into()])
+    );
+    assert_eq!(run(rules, "POST", "/", "a=1&b=2"), (None, vec![]));
+}
+
+#[test]
+fn uri_parse_error_flags_targets_go_does_not_read() {
+    let rules = r#"SecRule URI_PARSE_ERROR "@eq 1" "id:1,phase:1,pass""#;
+    let flagged = |method: &str, uri: &str| !run(rules, method, uri, "").1.is_empty();
+    for uri in [
+        "/a#b",
+        "/a?b#c",
+        "/a%zz",
+        "/a%4",
+        "x:opaque/path",
+        "relative",
+        "http://h:x/",
+    ] {
+        assert!(flagged("GET", uri), "{uri}");
+    }
+    for uri in ["/", "/a%41?q=%zz", "*", "http://h:80/p?q", "http:/p"] {
+        assert!(!flagged("GET", uri), "{uri}");
+    }
+    assert!(!flagged("CONNECT", "shop.example:443"));
+    assert!(flagged("CONNECT", ":443"));
+}
+
+#[test]
+fn request_xml_is_xml_under_its_own_name() {
+    let rules = r#"SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:Content-Type "xml" "id:1,phase:1,pass,ctl:requestBodyProcessor=XML"
+SecRule REQUEST_XML:/* "@streq attack" "id:2,phase:2,pass,chain"
+  SecRule MATCHED_VAR_NAME "@beginsWith REQUEST_XML:""#;
+    let waf = ModSecurity::from_string(rules).unwrap();
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "application/xml")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(b"<r><a>attack</a></r>").unwrap();
+    tx.process_request_body().unwrap();
+    assert_eq!(tx.matched_rules(), ["1", "2"]);
+}

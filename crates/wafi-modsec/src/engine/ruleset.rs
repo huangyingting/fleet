@@ -1440,7 +1440,7 @@ fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String
 /// worth saying at load time rather than leaving to be inferred from traffic.
 fn report_unsupported_xml_selectors(variables: &[VariableSpec], rule_id: &Option<String>) {
     for var in variables {
-        if var.name != VariableName::Xml {
+        if !matches!(var.name, VariableName::Xml | VariableName::RequestXml) {
             continue;
         }
         if XmlTarget::from_selection(var.selection.as_ref()).is_some() {

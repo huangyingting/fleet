@@ -32,6 +32,9 @@ pub struct RequestData {
     /// Arguments were dropped because SecArgumentsLimit was reached
     /// (Coraza's `ARGUMENTS_LIMIT_REACHED`).
     pub arguments_limit_reached: bool,
+    /// The request target is not one Go's `url.ParseRequestURI` reads, has
+    /// a raw `#`, or is `scheme:rest` (Coraza's `URI_PARSE_ERROR`).
+    pub uri_parse_error: bool,
     /// Cookies.
     pub cookies: HashMapCollection,
     /// The XML body flattened for `XML:` targets: element text as
@@ -134,6 +137,83 @@ pub struct BodyLimits {
     pub argument_separator: Option<u8>,
 }
 
+/// Whether Coraza sets `URI_PARSE_ERROR` for the target `uri` of a request
+/// with `method`: a raw `#`; for a CONNECT authority, no host or a port
+/// that is not digits; otherwise a control byte, a `%` without two hex
+/// digits in the path, a target that is neither origin form, `*` nor
+/// absolute, or `scheme:rest` with no `/` after the colon (Go's
+/// `url.ParseRequestURI`, which Coraza parses the target with).
+fn uri_parse_error(uri: &str, method: &str) -> bool {
+    if uri.contains('#') {
+        return true;
+    }
+    let bytes = uri.as_bytes();
+    let bad_escape = |path: &[u8]| {
+        path.iter().enumerate().any(|(i, &b)| {
+            b == b'%'
+                && !(path.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                    && path.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+        })
+    };
+    let port_ok = |authority: &[u8]| {
+        let host = authority.rsplit(|&b| b == b'@').next().unwrap_or_default();
+        // `[v6]:port` or `host:port`: whatever follows the last colon after
+        // any bracket must be digits.
+        let after_bracket = host.iter().rposition(|&b| b == b']').map_or(0, |at| at + 1);
+        match host[after_bracket..].iter().rposition(|&b| b == b':') {
+            Some(colon) => host[after_bracket + colon + 1..]
+                .iter()
+                .all(u8::is_ascii_digit),
+            None => true,
+        }
+    };
+    if method.eq_ignore_ascii_case("CONNECT")
+        && !bytes.starts_with(b"/")
+        && !bytes.iter().any(|&b| b == b'/' || b == b'?')
+    {
+        let host = bytes.rsplit(|&b| b == b'@').next().unwrap_or_default();
+        let name = host.split(|&b| b == b':').next().unwrap_or_default();
+        return name.is_empty() || !port_ok(bytes) || bytes.iter().any(|&b| b < 0x21 || b == 0x7f);
+    }
+    if bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return true;
+    }
+    let path_of = |rest: &[u8]| -> Vec<u8> {
+        rest.split(|&b| b == b'?')
+            .next()
+            .unwrap_or_default()
+            .to_vec()
+    };
+    if uri == "*" {
+        return false;
+    }
+    if bytes.starts_with(b"/") {
+        return bad_escape(&path_of(bytes));
+    }
+    let Some(colon) = uri.find(':') else {
+        return true;
+    };
+    let scheme = &bytes[..colon];
+    let is_scheme = !scheme.is_empty()
+        && scheme[0].is_ascii_alphabetic()
+        && scheme[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'));
+    if !is_scheme {
+        return true;
+    }
+    let rest = &bytes[colon + 1..];
+    if let Some(after) = rest.strip_prefix(b"//") {
+        let end = after
+            .iter()
+            .position(|&b| b == b'/' || b == b'?')
+            .unwrap_or(after.len());
+        return !port_ok(&after[..end]) || bad_escape(&path_of(&after[end..]));
+    }
+    // `scheme:/path` has a path; `scheme:rest` is opaque, flagged.
+    !rest.starts_with(b"/") || bad_escape(&path_of(rest))
+}
+
 impl RequestData {
     /// Create new request data.
     pub fn new() -> Self {
@@ -153,6 +233,10 @@ impl RequestData {
     /// `QUERY_STRING` stays raw; its arguments are form-decoded.
     pub fn set_uri(&mut self, uri: &str) {
         self.uri_raw = uri.to_string();
+        self.uri_parse_error = uri_parse_error(uri, &self.method);
+        // A raw `#` ends the target, as in v3: rules written for v3 match
+        // the values without it. Coraza keeps the query after it instead;
+        // URI_PARSE_ERROR lets a rule reject such a target either way.
         let uri = uri.split_once('#').map_or(uri, |(before, _)| before);
         let target = origin_form(uri, self.method.eq_ignore_ascii_case("OPTIONS"));
         let uri = target.as_ref();
@@ -296,9 +380,10 @@ impl RequestData {
             if pair.is_empty() {
                 continue;
             }
-            // Past SecArgumentsLimit the rest are skipped, as in v3; not
-            // an error for the query string or a urlencoded body
+            // Past SecArgumentsLimit the rest are skipped, as in v3, and
+            // ARGUMENTS_LIMIT_REACHED says so (Coraza)
             if room == 0 {
+                self.arguments_limit_reached = true;
                 break;
             }
             room -= 1;
@@ -439,6 +524,7 @@ impl RequestData {
             self.body_error
                 .get_or_insert_with(|| "SecArgumentsLimit exceeded".into());
         }
+        self.arguments_limit_reached |= arguments_skipped;
         let parsed = !mp.flags.fatal;
         self.multipart = Some(mp.flags);
         parsed
@@ -467,7 +553,13 @@ impl RequestData {
             if pair.is_empty() {
                 continue;
             }
+            // Over SecArgumentsLimit the rest are not inspected: an error
+            // of the body, which CRS rule 200002 rejects (as Coraza; v3
+            // drops them unreported)
             if room == 0 {
+                self.arguments_limit_reached = true;
+                self.body_error
+                    .get_or_insert_with(|| "URLENCODED: SecArgumentsLimit exceeded".into());
                 break;
             }
             room -= 1;
@@ -553,6 +645,7 @@ impl RequestData {
             room,
             self.limits.json_depth,
         ) {
+            self.arguments_limit_reached |= msg.contains("SecArgumentsLimit exceeded");
             self.body_error = Some(msg.clone());
             return Err(msg);
         }
@@ -821,6 +914,7 @@ impl RequestData {
                             // Over SecArgumentsLimit the parse stops, an
                             // error, as v3's SAX handler stops it
                             if room == 0 {
+                                self.arguments_limit_reached = true;
                                 let msg = "XML parsing error: XML: SecArgumentsLimit exceeded";
                                 self.body_error = Some(msg.into());
                                 return Err(msg.into());
@@ -1498,14 +1592,18 @@ mod tests {
     #[test]
     fn sec_arguments_limit_counts_query_and_body_arguments() {
         // The query's arguments come first; the rest of the urlencoded body
-        // is skipped, which is not an error (v3)
+        // is skipped, an error (as Coraza; v3 reports nothing) and the flag
         let mut req = limited(Some(3), None, b"c=3&d=4&e=5");
         req.add_header("Content-Type", "application/x-www-form-urlencoded");
         req.set_uri("/?a=1&b=2");
         req.parse_form_body();
         assert_eq!(req.args_get.count() + req.args_post.count(), 3);
         assert_eq!(req.args_post.get("c"), Some(vec!["3"]));
-        assert_eq!(req.body_error, None);
+        assert_eq!(
+            req.body_error.as_deref(),
+            Some("URLENCODED: SecArgumentsLimit exceeded")
+        );
+        assert!(req.arguments_limit_reached);
 
         // Multipart: form fields over it are skipped, files do not count,
         // and the skip is an error

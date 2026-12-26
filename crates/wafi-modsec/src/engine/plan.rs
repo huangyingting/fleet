@@ -384,7 +384,7 @@ fn presence_source(spec: &VariableSpec) -> u64 {
         Args | ArgsNames => QUERY | BODY,
         ArgsGet | ArgsGetNames => QUERY,
         ArgsPost | ArgsPostNames => BODY,
-        Xml => XML,
+        Xml | RequestXml => XML,
         RequestCookies | RequestCookiesNames => COOKIE,
         Files | FilesNames => FILE,
         MultipartPartHeaders => PART_HEADER,

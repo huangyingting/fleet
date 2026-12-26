@@ -167,6 +167,11 @@ pub enum VariableName {
     RequestBody,
     /// `REQUEST_BODY_LENGTH`
     RequestBodyLength,
+    /// `ARGUMENTS_LIMIT_REACHED` (Coraza): 1 when arguments were dropped
+    /// over SecArgumentsLimit.
+    ArgumentsLimitReached,
+    /// `URI_PARSE_ERROR` (Coraza): 1 when the request target did not parse.
+    UriParseError,
     /// Request body exceeded its configured limit.
     InboundDataError,
     /// Response body exceeded its configured limit.
@@ -320,6 +325,8 @@ pub enum VariableName {
     // XML
     /// `XML`
     Xml,
+    /// `REQUEST_XML` (Coraza): `XML` under its own name.
+    RequestXml,
 
     // Web server
     /// `WEBSERVER_ERROR_LOG` — messages the web server logged for this transaction.
@@ -454,6 +461,9 @@ impl VariableName {
             | VariableName::RequestCookiesNames
             | VariableName::RequestBody
             | VariableName::InboundDataError
+            | VariableName::ArgumentsLimitReached
+            | VariableName::UriParseError
+            | VariableName::RequestXml
             | VariableName::RequestBodyLength
             | VariableName::QueryString
             | VariableName::ResponseStatus
@@ -596,6 +606,8 @@ variable_names! {
     "REQUEST_COOKIES_NAMES" => VariableName::RequestCookiesNames,
     "REQUEST_BODY" => VariableName::RequestBody,
     "INBOUND_DATA_ERROR" => VariableName::InboundDataError,
+    "ARGUMENTS_LIMIT_REACHED" => VariableName::ArgumentsLimitReached,
+    "URI_PARSE_ERROR" => VariableName::UriParseError,
     "OUTBOUND_DATA_ERROR" => VariableName::OutboundDataError,
     "REQUEST_BODY_LENGTH" => VariableName::RequestBodyLength,
     "QUERY_STRING" => VariableName::QueryString,
@@ -658,6 +670,7 @@ variable_names! {
     "FULL_REQUEST_LENGTH" => VariableName::FullRequestLength,
     "AUTH_TYPE" => VariableName::AuthType,
     "XML" => VariableName::Xml,
+    "REQUEST_XML" => VariableName::RequestXml,
     "REQBODY_PROCESSOR" => VariableName::ReqBodyProcessor,
     "REQBODY_ERROR" => VariableName::ReqBodyError,
     "REQBODY_ERROR_MSG" => VariableName::ReqBodyErrorMsg,
