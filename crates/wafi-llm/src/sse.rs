@@ -42,6 +42,10 @@ pub struct SseProcessor {
     estimated_completion_tokens: u64,
     /// Output protection (redaction, blocking) applied to each chunk.
     pub filter: Option<crate::guard::StreamFilter>,
+    /// Whether an SSE `data: [DONE]` terminator has already been observed;
+    /// any non-empty event arriving after `[DONE]` fails closed when output
+    /// filtering is active so an upstream cannot flush-and-resume split secrets.
+    done_seen: bool,
 }
 
 impl SseProcessor {
@@ -53,6 +57,7 @@ impl SseProcessor {
             usage: None,
             estimated_completion_tokens: 0,
             filter: None,
+            done_seen: false,
         }
     }
 
@@ -101,6 +106,16 @@ impl SseProcessor {
             return;
         }
         let parsed = parse_sse_event(&event[..body_len]);
+        if self.done_seen {
+            if !parsed.data_lines.is_empty()
+                || !parsed.other_lines.is_empty()
+                || !parsed.comment_lines.is_empty()
+                || !parsed.unknown_lines.is_empty()
+            {
+                filter.fail_closed("post_done_stream_chunk");
+            }
+            return;
+        }
         // Fail closed on unrecognized non-SSE lines (e.g. raw JSON returned
         // without `data:` framing) or non-UTF-8/sensitive metadata lines when
         // output filtering is active.
@@ -193,6 +208,7 @@ impl SseProcessor {
         };
         let trimmed = data.trim();
         if trimmed == "[DONE]" {
+            self.done_seen = true;
             if let Some(chunk) = filter.flush() {
                 out.extend_from_slice(format!("data: {chunk}\n\n").as_bytes());
             }
@@ -242,6 +258,11 @@ impl SseProcessor {
 
     /// Inspect one event; returns whether to forward it.
     fn keep(&mut self, event: &[u8]) -> bool {
+        if self.done_seen && self.filter.is_some() {
+            // Route post-[DONE] events into `filter_event` so the guard fails
+            // closed even if the trailing event is a hidden `usage` chunk.
+            return true;
+        }
         // Cheap pre-filter: only events mentioning usage need parsing.
         if memchr_contains(event, b"\"usage\"") {
             let parsed = parse_sse_event(event);

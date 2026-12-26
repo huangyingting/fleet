@@ -43,11 +43,49 @@ fn a_second_media_type_folded_in_is_a_body_error() {
     for content_type in [
         "application/x-www-form-urlencoded, multipart/form-data; boundary=ab",
         "multipart/form-data; boundary=ab, application/json",
+        r#"text/plain; x="a, multipart/form-data; boundary=ab"#,
+        "(x)multipart/form-data; boundary=ab",
+        "multipart / form-data; boundary=ab",
+        "multipart(x)/form-data; boundary=ab",
     ] {
         assert_eq!(
             status(rule, content_type, b"--ab\r\n\r\n--ab--\r\n"),
             Some(400),
             "{content_type}"
+        );
+    }
+}
+
+#[test]
+fn response_mime_fails_closed_on_unclosed_quote_and_cfws_content_type() {
+    let waf = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecResponseBodyAccess On\n\
+         SecResponseBodyMimeType text/html\n\
+         SecRule RESPONSE_BODY \"@contains SECRET_LEAK\" \"id:10,phase:4,deny,status:500\"",
+    )
+    .unwrap();
+    for ct in [
+        r#"image/png; x="a, text/html"#,
+        "(x)text/html",
+        "text / html",
+        "text(x)/html",
+        r#"image/png; x="unclosed"#,
+    ] {
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/resp", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.add_response_header("Content-Type", ct).unwrap();
+        tx.set_response_status(200, "HTTP/1.1");
+        tx.process_response_headers().unwrap();
+        tx.append_response_body(b"payload SECRET_LEAK here")
+            .unwrap();
+        tx.process_response_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(500),
+            "Phase 4 must fail closed and inspect malformed response Content-Type: {ct}"
         );
     }
 }

@@ -3047,7 +3047,7 @@ impl LlmGuard {
                 if !redactions.is_empty() {
                     *text = detectors::redact(text, &redactions);
                 }
-                if is_tool_arg_name(&name) && text.contains('\\') {
+                if is_tool_arg_name(&name) {
                     if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
                         let mut modified = false;
                         let mut tool_sink = ExtraStreamSink::default();
@@ -3089,24 +3089,34 @@ impl LlmGuard {
                             }
                         }
                     } else {
-                        let (unescaped, _) = unescape_json_with_map(text);
-                        for (f, mode) in self.output.scan(&unescaped) {
-                            match mode {
-                                Mode::Block | Mode::Redact => {
-                                    report.add(Mode::Block, &f.kind);
-                                    block = true;
+                        if text.contains('\\') {
+                            let (unescaped, _) = unescape_json_with_map(text);
+                            for (f, mode) in self.output.scan(&unescaped) {
+                                match mode {
+                                    Mode::Block | Mode::Redact => {
+                                        report.add(Mode::Block, &f.kind);
+                                        block = true;
+                                    }
+                                    Mode::Log => report.add(Mode::Log, &f.kind),
+                                    Mode::Off => {}
                                 }
-                                Mode::Log => report.add(Mode::Log, &f.kind),
-                                Mode::Off => {}
+                            }
+                            if !unescaped.is_empty() {
+                                if !all.is_empty() {
+                                    all.push('\n');
+                                }
+                                all.push_str(&unescaped);
+                                choice_segments.push((next_seg_id, unescaped));
+                                next_seg_id += 1;
                             }
                         }
-                        if !unescaped.is_empty() {
-                            if !all.is_empty() {
-                                all.push('\n');
+                        if !block {
+                            for piece in tool_arg_cross_segments(text) {
+                                if !piece.is_empty() {
+                                    choice_segments.push((next_seg_id, piece));
+                                    next_seg_id += 1;
+                                }
                             }
-                            all.push_str(&unescaped);
-                            choice_segments.push((next_seg_id, unescaped));
-                            next_seg_id += 1;
                         }
                     }
                 }
@@ -3214,7 +3224,8 @@ impl LlmGuard {
         let mut top_sink = ExtraStreamSink::default();
         let mut extra_keys: Vec<String> = Vec::new();
         let mut top_id_keys: Vec<String> = Vec::new();
-        let mut top_segments: Vec<(usize, String)> = Vec::new();
+        let mut top_id_segments: Vec<(usize, String)> = Vec::new();
+        let mut top_extra_segments: Vec<(usize, String)> = Vec::new();
         let mut next_top_seg_id = 0usize;
         if let Some(obj) = json.as_object_mut() {
             self.scan_output_object_keys(
@@ -3241,7 +3252,7 @@ impl LlmGuard {
                         top_id_keys.push(k.clone());
                         for (_, val) in id_sink.values {
                             if !val.is_empty() {
-                                top_segments.push((next_top_seg_id, val));
+                                top_id_segments.push((next_top_seg_id, val));
                                 next_top_seg_id += 1;
                             }
                         }
@@ -3256,20 +3267,21 @@ impl LlmGuard {
         }
         for (_, val) in top_sink.values {
             if !val.is_empty() {
-                top_segments.push((next_top_seg_id, val));
+                top_extra_segments.push((next_top_seg_id, val));
                 next_top_seg_id += 1;
             }
         }
         for key in top_sink.keys {
             if !key.is_empty() {
-                top_segments.push((next_top_seg_id, key));
+                top_extra_segments.push((next_top_seg_id, key));
                 next_top_seg_id += 1;
             }
         }
         let mut cross_response_blocked = false;
-        if !extra_blocked && top_segments.len() >= 2 {
-            let top_refs: Vec<(usize, &str)> = top_segments
+        if !extra_blocked && (top_id_segments.len() + top_extra_segments.len()) >= 2 {
+            let top_refs: Vec<(usize, &str)> = top_id_segments
                 .iter()
+                .chain(top_extra_segments.iter())
                 .map(|(id, s)| (*id, s.as_str()))
                 .collect();
             for (f, mode) in scan_cross_segment_spans(&self.output, &top_refs) {
@@ -3285,10 +3297,18 @@ impl LlmGuard {
             }
         }
         if !extra_blocked {
-            for (_, s) in top_segments {
+            for (_, s) in top_extra_segments {
                 response_segments.push((next_resp_seg_id, s));
                 next_resp_seg_id += 1;
             }
+        }
+        // Surviving top-level identifiers (`id`, `model`, `system_fingerprint`)
+        // remain on the response when unrelated `extra_keys` are stripped, so
+        // they must ALWAYS be cross-scanned against one another and against all
+        // surviving `choices` regardless of `extra_blocked`.
+        for (_, s) in top_id_segments {
+            response_segments.push((next_resp_seg_id, s));
+            next_resp_seg_id += 1;
         }
         if response_segments.len() >= 2 {
             let resp_refs: Vec<(usize, &str)> = response_segments
@@ -3394,8 +3414,10 @@ impl LlmGuard {
             extra_keys_pieces: std::collections::VecDeque::new(),
             extra_field_tails: BTreeMap::new(),
             pinned_meta: BTreeMap::new(),
-            cross_bucket_pieces: std::collections::VecDeque::new(),
+            cross_bucket_edges: BTreeMap::new(),
+            tool_json_pieces: Vec::new(),
             finished_choices: std::collections::BTreeSet::new(),
+            flushed: false,
             cross_bucket_blocked: false,
         })
     }
@@ -3577,6 +3599,15 @@ impl OutputSink for ExtraStreamSink {
 const MAX_PENDING_BUCKETS: usize = 128;
 
 /// Filters streamed completion chunks (`data: {...}` events).
+/// Head and tail boundary slices retained per stream bucket so neither
+/// forward (`prev_tail + next_head`) nor reverse (`next_tail + prev_head`)
+/// cross-choice/cross-bucket splits can be lost to eviction or long prose.
+#[derive(Clone, Debug)]
+struct BucketEdge {
+    head: String,
+    tail: String,
+}
+
 pub struct StreamFilter {
     guard: std::sync::Arc<LlmGuard>,
     chat: bool,
@@ -3604,23 +3635,37 @@ pub struct StreamFilter {
     /// `system_fingerprint`); mutating them mid-stream fails closed so they
     /// cannot be used to smuggle cross-chunk secrets.
     pinned_meta: BTreeMap<String, String>,
-    /// Bounded recent released bucket pieces `(key, text)` preserving bucket
-    /// boundaries so benign alphanumeric text from an earlier bucket cannot
-    /// mask word boundaries for a secret split across subsequent buckets or
-    /// choices.
-    cross_bucket_pieces: std::collections::VecDeque<((u64, String), String)>,
-    /// Choice indices that have already emitted a non-null `finish_reason`;
-    /// any subsequent non-empty delta, extra field, or repeat `finish_reason`
-    /// fails closed to prevent flush-then-continue cross-chunk bypasses.
+    /// Non-evicting per-bucket boundary edges `(head, tail)` retained for the
+    /// lifetime of the stream (up to `MAX_TRACKED_CROSS_BUCKETS`, failing
+    /// closed if exceeded) so intervening prose or choices cannot evict an
+    /// earlier choice's released secret prefix/suffix.
+    cross_bucket_edges: BTreeMap<(u64, String), BucketEdge>,
+    /// Non-evicting decoded JSON string segments extracted from released
+    /// streaming tool arguments `(base_bucket_key, sub_id, piece)` (up to
+    /// `MAX_TOOL_JSON_PIECES`, failing closed if exceeded): pre-redaction
+    /// `scan_ordered_buckets` keys by `base_bucket_key` so same-bucket
+    /// `Mode::Redact` tokens are redacted before cross-scanning, while
+    /// post-redaction `release()` keys by `(base_bucket_key.0, "...#j{sub_id}")`
+    /// so cross-chunk and intra-tool JSON splits are caught before emission.
+    tool_json_pieces: Vec<((u64, String), usize, String)>,
+    /// Choice indices that have already emitted a non-null `finish_reason` or
+    /// been flushed; any subsequent non-empty delta, extra field, or repeat
+    /// `finish_reason` fails closed.
     finished_choices: std::collections::BTreeSet<u64>,
+    /// Set once `flush()` has been called (e.g. on `data: [DONE]`); any
+    /// subsequent chunk or SSE control line fails closed.
+    flushed: bool,
     /// Set when a cross-bucket finding fired during the current chunk/flush so
     /// all earlier buckets in that chunk are wiped before emission.
     cross_bucket_blocked: bool,
 }
 
 const MAX_CROSS_PIECES: usize = 64;
-const MAX_CROSS_PIECE_BYTES: usize = 512;
-const MAX_CROSS_BUCKET_PIECES: usize = 32;
+const MAX_CROSS_PIECE_BYTES: usize = 128;
+const MAX_EXTRA_PIECES_TOTAL_BYTES: usize = 8 * 1024;
+const MAX_TRACKED_CROSS_BUCKETS: usize = 128;
+const MAX_TOOL_JSON_PIECES: usize = 128;
+const CROSS_EDGE_BYTES: usize = 128;
 
 fn tail_bytes_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -3651,24 +3696,105 @@ fn push_bounded_piece(buf: &mut std::collections::VecDeque<String>, piece: &str)
     let capped = tail_bytes_utf8(piece, MAX_CROSS_PIECE_BYTES).to_string();
     buf.push_back(capped);
     let mut total: usize = buf.iter().map(String::len).sum();
-    while buf.len() > MAX_CROSS_PIECES || (buf.len() > 1 && total > MAX_CROSS_PIECE_BYTES) {
+    while buf.len() > MAX_CROSS_PIECES || (buf.len() > 1 && total > MAX_EXTRA_PIECES_TOTAL_BYTES) {
         if let Some(removed) = buf.pop_front() {
             total = total.saturating_sub(removed.len());
         }
     }
 }
 
-/// Scan cross-segment combinations of `segments` in batched `Stage::scan`
-/// passes, returning only findings that cross at least two segments with
-/// distinct keys `K`. Surrounding each sequence with `\n\0\n` isolates
-/// boundaries so leading/trailing benign alphanumeric fields cannot mask word
-/// boundaries (`\b`).
+/// Recursively extract string keys, string values, and long numeric literals
+/// from a parsed JSON value for cross-segment scanning.
+fn collect_json_value_segments(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            if s.len() >= 8 {
+                out.push(s);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_value_segments(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if !k.is_empty() {
+                    out.push(k.clone());
+                }
+                collect_json_value_segments(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Decompose a tool-argument payload (valid JSON, partial/streamed JSON
+/// fragment, or raw `\uXXXX`-escaped string) into decoded string segments so
+/// JSON punctuation (`{"a":"...","b":"..."}`) and escape sequences never hide
+/// cross-segment secret splits.
+fn tool_arg_cross_segments(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        let mut parsed_out = Vec::new();
+        collect_json_value_segments(&val, &mut parsed_out);
+        if !parsed_out.is_empty() {
+            return parsed_out;
+        }
+    }
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut escaped = false;
+    let mut push_piece = |slice: &str| {
+        if slice.is_empty() {
+            return;
+        }
+        let decoded = if slice.contains('\\') {
+            unescape_json_with_map(slice).0
+        } else {
+            slice.to_string()
+        };
+        let is_punct_only = decoded.bytes().all(|b| {
+            b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',')
+        });
+        if !decoded.is_empty() && !is_punct_only {
+            out.push(decoded);
+        }
+    };
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            push_piece(&raw[start..i]);
+            start = i + 1;
+        }
+    }
+    push_piece(&raw[start..]);
+    out
+}
+
+/// Scan cross-segment combinations of `segments` in chunked `Stage::scan`
+/// passes, returning findings that cross at least two segments with distinct
+/// keys `K`. Surrounding each sequence with `\n\0\n` isolates boundaries so
+/// leading/trailing benign alphanumeric fields cannot mask word boundaries.
 ///
-/// Unbounded forward/reverse scans run in their own buffer so large benign
-/// fields cannot starve the bounded combinatorial budget. For `n <= 5`, every
-/// permutation of length `2..=n` is scanned; for larger `n`, forward/reverse
-/// contiguous spans, all ordered pairs, all ordered triples (with bounded
-/// middle segment), and (for `n <= 8`) all ordered 4-tuples are covered.
+/// Each pass owns a dedicated streaming budget so large benign fields or
+/// contiguous sub-slices can never starve ordered pair detection. If the
+/// deduplicated ordered-pair pass itself exceeds its safety ceiling, a
+/// fail-closed `cross_segment_scan_limit_exceeded` finding is returned.
 fn scan_cross_segment_spans<K: PartialEq>(
     stage: &Stage,
     segments: &[(K, &str)],
@@ -3686,144 +3812,161 @@ fn scan_cross_segment_spans<K: PartialEq>(
         return Vec::new();
     }
 
-    const MAX_BOUNDED_BATCH_BYTES: usize = 512 * 1024;
+    const CHUNK_FLUSH_BYTES: usize = 64 * 1024;
+    const MAX_PAIRS_SCAN_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_CONTIG_SCAN_BYTES: usize = 1024 * 1024;
+    const MAX_TRIPLES_SCAN_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_QUADS_SCAN_BYTES: usize = 1024 * 1024;
     const BOUNDARY_SLICE_BYTES: usize = 128;
-    const TRIPLE_SLICE_BYTES: usize = 64;
+    const PAIR_SLICE_BYTES: usize = 96;
+    const TRIPLE_SLICE_BYTES: usize = 48;
     const QUAD_SLICE_BYTES: usize = 32;
     const MAX_MID_BYTES: usize = 512;
     const MAX_TRIPLE_MID_BYTES: usize = 128;
     const MAX_QUAD_MID_BYTES: usize = 64;
 
-    fn append_seq_to(
-        batch: &mut String,
-        ranges: &mut Vec<(usize, usize, usize, usize)>,
-        segs: &[(&impl PartialEq, &str)],
-        seq: &[usize],
-        slice_limit: Option<usize>,
-        max_batch_bytes: Option<usize>,
-    ) -> bool {
-        if seq.len() < 2 {
-            return true;
-        }
-        if let Some(cap) = max_batch_bytes
-            && batch.len() >= cap
-        {
-            return false;
-        }
-        if !batch.is_empty() {
-            batch.push_str("\n\0\n");
-        }
-        let last = seq.len() - 1;
-        for (pos, &m) in seq.iter().enumerate() {
-            let text = segs[m].1;
-            let (piece, local_start) = match slice_limit {
-                Some(limit) if pos == 0 => {
-                    let p = tail_bytes_utf8(text, limit);
-                    (p, text.len() - p.len())
-                }
-                Some(limit) if pos == last => (head_bytes_utf8(text, limit), 0),
-                _ => (text, 0),
-            };
-            let start = batch.len();
-            batch.push_str(piece);
-            let end = batch.len();
-            if end > start {
-                ranges.push((start, end, m, local_start));
-            }
-        }
-        true
+    struct BatchScanner {
+        batch: String,
+        ranges: Vec<(usize, usize, usize)>,
+        total_bytes: usize,
+        max_total_bytes: Option<usize>,
+        budget_exceeded: bool,
+        hits: Vec<(Finding, Mode)>,
     }
 
-    fn scan_batch<K: PartialEq>(
-        stage: &Stage,
-        segs: &[(&K, &str)],
-        batch: &str,
-        ranges: &[(usize, usize, usize, usize)],
-        single_cache: &mut [Option<Vec<(Finding, Mode)>>],
-        hits: &mut Vec<(Finding, Mode)>,
-    ) {
-        if batch.is_empty() {
-            return;
+    impl BatchScanner {
+        fn new(max_total_bytes: Option<usize>) -> Self {
+            Self {
+                batch: String::with_capacity(CHUNK_FLUSH_BYTES.min(8192)),
+                ranges: Vec::new(),
+                total_bytes: 0,
+                max_total_bytes,
+                budget_exceeded: false,
+                hits: Vec::new(),
+            }
         }
-        for (f, mode) in stage.scan(batch) {
-            let start_idx = ranges.partition_point(|&(_, e, _, _)| e <= f.start);
-            let mut first_touched: Option<&K> = None;
-            let mut crosses = false;
-            let mut touched: Vec<(usize, usize, usize)> = Vec::new();
-            for &(s, e, seg_idx, local_start) in &ranges[start_idx..] {
-                if s >= f.end {
-                    break;
-                }
-                if s < f.end && f.start < e {
-                    let loc_s = local_start + f.start.saturating_sub(s);
-                    let loc_e = local_start + (f.end.min(e) - s);
-                    touched.push((seg_idx, loc_s, loc_e));
-                    let k = segs[seg_idx].0;
-                    match first_touched {
-                        None => first_touched = Some(k),
-                        Some(prev) if prev != k => {
-                            crosses = true;
+
+        fn has_blocking_hit(&self) -> bool {
+            self.hits
+                .iter()
+                .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
+        }
+
+        fn flush<K: PartialEq>(&mut self, stage: &Stage, segs: &[(&K, &str)]) {
+            if self.batch.is_empty() {
+                return;
+            }
+            for (f, mode) in stage.scan(&self.batch) {
+                let start_idx = self.ranges.partition_point(|&(_, e, _)| e <= f.start);
+                let mut first_touched: Option<&K> = None;
+                let mut crosses = false;
+                for &(s, e, seg_idx) in &self.ranges[start_idx..] {
+                    if s >= f.end {
+                        break;
+                    }
+                    if s < f.end && f.start < e {
+                        let k = segs[seg_idx].0;
+                        match first_touched {
+                            None => first_touched = Some(k),
+                            Some(prev) if prev != k => {
+                                crosses = true;
+                                break;
+                            }
+                            Some(_) => {}
                         }
-                        Some(_) => {}
                     }
                 }
+                if crosses {
+                    self.hits.push((f, mode));
+                }
             }
-            if !crosses {
-                continue;
+            self.batch.clear();
+            self.ranges.clear();
+        }
+
+        fn push_seq<K: PartialEq>(
+            &mut self,
+            stage: &Stage,
+            segs: &[(&K, &str)],
+            seq: &[usize],
+            slice_limit: Option<usize>,
+        ) -> bool {
+            if self.has_blocking_hit() {
+                return false;
             }
-            // Ignore greedy extensions of a finding that ALREADY matched the
-            // same kind inside one of the touched single segments (e.g. a PEM
-            // block or API key in `content` extending into `id: "c1"`), so
-            // single-segment redaction and prefix preservation are not
-            // overridden by spurious cross-bucket blocks.
-            let already_in_single = touched.iter().any(|&(seg_idx, loc_s, loc_e)| {
-                let sf = single_cache[seg_idx].get_or_insert_with(|| stage.scan(segs[seg_idx].1));
-                sf.iter().any(|(existing, _)| {
-                    existing.kind == f.kind && existing.start < loc_e && loc_s < existing.end
-                })
-            });
-            if !already_in_single {
-                hits.push((f, mode));
+            if seq.len() < 2 {
+                return true;
+            }
+            // Skip sequences whose segments all share the exact same key `K`.
+            let k0 = segs[seq[0]].0;
+            if !seq[1..].iter().any(|&idx| segs[idx].0 != k0) {
+                return true;
+            }
+            if let Some(cap) = self.max_total_bytes
+                && self.total_bytes >= cap
+            {
+                self.budget_exceeded = true;
+                return false;
+            }
+            let before = self.batch.len();
+            if !self.batch.is_empty() {
+                self.batch.push_str("\n\0\n");
+            }
+            let last = seq.len() - 1;
+            for (pos, &m) in seq.iter().enumerate() {
+                let text = segs[m].1;
+                let piece = match slice_limit {
+                    Some(limit) if pos == 0 => tail_bytes_utf8(text, limit),
+                    Some(limit) if pos == last => head_bytes_utf8(text, limit),
+                    _ => text,
+                };
+                let start = self.batch.len();
+                self.batch.push_str(piece);
+                let end = self.batch.len();
+                if end > start {
+                    self.ranges.push((start, end, m));
+                }
+            }
+            self.total_bytes = self
+                .total_bytes
+                .saturating_add(self.batch.len().saturating_sub(before));
+            if self.batch.len() >= CHUNK_FLUSH_BYTES {
+                self.flush(stage, segs);
+                if self.has_blocking_hit() {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    fn dedup_indices<K: PartialEq>(segs: &[(&K, &str)], max_copies: usize) -> Vec<usize> {
+        let mut seen: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(segs.len());
+        for (idx, (k, s)) in segs.iter().enumerate() {
+            let entry = seen.entry(*s).or_default();
+            if entry.len() < max_copies && !entry.iter().any(|&prev| segs[prev].0 == *k) {
+                entry.push(idx);
+                out.push(idx);
             }
         }
+        out
     }
 
     let n = segs.len();
     let forward: Vec<usize> = (0..n).collect();
     let reverse: Vec<usize> = (0..n).rev().collect();
-    let mut single_cache: Vec<Option<Vec<(Finding, Mode)>>> = vec![None; n];
+    let mut hits = Vec::new();
 
     // Pass 1: Unbounded full forward and reverse concatenations in their own
-    // buffer so large multiline secrets (e.g. PEM blocks) are covered without
-    // starving the bounded combinatorial budget below.
-    let mut unbounded_batch = String::new();
-    let mut unbounded_ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
-    append_seq_to(
-        &mut unbounded_batch,
-        &mut unbounded_ranges,
-        &segs,
-        &forward,
-        None,
-        None,
-    );
-    append_seq_to(
-        &mut unbounded_batch,
-        &mut unbounded_ranges,
-        &segs,
-        &reverse,
-        None,
-        None,
-    );
-
-    let mut hits = Vec::new();
-    scan_batch(
-        stage,
-        &segs,
-        &unbounded_batch,
-        &unbounded_ranges,
-        &mut single_cache,
-        &mut hits,
-    );
+    // pass so long multiline secrets (e.g. PEM blocks) are covered without
+    // consuming the bounded combinatorial budgets below.
+    let mut pass1 = BatchScanner::new(None);
+    pass1.push_seq(stage, &segs, &forward, None);
+    pass1.push_seq(stage, &segs, &reverse, None);
+    pass1.flush(stage, &segs);
+    hits.extend(pass1.hits);
     if hits
         .iter()
         .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
@@ -3831,16 +3974,14 @@ fn scan_cross_segment_spans<K: PartialEq>(
         return hits;
     }
 
-    // Pass 2: Bounded combinatorial scans with a dedicated budget.
-    let mut batch = String::new();
-    let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // Pass 2 (n <= 5): Cover every permutation of length 2..=n (at most 320
+    // sequences) so arbitrary BTreeMap key ordering cannot hide non-contiguous
+    // splits across up to 5 sibling fields.
     if n <= 5 {
-        // Cover every permutation of length 2..=n (for n=5: 320 sequences) so
-        // arbitrary JSON BTreeMap key ordering cannot hide non-contiguous
-        // splits across up to 5 sibling fields.
+        let mut perm_scan = BatchScanner::new(None);
         let mut perm: Vec<usize> = Vec::with_capacity(n);
         let mut used = [false; 5];
-        fn visit_perms(
+        fn visit_perms<K: PartialEq>(
             n: usize,
             used: &mut [bool; 5],
             perm: &mut Vec<usize>,
@@ -3856,7 +3997,7 @@ fn scan_cross_segment_spans<K: PartialEq>(
                 if !used[i] {
                     used[i] = true;
                     perm.push(i);
-                    let cont = visit_perms(n, used, perm, f);
+                    let cont = visit_perms::<K>(n, used, perm, f);
                     perm.pop();
                     used[i] = false;
                     if !cont {
@@ -3866,118 +4007,137 @@ fn scan_cross_segment_spans<K: PartialEq>(
             }
             true
         }
-        visit_perms(n, &mut used, &mut perm, &mut |seq| {
-            append_seq_to(
-                &mut batch,
-                &mut ranges,
-                &segs,
-                seq,
-                Some(BOUNDARY_SLICE_BYTES),
-                Some(MAX_BOUNDED_BATCH_BYTES),
-            )
+        visit_perms::<K>(n, &mut used, &mut perm, &mut |seq| {
+            perm_scan.push_seq(stage, &segs, seq, Some(BOUNDARY_SLICE_BYTES))
         });
-    } else {
-        for order in [&forward, &reverse] {
-            'outer: for i in 0..n {
-                let mut mid_bytes = 0usize;
-                for j in (i + 1)..n {
-                    if i == 0 && j == n - 1 {
-                        continue;
-                    }
-                    if j > i + 1 {
-                        mid_bytes = mid_bytes.saturating_add(segs[order[j - 1]].1.len());
-                        if mid_bytes > MAX_MID_BYTES {
-                            break;
-                        }
-                    }
-                    if !append_seq_to(
-                        &mut batch,
-                        &mut ranges,
-                        &segs,
-                        &order[i..=j],
-                        Some(BOUNDARY_SLICE_BYTES),
-                        Some(MAX_BOUNDED_BATCH_BYTES),
-                    ) {
-                        break 'outer;
-                    }
-                }
+        perm_scan.flush(stage, &segs);
+        hits.extend(perm_scan.hits);
+        return hits;
+    }
+
+    // Pass 3 (n > 5): All ordered pairs FIRST with a dedicated 4 MiB streaming
+    // budget over deduplicated segments (up to 2 distinct-key copies per unique
+    // string), failing closed if the pair budget itself is exhausted.
+    let pair_idxs = dedup_indices(&segs, 2);
+    let mut pair_scan = BatchScanner::new(Some(MAX_PAIRS_SCAN_BYTES));
+    'pairs: for &i in &pair_idxs {
+        for &j in &pair_idxs {
+            if i == j {
+                continue;
+            }
+            if !pair_scan.push_seq(stage, &segs, &[i, j], Some(PAIR_SLICE_BYTES)) {
+                break 'pairs;
             }
         }
-        // Cover arbitrary 2-field splits in any order.
-        'pairs: for i in 0..n {
-            for j in 0..n {
-                if i == j {
+    }
+    pair_scan.flush(stage, &segs);
+    let pair_budget_exceeded = pair_scan.budget_exceeded;
+    hits.extend(pair_scan.hits);
+    if hits
+        .iter()
+        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
+    {
+        return hits;
+    }
+    if pair_budget_exceeded {
+        hits.push((
+            Finding {
+                start: 0,
+                end: 0,
+                kind: "cross_segment_scan_limit_exceeded".to_string(),
+                class: Class::Secret,
+            },
+            Mode::Block,
+        ));
+        return hits;
+    }
+
+    // Pass 4: Contiguous forward and reverse sub-slices of length >= 3
+    // (length 2 pairs were already exhaustively covered in Pass 3).
+    let mut contig_scan = BatchScanner::new(Some(MAX_CONTIG_SCAN_BYTES));
+    for order in [&forward, &reverse] {
+        'outer: for i in 0..n {
+            let mut mid_bytes = 0usize;
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
                     continue;
                 }
-                if !append_seq_to(
-                    &mut batch,
-                    &mut ranges,
-                    &segs,
-                    &[i, j],
-                    Some(BOUNDARY_SLICE_BYTES),
-                    Some(MAX_BOUNDED_BATCH_BYTES),
-                ) {
-                    break 'pairs;
+                mid_bytes = mid_bytes.saturating_add(segs[order[j - 1]].1.len());
+                if mid_bytes > MAX_MID_BYTES {
+                    break;
                 }
-            }
-        }
-        // Cover non-contiguous 3-field splits `[i, j, k]` separated by benign
-        // fields sorted in between (e.g. `annotations` + `content` + `refusal`).
-        'triples: for i in 0..n {
-            for j in 0..n {
-                if j == i || segs[j].1.len() > MAX_TRIPLE_MID_BYTES {
-                    continue;
-                }
-                for k in 0..n {
-                    if k == i || k == j {
-                        continue;
-                    }
-                    if !append_seq_to(
-                        &mut batch,
-                        &mut ranges,
-                        &segs,
-                        &[i, j, k],
-                        Some(TRIPLE_SLICE_BYTES),
-                        Some(MAX_BOUNDED_BATCH_BYTES),
-                    ) {
-                        break 'triples;
-                    }
-                }
-            }
-        }
-        // Cover non-contiguous 4-field splits for moderate field counts.
-        if n <= 8 {
-            'quads: for a in 0..n {
-                for b in 0..n {
-                    if b == a || segs[b].1.len() > MAX_QUAD_MID_BYTES {
-                        continue;
-                    }
-                    for c in 0..n {
-                        if c == a || c == b || segs[c].1.len() > MAX_QUAD_MID_BYTES {
-                            continue;
-                        }
-                        for d in 0..n {
-                            if d == a || d == b || d == c {
-                                continue;
-                            }
-                            if !append_seq_to(
-                                &mut batch,
-                                &mut ranges,
-                                &segs,
-                                &[a, b, c, d],
-                                Some(QUAD_SLICE_BYTES),
-                                Some(MAX_BOUNDED_BATCH_BYTES),
-                            ) {
-                                break 'quads;
-                            }
-                        }
-                    }
+                if !contig_scan.push_seq(stage, &segs, &order[i..=j], Some(BOUNDARY_SLICE_BYTES)) {
+                    break 'outer;
                 }
             }
         }
     }
+    contig_scan.flush(stage, &segs);
+    hits.extend(contig_scan.hits);
+    if hits
+        .iter()
+        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
+    {
+        return hits;
+    }
 
-    scan_batch(stage, &segs, &batch, &ranges, &mut single_cache, &mut hits);
+    // Pass 5: Non-contiguous 3-field splits `[i, j, k]` over deduplicated
+    // segments (up to 3 distinct-key copies per unique string).
+    let triple_idxs = dedup_indices(&segs, 3);
+    let mut triple_scan = BatchScanner::new(Some(MAX_TRIPLES_SCAN_BYTES));
+    'triples: for &i in &triple_idxs {
+        for &j in &triple_idxs {
+            if j == i || segs[j].1.len() > MAX_TRIPLE_MID_BYTES {
+                continue;
+            }
+            for &k in &triple_idxs {
+                if k == i || k == j {
+                    continue;
+                }
+                if !triple_scan.push_seq(stage, &segs, &[i, j, k], Some(TRIPLE_SLICE_BYTES)) {
+                    break 'triples;
+                }
+            }
+        }
+    }
+    triple_scan.flush(stage, &segs);
+    hits.extend(triple_scan.hits);
+    if hits
+        .iter()
+        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
+    {
+        return hits;
+    }
+
+    // Pass 6: Non-contiguous 4-field splits for moderate deduplicated counts.
+    let quad_idxs = dedup_indices(&segs, 4);
+    if quad_idxs.len() <= 8 {
+        let mut quad_scan = BatchScanner::new(Some(MAX_QUADS_SCAN_BYTES));
+        'quads: for &a in &quad_idxs {
+            for &b in &quad_idxs {
+                if b == a || segs[b].1.len() > MAX_QUAD_MID_BYTES {
+                    continue;
+                }
+                for &c in &quad_idxs {
+                    if c == a || c == b || segs[c].1.len() > MAX_QUAD_MID_BYTES {
+                        continue;
+                    }
+                    for &d in &quad_idxs {
+                        if d == a || d == b || d == c {
+                            continue;
+                        }
+                        if !quad_scan.push_seq(stage, &segs, &[a, b, c, d], Some(QUAD_SLICE_BYTES))
+                        {
+                            break 'quads;
+                        }
+                    }
+                }
+            }
+        }
+        quad_scan.flush(stage, &segs);
+        hits.extend(quad_scan.hits);
+    }
+
     hits
 }
 
@@ -3997,6 +4157,10 @@ impl StreamFilter {
     /// its value into `self.released` for Content Safety. Returns `false` if
     /// output guardrails matched a Block/Redact finding (failing closed).
     pub(crate) fn inspect_sse_control_line(&mut self, field: &str, value: &str) -> bool {
+        if self.flushed {
+            self.fail_closed("post_done_stream_chunk");
+            return false;
+        }
         let mut safe = true;
         let tail = self.sse_control_tails.entry(field.to_string()).or_default();
         tail.push_str(value);
@@ -4312,23 +4476,53 @@ impl StreamFilter {
                 }
             }
         }
-        if !text.is_empty()
-            && (!self.cross_bucket_pieces.is_empty() || !self.pinned_meta.is_empty())
-        {
-            let mut segs: Vec<((u64, String), &str)> =
-                Vec::with_capacity(self.pinned_meta.len() + self.cross_bucket_pieces.len() + 1);
+        if !text.is_empty() {
+            // Decompose tool-argument payloads (unescaped + JSON string pieces)
+            // so JSON punctuation or `\uXXXX` escapes cannot hide intra-tool or
+            // cross-bucket/cross-metadata splits.
+            let tool_pieces: Vec<String> = if is_tool_arg {
+                tool_arg_cross_segments(&text)
+            } else {
+                Vec::new()
+            };
+            let decoded_text = if is_tool_arg && text.contains('\\') {
+                unescape_json_with_map(&text).0
+            } else {
+                text.clone()
+            };
+
+            let mut segs: Vec<((u64, String), &str)> = Vec::new();
             for (k, v) in &self.pinned_meta {
                 if !v.is_empty() {
                     segs.push(((u64::MAX, format!("meta:{k}")), v.as_str()));
                 }
             }
-            for (pk, pv) in &self.cross_bucket_pieces {
-                if pk != &key && !pv.is_empty() {
-                    segs.push((pk.clone(), pv.as_str()));
+            for (pk, edge) in &self.cross_bucket_edges {
+                if pk != &key {
+                    if !edge.tail.is_empty() {
+                        segs.push((pk.clone(), edge.tail.as_str()));
+                    }
+                    if !edge.head.is_empty() && edge.head != edge.tail {
+                        segs.push((pk.clone(), edge.head.as_str()));
+                    }
                 }
             }
-            if !segs.is_empty() {
-                segs.push((key.clone(), text.as_str()));
+            for (pk, sub_id, pv) in &self.tool_json_pieces {
+                if !pv.is_empty() {
+                    segs.push(((pk.0, format!("{}#j{sub_id}", pk.1)), pv.as_str()));
+                }
+            }
+            if is_tool_arg && !tool_pieces.is_empty() {
+                for (sub_i, piece) in tool_pieces.iter().enumerate() {
+                    segs.push(((index, format!("{name}#rel{sub_i}")), piece.as_str()));
+                }
+                if !decoded_text.is_empty() && !tool_pieces.iter().any(|p| p == &decoded_text) {
+                    segs.push((key.clone(), decoded_text.as_str()));
+                }
+            } else if !decoded_text.is_empty() {
+                segs.push((key.clone(), decoded_text.as_str()));
+            }
+            if segs.len() >= 2 {
                 for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
                     match mode {
                         Mode::Block | Mode::Redact => {
@@ -4342,6 +4536,9 @@ impl StreamFilter {
                     }
                 }
             }
+            if !self.record_cross_bucket_edge(key.clone(), &decoded_text, &tool_pieces) {
+                return String::new();
+            }
         }
         if !rest.is_empty() && !self.stopped {
             self.pending.insert(key.clone(), rest.to_string());
@@ -4353,32 +4550,105 @@ impl StreamFilter {
                 self.released.push('\n');
             }
             self.released.push_str(&text);
-            self.push_cross_bucket_piece(key, &text);
         }
         text
     }
 
-    fn push_cross_bucket_piece(&mut self, key: (u64, String), text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some((last_key, last_text)) = self.cross_bucket_pieces.back_mut()
-            && *last_key == key
-        {
-            last_text.push_str(text);
-            trim_rolling_tail(last_text, CROSS_CHUNK_TAIL_CHARS);
-            return;
-        }
-        let capped = tail_bytes_utf8(text, MAX_CROSS_PIECE_BYTES).to_string();
-        self.cross_bucket_pieces.push_back((key, capped));
-        let mut total: usize = self.cross_bucket_pieces.iter().map(|(_, s)| s.len()).sum();
-        while self.cross_bucket_pieces.len() > MAX_CROSS_BUCKET_PIECES
-            || (self.cross_bucket_pieces.len() > 1 && total > CROSS_CHUNK_TAIL_CHARS * 2)
-        {
-            if let Some((_, removed)) = self.cross_bucket_pieces.pop_front() {
-                total = total.saturating_sub(removed.len());
+    fn record_cross_bucket_edge(
+        &mut self,
+        key: (u64, String),
+        decoded_text: &str,
+        tool_pieces: &[String],
+    ) -> bool {
+        if !decoded_text.is_empty() {
+            if let Some(edge) = self.cross_bucket_edges.get_mut(&key) {
+                if edge.head.len() < CROSS_EDGE_BYTES {
+                    edge.head.push_str(decoded_text);
+                    let capped_head = head_bytes_utf8(&edge.head, CROSS_EDGE_BYTES).to_string();
+                    edge.head = capped_head;
+                }
+                edge.tail.push_str(decoded_text);
+                let capped_tail = tail_bytes_utf8(&edge.tail, CROSS_EDGE_BYTES).to_string();
+                edge.tail = capped_tail;
+            } else {
+                if self.cross_bucket_edges.len() >= MAX_TRACKED_CROSS_BUCKETS {
+                    self.stopped = true;
+                    self.cross_bucket_blocked = true;
+                    self.report.add(Mode::Block, "too_many_stream_buckets");
+                    return false;
+                }
+                self.cross_bucket_edges.insert(
+                    key.clone(),
+                    BucketEdge {
+                        head: head_bytes_utf8(decoded_text, CROSS_EDGE_BYTES).to_string(),
+                        tail: tail_bytes_utf8(decoded_text, CROSS_EDGE_BYTES).to_string(),
+                    },
+                );
             }
         }
+        for piece in tool_pieces {
+            if piece.is_empty() {
+                continue;
+            }
+            let capped = tail_bytes_utf8(piece, CROSS_EDGE_BYTES).to_string();
+            let already = self
+                .tool_json_pieces
+                .iter()
+                .any(|(pk, _, prev)| pk == &key && prev == &capped);
+            if already {
+                continue;
+            }
+            if self.tool_json_pieces.len() >= MAX_TOOL_JSON_PIECES {
+                self.stopped = true;
+                self.cross_bucket_blocked = true;
+                self.report.add(Mode::Block, "too_many_tool_json_segments");
+                return false;
+            }
+            let sub_idx = self.tool_json_pieces.len();
+            self.tool_json_pieces.push((key.clone(), sub_idx, capped));
+        }
+        true
+    }
+
+    fn check_pinned_meta(&mut self) -> bool {
+        if self.pinned_meta.is_empty() {
+            return true;
+        }
+        let mut segs: Vec<((u64, String), &str)> = Vec::new();
+        for (k, v) in &self.pinned_meta {
+            if !v.is_empty() {
+                segs.push(((u64::MAX, format!("meta:{k}")), v.as_str()));
+            }
+        }
+        for (pk, edge) in &self.cross_bucket_edges {
+            if !edge.tail.is_empty() {
+                segs.push((pk.clone(), edge.tail.as_str()));
+            }
+            if !edge.head.is_empty() && edge.head != edge.tail {
+                segs.push((pk.clone(), edge.head.as_str()));
+            }
+        }
+        for (pk, sub_id, pv) in &self.tool_json_pieces {
+            if !pv.is_empty() {
+                segs.push(((pk.0, format!("{}#j{sub_id}", pk.1)), pv.as_str()));
+            }
+        }
+        if segs.len() < 2 {
+            return true;
+        }
+        for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
+            match mode {
+                Mode::Block | Mode::Redact => {
+                    self.stopped = true;
+                    self.cross_bucket_blocked = true;
+                    self.report.add(Mode::Block, &f.kind);
+                    return false;
+                }
+                Mode::Log => self.report.add(Mode::Log, &f.kind),
+                Mode::Off => {}
+            }
+        }
+        true
     }
 
     fn record_bucket_order(&mut self, key: (u64, String)) {
@@ -4399,7 +4669,15 @@ impl StreamFilter {
 
     fn scan_ordered_buckets(&mut self, ordered: &[(u64, String)]) -> bool {
         let mut owned: Vec<((u64, String), String)> = Vec::new();
-        for (pk, pv) in &self.cross_bucket_pieces {
+        for (pk, edge) in &self.cross_bucket_edges {
+            if !edge.tail.is_empty() {
+                owned.push((pk.clone(), edge.tail.clone()));
+            }
+            if !edge.head.is_empty() && edge.head != edge.tail {
+                owned.push((pk.clone(), edge.head.clone()));
+            }
+        }
+        for (pk, _, pv) in &self.tool_json_pieces {
             if !pv.is_empty() {
                 owned.push((pk.clone(), pv.clone()));
             }
@@ -4411,13 +4689,26 @@ impl StreamFilter {
             if val.is_empty() {
                 continue;
             }
-            let text = if is_tool_arg_name(&key.1) && val.contains('\\') {
-                unescape_json_with_map(val).0
+            if is_tool_arg_name(&key.1) {
+                let pieces = tool_arg_cross_segments(val);
+                if pieces.is_empty() {
+                    let decoded = if val.contains('\\') {
+                        unescape_json_with_map(val).0
+                    } else {
+                        val.clone()
+                    };
+                    if !decoded.is_empty() {
+                        owned.push((key.clone(), decoded));
+                    }
+                } else {
+                    for piece in pieces {
+                        if !piece.is_empty() {
+                            owned.push((key.clone(), piece));
+                        }
+                    }
+                }
             } else {
-                val.clone()
-            };
-            if !text.is_empty() {
-                owned.push((key.clone(), text));
+                owned.push((key.clone(), val.clone()));
             }
         }
         let segs: Vec<((u64, String), &str)> =
@@ -4607,6 +4898,10 @@ impl StreamFilter {
         if self.stopped {
             return false;
         }
+        if self.flushed {
+            self.fail_closed("post_done_stream_chunk");
+            return false;
+        }
         self.cross_bucket_blocked = false;
         drop_top_level_logprobs(json);
 
@@ -4686,6 +4981,9 @@ impl StreamFilter {
             self.fail_closed("non_array_choices");
             return false;
         }
+        if !self.check_pinned_meta() {
+            return false;
+        }
         if !extra_sink.text.is_empty() {
             if !self.released.is_empty() {
                 self.released.push('\n');
@@ -4700,6 +4998,7 @@ impl StreamFilter {
             return true; // usage chunk
         }
         let chat = self.chat;
+        let mut released_in_chunk = 0usize;
         for choice in choices.iter_mut() {
             drop_logprobs(choice);
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
@@ -4810,6 +5109,14 @@ impl StreamFilter {
                     continue;
                 }
                 let text = self.release(index, &name, finished);
+                if self.stopped && released_in_chunk > 0 {
+                    // Another bucket or choice already wrote text into this
+                    // chunk before a sibling bucket blocked: wipe every bucket
+                    // in the chunk rather than leaking a split suffix.
+                    self.cross_bucket_blocked = true;
+                } else if !text.is_empty() {
+                    released_in_chunk += 1;
+                }
                 if !present.contains(&name) && text.is_empty() {
                     continue;
                 }
@@ -4866,7 +5173,11 @@ impl StreamFilter {
 
     /// Text still held back when the stream ends without finish reasons.
     pub fn flush(&mut self) -> Option<Value> {
-        if self.stopped || self.pending.is_empty() {
+        if self.stopped {
+            return None;
+        }
+        self.flushed = true;
+        if self.pending.is_empty() {
             return None;
         }
         self.cross_bucket_blocked = false;
@@ -4887,6 +5198,7 @@ impl StreamFilter {
             if !choice_indices.contains(index) {
                 choice_indices.push(*index);
             }
+            self.finished_choices.insert(*index);
         }
         let mut choices: BTreeMap<u64, Value> = BTreeMap::new();
         if !self.check_cross_bucket() {
@@ -4901,11 +5213,17 @@ impl StreamFilter {
             choices.insert(index, blocked);
         }
         if !self.stopped {
+            let mut released_in_flush = 0usize;
             for (index, name) in keys {
                 if self.stopped {
                     break;
                 }
                 let text = self.release(index, &name, true);
+                if self.stopped && released_in_flush > 0 {
+                    self.cross_bucket_blocked = true;
+                } else if !text.is_empty() {
+                    released_in_flush += 1;
+                }
                 let choice = choices.entry(index).or_insert_with(|| {
                     if chat {
                         serde_json::json!({"index": index, "delta": {}, "finish_reason": null})

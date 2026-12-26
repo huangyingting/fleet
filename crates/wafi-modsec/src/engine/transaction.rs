@@ -33,9 +33,8 @@ use crate::variables::{
     RuleContext, TransactionVars, TxCollection, VariableResolver, CAPTURE_KEYS,
 };
 
-fn is_media_type_char(b: u8) -> bool {
-    b == b'/'
-        || b.is_ascii_alphanumeric()
+fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
         || matches!(
             b,
             b'!' | b'#'
@@ -55,25 +54,74 @@ fn is_media_type_char(b: u8) -> bool {
         )
 }
 
-/// Extract the trimmed, lowercased leading media-type token (`type/subtype`
-/// stopping at the first non-tchar outside `/`, such as `;`, `,`, `"`, `(`, or
-/// whitespace) from a `Content-Type` header value so malformed headers like
-/// `application/xml ";charset=utf-7;"`, `application/xml(x); charset=utf-7`, or
-/// `application/json, text/plain` still route to the corresponding processor
-/// (where strict parameter validation fails closed) rather than falling through.
-fn media_type_essence(ct: &str) -> String {
-    let trimmed = ct.trim_start();
-    let end = trimmed
-        .bytes()
-        .position(|b| !is_media_type_char(b))
-        .unwrap_or(trimmed.len());
-    trimmed[..end].to_ascii_lowercase()
+/// Skip RFC 2045 CFWS (linear whitespace and possibly nested `(...)` comments
+/// with backslash escapes) starting at `i`. Returns the next byte offset.
+fn skip_rfc2045_cfws(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'(' {
+            let mut depth = 1usize;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() && depth > 0 {
+                if esc {
+                    esc = false;
+                } else {
+                    match bytes[i] {
+                        b'\\' => esc = true,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    i
 }
 
-/// Split a `Content-Type` header value on unquoted commas (RFC 9110 §5.3 header
-/// folding) so reverse-order folded headers such as
-/// `text/plain, application/json` or `text/plain, application/xml; charset=utf-7`
-/// are still dispatched to their structured body processors.
+/// Extract the trimmed, lowercased leading media-type token (`type/subtype`,
+/// tolerating RFC 2045 comments and whitespace before `type` and around `/`,
+/// and stopping at the first non-tchar after `subtype`) from a `Content-Type`
+/// header value so malformed headers like `application/xml ";charset=utf-7;"`,
+/// `(x)application/xml; charset=utf-7`, `application(x)/xml; charset=utf-7`,
+/// `application / xml; charset=utf-7`, or `application/json, text/plain` still
+/// route to the corresponding processor (where strict RFC 9110 validation fails
+/// closed) rather than falling through.
+fn media_type_essence(ct: &str) -> String {
+    let bytes = ct.as_bytes();
+    let mut i = skip_rfc2045_cfws(bytes, 0);
+    let type_start = i;
+    while i < bytes.len() && is_rfc9110_tchar(bytes[i]) {
+        i += 1;
+    }
+    let ty = &ct[type_start..i];
+    if ty.is_empty() {
+        return String::new();
+    }
+    let after_type = skip_rfc2045_cfws(bytes, i);
+    if after_type < bytes.len() && bytes[after_type] == b'/' {
+        let sub_start = skip_rfc2045_cfws(bytes, after_type + 1);
+        let mut sub_end = sub_start;
+        while sub_end < bytes.len() && is_rfc9110_tchar(bytes[sub_end]) {
+            sub_end += 1;
+        }
+        let sub = &ct[sub_start..sub_end];
+        let mut out = String::with_capacity(ty.len() + 1 + sub.len());
+        out.push_str(&ty.to_ascii_lowercase());
+        out.push('/');
+        out.push_str(&sub.to_ascii_lowercase());
+        out
+    } else {
+        ty.to_ascii_lowercase()
+    }
+}
+
 /// Whether `text` starts with a media type, `type/subtype` (both parts
 /// present).
 fn is_media_type(text: &str) -> bool {
@@ -82,7 +130,16 @@ fn is_media_type(text: &str) -> bool {
         .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty())
 }
 
-fn split_unquoted_commas(value: &str) -> Vec<&str> {
+/// Split a `Content-Type` header value on unquoted commas (RFC 9110 §5.3 header
+/// folding) so reverse-order folded headers such as
+/// `text/plain, application/json` or `text/plain, application/xml; charset=utf-7`
+/// are still dispatched to their structured body processors.
+///
+/// Returns `(parts, malformed_quotes)`. If an unclosed `"` or trailing
+/// backslash escape remains at EOF (e.g. `text/plain; x="a, application/json`),
+/// `malformed_quotes` is `true` and the unclosed tail is ALSO split on raw
+/// commas so a broken quote can never hide a folded media type.
+fn split_unquoted_commas(value: &str) -> (Vec<&str>, bool) {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut escaped = false;
@@ -102,13 +159,42 @@ fn split_unquoted_commas(value: &str) -> Vec<&str> {
             _ => {}
         }
     }
-    parts.push(&value[start..]);
-    parts
+    let malformed = in_quotes || escaped;
+    if malformed {
+        for piece in value[start..].split(',') {
+            parts.push(piece);
+        }
+    } else {
+        parts.push(&value[start..]);
+    }
+    (parts, malformed)
 }
 
-/// Returns `true` if a `Content-Type` header contains an unquoted comma
-/// (indicating RFC 9110 §5.3 header folding of multiple Content-Type values).
-fn has_unquoted_comma(value: &str) -> bool {
+/// Returns `true` if the leading media-type prefix before `;` is not strict
+/// RFC 9110 `token/token` (e.g. RFC 2045 comments `(x)application/xml`,
+/// whitespace around `/`, or stray quotes before `;`).
+fn has_malformed_media_type_prefix(value: &str) -> bool {
+    let media_part = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches([' ', '\t']);
+    match media_part.split_once('/') {
+        Some((ty, sub)) => {
+            ty.is_empty()
+                || sub.is_empty()
+                || !ty.bytes().all(is_rfc9110_tchar)
+                || !sub.bytes().all(is_rfc9110_tchar)
+        }
+        None => true,
+    }
+}
+
+/// Returns `true` if a response `Content-Type` header contains an unquoted
+/// comma, unclosed quote, trailing backslash escape, or a non-RFC-9110 leading
+/// media type (such as `(x)text/html` or `text / html`), so Phase 4 fails
+/// closed and inspects the response body.
+fn has_ambiguous_or_malformed_response_content_type(value: &str) -> bool {
     let mut in_quotes = false;
     let mut escaped = false;
     for b in value.bytes() {
@@ -123,32 +209,32 @@ fn has_unquoted_comma(value: &str) -> bool {
             _ => {}
         }
     }
-    false
+    in_quotes || escaped || has_malformed_media_type_prefix(value)
 }
 
-/// Whether `Content-Type` starts with `multipart/form-data`, as v3 decides
-/// it (`Transaction::addRequestHeader`: a case-insensitive prefix compare).
-/// Whatever follows, malformed headers such as `multipart/form-data
-/// boundary=XyZ` or `multipart/form-data, boundary=XyZ` reach the multipart
-/// parser and raise `MULTIPART_STRICT_ERROR`; parameter spoofing such as
-/// `application/json; note=multipart/form-data` does not start so.
+/// Whether `Content-Type` denotes `multipart/form-data`, matching both the v3
+/// case-insensitive prefix compare (`Transaction::addRequestHeader`) and
+/// RFC 2045 CFWS variants (`(x)multipart/form-data`, `multipart / form-data`)
+/// so malformed headers reach the multipart parser and raise
+/// `MULTIPART_STRICT_ERROR` rather than falling through.
 fn is_multipart_content_type(ct: &str) -> bool {
     const MIME: &str = "multipart/form-data";
     let trimmed = ct.trim_start();
     trimmed
         .get(..MIME.len())
         .is_some_and(|p| p.eq_ignore_ascii_case(MIME))
+        || media_type_essence(ct) == MIME
 }
 
-/// Whether `Content-Type` starts with `application/x-www-form-urlencoded`,
-/// as v3 decides it (a case-insensitive prefix compare, like multipart's):
-/// `application/x-www-form-urlencoded, x` is a form, which backends such as
-/// PHP read as one too, so `SecRequestBodyNoFilesLimit` applies to it.
+/// Whether `Content-Type` denotes `application/x-www-form-urlencoded`,
+/// matching both the v3 prefix compare and RFC 2045 CFWS variants so
+/// `SecRequestBodyNoFilesLimit` applies to them.
 pub(crate) fn is_urlencoded_content_type(ct: &str) -> bool {
     const MIME: &str = "application/x-www-form-urlencoded";
     ct.trim_start()
         .get(..MIME.len())
         .is_some_and(|p| p.eq_ignore_ascii_case(MIME))
+        || media_type_essence(ct) == MIME
 }
 
 /// Whether a lowercased Content-Type denotes a JSON body.
@@ -575,7 +661,7 @@ impl Transaction {
             let all_cts = self.request.headers.values("content-type");
             let ct_parts: Vec<&str> = all_cts
                 .iter()
-                .flat_map(|ct| split_unquoted_commas(ct))
+                .flat_map(|ct| split_unquoted_commas(ct).0)
                 .collect();
             if ct_parts.iter().any(|p| is_multipart_content_type(p)) {
                 self.request.body_processor = "MULTIPART".to_string();
@@ -599,22 +685,23 @@ impl Transaction {
 
         let all_cts: Vec<String> = self.request.headers.values("content-type").to_vec();
         let content_type = all_cts.first().cloned();
-        let ct_parts: Vec<&str> = all_cts
-            .iter()
-            .flat_map(|ct| split_unquoted_commas(ct))
-            .collect();
-        // Ambiguous: several Content-Type headers, or one folding a second
-        // media type in after a comma. A comma inside a parameter, an
-        // unquoted multipart boundary's (RFC 2046 allows it there), is not
-        // folding: the multipart parser flags its quoting, and v3 reports no
-        // request body error for it.
-        let has_ambiguous_ct = all_cts.len() > 1
-            || all_cts.iter().any(|ct| {
-                split_unquoted_commas(ct)
-                    .iter()
-                    .skip(1)
-                    .any(|p| is_media_type(p))
-            });
+        let mut ct_parts: Vec<&str> = Vec::new();
+        let mut has_malformed_quotes = false;
+        let mut has_folded_media_type = false;
+        for ct in &all_cts {
+            let (parts, malformed) = split_unquoted_commas(ct);
+            has_malformed_quotes |= malformed;
+            has_folded_media_type |= parts.iter().skip(1).any(|p| is_media_type(p));
+            ct_parts.extend(parts);
+        }
+        let has_malformed_media_prefix =
+            all_cts.iter().any(|ct| has_malformed_media_type_prefix(ct));
+        // Ambiguous: several Content-Type headers, unclosed quotes, or one
+        // folding a second media type in after a comma. A comma inside a
+        // parameter, such as an unquoted multipart boundary (RFC 2046 allows
+        // it there), is not folding: the multipart parser flags its quoting,
+        // and v3 reports no request body error for it.
+        let has_ambiguous_ct = all_cts.len() > 1 || has_folded_media_type || has_malformed_quotes;
 
         // ctl:requestBodyAccess=Off, typically set in phase 1, suppresses body
         // parsing entirely. Phase 2 rules still run; they just find no ARGS_POST
@@ -656,15 +743,15 @@ impl Transaction {
             // One header: the parser gets all of it, so a comma in an
             // unquoted boundary is its to flag (MULTIPART_INVALID_QUOTING,
             // as v3); the comma still makes the body an error below.
-            let mp_ct = if all_cts.len() == 1 {
+            let mp_ct = if all_cts.len() == 1 && !has_ambiguous_ct {
                 content_type.as_deref()
             } else {
                 Some(mp_part.trim())
             };
             self.process_multipart_body(mp_ct);
-            if has_ambiguous_ct {
+            if has_ambiguous_ct || has_malformed_media_prefix {
                 self.request.body_error.get_or_insert_with(|| {
-                    "Multipart parsing error: ambiguous or comma-folded Content-Type header."
+                    "Multipart parsing error: ambiguous or malformed Content-Type header."
                         .to_string()
                 });
                 if let Some(flags) = self.request.multipart.as_mut() {
@@ -689,12 +776,17 @@ impl Transaction {
         } else if ct_parts.iter().any(|p| is_urlencoded_content_type(p)) {
             self.request.parse_form_body_with_limit(true);
             self.request.body_processor = "URLENCODED".to_string();
+            if has_malformed_quotes && !self.request.body.is_empty() {
+                self.request.body_error.get_or_insert_with(|| {
+                    "Request body error: malformed Content-Type header.".to_string()
+                });
+            }
         } else {
             self.request.body_processor.clear();
             self.request.parse_form_body_with_limit(false);
-            if all_cts.len() > 1 && !self.request.body.is_empty() {
+            if (has_ambiguous_ct || has_malformed_media_prefix) && !self.request.body.is_empty() {
                 self.request.body_error.get_or_insert_with(|| {
-                    "Request body error: multiple Content-Type headers.".to_string()
+                    "Request body error: ambiguous or malformed Content-Type header.".to_string()
                 });
             }
         }
@@ -826,7 +918,7 @@ impl Transaction {
             || self.response.has_invalid_content_type
             || self.response.content_types.len() > 1
             || self.response.content_types.iter().any(|ct| {
-                if has_unquoted_comma(ct) {
+                if has_ambiguous_or_malformed_response_content_type(ct) {
                     return true;
                 }
                 let media = media_type_essence(ct);
@@ -837,13 +929,14 @@ impl Transaction {
             })
             || (self.response.content_types.is_empty()
                 && !self.response.content_type.is_empty()
-                && (has_unquoted_comma(&self.response.content_type) || {
-                    let media = media_type_essence(&self.response.content_type);
-                    config
-                        .response_mime_types
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&media))
-                }));
+                && (has_ambiguous_or_malformed_response_content_type(&self.response.content_type)
+                    || {
+                        let media = media_type_essence(&self.response.content_type);
+                        config
+                            .response_mime_types
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(&media))
+                    }));
         config.response_access && mime_allowed
     }
 

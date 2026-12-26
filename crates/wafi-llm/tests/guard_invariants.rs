@@ -1693,3 +1693,440 @@ async fn pass19_stream_finish_closure_budget_isolation_and_unified_cross_segment
         assert!(filter.stopped);
     }
 }
+
+#[tokio::test]
+async fn pass20_cross_segment_budget_tool_json_done_finalization_and_no_eviction_invariants() {
+    let guard = compile_guard(
+        r#"
+        output = { pii = "redact", secrets = "block" }
+        "#,
+    );
+    let imds = wafi_http::client::Client::new();
+
+    // 1. Alert 1: Unrelated `extra_blocked = true` must NOT skip cross-scanning
+    //    surviving top-level `id`/`model`/`system_fingerprint` against each
+    //    other or against `choices`.
+    for (label, resp_in) in [
+        (
+            "decoy extra_blocked + id/choice split",
+            json!({
+                "id": "AKIAIOSFOD",
+                "model": "gpt-4o",
+                "extra_decoy": "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "NN7EXAMPLE"},
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "decoy extra_blocked + id/model split",
+            json!({
+                "id": "AKIAIOSFOD",
+                "model": "NN7EXAMPLE",
+                "extra_decoy": "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+    ] {
+        let mut resp = resp_in;
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        let s = resp.to_string();
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "Alert 1 missed ({label}): {report:?}"
+        );
+        assert!(
+            !s.contains("NN7EXAMPLE") && !s.contains("AKIAIOSFOD"),
+            "Alert 1 leaked surviving metadata/content ({label}): {s}"
+        );
+    }
+
+    // 2. Alert 2: Streaming `pinned_meta` (`id`/`model`/`system_fingerprint`)
+    //    must be cross-scanned even when `choices: []`, usage-only chunks, or
+    //    deltas stay below HOLD.
+    for (label, chunks) in [
+        (
+            "choices empty id+model split",
+            vec![json!({
+                "id": "AKIAIOSFOD",
+                "model": "NN7EXAMPLE",
+                "choices": []
+            })],
+        ),
+        (
+            "usage-only chunk after content",
+            vec![
+                json!({
+                    "id": "chatcmpl-1",
+                    "choices": [{"index": 0, "delta": {"content": "AKIAIOSFOD"}, "finish_reason": "stop"}]
+                }),
+                json!({
+                    "id": "chatcmpl-1",
+                    "system_fingerprint": "NN7EXAMPLE",
+                    "choices": [],
+                    "usage": {"total_tokens": 5}
+                }),
+            ],
+        ),
+        (
+            "held delta below HOLD with id+model split",
+            vec![json!({
+                "id": "AKIAIOSFOD",
+                "model": "NN7EXAMPLE",
+                "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]
+            })],
+        ),
+    ] {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut emitted = String::new();
+        for mut c in chunks {
+            if filter.chunk(&mut c) {
+                emitted.push_str(&c.to_string());
+            }
+        }
+        assert!(filter.stopped, "Alert 2 missed ({label})");
+        assert!(
+            !emitted.contains("NN7EXAMPLE"),
+            "Alert 2 leaked ({label}): {emitted}"
+        );
+    }
+
+    // 3. Alert 3: Plain JSON tool arguments (no backslash!) and escaped tool
+    //    arguments in BOTH non-streaming and streaming modes.
+    for (label, resp_in) in [
+        (
+            "non-stream plain JSON two-key tool args",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "f",
+                                "arguments": r#"{"a":"AKIAIOSFOD","b":"NN7EXAMPLE"}"#
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+        ),
+        (
+            "non-stream plain JSON tool arg + content",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "NN7EXAMPLE",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "f",
+                                "arguments": r#"{"a":"AKIAIOSFOD"}"#
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+        ),
+    ] {
+        let mut resp = resp_in;
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        let s = resp.to_string();
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "Alert 3 non-stream missed ({label}): {report:?}"
+        );
+        assert!(
+            !s.contains("NN7EXAMPLE"),
+            "Alert 3 non-stream leaked ({label}): {s}"
+        );
+    }
+
+    for (label, chunks) in [
+        (
+            "stream plain JSON two-key tool args",
+            vec![json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "function": {
+                                "name": "f",
+                                "arguments": r#"{"a":"AKIAIOSFOD","b":"NN7EXAMPLE"}"#
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })],
+        ),
+        (
+            "stream unicode-escaped tool arg + content",
+            vec![
+                json!({
+                    "id": "1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": {
+                                    "name": "f",
+                                    "arguments": r#"{"a":"\u0041KIAIOSFOD"}"#
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "NN7EXAMPLE"},
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ],
+        ),
+        (
+            "stream unicode-escaped tool arg across chunks",
+            vec![
+                json!({
+                    "id": "1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": {
+                                    "name": "f",
+                                    "arguments": format!(r#"{{"pad":"{}","a":"\u0041KIAIOSFOD""#, " ".repeat(220))
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": {
+                                    "arguments": r#","b":"NN7EXAMPLE"}"#
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }),
+            ],
+        ),
+    ] {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut emitted = String::new();
+        for mut c in chunks {
+            if filter.chunk(&mut c) {
+                emitted.push_str(&c.to_string());
+            }
+        }
+        if let Some(f) = filter.flush() {
+            emitted.push_str(&f.to_string());
+        }
+        assert!(filter.stopped, "Alert 3 stream missed ({label})");
+        assert!(
+            !emitted.contains("NN7EXAMPLE"),
+            "Alert 3 stream leaked ({label}): {emitted}"
+        );
+    }
+
+    // 4. Alert 4: 57 short segments must NOT starve `'pairs` budget.
+    {
+        let mut anns: Vec<Value> = (0..55)
+            .map(|i| json!({"type": "url_citation", "text": format!("doc_{i}_benign")}))
+            .collect();
+        anns.push(json!({"type": "url_citation", "text": "AKIAIOSFOD"}));
+        let mut resp = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "annotations": anns,
+                    "content": "hello world",
+                    "refusal": "NN7EXAMPLE"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "Alert 4 n=57 pairs starvation: {:?}",
+            report.findings
+        );
+        assert!(!resp.to_string().contains("NN7EXAMPLE"));
+    }
+
+    // 5. Alert 5: Mid-stream `data: [DONE]` flush-and-resume must fail closed
+    //    both in `SseProcessor` and directly on `StreamFilter`.
+    {
+        let mut p = SseProcessor::new(false);
+        p.filter = guard.stream_filter(true);
+        let stream = concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"AKIAIOSFOD\"},\"finish_reason\":null}]}\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NN7EXAMPLE\"},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        let mut out = Vec::new();
+        if let Some(b) = p.push(stream.as_bytes()) {
+            out.extend_from_slice(&b);
+        }
+        if let Some(b) = p.finish() {
+            out.extend_from_slice(&b);
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(
+            p.stopped(),
+            "Alert 5: SSE event after data: [DONE] must stop stream"
+        );
+        assert!(
+            !s.contains("NN7EXAMPLE"),
+            "Alert 5: post-[DONE] chunk leaked second half: {s}"
+        );
+    }
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c1 = json!({"id": "1", "choices": [{"index": 0, "delta": {"content": "AKIAIOSFOD"}, "finish_reason": null}]});
+        let _ = filter.chunk(&mut c1);
+        let _ = filter.flush();
+        let mut c2 = json!({"id": "1", "choices": [{"index": 0, "delta": {"content": "NN7EXAMPLE"}, "finish_reason": "stop"}]});
+        assert!(
+            !filter.chunk(&mut c2),
+            "Alert 5: StreamFilter::chunk after flush() must fail closed"
+        );
+        assert!(filter.stopped);
+    }
+
+    // 6. Alert 6: Intervening large benign choices (> 1024 bytes) must NOT
+    //    evict choice 0's prefix from cross-bucket tracking.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let pad = "benign text padding ".repeat(30); // ~600 bytes per choice
+        let chunks = [
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"content": "AKIAIOSFOD"}, "finish_reason": "stop"}]}),
+            json!({"id": "1", "choices": [{"index": 1, "delta": {"content": pad}, "finish_reason": "stop"}]}),
+            json!({"id": "1", "choices": [{"index": 2, "delta": {"content": pad}, "finish_reason": "stop"}]}),
+            json!({"id": "1", "choices": [{"index": 3, "delta": {"content": pad}, "finish_reason": "stop"}]}),
+            json!({"id": "1", "choices": [{"index": 4, "delta": {"content": "NN7EXAMPLE"}, "finish_reason": "stop"}]}),
+        ];
+        let mut emitted = String::new();
+        for mut c in chunks {
+            if filter.chunk(&mut c) {
+                emitted.push_str(&c.to_string());
+            }
+        }
+        assert!(
+            filter.stopped,
+            "Alert 6: intervening large choices must not evict choice 0 prefix"
+        );
+        assert!(
+            !emitted.contains("NN7EXAMPLE"),
+            "Alert 6: evicted choice 0 allowed second half to leak: {emitted}"
+        );
+    }
+
+    // 7. Alert 7: Prefix-matching single-bucket secret (e.g. PEM header in
+    //    `reasoning`) must NOT suppress cross-bucket blocking of sibling
+    //    `content` carrying the secret body (non-streaming AND streaming).
+    let pem_hdr = "-----BEGIN RSA PRIVATE KEY-----\n";
+    let pem_body =
+        "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\n-----END RSA PRIVATE KEY-----";
+    {
+        let mut resp = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "reasoning": pem_hdr,
+                    "content": pem_body
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        let s = resp.to_string();
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "Alert 7 non-stream missed: {report:?}"
+        );
+        assert!(
+            !s.contains("MIIEowIBAAKCAQEA"),
+            "Alert 7 non-stream leaked PEM body: {s}"
+        );
+    }
+    for (label, chunks) in [
+        (
+            "stream single-chunk PEM split",
+            vec![json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"reasoning": pem_hdr, "content": pem_body},
+                    "finish_reason": "stop"
+                }]
+            })],
+        ),
+        (
+            "stream multi-chunk PEM split",
+            vec![
+                json!({
+                    "id": "1",
+                    "choices": [{"index": 0, "delta": {"reasoning": pem_hdr}, "finish_reason": null}]
+                }),
+                json!({
+                    "id": "1",
+                    "choices": [{"index": 0, "delta": {"content": pem_body}, "finish_reason": "stop"}]
+                }),
+            ],
+        ),
+    ] {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut emitted = String::new();
+        for mut c in chunks {
+            if filter.chunk(&mut c) {
+                emitted.push_str(&c.to_string());
+            }
+        }
+        if let Some(f) = filter.flush() {
+            emitted.push_str(&f.to_string());
+        }
+        assert!(filter.stopped, "Alert 7 stream missed ({label})");
+        assert!(
+            !emitted.contains("MIIEowIBAAKCAQEA"),
+            "Alert 7 stream leaked PEM body ({label}): {emitted}"
+        );
+    }
+}

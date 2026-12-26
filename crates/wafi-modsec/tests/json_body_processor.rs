@@ -435,6 +435,12 @@ fn pass19_json_content_type_charset_and_folding_validation() {
         "text/plain, application/json",
         "text/plain, application/json; charset=utf-8",
         "application/json, text/plain",
+        // Wave-20 (Alert 8): unclosed-quote comma swallowing and leading/infix
+        // RFC 2045 comments or whitespace around `/`.
+        r#"text/plain; x="a, application/json"#,
+        "(x)application/json",
+        "application(x)/json",
+        "application / json",
     ] {
         assert!(
             run(crs_200002, ct, br#"{"q":"ok"}"#),

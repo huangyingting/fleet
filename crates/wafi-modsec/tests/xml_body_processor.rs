@@ -509,6 +509,12 @@ fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
         r#"application/xml(x); charset=utf-7"#,
         r#"text/plain, application/xml; charset=utf-7"#,
         r#"application/xml; bareparam"#,
+        // Wave-20 (Alert 8): unclosed-quote comma swallowing and leading/infix
+        // RFC 2045 comments or whitespace around `/`.
+        r#"text/plain; x="a, application/xml; charset=utf-7"#,
+        r#"(x)application/xml; charset=utf-7"#,
+        r#"application(x)/xml; charset=utf-7"#,
+        r#"application / xml; charset=utf-7"#,
     ] {
         assert!(
             run(BODY_ERROR_RULE, ct, body),
