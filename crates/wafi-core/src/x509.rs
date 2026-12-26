@@ -71,9 +71,15 @@ impl<'a> Reader<'a> {
             if n == 0 || n > 4 || rest.len() < n {
                 return Err(Error("a length that is indefinite or too long"));
             }
+            if rest[0] == 0 {
+                return Err(Error("a non-minimal DER length"));
+            }
             let len = rest[..n]
                 .iter()
                 .fold(0usize, |l, &b| l << 8 | usize::from(b));
+            if len < 0x80 {
+                return Err(Error("a non-minimal DER length"));
+            }
             rest = &rest[n..];
             len
         };
@@ -154,6 +160,9 @@ pub fn parse(der: &[u8]) -> Result<Certificate<'_>> {
             let mut ext = Reader::new(list.expect(SEQUENCE)?);
             let oid = ext.expect(OID)?;
             oid_text(oid)?;
+            if extensions.iter().any(|(existing, _)| *existing == oid) {
+                return Err(Error("a duplicate extension"));
+            }
             ext.optional(BOOLEAN)?; // critical
             let value = ext.expect(OCTET_STRING)?;
             ext.end()?;
@@ -197,6 +206,9 @@ impl Certificate<'_> {
         while !names.is_empty() {
             let name = names.next().ok()?;
             if name.tag == 0x82 {
+                if !name.contents.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+                    return None;
+                }
                 out.push(std::str::from_utf8(name.contents).ok()?);
             }
         }
@@ -207,30 +219,58 @@ impl Certificate<'_> {
 /// UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`, with
 /// fractions), as Unix seconds.
 fn time(e: Element<'_>) -> Result<i64> {
+    if !e.contents.is_ascii() {
+        return Err(Error("a time that is not ASCII"));
+    }
     let text = std::str::from_utf8(e.contents).map_err(|_| Error("a time that is not text"))?;
     let text = text.strip_suffix('Z').ok_or(Error("a time not in UTC"))?;
     let (year, rest) = match e.tag {
-        0x17 if text.len() >= 10 => {
+        0x17 => {
+            if !matches!(text.len(), 10 | 12) {
+                return Err(Error("not a time"));
+            }
             let yy: i64 = digits(&text[..2])?;
             (if yy >= 50 { 1900 + yy } else { 2000 + yy }, &text[2..])
         }
-        0x18 if text.len() >= 12 => (digits(&text[..4])?, &text[4..]),
+        0x18 => {
+            let (whole, frac) = match text.split_once('.') {
+                Some((w, f)) => (w, Some(f)),
+                None => (text, None),
+            };
+            if let Some(f) = frac {
+                if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error("not a time"));
+                }
+                if whole.len() != 14 {
+                    return Err(Error("not a time"));
+                }
+            } else if !matches!(whole.len(), 12 | 14) {
+                return Err(Error("not a time"));
+            }
+            (digits(&whole[..4])?, &whole[4..])
+        }
         _ => return Err(Error("not a time")),
     };
-    let rest = rest.split('.').next().unwrap_or_default();
     let field = |i: usize| -> Result<i64> {
         rest.get(i..i + 2)
             .ok_or(Error("a short time"))
             .and_then(digits)
     };
     let (month, day, hour, minute) = (field(0)?, field(2)?, field(4)?, field(6)?);
-    let second = if rest.len() >= 10 { field(8)? } else { 0 };
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let second = if rest.len() == 10 { field(8)? } else { 0 };
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return Err(Error("a time out of range")),
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return Err(Error("a time out of range"));
     }
     Ok(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
@@ -260,7 +300,11 @@ fn oid_text(bytes: &[u8]) -> Result<String> {
     }
     let mut arcs: Vec<u64> = Vec::new();
     let mut value: u64 = 0;
+    let mut subid_start = true;
     for (i, &b) in bytes.iter().enumerate() {
+        if subid_start && b == 0x80 {
+            return Err(Error("a non-canonical OID"));
+        }
         if value > u64::MAX >> 7 {
             return Err(Error("an OID arc too large"));
         }
@@ -274,8 +318,12 @@ fn oid_text(bytes: &[u8]) -> Result<String> {
                 arcs.push(value);
             }
             value = 0;
-        } else if i + 1 == bytes.len() {
-            return Err(Error("a truncated OID"));
+            subid_start = true;
+        } else {
+            if i + 1 == bytes.len() {
+                return Err(Error("a truncated OID"));
+            }
+            subid_start = false;
         }
     }
     Ok(arcs
@@ -590,5 +638,72 @@ mod tests {
         assert!(t(0x18, "20261325000000Z").is_err());
         assert_eq!(type_name("2.5.4.5"), "serialNumber");
         assert_eq!(type_name("1.2.3.4"), "OID(1.2.3.4)");
+    }
+
+    #[test]
+    fn der_oid_time_and_san_strictness() {
+        // Non-minimal DER length forms must be rejected.
+        assert!(Reader::new(&[0x04, 0x81, 0x01, b'a']).next().is_err());
+        assert!(Reader::new(&[0x04, 0x82, 0x00, 0x01, b'a']).next().is_err());
+        assert!(Reader::new(&[0x04, 0x80, 0x00, 0x00]).next().is_err());
+        assert!(Reader::new(&[0x04, 0x01, b'a']).next().is_ok());
+
+        // Non-canonical VLQ OIDs with leading 0x80 padding must be rejected.
+        assert!(oid_text(&[0x55, 0x80, 0x04]).is_err());
+        assert!(oid_text(&[0x80, 0x55, 0x04]).is_err());
+
+        // Multi-byte UTF-8 bytes in UTCTime / GeneralizedTime must not panic.
+        for bad in [
+            "\u{00E9}00101000000Z".as_bytes(),
+            "\u{4E2D}0261225000000Z".as_bytes(),
+            b"260230000000Z",    // Feb 30 rollover
+            b"260229000000Z",    // non-leap Feb 29
+            b"20260229000000Z",  // non-leap Feb 29
+            b"20260431000000Z",  // April 31
+            b"260101000000.1Z",  // fractional seconds forbidden in UTCTime
+            b"20260101000000.Z", // empty fractional seconds
+        ] {
+            assert!(
+                time(Element {
+                    tag: 0x17,
+                    contents: bad,
+                })
+                .is_err()
+            );
+            assert!(
+                time(Element {
+                    tag: 0x18,
+                    contents: bad,
+                })
+                .is_err()
+            );
+        }
+        // Leap day Feb 29 2024 is valid.
+        assert!(
+            time(Element {
+                tag: 0x17,
+                contents: b"240229000000Z",
+            })
+            .is_ok()
+        );
+        assert!(
+            time(Element {
+                tag: 0x18,
+                contents: b"20240229000000Z",
+            })
+            .is_ok()
+        );
+
+        // Non-ASCII / NUL / control bytes in SAN dNSName must be rejected.
+        let mut bad_san = Vec::new();
+        bad_san.extend_from_slice(&[0x30, 0x08, 0x82, 0x06]);
+        bad_san.extend_from_slice(b"a\x00.com");
+        let cert = Certificate {
+            subject: String::new(),
+            not_before: 0,
+            not_after: 0,
+            extensions: vec![(&[0x55, 0x1D, 0x11], &bad_san)],
+        };
+        assert!(cert.dns_names().is_none());
     }
 }

@@ -466,15 +466,6 @@ impl RequestData {
 
         self.body_processor = "XML".to_string();
 
-        if self.body.iter().all(|b| b.is_ascii_whitespace()) {
-            return Ok(());
-        }
-        if self.over_no_files_limit() {
-            return Err(NO_FILES_LIMIT_EXCEEDED.into());
-        }
-        // SecArgumentsLimit counts ARGS; the `xml` collection is not ARGS
-        let mut room = self.argument_room();
-
         // The body is refused before anything is extracted.
         macro_rules! refuse {
             ($msg:expr) => {{
@@ -483,7 +474,38 @@ impl RequestData {
                 return Err(msg);
             }};
         }
-        if xml_body_encoding(&self.body) != XmlEncoding::Ascii {
+
+        // Validate any HTTP `Content-Type` `charset` parameter before touching
+        // the body (e.g. `application/xml; charset=utf-7` or `charset=ibm037`).
+        for ct in self.headers.values("content-type") {
+            if let Some(charset) = extract_content_type_charset(ct) {
+                if xml_encoding_name(charset.as_bytes()) != XmlEncoding::Ascii {
+                    refuse!(XML_ENCODING_REFUSED);
+                }
+            }
+        }
+
+        // Strip a single optional leading UTF-8 BOM (XML 1.0 §4.3.3).
+        let bom_offset = if self.body.starts_with(b"\xEF\xBB\xBF") {
+            3
+        } else {
+            0
+        };
+
+        if self.body[bom_offset..]
+            .iter()
+            .all(|b| b.is_ascii_whitespace())
+        {
+            return Ok(());
+        }
+        if self.over_no_files_limit() {
+            return Err(NO_FILES_LIMIT_EXCEEDED.into());
+        }
+        // SecArgumentsLimit counts ARGS; the `xml` collection is not ARGS
+        let mut room = self.argument_room();
+
+        let body = &self.body[bom_offset..];
+        if xml_body_encoding(body) != XmlEncoding::Ascii {
             refuse!(XML_ENCODING_REFUSED);
         }
         // An encoding or version refusal found in the XML declaration waits
@@ -493,7 +515,7 @@ impl RequestData {
 
         // `<item/>` arrives as an opening and a closing tag, so that it is
         // closed like any other element; end tags are checked against it.
-        let mut reader = Reader::new(&self.body);
+        let mut reader = Reader::new(body);
 
         let into_xml = mode != crate::parser::XmlArgsMode::OnlyArgs;
         let into_args = mode != crate::parser::XmlArgsMode::Off;
@@ -503,6 +525,8 @@ impl RequestData {
         let mut local_path: Vec<String> = Vec::new();
         // Whether each open element has a child element so far.
         let mut has_child: Vec<bool> = Vec::new();
+        // Whether the single XML 1.0 document root element has been opened.
+        let mut seen_root = false;
         // Text arrives in fragments, split around entity references. Buffering
         // per element and flushing on the closing tag keeps a value whole: a
         // payload written as `UNION&#32;SELECT` would otherwise be split into
@@ -566,6 +590,12 @@ impl RequestData {
                     }
                 }
                 Ok(Event::Start(e)) => {
+                    if path.is_empty() {
+                        if seen_root {
+                            parse_error!("extra content at the end of the document");
+                        }
+                        seen_root = true;
+                    }
                     if path.len() >= MAX_XML_DEPTH {
                         let msg = format!(
                             "XML parsing error: XML: Failed to parse document (more than \
@@ -592,18 +622,27 @@ impl RequestData {
                             Err(error) => parse_error!(error),
                         };
                         let attr_name = decode_name(attr.key);
-                        // A namespace declaration (`xmlns`, `xmlns:p`) is
-                        // document structure, not data (Namespaces in XML
-                        // 1.0, section 3). Flattening it put `xmlns` into
-                        // ARGS_NAMES, which CRS 941130 reads as an XSS
-                        // attribute vector, blocking any namespaced document.
-                        // The declaration stays visible in REQUEST_BODY.
-                        if is_namespace_declaration(&attr_name) {
-                            continue;
-                        }
+                        // Validate and normalize every attribute — including
+                        // namespace declarations — before deciding whether to
+                        // insert into `xml`, so malformed or unresolved entity
+                        // references inside `xmlns` attributes cannot bypass
+                        // REQBODY_ERROR. For permitted non-UTF-8 single-byte
+                        // encodings (e.g. ISO-8859-1), normalize via stand-in
+                        // text consistently with `Event::Text`.
                         let value = match attr.normalized_value() {
                             // The document's own text (crate::bytes)
                             Ok(value) => crate::bytes::text_str(&value).into_owned(),
+                            Err(ValueError::NotUtf8) => {
+                                let standin = crate::bytes::text_cow(attr.value);
+                                match crate::xml::normalize_attr_str(&standin) {
+                                    Ok(v) => v.into_owned(),
+                                    Err(ValueError::UnknownEntity(name)) => {
+                                        unresolved_entity.get_or_insert(name);
+                                        standin.into_owned()
+                                    }
+                                    Err(error) => parse_error!(format!("{error:?}")),
+                                }
+                            }
                             // A custom entity, as in text below: not
                             // expanded, and reported; the value is
                             // inspected as written. Dropping the value
@@ -614,6 +653,15 @@ impl RequestData {
                             }
                             Err(error) => parse_error!(format!("{error:?}")),
                         };
+                        // A namespace declaration (`xmlns`, `xmlns:p`) is
+                        // document structure, not data (Namespaces in XML
+                        // 1.0, section 3). Flattening it put `xmlns` into
+                        // ARGS_NAMES, which CRS 941130 reads as an XSS
+                        // attribute vector, blocking any namespaced document.
+                        // The declaration stays visible in REQUEST_BODY.
+                        if is_namespace_declaration(&attr_name) {
+                            continue;
+                        }
                         if into_xml {
                             let name = format!("xml.{}.@{}", path.join("."), attr_name);
                             cap!(xml, xml_budget, name, value);
@@ -654,6 +702,8 @@ impl RequestData {
                             // the text node from XML:/* and ARGS.
                             Err(_) => current.push_str(&crate::bytes::text_cow(e)),
                         }
+                    } else if !e.iter().all(u8::is_ascii_whitespace) {
+                        parse_error!("character data outside root element");
                     }
                 }
                 Ok(Event::CData(e)) => {
@@ -661,9 +711,14 @@ impl RequestData {
                     // classic place to hide a payload.
                     if let Some(current) = text.last_mut() {
                         current.push_str(&crate::bytes::text_cow(e));
+                    } else {
+                        parse_error!("CDATA section outside root element");
                     }
                 }
                 Ok(Event::Ref(e)) => {
+                    if text.is_empty() {
+                        parse_error!("entity reference outside root element");
+                    }
                     let name = String::from_utf8_lossy(e).into_owned();
                     match resolve_entity(&name) {
                         Some(resolved) => {
@@ -702,6 +757,10 @@ impl RequestData {
             return Err(msg);
         }
 
+        if !seen_root {
+            parse_error!("document contains no root element");
+        }
+
         // A custom entity is not expanded (expanding one is how XXE and
         // entity-expansion attacks work), so content it carries was not
         // inspected. v3.0.19's message (with SecParseXmlIntoArgs On or
@@ -733,6 +792,28 @@ const NO_FILES_LIMIT_EXCEEDED: &str =
 const XML_INTERNAL_SUBSET: &str = "XML: DTD internal subset is not allowed.";
 const XML_ENCODING_REFUSED: &str = "XML: Unsupported character encoding.";
 const XML_VERSION_REFUSED: &str = "XML: Unsupported XML version (only 1.0 is accepted).";
+
+/// Extract the `charset` parameter value from an HTTP `Content-Type` header.
+fn extract_content_type_charset(content_type: &str) -> Option<String> {
+    for param in content_type.split(';').skip(1) {
+        let Some((k, v)) = param.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("charset") {
+            let v = v.trim();
+            let unquoted = v
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(v)
+                .trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+    }
+    None
+}
 
 /// The encoding families v3.0.19 tells apart (`EncodingFamily`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

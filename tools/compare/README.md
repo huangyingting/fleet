@@ -231,7 +231,10 @@ whichever reader reads it.
 **WebSocket.** The same messages, or both end the connection: a stream
 ending without a close (tungstenite reports a reset, ours ends), a frame cut
 off at the end, an invalid close frame (tungstenite answers with a close of
-its own, 1002) are the same outcome for the relay.
+its own, 1002), and a truncated trailing frame whose header already violates
+RFC 6455 (ours rejects the header immediately without buffering for payload
+bytes, whereas tungstenite reports `ResetWithoutClosingHandshake` at EOF) are
+the same outcome for the relay.
 
 **X.509.** None: the same subject text, DNS names, validity and extension
 OIDs for every system CA certificate and generated certificate.

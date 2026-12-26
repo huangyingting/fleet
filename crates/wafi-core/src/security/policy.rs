@@ -746,20 +746,28 @@ impl SitePolicy {
 
     /// Whether responses of this content type are inspected.
     pub fn inspects(&self, content_type: Option<&str>) -> bool {
+        if !self.inspect_responses {
+            return false;
+        }
+        // RFC 9110 §5.3 allows proxies/HTTP2 to fold multiple `Content-Type`
+        // headers into one comma-separated value (e.g. `image/png, text/html`);
+        // treat any unquoted comma as an ambiguous multi-value Content-Type.
+        if content_type.is_some_and(has_unquoted_comma) {
+            return true;
+        }
         let media = content_type
             .and_then(|c| c.split(';').next())
             .map(|c| c.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        self.inspect_responses
-            && self
-                .response_types
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(&media))
+        self.response_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&media))
     }
 
     /// Whether a response with `headers` should be inspected: checks every
-    /// `Content-Type` header value and treats duplicate or non-UTF-8
-    /// `Content-Type` headers as inspectable when response inspection is on.
+    /// `Content-Type` header value and treats duplicate, comma-folded, or
+    /// non-UTF-8 `Content-Type` headers as inspectable when response inspection
+    /// is on.
     pub fn inspects_headers(&self, headers: &http::HeaderMap) -> bool {
         if !self.inspect_responses {
             return false;
@@ -778,6 +786,24 @@ impl SitePolicy {
         }
         matched || duplicate
     }
+}
+
+fn has_unquoted_comma(value: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for b in value.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn regex(field: &str, rule: &str, pattern: &str) -> anyhow::Result<Regex> {

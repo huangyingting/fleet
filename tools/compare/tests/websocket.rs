@@ -86,7 +86,7 @@ impl Write for Io {
     }
 }
 
-fn theirs(bytes: &[u8]) -> (Vec<String>, Option<String>) {
+fn theirs(bytes: &[u8]) -> (Vec<String>, Option<String>, bool) {
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(LIMITS.0))
         .max_frame_size(Some(LIMITS.1));
@@ -104,19 +104,19 @@ fn theirs(bytes: &[u8]) -> (Vec<String>, Option<String>) {
                     out.push(t);
                 }
                 if close {
-                    return (out, None);
+                    return (out, None, false);
                 }
             }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                return (out, None);
+                return (out, None, false);
             }
             // The input ending between frames without a close: the stream
             // ends (ours) or is reported (theirs); the relay ends either way.
             Err(tungstenite::Error::Protocol(
                 tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-            )) => return (out, None),
+            )) => return (out, None, true),
             // The input ending cleanly between frames.
-            Err(e) => return (out, Some(e.to_string())),
+            Err(e) => return (out, Some(e.to_string()), false),
         }
     }
 }
@@ -204,7 +204,7 @@ fn frames_agree_with_tungstenite() {
         },
         |bytes: &Vec<u8>| {
             let (o, oe) = ours(bytes);
-            let (mut t, mut te) = theirs(bytes);
+            let (mut t, mut te, reset_without_close) = theirs(bytes);
             // An invalid close frame: tungstenite reports a close of its own
             // (1002), ours an error; the connection ends either way.
             if oe.is_some()
@@ -215,6 +215,14 @@ fn frames_agree_with_tungstenite() {
             {
                 t.pop();
                 te = Some("invalid close".into());
+            }
+            // A truncated trailing frame whose header already violates RFC 6455
+            // (e.g. unmasked client frame, RSV bits, unknown opcode, fragmented
+            // or >125B control, oversized length): ours rejects the header
+            // immediately without waiting for payload bytes, whereas tungstenite
+            // buffers until EOF and reports ResetWithoutClosingHandshake.
+            if oe.is_some() && te.is_none() && reset_without_close && o == t {
+                te = Some("reset on truncated invalid frame header".into());
             }
             same("messages", &o, &t)?;
             same("refused", oe.is_some(), te.is_some())

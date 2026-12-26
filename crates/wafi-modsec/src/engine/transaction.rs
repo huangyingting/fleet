@@ -43,6 +43,26 @@ fn media_type_essence(ct: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Returns `true` if a `Content-Type` header contains an unquoted comma
+/// (indicating RFC 9110 §5.3 header folding of multiple Content-Type values).
+fn has_unquoted_comma(value: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for b in value.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether `Content-Type` starts with `multipart/form-data`, as v3 decides
 /// it (`Transaction::addRequestHeader`: a case-insensitive prefix compare).
 /// Whatever follows, malformed headers such as `multipart/form-data
@@ -714,6 +734,9 @@ impl Transaction {
                 || self.response.has_invalid_content_type
                 || self.response.content_types.len() > 1
                 || self.response.content_types.iter().any(|ct| {
+                    if has_unquoted_comma(ct) {
+                        return true;
+                    }
                     let media = ct.split(';').next().unwrap_or("").trim();
                     config
                         .response_mime_types
@@ -722,7 +745,7 @@ impl Transaction {
                 })
                 || (self.response.content_types.is_empty()
                     && !self.response.content_type.is_empty()
-                    && {
+                    && (has_unquoted_comma(&self.response.content_type) || {
                         let media = self
                             .response
                             .content_type
@@ -734,7 +757,7 @@ impl Transaction {
                             .response_mime_types
                             .iter()
                             .any(|t| t.eq_ignore_ascii_case(media))
-                    });
+                    }));
             if !config.response_access || !mime_allowed {
                 return;
             }

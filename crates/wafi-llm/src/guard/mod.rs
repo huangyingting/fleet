@@ -643,7 +643,33 @@ const MESSAGE_TEXTS: &[&str] = &[
     "refusal",
 ];
 
+/// Standard OpenAI/compatible `finish_reason` framing literals.
+const SAFE_FINISH_REASONS: &[&str] = &[
+    "stop",
+    "length",
+    "tool_calls",
+    "content_filter",
+    "function_call",
+];
+
+/// Standard OpenAI/compatible `content[].type` framing literals.
+const SAFE_CONTENT_PART_TYPES: &[&str] = &[
+    "text",
+    "output_text",
+    "refusal",
+    "thinking",
+    "audio",
+    "image_url",
+    "input_text",
+    "input_audio",
+];
+
+/// Standard OpenAI/compatible `annotations[].type` framing literals.
+const SAFE_ANNOTATION_TYPES: &[&str] = &["url_citation", "file_citation", "file_path"];
+
 /// Choice-level metadata keys that carry framing rather than generated prose.
+/// Values of these keys are still type/allowlist-validated in
+/// `scan_choice_extra_fields`.
 const SAFE_CHOICE_METADATA_KEYS: &[&str] = &[
     "index",
     "finish_reason",
@@ -651,6 +677,86 @@ const SAFE_CHOICE_METADATA_KEYS: &[&str] = &[
     "token_ids",
     "content_filter_results",
 ];
+
+fn is_safe_response_metadata_value(key: &str, value: &Value) -> bool {
+    match key {
+        "choices" => true,
+        "created" => value.is_u64() || value.is_null(),
+        "object" => {
+            value.is_null()
+                || value.as_str().is_some_and(|s| {
+                    matches!(
+                        s,
+                        "chat.completion"
+                            | "chat.completion.chunk"
+                            | "text_completion"
+                            | "completion"
+                            | "list"
+                    )
+                })
+        }
+        "service_tier" => {
+            value.is_null()
+                || value.as_str().is_some_and(|s| {
+                    matches!(s, "auto" | "default" | "flex" | "scale" | "priority")
+                })
+        }
+        "usage" => value.is_null() || is_numeric_usage_value(value),
+        "prompt_filter_results" => value.is_null() || is_safe_filter_results(value),
+        _ => false,
+    }
+}
+
+fn is_numeric_usage_value(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Number(_) => true,
+        Value::Object(map) => map.iter().all(|(k, v)| {
+            k.len() <= 48
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && is_numeric_usage_value(v)
+        }),
+        _ => false,
+    }
+}
+
+fn is_safe_filter_results(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => true,
+        Value::Number(n) => n.is_u64(),
+        Value::String(s) => matches!(s.as_str(), "safe" | "low" | "medium" | "high"),
+        Value::Array(items) => items.iter().all(is_safe_filter_results),
+        Value::Object(map) => map.iter().all(|(k, v)| {
+            matches!(
+                k.as_str(),
+                "hate"
+                    | "self_harm"
+                    | "sexual"
+                    | "violence"
+                    | "jailbreak"
+                    | "profanity"
+                    | "protected_material_text"
+                    | "protected_material_code"
+                    | "filtered"
+                    | "detected"
+                    | "severity"
+                    | "prompt_index"
+                    | "content_filter_results"
+            ) && is_safe_filter_results(v)
+        }),
+    }
+}
+
+fn is_safe_short_identifier_value(value: &Value) -> bool {
+    value.is_null()
+        || value.as_str().is_some_and(|s| {
+            s.len() <= 128
+                && !s.bytes().any(|b| b.is_ascii_whitespace())
+                && s.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/')
+                })
+        })
+}
 
 fn has_uninspectable_output_audio(message: &Value) -> bool {
     message
@@ -698,6 +804,9 @@ fn message_texts(message: &mut Value) -> Vec<(String, &mut String)> {
                     if let Value::Object(call_map) = call {
                         for (ck, cv) in call_map.iter_mut() {
                             match (ck.as_str(), cv) {
+                                ("id", Value::String(id)) => {
+                                    out.push((format!("tool_id:{index}"), id));
+                                }
                                 ("function", Value::Object(func)) => {
                                     for (k, v) in func.iter_mut() {
                                         match (k.as_str(), v) {
@@ -712,8 +821,19 @@ fn message_texts(message: &mut Value) -> Vec<(String, &mut String)> {
                                     }
                                 }
                                 ("custom", Value::Object(custom)) => {
-                                    if let Some(Value::String(input)) = custom.get_mut("input") {
-                                        out.push((format!("tool_custom:{index}"), input));
+                                    for (k, v) in custom.iter_mut() {
+                                        match (k.as_str(), v) {
+                                            ("name", Value::String(name)) => {
+                                                out.push((
+                                                    format!("tool_custom_name:{index}"),
+                                                    name,
+                                                ));
+                                            }
+                                            ("input", Value::String(input)) => {
+                                                out.push((format!("tool_custom:{index}"), input));
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -813,6 +933,65 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
             call["custom"] = Value::Object(Default::default());
         }
         call["custom"]["input"] = Value::String(text);
+    } else if let Some(index) = name.strip_prefix("tool_custom_name:") {
+        let index: u64 = index.parse().unwrap_or(0);
+        if text.is_empty() {
+            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut)
+                && let Some(call) = calls
+                    .iter_mut()
+                    .find(|c| c.get("index").and_then(Value::as_u64) == Some(index))
+                && let Some(custom) = call.get_mut("custom").and_then(Value::as_object_mut)
+            {
+                custom.remove("name");
+            }
+            return;
+        }
+        if !message["tool_calls"].is_array() {
+            message["tool_calls"] = Value::Array(Vec::new());
+        }
+        let calls = message["tool_calls"].as_array_mut().expect("an array");
+        let position = calls
+            .iter()
+            .position(|c| c.get("index").and_then(Value::as_u64) == Some(index));
+        let call = match position {
+            Some(p) => &mut calls[p],
+            None => {
+                calls.push(serde_json::json!({"index": index, "custom": {}}));
+                calls.last_mut().expect("just pushed")
+            }
+        };
+        if !call["custom"].is_object() {
+            call["custom"] = Value::Object(Default::default());
+        }
+        call["custom"]["name"] = Value::String(text);
+    } else if let Some(index) = name.strip_prefix("tool_id:") {
+        let index: u64 = index.parse().unwrap_or(0);
+        if text.is_empty() {
+            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut)
+                && let Some(call) = calls
+                    .iter_mut()
+                    .find(|c| c.get("index").and_then(Value::as_u64) == Some(index))
+                && let Some(obj) = call.as_object_mut()
+            {
+                obj.remove("id");
+            }
+            return;
+        }
+        if !message["tool_calls"].is_array() {
+            message["tool_calls"] = Value::Array(Vec::new());
+        }
+        let calls = message["tool_calls"].as_array_mut().expect("an array");
+        let position = calls
+            .iter()
+            .position(|c| c.get("index").and_then(Value::as_u64) == Some(index));
+        let call = match position {
+            Some(p) => &mut calls[p],
+            None => {
+                calls.push(serde_json::json!({"index": index}));
+                calls.last_mut().expect("just pushed")
+            }
+        };
+        call["id"] = Value::String(text);
     } else if let Some(index) = name.strip_prefix("tool_name:") {
         let index: u64 = index.parse().unwrap_or(0);
         if text.is_empty() {
@@ -965,47 +1144,73 @@ fn choice_texts(choice: &mut Value, chat: bool) -> Vec<(String, &mut String)> {
     }
 }
 
-/// Empty a blocked choice: keep only safe framing keys so no text, tool call,
-/// audio, annotation, citation context, or vendor extension can leak.
-fn withhold(choice: &mut Value, chat: bool) {
-    drop_logprobs(choice);
-    if let Some(obj) = choice.as_object_mut() {
-        obj.retain(|k, _| {
-            matches!(k.as_str(), "index" | "finish_reason" | "message" | "text")
-                && ((chat && k != "text") || (!chat && k != "message"))
-        });
-    }
-    if chat {
-        if let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) {
-            message.retain(|k, _| k == "role" || MESSAGE_TEXTS.contains(&k.as_str()));
-            for (k, v) in message.iter_mut() {
-                if MESSAGE_TEXTS.contains(&k.as_str()) {
-                    *v = Value::String(String::new());
-                }
-            }
-            message.insert("content".into(), Value::String(String::new()));
-        }
-    } else if let Some(obj) = choice.as_object_mut() {
-        obj.insert("text".into(), Value::String(String::new()));
-    }
-    choice["finish_reason"] = Value::String("content_filter".into());
+fn canonical_choice_index(choice: &Value) -> Value {
+    Value::Number(
+        choice
+            .get("index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .into(),
+    )
 }
 
-/// Empty a blocked streaming choice's `delta` (or `text`) so sibling or
-/// vendor-extension fields cannot leak unscanned content when stopping early.
-fn clear_stream_choice(choice: &mut Value, chat: bool) {
-    drop_logprobs(choice);
-    if let Some(obj) = choice.as_object_mut() {
-        obj.retain(|k, _| matches!(k.as_str(), "index" | "delta" | "text" | "finish_reason"));
-    }
+/// Empty a blocked choice: rebuild with canonical framing keys only so no text,
+/// untrusted `role`/`index`, non-object `message`, tool call, audio, annotation,
+/// citation context, or vendor extension can leak.
+fn withhold(choice: &mut Value, chat: bool) {
+    let index = canonical_choice_index(choice);
     if chat {
-        if let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) {
-            delta.retain(|k, _| k == "role");
+        let mut message = serde_json::Map::new();
+        message.insert("role".into(), Value::String("assistant".into()));
+        if let Some(existing) = choice.get("message").and_then(Value::as_object) {
+            for &field in MESSAGE_TEXTS {
+                if existing.contains_key(field) {
+                    message.insert(field.into(), Value::String(String::new()));
+                }
+            }
         }
-    } else if let Some(Value::String(text)) = choice.get_mut("text") {
-        text.clear();
+        message.insert("content".into(), Value::String(String::new()));
+        *choice = serde_json::json!({
+            "index": index,
+            "message": Value::Object(message),
+            "finish_reason": "content_filter",
+        });
+    } else {
+        *choice = serde_json::json!({
+            "index": index,
+            "text": "",
+            "finish_reason": "content_filter",
+        });
     }
-    choice["finish_reason"] = Value::String("content_filter".into());
+}
+
+/// Empty a blocked streaming choice's `delta` (or `text`) with canonical framing
+/// only so untrusted `index`, `role`, non-object `delta`, non-string `text`, or
+/// sibling/vendor-extension fields cannot leak when stopping early.
+fn clear_stream_choice(choice: &mut Value, chat: bool) {
+    let index = canonical_choice_index(choice);
+    if chat {
+        let mut delta = serde_json::Map::new();
+        if choice
+            .get("delta")
+            .and_then(|d| d.get("role"))
+            .and_then(Value::as_str)
+            == Some("assistant")
+        {
+            delta.insert("role".into(), Value::String("assistant".into()));
+        }
+        *choice = serde_json::json!({
+            "index": index,
+            "delta": Value::Object(delta),
+            "finish_reason": "content_filter",
+        });
+    } else {
+        *choice = serde_json::json!({
+            "index": index,
+            "text": "",
+            "finish_reason": "content_filter",
+        });
+    }
 }
 
 impl LlmGuard {
@@ -2104,13 +2309,13 @@ impl LlmGuard {
         Ok(report)
     }
 
-    fn scan_output_object_keys(
+    fn scan_output_object_keys<S: OutputSink>(
         &self,
         map: &mut serde_json::Map<String, Value>,
         skip: impl Fn(&str) -> bool,
         report: &mut Report,
         blocked: &mut bool,
-        collected: &mut String,
+        collected: &mut S,
     ) {
         let mut renames: Vec<(String, String)> = Vec::new();
         for k in map.keys() {
@@ -2133,10 +2338,7 @@ impl LlmGuard {
                 detectors::redact(k, &redactions)
             };
             if !new_k.is_empty() {
-                if !collected.is_empty() {
-                    collected.push('\n');
-                }
-                collected.push_str(&new_k);
+                collected.push_key(&new_k);
             }
             if new_k != *k {
                 renames.push((k.clone(), new_k));
@@ -2154,16 +2356,16 @@ impl LlmGuard {
     /// RAG `context.citations`, `reasoning_details`, object-typed tool
     /// arguments, nested `content[]` parts, and cross-shape sibling fields like
     /// `choice.text` on chat completions or `choice.message` on streams).
-    fn scan_choice_extra_fields(
+    fn scan_choice_extra_fields<S: OutputSink>(
         &self,
         choice: &mut Value,
         primary_field: &str,
         report: &mut Report,
         block: &mut bool,
-        all: &mut String,
+        all: &mut S,
     ) {
         let Some(obj) = choice.as_object_mut() else {
-            self.scan_output_json_tree(choice, report, block, all);
+            self.scan_output_json_tree_keyed("", choice, report, block, all);
             return;
         };
         self.scan_output_object_keys(
@@ -2174,32 +2376,41 @@ impl LlmGuard {
             all,
         );
         for (k, v) in obj.iter_mut() {
-            if SAFE_CHOICE_METADATA_KEYS.contains(&k.as_str()) {
-                continue;
+            match k.as_str() {
+                "index" if v.is_u64() || v.is_null() => continue,
+                "finish_reason"
+                    if v.is_null()
+                        || v.as_str().is_some_and(|s| SAFE_FINISH_REASONS.contains(&s)) =>
+                {
+                    continue;
+                }
+                "logprobs" | "token_ids" if v.is_null() => continue,
+                "content_filter_results" if v.is_null() || is_safe_filter_results(v) => continue,
+                _ => {}
             }
             if k == primary_field {
                 if primary_field == "text" {
                     if !v.is_string() {
-                        self.scan_output_json_tree(v, report, block, all);
+                        self.scan_output_json_tree_keyed(k, v, report, block, all);
                     }
                 } else {
                     self.scan_message_extra_fields(v, report, block, all);
                 }
             } else {
-                self.scan_output_json_tree(v, report, block, all);
+                self.scan_output_json_tree_keyed(k, v, report, block, all);
             }
         }
     }
 
-    fn scan_message_extra_fields(
+    fn scan_message_extra_fields<S: OutputSink>(
         &self,
         message: &mut Value,
         report: &mut Report,
         block: &mut bool,
-        all: &mut String,
+        all: &mut S,
     ) {
         let Some(fields) = message.as_object_mut() else {
-            self.scan_output_json_tree(message, report, block, all);
+            self.scan_output_json_tree_keyed("message", message, report, block, all);
             return;
         };
         self.scan_output_object_keys(
@@ -2236,8 +2447,25 @@ impl LlmGuard {
                     {
                         for part in parts.iter_mut() {
                             if let Value::Object(map) = part {
+                                self.scan_output_object_keys(
+                                    map,
+                                    |k| {
+                                        matches!(
+                                            k,
+                                            "type" | "text" | "refusal" | "thinking" | "transcript"
+                                        )
+                                    },
+                                    report,
+                                    block,
+                                    all,
+                                );
                                 for (pk, pv) in map.iter_mut() {
-                                    if pk == "type" && pv.is_string() {
+                                    if pk == "type"
+                                        && (pv.is_null()
+                                            || pv.as_str().is_some_and(|s| {
+                                                SAFE_CONTENT_PART_TYPES.contains(&s)
+                                            }))
+                                    {
                                         continue;
                                     }
                                     if matches!(
@@ -2261,9 +2489,19 @@ impl LlmGuard {
                     if let Value::Array(calls) = v {
                         for call in calls.iter_mut() {
                             if let Value::Object(cm) = call {
+                                self.scan_output_object_keys(
+                                    cm,
+                                    |k| {
+                                        matches!(k, "id" | "index" | "type" | "function" | "custom")
+                                    },
+                                    report,
+                                    block,
+                                    all,
+                                );
                                 for (ck, cv) in cm.iter_mut() {
                                     match ck.as_str() {
-                                        "index" if cv.is_number() || cv.is_null() => {}
+                                        "id" if cv.is_string() || cv.is_null() => {}
+                                        "index" if cv.is_u64() || cv.is_null() => {}
                                         "type"
                                             if cv.is_null()
                                                 || matches!(
@@ -2272,6 +2510,13 @@ impl LlmGuard {
                                                 ) => {}
                                         "function" => {
                                             if let Value::Object(fm) = cv {
+                                                self.scan_output_object_keys(
+                                                    fm,
+                                                    |k| matches!(k, "name" | "arguments"),
+                                                    report,
+                                                    block,
+                                                    all,
+                                                );
                                                 for (fk, fv) in fm.iter_mut() {
                                                     if matches!(fk.as_str(), "name" | "arguments")
                                                         && (fv.is_string() || fv.is_null())
@@ -2288,8 +2533,15 @@ impl LlmGuard {
                                         }
                                         "custom" => {
                                             if let Value::Object(cust) = cv {
+                                                self.scan_output_object_keys(
+                                                    cust,
+                                                    |k| matches!(k, "name" | "input"),
+                                                    report,
+                                                    block,
+                                                    all,
+                                                );
                                                 for (fk, fv) in cust.iter_mut() {
-                                                    if fk == "input"
+                                                    if matches!(fk.as_str(), "name" | "input")
                                                         && (fv.is_string() || fv.is_null())
                                                     {
                                                         continue;
@@ -2317,6 +2569,13 @@ impl LlmGuard {
                 }
                 "function_call" => {
                     if let Value::Object(fm) = v {
+                        self.scan_output_object_keys(
+                            fm,
+                            |k| matches!(k, "name" | "arguments"),
+                            report,
+                            block,
+                            all,
+                        );
                         for (fk, fv) in fm.iter_mut() {
                             if matches!(fk.as_str(), "name" | "arguments")
                                 && (fv.is_string() || fv.is_null())
@@ -2331,6 +2590,13 @@ impl LlmGuard {
                 }
                 "audio" => {
                     if let Value::Object(am) = v {
+                        self.scan_output_object_keys(
+                            am,
+                            |k| matches!(k, "id" | "expires_at" | "transcript" | "data"),
+                            report,
+                            block,
+                            all,
+                        );
                         for (ak, av) in am.iter_mut() {
                             if (ak == "expires_at" && (av.is_number() || av.is_null()))
                                 || (ak == "transcript" && (av.is_string() || av.is_null()))
@@ -2348,13 +2614,44 @@ impl LlmGuard {
                     if let Value::Array(anns) = v {
                         for ann in anns.iter_mut() {
                             if let Value::Object(am) = ann {
+                                self.scan_output_object_keys(
+                                    am,
+                                    |k| {
+                                        matches!(
+                                            k,
+                                            "type" | "url_citation" | "file_citation" | "file_path"
+                                        )
+                                    },
+                                    report,
+                                    block,
+                                    all,
+                                );
                                 for (ak, av) in am.iter_mut() {
-                                    if ak == "type" && av.is_string() {
+                                    if ak == "type" {
+                                        if !(av.is_null()
+                                            || av.as_str().is_some_and(|s| {
+                                                SAFE_ANNOTATION_TYPES.contains(&s)
+                                            }))
+                                        {
+                                            self.scan_output_json_tree(av, report, block, all);
+                                        }
                                         continue;
                                     }
                                     if ak == "url_citation"
                                         && let Value::Object(cit) = av
                                     {
+                                        self.scan_output_object_keys(
+                                            cit,
+                                            |k| {
+                                                matches!(
+                                                    k,
+                                                    "url" | "title" | "start_index" | "end_index"
+                                                )
+                                            },
+                                            report,
+                                            block,
+                                            all,
+                                        );
                                         for (_, cv) in cit.iter_mut() {
                                             if !cv.is_string() {
                                                 self.scan_output_json_tree(cv, report, block, all);
@@ -2375,7 +2672,7 @@ impl LlmGuard {
                     }
                 }
                 _ => {
-                    self.scan_output_json_tree(v, report, block, all);
+                    self.scan_output_json_tree_keyed(k, v, report, block, all);
                 }
             }
         }
@@ -2384,23 +2681,42 @@ impl LlmGuard {
     /// Recursively scan/redact output strings and object keys in non-standard
     /// response fields (or parsed JSON tool arguments) so alternative schemas
     /// and escaped JSON strings cannot leak secrets or PII unfiltered.
-    fn scan_output_json_tree(
+    fn scan_output_json_tree<S: OutputSink>(
         &self,
         value: &mut Value,
         report: &mut Report,
         blocked: &mut bool,
-        collected: &mut String,
+        collected: &mut S,
     ) {
-        let mut _modified = false;
-        self.scan_output_json_tree_tracked(value, report, blocked, collected, &mut _modified);
+        self.scan_output_json_tree_keyed("", value, report, blocked, collected);
     }
 
-    fn scan_output_json_tree_tracked(
+    fn scan_output_json_tree_keyed<S: OutputSink>(
         &self,
+        field_key: &str,
         value: &mut Value,
         report: &mut Report,
         blocked: &mut bool,
-        collected: &mut String,
+        collected: &mut S,
+    ) {
+        let mut _modified = false;
+        self.scan_output_json_tree_tracked(
+            field_key,
+            value,
+            report,
+            blocked,
+            collected,
+            &mut _modified,
+        );
+    }
+
+    fn scan_output_json_tree_tracked<S: OutputSink>(
+        &self,
+        field_key: &str,
+        value: &mut Value,
+        report: &mut Report,
+        blocked: &mut bool,
+        collected: &mut S,
         modified: &mut bool,
     ) {
         match value {
@@ -2423,15 +2739,14 @@ impl LlmGuard {
                     }
                 }
                 if !text.is_empty() {
-                    if !collected.is_empty() {
-                        collected.push('\n');
-                    }
-                    collected.push_str(text);
+                    collected.push_value(field_key, text);
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.scan_output_json_tree_tracked(item, report, blocked, collected, modified);
+                    self.scan_output_json_tree_tracked(
+                        field_key, item, report, blocked, collected, modified,
+                    );
                 }
             }
             Value::Object(map) => {
@@ -2453,10 +2768,7 @@ impl LlmGuard {
                         detectors::redact(k, &redactions)
                     };
                     if !new_k.is_empty() {
-                        if !collected.is_empty() {
-                            collected.push('\n');
-                        }
-                        collected.push_str(&new_k);
+                        collected.push_key(&new_k);
                     }
                     if new_k != *k {
                         renames.push((k.clone(), new_k));
@@ -2468,8 +2780,15 @@ impl LlmGuard {
                         *modified = true;
                     }
                 }
-                for v in map.values_mut() {
-                    self.scan_output_json_tree_tracked(v, report, blocked, collected, modified);
+                for (k, v) in map.iter_mut() {
+                    self.scan_output_json_tree_tracked(
+                        k.as_str(),
+                        v,
+                        report,
+                        blocked,
+                        collected,
+                        modified,
+                    );
                 }
             }
             _ => {}
@@ -2521,6 +2840,7 @@ impl LlmGuard {
                     if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
                         let mut modified = false;
                         self.scan_output_json_tree_tracked(
+                            "",
                             &mut parsed,
                             &mut report,
                             &mut block,
@@ -2612,10 +2932,26 @@ impl LlmGuard {
                 &mut extra_text,
             );
             for (k, v) in obj.iter_mut() {
-                if !SAFE_RESPONSE_METADATA_KEYS.contains(&k.as_str()) {
-                    extra_keys.push(k.clone());
-                    self.scan_output_json_tree(v, &mut report, &mut extra_blocked, &mut extra_text);
+                if is_safe_response_metadata_value(k.as_str(), v) {
+                    continue;
                 }
+                if matches!(k.as_str(), "id" | "model" | "system_fingerprint")
+                    && is_safe_short_identifier_value(v)
+                {
+                    let mut ignored_text = String::new();
+                    self.scan_output_json_tree(
+                        v,
+                        &mut report,
+                        &mut extra_blocked,
+                        &mut ignored_text,
+                    );
+                    if extra_blocked {
+                        extra_keys.push(k.clone());
+                    }
+                    continue;
+                }
+                extra_keys.push(k.clone());
+                self.scan_output_json_tree(v, &mut report, &mut extra_blocked, &mut extra_text);
             }
         } else {
             self.scan_output_json_tree(json, &mut report, &mut extra_blocked, &mut extra_text);
@@ -2690,6 +3026,10 @@ impl LlmGuard {
             stopped: false,
             report: Report::default(),
             released: String::new(),
+            sse_control_tails: BTreeMap::new(),
+            extra_values_tail: String::new(),
+            extra_keys_tail: String::new(),
+            extra_field_tails: BTreeMap::new(),
         })
     }
 }
@@ -2803,6 +3143,53 @@ fn release_point(pending: &str, findings: &[(Finding, Mode)]) -> Option<usize> {
     Some(clamp_release_cut(pending, cut, findings))
 }
 
+/// Rolling cross-chunk window kept for non-standard streaming fields and SSE
+/// control metadata so split secrets/PII cannot bypass chunk-local scanning.
+const CROSS_CHUNK_TAIL_CHARS: usize = 512;
+/// Maximum number of distinct non-standard JSON field keys tracked with
+/// dedicated per-field cross-chunk rolling tails per stream.
+const MAX_TRACKED_EXTRA_FIELDS: usize = 64;
+
+trait OutputSink {
+    fn push_key(&mut self, k: &str);
+    fn push_value(&mut self, field: &str, v: &str);
+}
+
+impl OutputSink for String {
+    fn push_key(&mut self, k: &str) {
+        if !self.is_empty() {
+            self.push('\n');
+        }
+        self.push_str(k);
+    }
+
+    fn push_value(&mut self, _field: &str, v: &str) {
+        if !self.is_empty() {
+            self.push('\n');
+        }
+        self.push_str(v);
+    }
+}
+
+#[derive(Default)]
+struct ExtraStreamSink {
+    text: String,
+    keys: Vec<String>,
+    values: Vec<(String, String)>,
+}
+
+impl OutputSink for ExtraStreamSink {
+    fn push_key(&mut self, k: &str) {
+        self.text.push_key(k);
+        self.keys.push(k.to_string());
+    }
+
+    fn push_value(&mut self, field: &str, v: &str) {
+        self.text.push_value(field, v);
+        self.values.push((field.to_string(), v.to_string()));
+    }
+}
+
 /// Filters streamed completion chunks (`data: {...}` events).
 pub struct StreamFilter {
     guard: std::sync::Arc<LlmGuard>,
@@ -2816,26 +3203,115 @@ pub struct StreamFilter {
     pub report: Report,
     /// Text released since Content Safety last saw the stream.
     released: String,
+    /// Rolling cross-event tails per SSE control field (`event`, `id`, `comment`).
+    sse_control_tails: BTreeMap<String, String>,
+    /// Rolling cross-chunk tail for concatenated extra JSON string values.
+    extra_values_tail: String,
+    /// Rolling cross-chunk tail for concatenated extra JSON object keys.
+    extra_keys_tail: String,
+    /// Dedicated per-field rolling tails for extra JSON string values.
+    extra_field_tails: BTreeMap<String, String>,
+}
+
+fn trim_rolling_tail(buf: &mut String, max_chars: usize) {
+    let char_count = buf.chars().count();
+    if char_count > max_chars {
+        let drop_chars = char_count - max_chars;
+        if let Some((byte_idx, _)) = buf.char_indices().nth(drop_chars) {
+            buf.drain(..byte_idx);
+        }
+    }
 }
 
 impl StreamFilter {
-    /// Inspect a non-`data:` SSE comment or control line (`event:`, `id:`,
-    /// `retry:`). Returns `false` if output guardrails matched a Block/Redact
-    /// finding (failing closed).
-    pub(crate) fn inspect_sse_control_line(&mut self, line: &str) -> bool {
+    /// Inspect an SSE control line (`event:`, `id:`, or `comment`), both
+    /// individually and across consecutive events via a rolling tail, and feed
+    /// its value into `self.released` for Content Safety. Returns `false` if
+    /// output guardrails matched a Block/Redact finding (failing closed).
+    pub(crate) fn inspect_sse_control_line(&mut self, field: &str, value: &str) -> bool {
         let mut safe = true;
-        for (f, mode) in self.guard.output.scan(line) {
+        let tail = self.sse_control_tails.entry(field.to_string()).or_default();
+        tail.push_str(value);
+        trim_rolling_tail(tail, CROSS_CHUNK_TAIL_CHARS);
+        let combined = tail.clone();
+        for text in [value, combined.as_str()] {
+            for (f, mode) in self.guard.output.scan(text) {
+                match mode {
+                    Mode::Block | Mode::Redact => {
+                        self.report.add(Mode::Block, &f.kind);
+                        self.stopped = true;
+                        safe = false;
+                    }
+                    Mode::Log => self.report.add(Mode::Log, &f.kind),
+                    Mode::Off => {}
+                }
+            }
+            if !safe {
+                return false;
+            }
+        }
+        if !value.is_empty() {
+            if !self.released.is_empty() {
+                self.released.push('\n');
+            }
+            self.released.push_str(value);
+        }
+        true
+    }
+
+    fn scan_cross_chunk_tail(&mut self, text: &str) -> bool {
+        for (f, mode) in self.guard.output.scan(text) {
             match mode {
                 Mode::Block | Mode::Redact => {
                     self.report.add(Mode::Block, &f.kind);
                     self.stopped = true;
-                    safe = false;
+                    return false;
                 }
                 Mode::Log => self.report.add(Mode::Log, &f.kind),
                 Mode::Off => {}
             }
         }
-        safe
+        true
+    }
+
+    /// Feed non-standard streaming JSON keys and values into rolling
+    /// cross-chunk tails (values-only, keys-only, and per-field) so secrets or
+    /// PII split across consecutive chunks fail closed.
+    fn record_extra_sink(&mut self, sink: &ExtraStreamSink) -> bool {
+        if !sink.keys.is_empty() {
+            for k in &sink.keys {
+                self.extra_keys_tail.push_str(k);
+            }
+            trim_rolling_tail(&mut self.extra_keys_tail, CROSS_CHUNK_TAIL_CHARS);
+            let snapshot = self.extra_keys_tail.clone();
+            if !self.scan_cross_chunk_tail(&snapshot) {
+                return false;
+            }
+        }
+        for (field, val) in &sink.values {
+            self.extra_values_tail.push_str(val);
+            trim_rolling_tail(&mut self.extra_values_tail, CROSS_CHUNK_TAIL_CHARS);
+            let values_snapshot = self.extra_values_tail.clone();
+            if !self.scan_cross_chunk_tail(&values_snapshot) {
+                return false;
+            }
+            if !field.is_empty() {
+                if !self.extra_field_tails.contains_key(field)
+                    && self.extra_field_tails.len() >= MAX_TRACKED_EXTRA_FIELDS
+                    && let Some(first_key) = self.extra_field_tails.keys().next().cloned()
+                {
+                    self.extra_field_tails.remove(&first_key);
+                }
+                let entry = self.extra_field_tails.entry(field.clone()).or_default();
+                entry.push_str(val);
+                trim_rolling_tail(entry, CROSS_CHUNK_TAIL_CHARS);
+                let field_snapshot = entry.clone();
+                if !self.scan_cross_chunk_tail(&field_snapshot) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Halt the stream fail-closed with an audit reason.
@@ -3049,37 +3525,52 @@ impl StreamFilter {
         // Scan any non-standard top-level fields (and non-`choices` JSON SSE
         // payloads) so alternative chunk shapes cannot bypass output filters.
         let mut extra_blocked = false;
-        let mut extra_text = String::new();
+        let mut extra_sink = ExtraStreamSink::default();
         if let Some(obj) = json.as_object_mut() {
             self.guard.scan_output_object_keys(
                 obj,
                 |k| SAFE_RESPONSE_METADATA_KEYS.contains(&k),
                 &mut self.report,
                 &mut extra_blocked,
-                &mut extra_text,
+                &mut extra_sink,
             );
             for (k, v) in obj.iter_mut() {
-                if !SAFE_RESPONSE_METADATA_KEYS.contains(&k.as_str()) {
-                    self.guard.scan_output_json_tree(
+                if is_safe_response_metadata_value(k.as_str(), v) {
+                    continue;
+                }
+                if matches!(k.as_str(), "id" | "model" | "system_fingerprint")
+                    && is_safe_short_identifier_value(v)
+                {
+                    let mut ignored_text = String::new();
+                    self.guard.scan_output_json_tree_keyed(
+                        k,
                         v,
                         &mut self.report,
                         &mut extra_blocked,
-                        &mut extra_text,
+                        &mut ignored_text,
                     );
+                    continue;
                 }
+                self.guard.scan_output_json_tree_keyed(
+                    k,
+                    v,
+                    &mut self.report,
+                    &mut extra_blocked,
+                    &mut extra_sink,
+                );
             }
         } else {
             return false;
         }
-        if extra_blocked {
+        if extra_blocked || !self.record_extra_sink(&extra_sink) {
             self.stopped = true;
             return false;
         }
-        if !extra_text.is_empty() {
+        if !extra_sink.text.is_empty() {
             if !self.released.is_empty() {
                 self.released.push('\n');
             }
-            self.released.push_str(&extra_text);
+            self.released.push_str(&extra_sink.text);
         }
 
         let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) else {
@@ -3117,15 +3608,15 @@ impl StreamFilter {
             }
             let primary = if chat { "delta" } else { "text" };
             let mut choice_extra_blocked = false;
-            let mut choice_extra_text = String::new();
+            let mut choice_extra_sink = ExtraStreamSink::default();
             self.guard.scan_choice_extra_fields(
                 choice,
                 primary,
                 &mut self.report,
                 &mut choice_extra_blocked,
-                &mut choice_extra_text,
+                &mut choice_extra_sink,
             );
-            if choice_extra_blocked {
+            if choice_extra_blocked || !self.record_extra_sink(&choice_extra_sink) {
                 self.stopped = true;
                 for name in self.pending_names(index) {
                     self.pending.remove(&(index, name));
@@ -3133,11 +3624,11 @@ impl StreamFilter {
                 clear_stream_choice(choice, chat);
                 continue;
             }
-            if !choice_extra_text.is_empty() {
+            if !choice_extra_sink.text.is_empty() {
                 if !self.released.is_empty() {
                     self.released.push('\n');
                 }
-                self.released.push_str(&choice_extra_text);
+                self.released.push_str(&choice_extra_sink.text);
             }
             let finished = choice.get("finish_reason").is_some_and(|f| !f.is_null());
             // This chunk's texts join what is pending.
@@ -3179,17 +3670,36 @@ impl StreamFilter {
         }
         if self.stopped {
             for choice in choices.iter_mut() {
-                if let Some(obj) = choice.as_object_mut() {
-                    obj.retain(|k, _| {
-                        matches!(k.as_str(), "index" | "finish_reason" | "delta" | "text")
-                            && ((chat && k != "text") || (!chat && k != "delta"))
+                let index = canonical_choice_index(choice);
+                if chat {
+                    let mut delta = serde_json::Map::new();
+                    if let Some(existing) = choice.get("delta").and_then(Value::as_object) {
+                        if existing.get("role").and_then(Value::as_str) == Some("assistant") {
+                            delta.insert("role".into(), Value::String("assistant".into()));
+                        }
+                        for &field in MESSAGE_TEXTS {
+                            if let Some(Value::String(s)) = existing.get(field) {
+                                delta.insert(field.into(), Value::String(s.clone()));
+                            }
+                        }
+                    }
+                    *choice = serde_json::json!({
+                        "index": index,
+                        "delta": Value::Object(delta),
+                        "finish_reason": "content_filter",
+                    });
+                } else {
+                    let text = choice
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    *choice = serde_json::json!({
+                        "index": index,
+                        "text": text,
+                        "finish_reason": "content_filter",
                     });
                 }
-                if chat && let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut)
-                {
-                    delta.retain(|k, _| k == "role" || MESSAGE_TEXTS.contains(&k.as_str()));
-                }
-                choice["finish_reason"] = Value::String("content_filter".into());
             }
         }
         let mut template = json.clone();

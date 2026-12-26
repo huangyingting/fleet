@@ -108,17 +108,56 @@ impl SseProcessor {
             filter.fail_closed("uninspectable_sse_event");
             return;
         }
-        for line in parsed.other_lines.iter().chain(parsed.comment_lines.iter()) {
+        // Validate every non-data SSE control line (`event:`, `id:`, `retry:`)
+        // and comment line (`: ...`) for UTF-8, strict `retry:` syntax, and
+        // output guardrails (including cross-event split-secret detection).
+        // Comment payloads are ALSO stripped from forwarded output when output
+        // filtering is active so comments cannot carry any covert data.
+        for line in &parsed.other_lines {
             let Ok(text) = std::str::from_utf8(line) else {
                 filter.fail_closed("uninspectable_sse_event");
                 return;
             };
-            if !filter.inspect_sse_control_line(text) {
+            let (field, raw_val) = match text.split_once(':') {
+                Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+                None => (text, ""),
+            };
+            if field == "retry" {
+                if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
+                    filter.fail_closed("uninspectable_sse_event");
+                    return;
+                }
+                continue;
+            }
+            if !filter.inspect_sse_control_line(field, raw_val) {
+                return;
+            }
+        }
+        for line in &parsed.comment_lines {
+            let Ok(text) = std::str::from_utf8(line) else {
+                filter.fail_closed("uninspectable_sse_event");
+                return;
+            };
+            let raw_val = text.strip_prefix(':').unwrap_or(text);
+            let raw_val = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+            if !filter.inspect_sse_control_line("comment", raw_val) {
                 return;
             }
         }
         if parsed.data_lines.is_empty() {
-            out.extend_from_slice(event);
+            if parsed.other_lines.is_empty() {
+                if !parsed.comment_lines.is_empty() {
+                    // Preserve keepalive liveness without forwarding untrusted
+                    // comment text.
+                    out.extend_from_slice(b":\n\n");
+                }
+            } else {
+                for line in &parsed.other_lines {
+                    out.extend_from_slice(line);
+                    out.extend_from_slice(b"\n");
+                }
+                out.extend_from_slice(b"\n");
+            }
             return;
         }
         let data_bytes = parsed.join_data();

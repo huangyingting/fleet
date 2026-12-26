@@ -19,6 +19,43 @@ fn escaped_quotes_in_action_values_load() {
 }
 
 #[test]
+fn lone_quote_in_unquoted_action_does_not_swallow_trailing_deny_and_unclosed_quoted_value_errors() {
+    // A lone quote inside an unquoted value must NOT swallow `,deny`.
+    let waf = ModSecurity::from_string(
+        r#"
+        SecRuleEngine On
+        SecRule REQUEST_URI "@contains /test" "id:10,phase:1,msg:foo'bar,deny,status:403"
+        "#,
+    )
+    .unwrap();
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/test", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(tx.intervention().map(|i| i.status), Some(403));
+
+    // A genuinely unclosed quoted action value (quote right after `:`) must error.
+    assert!(ModSecurity::from_string(
+        r#"SecRule REQUEST_URI "@contains /test" "id:11,phase:1,msg:'unclosed,deny""#
+    )
+    .is_err());
+
+    // Inline virtual patch validation must allow quotes/apostrophes in the
+    // operator regex while still enforcing balanced quotes & single id in actions.
+    assert!(wafi_modsec::parser::validate_inline_secrule(
+        r#"SecRule ARGS "@rx (?i)o'reilly" "id:9001,phase:2,deny,status:403""#
+    )
+    .is_ok());
+    assert!(wafi_modsec::parser::validate_inline_secrule(
+        r#"SecRule ARGS "@rx test" "id:9001,phase:2,msg:'unclosed,deny""#
+    )
+    .is_err());
+    assert!(wafi_modsec::parser::validate_inline_secrule(
+        r#"SecRule ARGS "@rx test" "id:9001,phase:2,id:9002,deny""#
+    )
+    .is_err());
+}
+
+#[test]
 fn several_id_actions_load_as_v3_loads_them() {
     let waf = ModSecurity::from_string(
         r#"SecRule REQUEST_METHOD "@streq GET" "id:1,phase:1,pass,capture,id:105""#,

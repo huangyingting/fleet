@@ -181,7 +181,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                     let Some((opcode, data, valid)) = self.partial.as_mut() else {
                         return Err(Error::Protocol("a continuation frame without a message"));
                     };
-                    if data.len() + payload.len() > self.limits.max_message {
+                    if data
+                        .len()
+                        .checked_add(payload.len())
+                        .is_none_or(|n| n > self.limits.max_message)
+                    {
                         return Err(Error::Capacity);
                     }
                     data.extend_from_slice(&payload);
@@ -203,7 +207,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                     if fin {
                         return data_message(opcode, payload).map(Some);
                     }
-                    let mut data = Vec::with_capacity(payload.len() * 2);
+                    let mut data = Vec::with_capacity(
+                        payload.len().saturating_mul(2).min(self.limits.max_message),
+                    );
                     data.extend_from_slice(&payload);
                     let mut valid = 0;
                     if opcode == TEXT {
@@ -248,18 +254,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         if !matches!(opcode, CONTINUATION | TEXT | BINARY | CLOSE | PING | PONG) {
             return Err(Error::Protocol("an unknown opcode"));
         }
-        if len >> 63 != 0 {
-            return Err(Error::Protocol("a frame length with its top bit set"));
-        }
-        if len > self.limits.max_frame as u64 {
-            return Err(Error::Capacity);
-        }
-        let len = len as usize;
-        if b.len() < at + len {
-            // Room for the rest of the frame, read in as it comes.
-            self.buf.reserve(at + len - b.len());
-            return Ok(None);
-        }
         if rsv != 0 {
             return Err(Error::Protocol("a reserved bit set without an extension"));
         }
@@ -270,10 +264,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             (Role::Client, true) => return Err(Error::Protocol("a masked frame from a server")),
             _ => {}
         }
+        if len >> 63 != 0 {
+            return Err(Error::Protocol("a frame length with its top bit set"));
+        }
         if opcode >= 8 && (len > 125 || !fin) {
             return Err(Error::Protocol(
                 "a control frame that is long or fragmented",
             ));
+        }
+        if len > self.limits.max_frame as u64 {
+            return Err(Error::Capacity);
+        }
+        let len = len as usize;
+        let needed = at.checked_add(len).ok_or(Error::Capacity)?;
+        if b.len() < needed {
+            // Grow incrementally in bounded chunks rather than reserving the
+            // full declared frame length from a tiny unverified header.
+            const MAX_PREALLOC_STEP: usize = 64 * 1024;
+            self.buf.reserve((needed - b.len()).min(MAX_PREALLOC_STEP));
+            return Ok(None);
         }
         self.buf.advance(at);
         let mut payload = self.buf.split_to(len);
@@ -317,7 +326,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             }
         }
         if self.role == Role::Client {
-            let mask = wafi_common::tools::rand::u32(..).to_be_bytes();
+            let mut mask = [0u8; 4];
+            rustls::crypto::aws_lc_rs::default_provider()
+                .secure_random
+                .fill(&mut mask)
+                .map_err(|_| Error::Protocol("failed to generate WebSocket masking key"))?;
             frame.extend_from_slice(&mask);
             let start = frame.len();
             frame.extend_from_slice(&payload);
@@ -596,5 +609,63 @@ mod tests {
             client.recv().await.unwrap().unwrap(),
             Message::Text("back".into())
         );
+    }
+
+    #[tokio::test]
+    async fn header_violations_reject_without_payload_wait_or_huge_reserve() {
+        // Send ONLY the 14-byte header (no payload bytes) declaring a huge
+        // 64-bit length paired with header violations: must fail immediately on
+        // header inspection rather than waiting for payload or reserving huge
+        // memory.
+        let cases: &[(&str, [u8; 14], Role)] = &[
+            (
+                "oversized control frame",
+                [
+                    0x89, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 1, 2, 3, 4,
+                ],
+                Role::Server,
+            ),
+            (
+                "fragmented control frame",
+                [0x09, 0xFE, 0x00, 0x01, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0],
+                Role::Server,
+            ),
+            (
+                "reserved bit with huge length",
+                [
+                    0xC2, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 1, 2, 3, 4,
+                ],
+                Role::Server,
+            ),
+            (
+                "unmasked client frame with huge length",
+                [
+                    0x82, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0,
+                ],
+                Role::Server,
+            ),
+        ];
+        for (label, hdr, role) in cases {
+            let got = read_all(hdr.to_vec(), *role, Limits::default()).await;
+            let err = got.last().unwrap().as_ref().unwrap_err();
+            assert!(
+                !err.contains("closed in a frame"),
+                "{label}: rejected too late ({err})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_mask_key_uses_csprng() {
+        let mut keys = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let (a, mut b) = tokio::io::duplex(256);
+            let mut client = WebSocket::new(a, Role::Client, Limits::default());
+            client.send(Message::Text("x".into())).await.unwrap();
+            let mut wire = [0u8; 7];
+            b.read_exact(&mut wire).await.unwrap();
+            keys.insert([wire[2], wire[3], wire[4], wire[5]]);
+        }
+        assert!(keys.len() >= 14, "expected distinct CSPRNG mask keys");
     }
 }

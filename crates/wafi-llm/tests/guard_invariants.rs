@@ -528,9 +528,40 @@ fn sse_framing_and_bom_invariants() {
         }
         let text = String::from_utf8(out).unwrap();
         assert!(!p.stopped(), "benign stream should not stop");
-        assert!(text.contains(": keepalive"), "keepalive comment preserved");
+        assert!(
+            text.starts_with(":\n\n"),
+            "sanitized keepalive preserved: {text}"
+        );
+        assert!(
+            !text.contains("keepalive"),
+            "untrusted SSE comment payload must be stripped when filtering: {text}"
+        );
         assert!(text.contains("[REDACTED:email]"), "PII redacted: {text}");
         assert!(!text.contains("alice@example.com"), "PII leaked: {text}");
+    }
+
+    // D. Cross-event split secrets across SSE comments / event: / id: and non-numeric retry:.
+    for split_stream in [
+        ": ghp_0123456789abcdef\n\n: ghijklmnopqrstuvwxyzAB\n\n",
+        "event: ghp_0123456789abcdef\n\nevent: ghijklmnopqrstuvwxyzAB\n\n",
+        "id: ghp_0123456789abcdef\n\nid: ghijklmnopqrstuvwxyzAB\n\n",
+        "retry: not_a_number\n\n",
+    ] {
+        let mut p = SseProcessor::new(false);
+        p.filter = guard.stream_filter(true);
+        let mut out = Vec::new();
+        if let Some(b) = p.push(split_stream.as_bytes()) {
+            out.extend_from_slice(&b);
+        }
+        if let Some(b) = p.finish() {
+            out.extend_from_slice(&b);
+        }
+        let text = String::from_utf8(out).unwrap();
+        assert!(p.stopped(), "must stop on {split_stream:?}");
+        assert!(
+            !text.contains("ghijklmnopqrstuvwxyzAB"),
+            "second half leaked on {split_stream:?}: {text}"
+        );
     }
 }
 
@@ -679,6 +710,163 @@ async fn output_schema_position_matrix() {
         assert!(
             !serialized.contains("ghp_"),
             "streaming secret leaked in {label}: {serialized}"
+        );
+    }
+
+    // Pass-16 invariants:
+    // (a) Withholding/clearing must never leak secrets placed in choice.index,
+    //     message.role/delta.role, non-object message/delta, non-string text,
+    //     finish_reason, content_filter_results, prompt_filter_results,
+    //     content[].type, annotations[].type, or nested object keys.
+    let withhold_and_meta_cases: Vec<(&str, Value)> = vec![
+        (
+            "message.role_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": {"role": secret, "content": "hi"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "choice.index_secret",
+            json!({"id": "1", "choices": [{"index": secret, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "choice.finish_reason_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": secret}]}),
+        ),
+        (
+            "choice.content_filter_results_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "content_filter_results": {"leak": secret}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "non_object_message_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": secret, "finish_reason": "stop"}]}),
+        ),
+        (
+            "non_string_text_secret",
+            json!({"id": "1", "choices": [{"index": 0, "text": [secret], "finish_reason": "stop"}]}),
+        ),
+        (
+            "content_part_type_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": {"role": "assistant", "content": [{"type": secret, "text": "ok"}]}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "content_part_nested_key_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": {"role": "assistant", "content": [{"type": "text", "text": "ok", secret: 1}]}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "annotation_type_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok", "annotations": [{"type": secret}]}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "tool_call_nested_key_secret",
+            json!({"id": "1", "choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [{"index": 0, "function": {"name": "f", "arguments": "{}", secret: 1}}]}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "top_level_prompt_filter_results_secret",
+            json!({"id": "1", "prompt_filter_results": [{"leak": secret}], "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "top_level_usage_secret",
+            json!({"id": "1", "usage": {"leak": secret}, "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}),
+        ),
+    ];
+    for (label, mut body) in withhold_and_meta_cases {
+        let report = guard.inspect_completion(&mut body, &imds).await;
+        let serialized = body.to_string();
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "non-stream secret in {label} must block: {report:?}"
+        );
+        assert!(
+            !serialized.contains("ghp_"),
+            "withhold leaked secret in {label}: {serialized}"
+        );
+    }
+
+    // (b) Streaming withheld/stopped chunk must not leak delta.role, non-object
+    //     delta, non-string text, or choice.index.
+    for (label, chat, mut chunk) in [
+        (
+            "stream_delta_role_secret",
+            true,
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"role": secret, "content": "ok"}, "finish_reason": null}]}),
+        ),
+        (
+            "stream_choice_index_secret",
+            true,
+            json!({"id": "1", "choices": [{"index": secret, "delta": {"content": "ok"}, "finish_reason": null}]}),
+        ),
+        (
+            "stream_non_object_delta_secret",
+            true,
+            json!({"id": "1", "choices": [{"index": 0, "delta": [secret], "finish_reason": null}]}),
+        ),
+        (
+            "stream_non_string_text_secret",
+            false,
+            json!({"id": "1", "choices": [{"index": 0, "text": [secret], "finish_reason": null}]}),
+        ),
+    ] {
+        let mut filter = guard.stream_filter(chat).unwrap();
+        let kept = filter.chunk(&mut chunk);
+        let serialized = if kept {
+            chunk.to_string()
+        } else {
+            String::new()
+        };
+        assert!(filter.stopped, "streaming secret missed in {label}");
+        assert!(
+            !serialized.contains("ghp_"),
+            "clear_stream_choice leaked secret in {label}: {serialized}"
+        );
+    }
+
+    // (c) Streaming split-secret holdback & cross-chunk detection for
+    //     tool_calls[].custom.name, tool_calls[].id, and extra delta fields.
+    let split_half1 = "ghp_0123456789abcdef";
+    let split_half2 = "ghijklmnopqrstuvwxyzAB";
+    for (label, mut c1, mut c2) in [
+        (
+            "tool_calls.custom.name",
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "custom": {"name": split_half1}}]}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "custom": {"name": split_half2}}]}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "tool_calls.id",
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": split_half1}]}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": split_half2}]}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "delta.extra_vendor_field",
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"vendor_ext": split_half1}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"vendor_ext": split_half2}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "delta.extra_vendor_field_with_sibling_noise",
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"vendor_ext": split_half1, "other_meta": "noise"}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"other_meta": "more", "vendor_ext": split_half2}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "delta.extra_cross_field_split",
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"vendor_a": split_half1}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"vendor_b": split_half2}, "finish_reason": "stop"}]}),
+        ),
+        (
+            "delta.extra_object_key_split",
+            json!({"id": "1", "choices": [{"index": 0, "delta": {split_half1: "x"}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {split_half2: "y"}, "finish_reason": "stop"}]}),
+        ),
+    ] {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let kept1 = filter.chunk(&mut c1);
+        let kept2 = filter.chunk(&mut c2);
+        let s1 = if kept1 { c1.to_string() } else { String::new() };
+        let s2 = if kept2 { c2.to_string() } else { String::new() };
+        assert!(
+            filter.stopped,
+            "split secret across chunks missed in {label}"
+        );
+        assert!(
+            !s2.contains(split_half2),
+            "second half leaked in {label}: chunk1={s1} chunk2={s2}"
         );
     }
 }

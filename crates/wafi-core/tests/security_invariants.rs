@@ -311,6 +311,22 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
             );
             h
         }),
+        ("comma-folded image/png, text/html", {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("image/png, text/html"),
+            );
+            h
+        }),
+        ("comma-folded image/png; foo=\"a,b\", text/html", {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("image/png; foo=\"a,b\", text/html"),
+            );
+            h
+        }),
     ];
 
     for (label, resp_h) in inspectable_header_cases {
@@ -324,14 +340,75 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
         assert_eq!(v.rules, vec!["951220"], "{label}");
     }
 
-    // Negative control: single non-inspectable binary Content-Type must NOT trigger Phase 4 body buffering.
-    let mut binary_h = HeaderMap::new();
-    binary_h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-    assert!(!policy.inspects_headers(&binary_h));
-    assert_eq!(
-        waf.check_response(&head, b"q=benign", 200, &binary_h, leak_body),
-        None,
-        "single non-listed MIME type should not buffer RESPONSE_BODY"
+    // Negative control: single non-inspectable binary Content-Type (even with a
+    // comma inside a quoted parameter) must NOT trigger Phase 4 body buffering.
+    for non_inspectable in ["image/png", "image/png; note=\"a,b\""] {
+        let mut binary_h = HeaderMap::new();
+        binary_h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(non_inspectable),
+        );
+        assert!(!policy.inspects_headers(&binary_h), "{non_inspectable}");
+        assert_eq!(
+            waf.check_response(&head, b"q=benign", 200, &binary_h, leak_body),
+            None,
+            "single non-listed MIME type should not buffer RESPONSE_BODY: {non_inspectable}"
+        );
+    }
+}
+
+/// 2b. Zlib-vs-raw deflate polyglot & corrupt-after-first-byte prefix failure
+///     invariants (`coding::decoded_prefix_with_budget` and `decoded_with_budget`).
+#[test]
+fn deflate_polyglot_and_corrupt_midstream_fail_closed() {
+    let budget = MemoryBudget::new(1 << 20, None);
+    let headers = ce_headers("deflate");
+
+    // Construct the RFC 1950 zlib vs RFC 1951 raw-deflate polyglot:
+    // - Raw deflate reads byte 0 (0x78) as BFINAL=0, BTYPE=00 (stored block),
+    //   LEN = 0x009C (156), NLEN = 0xFF63 (!LEN), consumes 156 literal bytes,
+    //   then decodes the following compressed block containing the attack.
+    // - Zlib reads bytes 0..2 (78 9C) as zlib header, byte 2 (0x00) as stored
+    //   block with LEN = 0xFF63 (65379), NLEN = 0x009C (!LEN), emitting raw
+    //   bytes verbatim until hitting `limit` or EOF.
+    let raw_attack = compress_raw_deflate(b"<script>alert(1)</script>");
+    let mut polyglot = vec![0x78, 0x9C, 0x00, 0x63, 0xFF, 0x9C, 0x00];
+    polyglot.resize(5 + 156, b'A');
+    polyglot.extend_from_slice(&raw_attack);
+
+    // Must fail closed on prefix decode (complete=false) and limit-capped decode.
+    for (complete, limit) in [(false, 4096), (false, 128), (true, 128)] {
+        let res =
+            coding::decoded_prefix_with_budget(&headers, &polyglot, limit, complete, Some(&budget))
+                .map(|(b, _)| b.len());
+        assert!(
+            matches!(res, Err(CodingError::Corrupt)),
+            "zlib/raw-deflate polyglot must fail closed (complete={complete}, limit={limit}): {res:?}"
+        );
+    }
+
+    // Corrupt bytes after valid initial output on complete=false must NOT be
+    // mistaken for clean truncation (only UnexpectedEof is clean truncation).
+    // Build a raw deflate stream with a valid stored block ("hello") followed
+    // by an invalid BTYPE=11 block header (0x06).
+    let corrupt_after_hello: Vec<u8> = vec![
+        0x00, // BFINAL=0, BTYPE=00 (stored)
+        0x05, 0x00, // LEN=5
+        0xFA, 0xFF, // NLEN=!5
+        b'h', b'e', b'l', b'l', b'o', // literal bytes
+        0x06, // invalid BTYPE=11 block header -> InvalidInput
+    ];
+    let res = coding::decoded_prefix_with_budget(
+        &headers,
+        &corrupt_after_hello,
+        4096,
+        false,
+        Some(&budget),
+    )
+    .map(|(b, _)| b.len());
+    assert!(
+        matches!(res, Err(CodingError::Corrupt)),
+        "corrupt block after valid bytes must return Corrupt even when complete=false: {res:?}"
     );
 }
 

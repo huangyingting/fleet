@@ -127,42 +127,49 @@ impl<'a> Attribute<'a> {
     /// there is nothing to replace.
     pub fn normalized_value(&self) -> Result<Cow<'a, str>, ValueError> {
         let text = std::str::from_utf8(self.value).map_err(|_| ValueError::NotUtf8)?;
-        let special = |b: &u8| matches!(b, b'&' | b'\t' | b'\n' | b'\r');
-        let Some(first) = text.bytes().position(|b| special(&b)) else {
-            return Ok(Cow::Borrowed(text));
-        };
-        let mut out = String::with_capacity(text.len());
-        out.push_str(&text[..first]);
-        let mut rest = &text[first..];
-        while let Some(i) = rest.bytes().position(|b| special(&b)) {
-            out.push_str(&rest[..i]);
-            let c = rest.as_bytes()[i];
-            rest = &rest[i + 1..];
-            match c {
-                b'&' => {
-                    let end = rest.find(';').ok_or(ValueError::Malformed)?;
-                    let name = &rest[..end];
-                    rest = &rest[end + 1..];
-                    match predefined(name)
-                        .map(Cow::Borrowed)
-                        .or_else(|| character(name).map(|c| Cow::Owned(c.to_string())))
-                    {
-                        Some(s) => out.push_str(&s),
-                        None if name.starts_with('#') => return Err(ValueError::Malformed),
-                        None => return Err(ValueError::UnknownEntity(name.to_string())),
-                    }
-                }
-                // `\r\n` and a lone `\r` are one line end.
-                b'\r' => {
-                    rest = rest.strip_prefix('\n').unwrap_or(rest);
-                    out.push(' ');
-                }
-                _ => out.push(' '),
-            }
-        }
-        out.push_str(rest);
-        Ok(Cow::Owned(out))
+        normalize_attr_str(text)
     }
+}
+
+/// Normalize an XML 1.0 attribute value string (section 3.3.3): line ends
+/// normalized, whitespace converted to spaces, predefined entities and numeric
+/// character references expanded.
+pub fn normalize_attr_str(text: &str) -> Result<Cow<'_, str>, ValueError> {
+    let special = |b: &u8| matches!(b, b'&' | b'\t' | b'\n' | b'\r');
+    let Some(first) = text.bytes().position(|b| special(&b)) else {
+        return Ok(Cow::Borrowed(text));
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..first]);
+    let mut rest = &text[first..];
+    while let Some(i) = rest.bytes().position(|b| special(&b)) {
+        out.push_str(&rest[..i]);
+        let c = rest.as_bytes()[i];
+        rest = &rest[i + 1..];
+        match c {
+            b'&' => {
+                let end = rest.find(';').ok_or(ValueError::Malformed)?;
+                let name = &rest[..end];
+                rest = &rest[end + 1..];
+                match predefined(name)
+                    .map(Cow::Borrowed)
+                    .or_else(|| character(name).map(|c| Cow::Owned(c.to_string())))
+                {
+                    Some(s) => out.push_str(&s),
+                    None if name.starts_with('#') => return Err(ValueError::Malformed),
+                    None => return Err(ValueError::UnknownEntity(name.to_string())),
+                }
+            }
+            // `\r\n` and a lone `\r` are one line end.
+            b'\r' => {
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+                out.push(' ');
+            }
+            _ => out.push(' '),
+        }
+    }
+    out.push_str(rest);
+    Ok(Cow::Owned(out))
 }
 
 /// The five predefined entities.

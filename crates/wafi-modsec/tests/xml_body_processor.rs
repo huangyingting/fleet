@@ -396,3 +396,77 @@ fn a_non_xml_content_type_is_not_parsed_as_xml() {
          SecRule ARGS:xml.a \"@rx .\" \"id:1,phase:2,deny\"";
     assert!(!run(rules, "text/plain", b"<a>value</a>"));
 }
+
+#[test]
+fn elementless_out_of_root_multiple_roots_and_non_ascii_charset_set_reqbody_error() {
+    // Non-ASCII HTTP Content-Type charset must be refused before parsing.
+    for ct in [
+        "application/xml; charset=utf-7",
+        "application/xml; charset=\"utf-16\"",
+        "text/xml; charset=ibm037",
+    ] {
+        assert!(run(BODY_ERROR_RULE, ct, b"<a>ok</a>"), "{ct}");
+    }
+    // Allowed HTTP Content-Type charsets continue to work.
+    for ct in [
+        "application/xml; charset=utf-8",
+        "application/xml; charset=iso-8859-1",
+    ] {
+        assert!(!run(BODY_ERROR_RULE, ct, b"<a>ok</a>"), "{ct}");
+    }
+    // Leading UTF-8 BOM is accepted on valid XML.
+    assert!(!run(
+        BODY_ERROR_RULE,
+        "application/xml",
+        b"\xEF\xBB\xBF<a>ok</a>"
+    ));
+
+    // Elementless, out-of-root text/CDATA/entity-ref, and multiple-root bodies
+    // must all fail closed (REQBODY_ERROR=1).
+    for bad in [
+        &b"SELECT 1 UNION SELECT 2"[..],
+        b"<!-- comment only -->",
+        b"<?xml version=\"1.0\"?>",
+        b"<a>ok</a> trailing_payload",
+        b"leading_payload<a>ok</a>",
+        b"<![CDATA[payload]]>",
+        b"&custom;",
+        b"<a>1</a><b>2</b>",
+    ] {
+        assert!(
+            run(BODY_ERROR_RULE, "application/xml", bad),
+            "expected REQBODY_ERROR for {}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn xmlns_entities_are_validated_and_latin1_attributes_are_preserved() {
+    // Malformed or unresolved entities inside xmlns declarations must trigger REQBODY_ERROR.
+    assert!(run(
+        BODY_ERROR_RULE,
+        "application/xml",
+        br#"<a xmlns="http://example.com/&unknown;">ok</a>"#
+    ));
+    assert!(run(
+        BODY_ERROR_RULE,
+        "application/xml",
+        br#"<a xmlns:p="http://example.com/&broken">ok</a>"#
+    ));
+    // Valid xmlns with predefined entity still passes.
+    assert!(!run(
+        BODY_ERROR_RULE,
+        "application/xml",
+        br#"<a xmlns="http://example.com/a&amp;b">ok</a>"#
+    ));
+
+    // ISO-8859-1 attribute value containing non-UTF-8 bytes must not abort parsing
+    // and must be inspected in XML collection with entities expanded.
+    let latin1_xml =
+        b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a v=\"caf\xe9 &lt;script&gt;\">ok</a>";
+    assert!(!run(BODY_ERROR_RULE, "application/xml", latin1_xml));
+    let rules = "SecRuleEngine On\n\
+         SecRule XML \"@contains <script>\" \"id:55,phase:2,deny\"";
+    assert!(run(rules, "application/xml", latin1_xml));
+}

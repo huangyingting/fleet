@@ -253,8 +253,18 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     for c in chars {
         match c {
             '"' | '\'' if !in_quotes => {
-                in_quotes = true;
-                quote_char = c;
+                // Only enter quoted-value mode when a quote starts an action's
+                // value (immediately after `:` and optional spaces), so a lone
+                // unescaped quote inside an unquoted value (e.g.
+                // `ctl:ruleRemoveTargetById=2;ARGS:foo'bar,deny`) never
+                // swallows subsequent comma-separated actions.
+                let starts_quoted_value = current
+                    .find(':')
+                    .is_some_and(|i| current[i + 1..].trim().is_empty());
+                if starts_quoted_value {
+                    in_quotes = true;
+                    quote_char = c;
+                }
                 current.push(c);
             }
             c if in_quotes && c == quote_char => {
@@ -281,10 +291,12 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
         }
     }
 
-    // (A quote left open here is not an error: the lexer has already
-    // unescaped the list, so a value may hold a lone quote, as
-    // `ctl:ruleRemoveTargetById=1;ARGS:foo\'bar` does. A quoted string the
-    // rule file never closes is refused by the lexer.)
+    if in_quotes {
+        return Err(Error::parse(
+            "Unclosed quote in action list".to_string(),
+            "1:1",
+        ));
+    }
 
     // Don't forget the last action
     if !current.trim().is_empty() {

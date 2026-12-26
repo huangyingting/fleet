@@ -1203,6 +1203,11 @@ fn classify_upstream_stream_content_type(headers: &http::HeaderMap) -> UpstreamS
     let Ok(raw) = first.to_str() else {
         return UpstreamStreamContentType::Other;
     };
+    // Comma-folded Content-Type headers (RFC 9110 §5.3, e.g.
+    // `text/event-stream, text/html`) are ambiguous; fail closed.
+    if has_unquoted_comma(raw) {
+        return UpstreamStreamContentType::Other;
+    }
     let media = raw.split(';').next().map(str::trim).unwrap_or("");
     if media.eq_ignore_ascii_case("text/event-stream") {
         UpstreamStreamContentType::Sse
@@ -1215,6 +1220,24 @@ fn classify_upstream_stream_content_type(headers: &http::HeaderMap) -> UpstreamS
     } else {
         UpstreamStreamContentType::Other
     }
+}
+
+fn has_unquoted_comma(value: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for b in value.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1257,6 +1280,28 @@ mod tests {
         assert_eq!(
             classify_upstream_stream_content_type(&h),
             UpstreamStreamContentType::Other
+        );
+
+        // Comma-folded Content-Type (RFC 9110 §5.3) must also fail closed.
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream, text/html"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        // Quoted comma inside parameter is still a single Content-Type.
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; note=\"a,b\""),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Sse
         );
 
         h.clear();

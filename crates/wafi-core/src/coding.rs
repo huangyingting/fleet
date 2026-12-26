@@ -176,6 +176,16 @@ fn decode_prefix(
                 Ok((out, permit, truncated))
             })();
             match zlib_res {
+                Ok((out, permit, truncated)) => {
+                    // Reject zlib/raw-deflate polyglots: if RFC 1951 raw
+                    // deflate also accepts the same byte stream and produces a
+                    // different plaintext, fail closed rather than risking a
+                    // WAF-vs-downstream parser differential.
+                    if raw_deflate_decodes_differently(data, limit, complete, &out) {
+                        return Err(CodingError::Corrupt);
+                    }
+                    Ok((out, permit, truncated))
+                }
                 Err(CodingError::Corrupt) => {
                     let mut dec = flate2::bufread::DeflateDecoder::new(data);
                     let (out, permit, truncated) = read_prefix(&mut dec, limit, complete, budget)?;
@@ -315,14 +325,60 @@ fn read_prefix(
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            Err(_) => {
-                if !complete && !out.is_empty() {
+            Err(err) => {
+                if !complete && !out.is_empty() && err.kind() == std::io::ErrorKind::UnexpectedEof {
                     return Ok((out, permit, true));
                 }
                 return Err(CodingError::Corrupt);
             }
         }
     }
+}
+
+/// Returns `true` if `data` also decodes cleanly as RFC 1951 raw deflate
+/// (respecting `limit` and `complete`) AND yields different plaintext bytes
+/// than `zlib_out`, indicating an ambiguous zlib/raw-deflate polyglot.
+fn raw_deflate_decodes_differently(
+    data: &[u8],
+    limit: usize,
+    complete: bool,
+    zlib_out: &[u8],
+) -> bool {
+    let mut dec = flate2::bufread::DeflateDecoder::new(data);
+    let mut buf = [0u8; 8192];
+    let mut pos = 0usize;
+    let mut differs = false;
+    let truncated = loop {
+        let remaining = limit.saturating_sub(pos);
+        if remaining == 0 {
+            break true;
+        }
+        let to_read = buf.len().min(remaining);
+        match dec.read(&mut buf[..to_read]) {
+            Ok(0) => break false,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                let expected = zlib_out.get(pos..pos + n);
+                if expected != Some(chunk) {
+                    differs = true;
+                }
+                pos += n;
+            }
+            Err(err) => {
+                if !complete && pos > 0 && err.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break true;
+                }
+                return false;
+            }
+        }
+    };
+    if !truncated
+        && complete
+        && (dec.total_in() as usize != data.len() || !dec.into_inner().is_empty())
+    {
+        return false;
+    }
+    differs || pos != zlib_out.len()
 }
 
 fn decode(
@@ -357,6 +413,12 @@ fn decode(
                 Ok(res)
             })();
             match zlib_res {
+                Ok((out, permit)) => {
+                    if raw_deflate_decodes_differently(data, limit, true, &out) {
+                        return Err(CodingError::Corrupt);
+                    }
+                    Ok((out, permit))
+                }
                 Err(CodingError::Corrupt) => {
                     let mut dec = flate2::bufread::DeflateDecoder::new(data);
                     let res = read_all(&mut dec, limit, budget)?;

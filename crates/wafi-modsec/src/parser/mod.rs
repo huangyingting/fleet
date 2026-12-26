@@ -140,16 +140,26 @@ pub fn validate_inline_secrule(rule: &str) -> Result<u64> {
         }
     }
 
-    // Every quoted value in the action list closed: a patch's actions are
-    // held to balanced quotes, which rule files are not (see
-    // `action::leaves_quote_open`).
+    // Every quoted value in the SecRule action list must be closed and declare
+    // at most one `id:` action (restricting this check to the action-list token
+    // — the 4th token after `SecRule <vars> <operator>` — so operator regexes
+    // containing quotes/apostrophes are never misclassified as action lists).
     let mut lexer = Lexer::new(rule);
+    let mut tokens = Vec::new();
     while let Some(token) = lexer.next_token() {
-        if let TokenKind::QuotedString(text) = &token.kind {
+        if !matches!(
+            token.kind,
+            TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+        ) {
+            tokens.push(token);
+        }
+    }
+    if let Some(action_token) = tokens.get(3) {
+        if let TokenKind::QuotedString(text) | TokenKind::Word(text) = &action_token.kind {
             if action::leaves_quote_open(text) {
                 return Err(Error::Parse {
                     message: "inline SecRule has an unclosed quote in its actions".to_string(),
-                    location: format!("{}:{}", token.line, token.column),
+                    location: format!("{}:{}", action_token.line, action_token.column),
                     source_text: None,
                 });
             }
@@ -163,7 +173,7 @@ pub fn validate_inline_secrule(rule: &str) -> Result<u64> {
             if ids > 1 {
                 return Err(Error::Parse {
                     message: "inline SecRule must declare only one id: action".to_string(),
-                    location: format!("{}:{}", token.line, token.column),
+                    location: format!("{}:{}", action_token.line, action_token.column),
                     source_text: None,
                 });
             }
