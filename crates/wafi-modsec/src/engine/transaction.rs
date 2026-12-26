@@ -777,6 +777,12 @@ impl Transaction {
         self.intervention.is_some()
     }
 
+    /// Clear any pending intervention (used when replaying an already-admitted
+    /// request through Phases 1-2 before inspecting response Phases 3-4).
+    pub fn clear_intervention(&mut self) {
+        self.intervention = None;
+    }
+
     /// The messages of the rules that matched, in order, as ModSecurity logs
     /// them (`RuleMessage::log_line`).
     pub fn messages(&self) -> &[RuleMessage] {

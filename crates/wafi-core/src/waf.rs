@@ -218,12 +218,20 @@ impl Waf {
     }
 
     fn verdict(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
+        Self::verdict_since(tx, 0, 0)
+    }
+
+    fn verdict_since(
+        tx: &wafi_modsec::engine::Transaction,
+        msg_start: usize,
+        matched_start: usize,
+    ) -> Option<Verdict> {
         tx.intervention().map(|i| {
             // Detections log a message with a severity; flow-control rules
             // (skips, setvars) do not.
             let mut rules: Vec<String> = Vec::new();
             let mut variables: Vec<(String, String)> = Vec::new();
-            for message in tx.messages() {
+            for message in &tx.messages()[msg_start..] {
                 if let (Some(id), Some(_)) = (&message.rule_id, message.severity)
                     && attack_rule(id)
                 {
@@ -238,8 +246,7 @@ impl Waf {
                 }
             }
             if rules.is_empty() {
-                rules = tx
-                    .matched_rules()
+                rules = tx.matched_rules()[matched_start..]
                     .iter()
                     .filter(|id| attack_rule(id))
                     .cloned()
@@ -314,7 +321,9 @@ impl Waf {
     }
 
     /// Response phases (3 and 4) for a request that was allowed: the request
-    /// is replayed through phases 1 and 2 first so CRS state is initialised.
+    /// is replayed through phases 1 and 2 first so CRS state is initialised,
+    /// then any inbound intervention is cleared so Phases 3 and 4 always run
+    /// (even in Detect mode or when a Phase 1/2 rule matched).
     pub fn check_response(
         &self,
         head: &RequestHead<'_>,
@@ -327,22 +336,24 @@ impl Waf {
             tx.append_request_body(request_body)
                 .map_err(|e| e.to_string())?;
             tx.process_request_body().map_err(|e| e.to_string())?;
-            if Self::verdict(&tx).is_some() {
-                // Already judged on the way in.
-                return Ok(None);
-            }
+            // The request was already judged and admitted on the way in; clear
+            // any inbound intervention and record the baseline message/rule
+            // counts so Phase 3/4 rules always evaluate and report cleanly.
+            tx.clear_intervention();
+            let msg_start = tx.messages().len();
+            let matched_start = tx.matched_rules().len();
             tx.set_response_status(status, head.version);
             for (name, value) in headers {
                 tx.add_response_header_bytes(name.as_str().as_bytes(), value.as_bytes())
                     .map_err(|e| e.to_string())?;
             }
             tx.process_response_headers().map_err(|e| e.to_string())?;
-            if let Some(v) = Self::verdict(&tx) {
+            if let Some(v) = Self::verdict_since(&tx, msg_start, matched_start) {
                 return Ok(Some(v));
             }
             tx.append_response_body(body).map_err(|e| e.to_string())?;
             tx.process_response_body().map_err(|e| e.to_string())?;
-            Ok(Self::verdict(&tx))
+            Ok(Self::verdict_since(&tx, msg_start, matched_start))
         });
         match result {
             Ok(verdict) => verdict,
@@ -632,5 +643,53 @@ mod tests {
         let head = head("POST", "/v1/other", &changed);
         let kept = waf.check_body_after(&head, b"{}", Some(&pending));
         assert_eq!(kept, waf.check_body(&head, b"{}"));
+    }
+
+    #[test]
+    fn pass14_check_response_runs_phase3_and_phase4_after_inbound_hit() {
+        let rules = std::env::temp_dir().join(format!("wafi-p14-resp-{}.conf", std::process::id()));
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\n\
+             SecRequestBodyAccess On\n\
+             SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType text/plain text/html application/json\n\
+             SecRule ARGS:q \"@contains attack\" \"id:942100,phase:2,deny,status:403,severity:'CRITICAL',msg:'inbound hit'\"\n\
+             SecRule RESPONSE_BODY \"@contains SECRET_STACK_TRACE\" \"id:951100,phase:4,deny,status:500,severity:'CRITICAL',msg:'outbound leak'\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules.clone()],
+        })
+        .unwrap()
+        .unwrap();
+        std::fs::remove_file(&rules).unwrap();
+
+        let req_h = headers(&[("content-type", "application/x-www-form-urlencoded")]);
+        let req_head = head("POST", "/submit", &req_h);
+        let resp_h = headers(&[("content-type", "text/plain")]);
+
+        // Even when the inbound request triggered a Phase 2 deny (e.g. Detect
+        // mode let the request reach upstream), check_response must clear the
+        // inbound replay intervention, evaluate Phase 3/4, and report ONLY the
+        // outbound finding.
+        let v = waf
+            .check_response(
+                &req_head,
+                b"q=attack",
+                200,
+                &resp_h,
+                b"oops SECRET_STACK_TRACE",
+            )
+            .expect("Phase 4 outbound rule must trigger");
+        assert_eq!(v.status, 500);
+        assert_eq!(v.rules, vec!["951100"]);
+
+        // And a clean response must return None (NOT re-report the inbound rule 1001).
+        assert_eq!(
+            waf.check_response(&req_head, b"q=attack", 200, &resp_h, b"all good"),
+            None
+        );
     }
 }

@@ -2043,23 +2043,55 @@ impl ProtocolInspector for PostgresInspector {
             }
             let total = 1 + msg_len;
             if total > MAX_INSPECT_FRAME {
-                // Never fail open on oversized SQL query, fast-path, Close, or
-                // active state-change extended-protocol frames when a SQL
-                // policy is active (blocks padding-based bypasses and Close
-                // queue desync).
+                // Never allow oversized query/extended-protocol frames before
+                // the server has emitted its startup ReadyForQuery.
+                if self.policy.has_sql_policy()
+                    && !self.seen_startup_ready
+                    && matches!(
+                        msg_type,
+                        b'Q' | b'P' | b'B' | b'E' | b'D' | b'C' | b'H' | b'S' | b'F'
+                    )
+                {
+                    return self.close_blocked(
+                        "premature_query",
+                        "PostgreSQL query sent before server ReadyForQuery",
+                    );
+                }
+                // Never fail open on oversized SQL query, fast-path, or small
+                // fixed/identifier-bounded Extended Query control frames
+                // (Execute/Describe/Close/Sync/Flush can never legitimately
+                // exceed 1 MiB under 63-byte NAMEDATALEN). Only COPY data ('d')
+                // and benign Bind ('B') with large parameter values may stream
+                // in skip-mode, and Bind is still blocked whenever state-change
+                // tracking or the parameter barrier is active.
                 let block_oversized = self.policy.has_sql_policy()
-                    && (matches!(msg_type, b'Q' | b'P' | b'F' | b'C')
-                        || (matches!(msg_type, b'B' | b'E')
-                            && (self.param_barrier_active()
-                                || !self.state_changing_stmts.is_empty()
-                                || !self.state_changing_portals.is_empty())));
+                    && (matches!(
+                        msg_type,
+                        b'Q' | b'P' | b'F' | b'C' | b'E' | b'D' | b'S' | b'H'
+                    ) || (msg_type == b'B'
+                        && (self.param_barrier_active()
+                            || !self.state_changing_stmts.is_empty()
+                            || !self.state_changing_portals.is_empty())));
                 if block_oversized {
                     return self.close_blocked(
                         "oversized_query",
                         "SQL query exceeds gateway inspection size limit",
                     );
                 }
-                // Non-query frames (e.g., COPY data 'd') stream through in skip-mode.
+                // Keep pending_bind_clears and unsynced-batch tracking aligned
+                // with PostgreSQL's BindComplete reply when an oversized Bind
+                // streams through in skip-mode.
+                if self.policy.has_sql_policy() && msg_type == b'B' {
+                    if self.pending_bind_clears.len() >= MAX_PENDING_PG_EXT_OPS {
+                        return self
+                            .close_blocked("command", "too many pipelined PostgreSQL Bind frames");
+                    }
+                    self.has_unsynced_ext_ops = true;
+                    self.pending_bind_clears
+                        .push_back((self.client_ready_epoch, None));
+                }
+                // Non-query frames (e.g., COPY data 'd' or large benign Bind
+                // parameter payloads) stream through in skip-mode.
                 let avail = self.client_buf.len();
                 forward.put_slice(&self.client_buf.split());
                 self.client_skip = total.saturating_sub(avail);
@@ -3371,10 +3403,25 @@ impl ProtocolInspector for MysqlInspector {
                 }
                 if self.phase == MysqlPhase::Authenticated && self.policy.has_mysql_policy() {
                     if let Some(&cmd) = self.client_buf.get(4) {
-                        if matches!(
-                            cmd,
-                            0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x08 | 0x0c | 0x0d | 0x11 | 0x16
-                        ) {
+                        // Mirror the post-auth binary opcode allowlist: under
+                        // active SQL or database policy, ONLY binary prepared-
+                        // statement parameter frames (COM_STMT_EXECUTE 0x17 and
+                        // COM_STMT_SEND_LONG_DATA 0x18) may legitimately exceed
+                        // MAX_INSPECT_FRAME and stream in skip-mode. All other
+                        // opcodes (including COM_BINLOG_DUMP, COM_TABLE_DUMP,
+                        // COM_CLONE, etc.) fail closed to prevent padding
+                        // bypasses.
+                        let allow_oversized = if self.policy.has_sql_policy()
+                            || !self.policy.allowed_databases.is_empty()
+                        {
+                            matches!(cmd, 0x17 | 0x18)
+                        } else {
+                            !matches!(
+                                cmd,
+                                0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x08 | 0x0c | 0x0d | 0x11 | 0x16
+                            )
+                        };
+                        if !allow_oversized {
                             self.metrics
                                 .blocked
                                 .with_label_values(&[
@@ -8244,6 +8291,137 @@ mod tests {
         assert!(
             tail.close,
             "AUTH failure right after streamed >1MiB array reply must still trigger lockout"
+        );
+    }
+
+    #[test]
+    fn pass14_oversized_pg_bind_alignment_and_mysql_allowlist() {
+        let peer: SocketAddr = "127.0.0.1:41414".parse().unwrap();
+        let metrics = crate::metrics::Metrics::new();
+
+        // 1. PostgreSQL: oversized (>1MiB) Bind under SQL policy must still
+        //    push to `pending_bind_clears` so its BindComplete does not shift
+        //    the queue and prematurely clear a later Bind's pending clear.
+        let pg_pol = CompiledProtocolPolicy::compile(
+            "pg-p14",
+            TcpProtocol::Postgres,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let mut pg = PostgresInspector::new(
+            peer,
+            "app".into(),
+            "mydb".into(),
+            pg_pol,
+            ProtocolMetrics::from_metrics(&metrics),
+        );
+        // ReadyForQuery ('Z', len=5, 'I') so post-auth framing is active.
+        assert!(!pg.on_upstream(b"Z\x00\x00\x00\x05I").close);
+
+        // Send an oversized Bind header (declared len = MAX_INSPECT_FRAME + 64).
+        let big_len = (MAX_INSPECT_FRAME + 64) as u32;
+        let mut big_bind = Vec::with_capacity(64);
+        big_bind.push(b'B');
+        big_bind.extend_from_slice(&big_len.to_be_bytes());
+        big_bind.extend_from_slice(b"p1\0s1\0\0\0\0\0\0\0");
+        let act = pg.on_client(&big_bind);
+        assert!(!act.close, "oversized Bind may stream in skip mode");
+        assert_eq!(
+            pg.pending_bind_clears.len(),
+            1,
+            "oversized Bind must record a pending_bind_clears slot"
+        );
+        assert!(
+            pg.has_unsynced_ext_ops,
+            "oversized Bind must mark unsynced extended ops"
+        );
+        // Drain the rest of the oversized Bind payload.
+        let remaining = (big_len as usize + 1) - big_bind.len();
+        let drain_chunk = vec![b'a'; remaining];
+        assert!(!pg.on_client(&drain_chunk).close);
+        // Upstream replies BindComplete ('2', len=4) -> consumes the oversized Bind's slot.
+        assert!(!pg.on_upstream(b"2\x00\x00\x00\x04").close);
+        assert!(pg.pending_bind_clears.is_empty());
+
+        // Oversized Execute/Describe/Sync/Flush must fail closed (never skip-mode).
+        for tag in *b"EDSHQPCF" {
+            let mut pg2 = PostgresInspector::new(
+                peer,
+                "app".into(),
+                "mydb".into(),
+                CompiledProtocolPolicy::compile(
+                    "pg-p14-ctl",
+                    TcpProtocol::Postgres,
+                    &ProtocolPolicy {
+                        read_only: true,
+                        ..Default::default()
+                    },
+                ),
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            assert!(!pg2.on_upstream(b"Z\x00\x00\x00\x05I").close);
+            let mut big_ctl = Vec::new();
+            big_ctl.push(tag);
+            big_ctl.extend_from_slice(&((MAX_INSPECT_FRAME + 32) as u32).to_be_bytes());
+            big_ctl.extend_from_slice(&[0u8; 32]);
+            let a = pg2.on_client(&big_ctl);
+            assert!(
+                a.close && a.forward.is_empty(),
+                "oversized PG control frame '{}' must fail closed",
+                tag as char
+            );
+        }
+
+        // 2. MySQL: oversized (>1MiB) post-auth frames must enforce the opcode
+        //    allowlist (only 0x17 COM_STMT_EXECUTE and 0x18 COM_STMT_SEND_LONG_DATA
+        //    may stream oversized under policy; 0x12/0x13/0x15/0x1e/0x21 must block).
+        let my_pol = CompiledProtocolPolicy::compile(
+            "my-p14",
+            TcpProtocol::Mysql,
+            &ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let mut hs = Vec::new();
+        let flags = MYSQL_CLIENT_PROTOCOL_41 | MYSQL_CLIENT_SECURE_CONNECTION;
+        hs.extend_from_slice(&flags.to_le_bytes());
+        hs.extend_from_slice(&16_777_216u32.to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&[0u8; 23]);
+        hs.extend_from_slice(b"app\0");
+        hs.push(0);
+        let mut hs_pkt = vec![hs.len() as u8, 0, 0, 1];
+        hs_pkt.extend_from_slice(&hs);
+
+        let oversized_len: u32 = (MAX_INSPECT_FRAME + 64) as u32;
+        let len_le = oversized_len.to_le_bytes();
+        for bad_op in [0x03u8, 0x12, 0x13, 0x15, 0x16, 0x1e, 0x21] {
+            let mut my = MysqlInspector::new(
+                peer,
+                my_pol.clone(),
+                ProtocolMetrics::from_metrics(&metrics),
+            );
+            assert!(!my.on_client(&hs_pkt).close);
+            let _ = my.on_upstream(&[7, 0, 0, 2, 0x00, 0, 0, 2, 0, 0, 0]);
+            let hdr = [len_le[0], len_le[1], len_le[2], 0, bad_op, 0, 0, 0];
+            let a = my.on_client(&hdr);
+            assert!(
+                a.close && a.forward.is_empty(),
+                "oversized MySQL opcode 0x{bad_op:02x} must fail closed"
+            );
+        }
+        // Oversized COM_STMT_SEND_LONG_DATA (0x18) is allowed to stream.
+        let mut my_ok = MysqlInspector::new(peer, my_pol, ProtocolMetrics::from_metrics(&metrics));
+        assert!(!my_ok.on_client(&hs_pkt).close);
+        let _ = my_ok.on_upstream(&[7, 0, 0, 2, 0x00, 0, 0, 2, 0, 0, 0]);
+        let ok_hdr = [len_le[0], len_le[1], len_le[2], 0, 0x18, 1, 0, 0, 0, 0, 0];
+        let a_ok = my_ok.on_client(&ok_hdr);
+        assert!(
+            !a_ok.close && a_ok.forward.as_ref() == ok_hdr,
+            "oversized COM_STMT_SEND_LONG_DATA (0x18) should be allowed to stream"
         );
     }
 }

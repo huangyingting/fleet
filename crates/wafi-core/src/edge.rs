@@ -835,7 +835,11 @@ async fn serve_redirect_inner(
                 )?,
                 app.metrics.connections_rejected.clone(),
             );
-            (h1_server_config(edge), limiter)
+            let mut cfg = h1_server_config(edge);
+            // Redirect listener uses NoopHooks without Connections::sweep, so
+            // it must enforce an explicit per-connection idle timeout.
+            cfg.idle_timeout = Some(Duration::from_millis(edge.idle_timeout_ms.max(1000)));
+            (cfg, limiter)
         }
         None => {
             let edge = Edge::default();
@@ -849,7 +853,9 @@ async fn serve_redirect_inner(
                 crate::security::ipset::IpSet::default(),
                 rejected,
             );
-            (h1_server_config(&edge), limiter)
+            let mut cfg = h1_server_config(&edge);
+            cfg.idle_timeout = Some(Duration::from_millis(edge.idle_timeout_ms.max(1000)));
+            (cfg, limiter)
         }
     };
     tokio::pin!(stop);
@@ -934,6 +940,7 @@ async fn serve_redirect_inner(
                                 }) else {
                                     return Response::builder()
                                         .status(StatusCode::BAD_REQUEST)
+                                        .header(header::CONNECTION, "close")
                                         .body(Full::new(Bytes::from_static(b"missing or invalid Host")))
                                         .unwrap();
                                 };
@@ -954,6 +961,7 @@ async fn serve_redirect_inner(
                                 Response::builder()
                                     .status(StatusCode::PERMANENT_REDIRECT)
                                     .header(header::LOCATION, format!("https://{host}{port}{path}"))
+                                    .header(header::CONNECTION, "close")
                                     .body(Full::new(Bytes::new()))
                                     .unwrap()
                             }
@@ -1792,5 +1800,46 @@ mod tests {
                 Some(rustls::HandshakeKind::FullWithHelloRetryRequest)
             )
         );
+    }
+
+    #[tokio::test]
+    async fn pass14_redirect_listener_closes_connection_after_308() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let _ = serve_redirect(std_listener, 443, None, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /hello?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut resp))
+            .await
+            .expect("redirect listener must close the connection cleanly")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 308"), "got: {text}");
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "redirect response must include Connection: close: {text}"
+        );
+        assert!(
+            text.contains("location: https://example.com/hello?x=1")
+                || text.contains("Location: https://example.com/hello?x=1"),
+            "missing HTTPS redirect Location: {text}"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }

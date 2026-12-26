@@ -180,6 +180,8 @@ fn extract_latin_from_canonical(canonical: &str) -> Option<String> {
         } else if c.is_ascii() {
             out.push(c);
             last_was_space = false;
+        } else if wafi_common::unicode::is_mark(c) {
+            // Never split Latin words on stray non-ASCII combining marks.
         } else if !last_was_space && !out.is_empty() {
             out.push(' ');
             last_was_space = true;

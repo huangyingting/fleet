@@ -1543,7 +1543,12 @@ async fn handle_inner(
     // Bodies are buffered when something must inspect them (and so can be
     // retried); otherwise they stream straight through, size-limited.
     let mut buffered: Option<Bytes> = (!has_body).then(Bytes::new);
+    let mut waf_request_body: Option<Bytes> = None;
     let mut _mem_permit: Option<crate::bulkhead::MemoryPermit> = None;
+    let mut _waf_decoded_permit: Option<crate::bulkhead::MemoryPermit> = None;
+    let keep_waf_decoded = waf.is_some()
+        && mode != WafMode::Off
+        && inspection.as_ref().is_some_and(|i| i.inspect_responses);
     let mut api_violation = None;
     if has_body
         && (mode != WafMode::Off
@@ -1760,8 +1765,13 @@ async fn handle_inner(
         {
             api_violation = Some(violation);
         }
-        drop(inspected);
-        drop(_decoded_permit);
+        if keep_waf_decoded {
+            waf_request_body = Some(inspected);
+            _waf_decoded_permit = _decoded_permit;
+        } else {
+            drop(inspected);
+            drop(_decoded_permit);
+        }
         buffered = Some(bytes);
     } else {
         if let (Some(waf), true) = (&waf, mode != WafMode::Off)
@@ -2230,7 +2240,11 @@ async fn handle_inner(
                             authority: parts.uri.authority().map(|a| a.as_str()),
                             peer: SocketAddr::new(ip, peer.port()),
                         };
-                        let request_body = buffered.clone().unwrap_or_default();
+                        let request_body = waf_request_body
+                            .as_ref()
+                            .or(buffered.as_ref())
+                            .cloned()
+                            .unwrap_or_default();
                         let inspected = Box::pin(inspect_response(
                             &app,
                             waf,
@@ -2512,7 +2526,27 @@ async fn inspect_response(
         }
     }
     let prefix = prefix.freeze();
-    if let Some(verdict) = waf.check_response(head, request_body, status_code, headers, &prefix) {
+    // Even though `Accept-Encoding: identity` is sent upstream, some origins
+    // still return compressed responses; decode complete responses under
+    // `limit` (accounting against `app.body_budget`) before Phase 4 scanning.
+    let (_resp_decoded_permit, inspected_resp_body): (
+        Option<crate::bulkhead::MemoryPermit>,
+        std::borrow::Cow<'_, [u8]>,
+    ) = if complete && !crate::coding::codings(headers).is_empty() {
+        match crate::coding::decoded_with_budget(headers, &prefix, limit, Some(&app.body_budget)) {
+            Ok((cow, permit)) => (permit, cow),
+            Err(_) => (None, std::borrow::Cow::Borrowed(&prefix)),
+        }
+    } else {
+        (None, std::borrow::Cow::Borrowed(&prefix))
+    };
+    if let Some(verdict) = waf.check_response(
+        head,
+        request_body,
+        status_code,
+        headers,
+        &inspected_resp_body,
+    ) {
         let (_, denial) = crate::guard::waf_verdict(
             app,
             ctx,
