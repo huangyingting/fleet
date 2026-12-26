@@ -379,15 +379,31 @@ fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
 
     let mut tx2b = engine2.new_transaction();
     tx2b.process_uri("/json", "POST", "HTTP/1.1").unwrap();
-    tx2b.add_request_header("Content-Type", "application/json; note=multipart/form-data")
-        .unwrap();
+    tx2b.add_request_header(
+        "Content-Type",
+        "application/json; note=\"multipart/form-data\"",
+    )
+    .unwrap();
     tx2b.process_request_headers().unwrap();
     tx2b.append_request_body(br#"{"q":"evil"}"#).unwrap();
     tx2b.process_request_body().unwrap();
     assert_eq!(
         tx2b.intervention().map(|i| i.status),
         Some(403),
-        "application/json with spoofed multipart parameter must still parse JSON and inspect ARGS_POST"
+        "application/json with quoted multipart parameter must still parse JSON and inspect ARGS_POST"
+    );
+
+    let mut tx2c = engine2.new_transaction();
+    tx2c.process_uri("/json", "POST", "HTTP/1.1").unwrap();
+    tx2c.add_request_header("Content-Type", "application/json; note=multipart/form-data")
+        .unwrap();
+    tx2c.process_request_headers().unwrap();
+    tx2c.append_request_body(br#"{"q":"evil"}"#).unwrap();
+    tx2c.process_request_body().unwrap();
+    assert_eq!(
+        tx2c.intervention().map(|i| i.status),
+        Some(400),
+        "application/json with malformed unquoted non-token parameter must fail closed via REQBODY_ERROR"
     );
 
     // 3. Phase-1 ctl:requestBodyProcessor=URLENCODED on text/plain enforces NoFilesLimit.

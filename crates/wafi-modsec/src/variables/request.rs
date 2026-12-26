@@ -457,12 +457,32 @@ impl RequestData {
     pub fn parse_json_body(&mut self, v2_names: bool) -> Result<(), String> {
         self.body_processor = "JSON".to_string();
 
+        // Validate HTTP `Content-Type` syntax and `charset` parameter before
+        // parsing so non-UTF-8 charsets (e.g. `charset=utf-7`), comma-folded
+        // headers, duplicate headers, and parameter smuggling fail closed via
+        // `REQBODY_ERROR` while still populating `ARGS_POST` for defense in
+        // depth.
+        let mut ct_count = 0usize;
+        let mut ct_err: Option<String> = None;
+        for ct in self.headers.values("content-type") {
+            ct_count += 1;
+            if ct_count > 1 || validate_content_type_charset(ct, true).is_err() {
+                let msg = format!("JSON parsing error: {}", JSON_ENCODING_REFUSED);
+                self.body_error = Some(msg.clone());
+                ct_err = Some(msg);
+                break;
+            }
+        }
+
         // A body that is empty or only whitespace has nothing to inspect, and
         // is not a parse failure. Clients legitimately send an empty body with
         // `Content-Type: application/json` on POST and DELETE; reporting that
         // as an error would make CRS rule 200002 block them.
         if self.body.iter().all(|b| b.is_ascii_whitespace()) {
-            return Ok(());
+            return match ct_err {
+                Some(msg) => Err(msg),
+                None => Ok(()),
+            };
         }
         if self.over_no_files_limit() {
             return Err(NO_FILES_LIMIT_EXCEEDED.into());
@@ -483,6 +503,9 @@ impl RequestData {
             return Err(msg);
         }
 
+        if let Some(msg) = ct_err {
+            return Err(msg);
+        }
         Ok(())
     }
 
@@ -539,10 +562,13 @@ impl RequestData {
 
         // Validate every HTTP `Content-Type` `charset` parameter with an RFC 9110
         // quote-aware parser before touching the body (rejecting non-ASCII
-        // encodings, duplicate `charset` params, malformed quoting, and
-        // quoted-semicolon `charset` smuggling).
+        // encodings, duplicate `Content-Type` headers, unquoted commas,
+        // duplicate `charset` params, malformed quoting, RFC 2231 `charset*`,
+        // and quoted-semicolon `charset` smuggling).
+        let mut ct_count = 0usize;
         for ct in self.headers.values("content-type") {
-            if validate_content_type_charset(ct).is_err() {
+            ct_count += 1;
+            if ct_count > 1 || validate_content_type_charset(ct, false).is_err() {
                 refuse!(XML_ENCODING_REFUSED);
             }
         }
@@ -853,6 +879,8 @@ const NO_FILES_LIMIT_EXCEEDED: &str =
 /// v3.0.19's `kInternalSubsetError`.
 const XML_INTERNAL_SUBSET: &str = "XML: DTD internal subset is not allowed.";
 const XML_ENCODING_REFUSED: &str = "XML: Unsupported character encoding.";
+const JSON_ENCODING_REFUSED: &str =
+    "JSON: Unsupported character encoding or malformed Content-Type.";
 const XML_VERSION_REFUSED: &str = "XML: Unsupported XML version (only 1.0 is accepted).";
 
 /// Validate `charset` parameters in an HTTP `Content-Type` header using an
@@ -910,18 +938,41 @@ fn parse_rfc9110_quoted_string(v: &str) -> Result<String, ()> {
     Ok(out)
 }
 
+/// Check whether an encoding name denotes UTF-8 or US-ASCII (RFC 8259 §8.1).
+fn is_json_utf8_charset(name: &str) -> bool {
+    let mut upper = [0u8; 32];
+    let mut n = 0usize;
+    for &b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            if n == upper.len() {
+                return false;
+            }
+            upper[n] = b.to_ascii_uppercase();
+            n += 1;
+        }
+    }
+    matches!(
+        std::str::from_utf8(&upper[..n]).ok(),
+        Some("UTF8" | "USASCII" | "ASCII")
+    )
+}
+
 ///
 /// Rejects:
-/// - malformed media type (quotes, semicolons, or invalid RFC 9110 `token/token`
-///   syntax before the first `;`),
+/// - unquoted commas (RFC 9110 §5.3 header folding),
+/// - malformed media type (quotes, comments, semicolons, or invalid RFC 9110
+///   `token/token` syntax before the first `;`),
 /// - unclosed quoted strings, trailing backslash escapes, non-token parameter
-///   names, or stray quotes outside a valid `quoted-string` value,
-/// - any parameter segment containing both `;` and `charset` (naive-vs-RFC9110
-///   parser differential smuggling),
+///   names, non-token unquoted parameter values (RFC 9110 §5.6.6), or missing
+///   `=`,
+/// - RFC 2231/5987 extended `charset*` parameters (`charset*`, `charset*0`, ...),
+/// - any parameter segment containing both `;` and `charset` (before OR after
+///   quoted-string unescaping, defeating quoted-pair smuggling like `c\harset`),
 /// - duplicate `charset` parameters,
 /// - empty or non-token `charset` values,
-/// - any `charset` outside the ASCII-compatible XML encoding allowlist.
-fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
+/// - any `charset` outside the allowlist (UTF-8/ASCII for JSON; ASCII-compatible
+///   XML encodings for XML).
+fn validate_content_type_charset(content_type: &str, json_only: bool) -> Result<(), ()> {
     let bytes = content_type.as_bytes();
     let mut segments: Vec<&str> = Vec::new();
     let mut in_quotes = false;
@@ -943,6 +994,7 @@ fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
         }
         match b {
             b'"' => in_quotes = true,
+            b',' => return Err(()),
             b';' => {
                 segments.push(&content_type[seg_start..i]);
                 seg_start = i + 1;
@@ -955,9 +1007,9 @@ fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
     }
     segments.push(&content_type[seg_start..]);
 
-    // Validate media type (`segments[0]`) so quotes starting before the first
-    // `;` (e.g. `application/xml ";charset=utf-7;"`) cannot hide parameters
-    // inside `segments[0]`.
+    // Validate media type (`segments[0]`) so quotes or comments before the
+    // first `;` (e.g. `application/xml ";charset=utf-7;"` or
+    // `application/xml(x); charset=utf-7`) cannot hide parameters.
     let media_type = segments[0].trim();
     let Some((mt, mst)) = media_type.split_once('/') else {
         return Err(());
@@ -972,20 +1024,11 @@ fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
         if param.is_empty() {
             continue;
         }
-        // Reject any parameter segment containing both `;` and `charset`
-        // (regardless of whether `charset` appears before or after `=`) so
-        // naive `;`-splitting backends cannot extract a smuggled charset.
         if param.contains(';') && param.to_ascii_lowercase().contains("charset") {
             return Err(());
         }
         let Some((raw_k, raw_v)) = param.split_once('=') else {
-            if param.contains('"')
-                || param.contains(';')
-                || param.to_ascii_lowercase().contains("charset")
-            {
-                return Err(());
-            }
-            continue;
+            return Err(());
         };
         let k = raw_k.trim();
         let v = raw_v.trim();
@@ -995,11 +1038,23 @@ fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
         let decoded = if v.starts_with('"') {
             parse_rfc9110_quoted_string(v)?
         } else {
-            if v.contains('"') || v.contains(';') || v.contains('\\') {
+            if !is_rfc9110_token(v) {
                 return Err(());
             }
             v.to_string()
         };
+        // Reject RFC 2231 / RFC 5987 extended `charset*` parameters.
+        if k.len() > 7 && k[..8].eq_ignore_ascii_case("charset*") {
+            return Err(());
+        }
+        // Reject quoted-semicolon `charset` smuggling AFTER quoted-pair
+        // unescaping too (e.g. `x="a; c\harset=utf-7"`).
+        if (param.contains(';') || decoded.contains(';'))
+            && (param.to_ascii_lowercase().contains("charset")
+                || decoded.to_ascii_lowercase().contains("charset"))
+        {
+            return Err(());
+        }
         if !k.eq_ignore_ascii_case("charset") {
             continue;
         }
@@ -1016,7 +1071,12 @@ fn validate_content_type_charset(content_type: &str) -> Result<(), ()> {
         {
             return Err(());
         }
-        if xml_encoding_name(charset.as_bytes()) != XmlEncoding::Ascii {
+        let allowed = if json_only {
+            is_json_utf8_charset(charset)
+        } else {
+            xml_encoding_name(charset.as_bytes()) == XmlEncoding::Ascii
+        };
+        if !allowed {
             return Err(());
         }
     }

@@ -1383,3 +1383,313 @@ async fn wave18_annotations_allowlist_and_cross_bucket_split_invariants() {
         );
     }
 }
+
+#[tokio::test]
+async fn pass19_stream_finish_closure_budget_isolation_and_unified_cross_segment_invariants() {
+    let guard = compile_guard(
+        r#"
+        output = { pii = "redact", secrets = "block" }
+        "#,
+    );
+    let imds = wafi_http::client::Client::new();
+
+    // 1. Alert 1a: Repeated `finish_reason` flush on the same choice/bucket
+    //    must fail closed on the second chunk rather than splitting a secret.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c1 = json!({
+            "id": "1",
+            "choices": [{"index": 0, "delta": {"content": "AKIAIOSFOD"}, "finish_reason": "stop"}]
+        });
+        let mut c2 = json!({
+            "id": "1",
+            "choices": [{"index": 0, "delta": {"content": "NN7EXAMPLE"}, "finish_reason": "stop"}]
+        });
+        let mut emitted = String::new();
+        if filter.chunk(&mut c1) {
+            emitted.push_str(&c1.to_string());
+        }
+        if filter.chunk(&mut c2) {
+            emitted.push_str(&c2.to_string());
+        }
+        assert!(
+            filter.stopped,
+            "post-finish_reason delta on same choice must fail closed"
+        );
+        assert!(
+            !emitted.contains("NN7EXAMPLE"),
+            "second half leaked after finish_reason: {emitted}"
+        );
+    }
+
+    // 2. Alert 1b: Mid-word cut + flat cross_bucket_tail word-boundary masking
+    //    must not allow `"a"*70 + " "` -> `"AKIAIOSFOD" + "z"*59 + " "` -> `"NN7EXAMPLE"`.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let pad_a = format!("{} ", "a".repeat(70));
+        let mid_z = format!("AKIAIOSFOD{} ", "z".repeat(59));
+        let chunks = [
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"content": pad_a}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"reasoning": mid_z}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"refusal": "NN7EXAMPLE"}, "finish_reason": "stop"}]}),
+        ];
+        let mut emitted = String::new();
+        for mut c in chunks {
+            if filter.chunk(&mut c) {
+                emitted.push_str(&c.to_string());
+            }
+        }
+        if let Some(f) = filter.flush() {
+            emitted.push_str(&f.to_string());
+        }
+        assert!(
+            !emitted.contains("AKIAIOSFODNN7EXAMPLE"),
+            "mid-word cut or flat cross_bucket_tail leaked secret: {emitted}"
+        );
+        // Also test separated bucket release without mid-word `z` padding:
+        // benign `"a"*70 + " " + "b"*70 + " "` released on `content`, then
+        // `reasoning: "AKIAIOSFOD"` flushed on choice 0, then `content: "NN7EXAMPLE"` on choice 1.
+        let mut filter2 = guard.stream_filter(true).unwrap();
+        let long_a = format!("{} {} ", "a".repeat(70), "b".repeat(70));
+        let chunks2 = [
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"content": long_a}, "finish_reason": null}]}),
+            json!({"id": "1", "choices": [{"index": 0, "delta": {"reasoning": "AKIAIOSFOD"}, "finish_reason": "stop"}]}),
+            json!({"id": "1", "choices": [{"index": 1, "delta": {"content": "NN7EXAMPLE"}, "finish_reason": "stop"}]}),
+        ];
+        let mut emitted2 = String::new();
+        for mut c in chunks2 {
+            if filter2.chunk(&mut c) {
+                emitted2.push_str(&c.to_string());
+            }
+        }
+        assert!(
+            filter2.stopped,
+            "benign preceding bucket must not mask word boundary for cross-choice secret"
+        );
+        assert!(
+            !emitted2.contains("NN7EXAMPLE"),
+            "second half leaked across choices: {emitted2}"
+        );
+    }
+
+    // 3. Alert 1c: Pinned top-level `id` + streaming `delta.content` split.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c1 = json!({
+            "id": "AKIAIOSFOD",
+            "choices": [{"index": 0, "delta": {"content": "NN7EXAMPLE"}, "finish_reason": "stop"}]
+        });
+        let mut emitted = String::new();
+        if filter.chunk(&mut c1) {
+            emitted.push_str(&c1.to_string());
+        }
+        assert!(filter.stopped, "id + delta.content split must fail closed");
+        assert!(
+            !emitted.contains("NN7EXAMPLE"),
+            "second half leaked with pinned id: {emitted}"
+        );
+    }
+
+    // 4. Alert 2a: Large >= 64 KiB benign content must NOT starve the bounded
+    //    cross-segment budget for sibling fields.
+    {
+        let big = "hello world ".repeat(6000); // ~72 KiB
+        let mut resp = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": big,
+                    "reasoning": "AKIAIOSFOD",
+                    "refusal": "NN7EXAMPLE"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "72 KiB benign field must not starve cross-segment scan: {:?}",
+            report.findings
+        );
+        assert_eq!(resp["choices"][0]["finish_reason"], "content_filter");
+    }
+
+    // 5. Alert 2b: Non-contiguous 3-segment & 4-segment splits across n >= 5
+    //    fields (serde_json BTreeMap sorts benign keys between secret pieces).
+    for (label, resp_in) in [
+        (
+            "3-part non-contiguous across 5 fields",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "annotations": [
+                            {"type": "url_citation", "text": "AKIA"},
+                            {"type": "url_citation", "text": "IOSFOD"}
+                        ],
+                        "content": "hello",
+                        "reasoning": "world",
+                        "refusal": "NN7EXAMPLE"
+                    },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "4-part non-contiguous across 6 fields",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "annotations": [
+                            {"type": "url_citation", "text": "AKIA"},
+                            {"type": "url_citation", "text": "IOS"},
+                            {"type": "url_citation", "text": "FOD"}
+                        ],
+                        "content": "hello",
+                        "reasoning": "world",
+                        "refusal": "NN7EXAMPLE"
+                    },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+    ] {
+        let mut resp = resp_in;
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "non-contiguous split missed ({label}): {:?}",
+            report.findings
+        );
+        assert_eq!(resp["choices"][0]["finish_reason"], "content_filter");
+    }
+
+    // 6. Alert 3a/3b/3c: Non-streaming key+value split, parsed JSON-escaped
+    //    tool arguments split, top-level extra sibling split, top-level +
+    //    choice split, and cross-choice split.
+    for (label, resp_in) in [
+        (
+            "choice extra key+value split",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "vendor_ext": {"AKIAIOSFOD": "NN7EXAMPLE"},
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "parsed JSON-escaped tool argument + content split",
+            json!({
+                "id": "1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "NN7EXAMPLE",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "f",
+                                "arguments": r#"{"a":"\u0041KIAIOSFOD"}"#
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+        ),
+        (
+            "top-level sibling extra fields split",
+            json!({
+                "id": "1",
+                "extra_a": "AKIAIOSFOD",
+                "extra_b": "NN7EXAMPLE",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "top-level extra field + choice content split",
+            json!({
+                "id": "1",
+                "extra_a": "AKIAIOSFOD",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "NN7EXAMPLE"},
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "top-level id + choice content split",
+            json!({
+                "id": "AKIAIOSFOD",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "NN7EXAMPLE"},
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+        (
+            "cross-choice split choices[0] + choices[1]",
+            json!({
+                "id": "1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "AKIAIOSFOD"},
+                        "finish_reason": "stop"
+                    },
+                    {
+                        "index": 1,
+                        "message": {"role": "assistant", "content": "NN7EXAMPLE"},
+                        "finish_reason": "stop"
+                    }
+                ]
+            }),
+        ),
+    ] {
+        let mut resp = resp_in;
+        let report = guard.inspect_completion(&mut resp, &imds).await;
+        assert!(
+            report.findings.iter().any(|f| f.starts_with("block:")),
+            "non-streaming split missed ({label}): {:?}",
+            report.findings
+        );
+        let s = resp.to_string();
+        assert!(
+            !s.contains("NN7EXAMPLE"),
+            "second half leaked in {label}: {s}"
+        );
+    }
+
+    // 7. Alert 3a whole-bug-class sibling: streaming extra field key+value split.
+    {
+        let mut filter = guard.stream_filter(true).unwrap();
+        let mut c = json!({
+            "id": "1",
+            "extra": {"AKIAIOSFOD": "NN7EXAMPLE"},
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]
+        });
+        assert!(
+            !filter.chunk(&mut c),
+            "streaming extra key+value split must drop chunk and stop stream"
+        );
+        assert!(filter.stopped);
+    }
+}

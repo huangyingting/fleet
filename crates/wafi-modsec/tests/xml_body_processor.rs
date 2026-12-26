@@ -498,10 +498,70 @@ fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
         r#"application/xml ";charset=utf-7;""#,
         r#"application/xml; "bad=name"=val"#,
         r#"application/xml; foo=bar"baz"#,
+        // Wave-19 (Alerts 5 & 6): unquoted non-token params, unquoted commas,
+        // RFC 2231 charset*, quoted-pair smuggling (`c\harset`), RFC 2045
+        // comments, and reverse-order comma-folded Content-Type headers.
+        r#"application/xml; x=1 charset=utf-7"#,
+        r#"application/xml; x=1, charset=utf-7"#,
+        r#"application/xml; charset*=UTF-7''%2BADw-"#,
+        r#"application/xml; charset*0=utf-7"#,
+        r#"application/xml; x="a; c\harset=utf-7""#,
+        r#"application/xml(x); charset=utf-7"#,
+        r#"text/plain, application/xml; charset=utf-7"#,
+        r#"application/xml; bareparam"#,
     ] {
         assert!(
             run(BODY_ERROR_RULE, ct, body),
             "expected REQBODY_ERROR for smuggled Content-Type: {ct}"
         );
     }
+
+    // Duplicate Content-Type headers (text/plain followed by application/xml)
+    // must still route to XML and fail closed via REQBODY_ERROR.
+    let engine = ModSecurity::from_string(BODY_ERROR_RULE).unwrap();
+    let mut tx = engine.new_transaction();
+    tx.process_uri("/xml", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "text/plain").unwrap();
+    tx.add_request_header("Content-Type", "application/xml; charset=utf-7")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(body).unwrap();
+    tx.process_request_body().unwrap();
+    assert!(
+        tx.has_intervention(),
+        "duplicate Content-Type with application/xml must set REQBODY_ERROR"
+    );
+
+    // Reverse-order comma-folded multipart Content-Type must route to
+    // MULTIPART and set MULTIPART_STRICT_ERROR / REQBODY_ERROR.
+    let mp_engine = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule REQBODY_PROCESSOR \"@streq MULTIPART\" \"id:10,phase:1,pass,log\"\n\
+         SecRule MULTIPART_STRICT_ERROR \"!@eq 0\" \"id:11,phase:2,deny,status:403\"",
+    )
+    .unwrap();
+    let mut mp_tx = mp_engine.new_transaction();
+    mp_tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+    mp_tx
+        .add_request_header(
+            "Content-Type",
+            "text/plain, multipart/form-data; boundary=x",
+        )
+        .unwrap();
+    mp_tx.process_request_headers().unwrap();
+    assert!(
+        mp_tx.matched_rules().iter().any(|r| r == "10"),
+        "reverse-order comma-folded multipart Content-Type must set REQBODY_PROCESSOR=MULTIPART in phase 1"
+    );
+    mp_tx
+        .append_request_body(
+            b"--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x--\r\n",
+        )
+        .unwrap();
+    mp_tx.process_request_body().unwrap();
+    assert!(
+        mp_tx.has_intervention(),
+        "reverse-order comma-folded multipart Content-Type must trigger MULTIPART_STRICT_ERROR"
+    );
 }

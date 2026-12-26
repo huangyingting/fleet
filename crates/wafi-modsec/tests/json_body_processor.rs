@@ -399,3 +399,69 @@ fn a_document_with_trailing_data_is_still_inspected() {
     let body = br#"{"q":"1 UNION SELECT password FROM users"} trailing"#;
     assert!(run(SQLI_RULE, "application/json", body));
 }
+
+#[test]
+fn pass19_json_content_type_charset_and_folding_validation() {
+    let crs_200002 = "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"";
+
+    // Valid UTF-8 / US-ASCII charsets and quoted RFC 9110 parameters pass.
+    for ct in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "application/json; charset=\"UTF-8\"",
+        "application/json; charset=us-ascii",
+        "application/problem+json; charset=utf-8",
+    ] {
+        assert!(
+            !run(crs_200002, ct, br#"{"q":"ok"}"#),
+            "valid JSON Content-Type must not set REQBODY_ERROR: {ct}"
+        );
+    }
+
+    // Non-UTF-8 charsets, RFC 2231 charset*, RFC 2045 comments, quoted-pair
+    // smuggling, unquoted non-token params, and reverse-order comma-folded
+    // Content-Type headers must all set REQBODY_ERROR.
+    for ct in [
+        "application/json; charset=utf-7",
+        "application/json; charset=utf-16",
+        "application/json; charset=iso-8859-1",
+        "application/json; charset*=UTF-7''%2BADw-",
+        "application/json; charset*0=utf-7",
+        r#"application/json; x="a; c\harset=utf-7""#,
+        "application/json; x=1 charset=utf-7",
+        "application/json(x); charset=utf-7",
+        "text/plain, application/json",
+        "text/plain, application/json; charset=utf-8",
+        "application/json, text/plain",
+    ] {
+        assert!(
+            run(crs_200002, ct, br#"{"q":"ok"}"#),
+            "malformed/non-UTF-8 JSON Content-Type must set REQBODY_ERROR: {ct}"
+        );
+    }
+
+    // Defense in depth: reverse-order comma-folded JSON must STILL populate
+    // ARGS_POST for SQLi inspection even when no REQBODY_ERROR rule exists.
+    assert!(
+        run(SQLI_RULE, "text/plain, application/json", SQLI),
+        "reverse-order comma-folded JSON must still inspect ARGS_POST"
+    );
+
+    // Duplicate Content-Type headers (`text/plain` + `application/json`) must
+    // dispatch to JSON and raise REQBODY_ERROR.
+    let engine = ModSecurity::from_string(crs_200002).unwrap();
+    let mut tx = engine.new_transaction();
+    tx.process_uri("/api", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "text/plain").unwrap();
+    tx.add_request_header("Content-Type", "application/json")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(br#"{"q":"ok"}"#).unwrap();
+    tx.process_request_body().unwrap();
+    assert!(
+        tx.has_intervention(),
+        "duplicate Content-Type with application/json must set REQBODY_ERROR"
+    );
+}

@@ -3017,6 +3017,8 @@ impl LlmGuard {
             .filter(|c| c.config.check_output);
         let has_choices = json.get("choices").and_then(Value::as_array).is_some();
 
+        let mut response_segments: Vec<(usize, String)> = Vec::new();
+        let mut next_resp_seg_id = 0usize;
         for (choice, chat) in completion_texts(json) {
             drop_logprobs(choice);
             let mut block = false;
@@ -3029,7 +3031,7 @@ impl LlmGuard {
                 block = true;
             }
             let mut all = String::new();
-            let mut value_segments: Vec<(usize, String)> = Vec::new();
+            let mut choice_segments: Vec<(usize, String)> = Vec::new();
             let mut next_seg_id = 0usize;
             for (name, text) in choice_texts(choice, chat) {
                 let findings = self.output.scan(text);
@@ -3048,14 +3050,35 @@ impl LlmGuard {
                 if is_tool_arg_name(&name) && text.contains('\\') {
                     if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
                         let mut modified = false;
+                        let mut tool_sink = ExtraStreamSink::default();
                         self.scan_output_json_tree_tracked(
                             "",
                             &mut parsed,
                             &mut report,
                             &mut block,
-                            &mut all,
+                            &mut tool_sink,
                             &mut modified,
                         );
+                        if !tool_sink.text.is_empty() {
+                            if !all.is_empty() {
+                                all.push('\n');
+                            }
+                            all.push_str(&tool_sink.text);
+                        }
+                        if !block {
+                            for (_, val) in tool_sink.values {
+                                if !val.is_empty() {
+                                    choice_segments.push((next_seg_id, val));
+                                    next_seg_id += 1;
+                                }
+                            }
+                            for key in tool_sink.keys {
+                                if !key.is_empty() {
+                                    choice_segments.push((next_seg_id, key));
+                                    next_seg_id += 1;
+                                }
+                            }
+                        }
                         if modified && !block {
                             match serde_json::to_string(&parsed) {
                                 Ok(serialized) => *text = serialized,
@@ -3082,7 +3105,7 @@ impl LlmGuard {
                                 all.push('\n');
                             }
                             all.push_str(&unescaped);
-                            value_segments.push((next_seg_id, unescaped));
+                            choice_segments.push((next_seg_id, unescaped));
                             next_seg_id += 1;
                         }
                     }
@@ -3092,11 +3115,10 @@ impl LlmGuard {
                         all.push('\n');
                     }
                     all.push_str(text);
-                    value_segments.push((next_seg_id, text.clone()));
+                    choice_segments.push((next_seg_id, text.clone()));
                     next_seg_id += 1;
                 }
             }
-            let mut key_segments: Vec<(usize, String)> = Vec::new();
             if !block {
                 let primary = if chat { "message" } else { "text" };
                 let mut extra_sink = ExtraStreamSink::default();
@@ -3116,34 +3138,28 @@ impl LlmGuard {
                 if !block {
                     for (_, val) in extra_sink.values {
                         if !val.is_empty() {
-                            value_segments.push((next_seg_id, val));
+                            choice_segments.push((next_seg_id, val));
                             next_seg_id += 1;
                         }
                     }
                     for key in extra_sink.keys {
                         if !key.is_empty() {
-                            key_segments.push((next_seg_id, key));
+                            choice_segments.push((next_seg_id, key));
                             next_seg_id += 1;
                         }
                     }
                 }
             }
-            // Catch secrets or PII split across distinct sibling fields (values
-            // or keys) of the same choice, even when surrounded by benign
-            // alphanumeric fields that would otherwise mask word boundaries.
+            // Catch secrets or PII split across distinct sibling fields (values,
+            // keys, or JSON-escaped tool arguments) of the same choice, even
+            // when surrounded by benign alphanumeric fields that would
+            // otherwise mask word boundaries.
             if !block {
-                let val_refs: Vec<(usize, &str)> = value_segments
+                let seg_refs: Vec<(usize, &str)> = choice_segments
                     .iter()
                     .map(|(id, s)| (*id, s.as_str()))
                     .collect();
-                let key_refs: Vec<(usize, &str)> = key_segments
-                    .iter()
-                    .map(|(id, s)| (*id, s.as_str()))
-                    .collect();
-                for (f, mode) in scan_cross_segment_spans(&self.output, &val_refs)
-                    .into_iter()
-                    .chain(scan_cross_segment_spans(&self.output, &key_refs))
-                {
+                for (f, mode) in scan_cross_segment_spans(&self.output, &seg_refs) {
                     match mode {
                         Mode::Block | Mode::Redact => {
                             report.add(Mode::Block, &f.kind);
@@ -3183,6 +3199,11 @@ impl LlmGuard {
             }
             if block {
                 withhold(choice, chat);
+            } else {
+                for (_, s) in choice_segments {
+                    response_segments.push((next_resp_seg_id, s));
+                    next_resp_seg_id += 1;
+                }
             }
         }
 
@@ -3190,15 +3211,18 @@ impl LlmGuard {
         // non-`choices` response shapes) so alternative schemas cannot pass
         // through output guardrails uninspected.
         let mut extra_blocked = false;
-        let mut extra_text = String::new();
+        let mut top_sink = ExtraStreamSink::default();
         let mut extra_keys: Vec<String> = Vec::new();
+        let mut top_id_keys: Vec<String> = Vec::new();
+        let mut top_segments: Vec<(usize, String)> = Vec::new();
+        let mut next_top_seg_id = 0usize;
         if let Some(obj) = json.as_object_mut() {
             self.scan_output_object_keys(
                 obj,
                 |k| SAFE_RESPONSE_METADATA_KEYS.contains(&k),
                 &mut report,
                 &mut extra_blocked,
-                &mut extra_text,
+                &mut top_sink,
             );
             for (k, v) in obj.iter_mut() {
                 if is_safe_response_metadata_value(k.as_str(), v) {
@@ -3207,24 +3231,83 @@ impl LlmGuard {
                 if matches!(k.as_str(), "id" | "model" | "system_fingerprint")
                     && is_safe_short_identifier_value(v)
                 {
-                    let mut ignored_text = String::new();
-                    self.scan_output_json_tree(
-                        v,
-                        &mut report,
-                        &mut extra_blocked,
-                        &mut ignored_text,
-                    );
-                    if extra_blocked {
+                    let mut id_sink = ExtraStreamSink::default();
+                    let mut id_blocked = false;
+                    self.scan_output_json_tree(v, &mut report, &mut id_blocked, &mut id_sink);
+                    if id_blocked {
+                        extra_blocked = true;
                         extra_keys.push(k.clone());
+                    } else {
+                        top_id_keys.push(k.clone());
+                        for (_, val) in id_sink.values {
+                            if !val.is_empty() {
+                                top_segments.push((next_top_seg_id, val));
+                                next_top_seg_id += 1;
+                            }
+                        }
                     }
                     continue;
                 }
                 extra_keys.push(k.clone());
-                self.scan_output_json_tree(v, &mut report, &mut extra_blocked, &mut extra_text);
+                self.scan_output_json_tree(v, &mut report, &mut extra_blocked, &mut top_sink);
             }
         } else {
-            self.scan_output_json_tree(json, &mut report, &mut extra_blocked, &mut extra_text);
+            self.scan_output_json_tree(json, &mut report, &mut extra_blocked, &mut top_sink);
         }
+        for (_, val) in top_sink.values {
+            if !val.is_empty() {
+                top_segments.push((next_top_seg_id, val));
+                next_top_seg_id += 1;
+            }
+        }
+        for key in top_sink.keys {
+            if !key.is_empty() {
+                top_segments.push((next_top_seg_id, key));
+                next_top_seg_id += 1;
+            }
+        }
+        let mut cross_response_blocked = false;
+        if !extra_blocked && top_segments.len() >= 2 {
+            let top_refs: Vec<(usize, &str)> = top_segments
+                .iter()
+                .map(|(id, s)| (*id, s.as_str()))
+                .collect();
+            for (f, mode) in scan_cross_segment_spans(&self.output, &top_refs) {
+                match mode {
+                    Mode::Block | Mode::Redact => {
+                        report.add(Mode::Block, &f.kind);
+                        extra_blocked = true;
+                        cross_response_blocked = true;
+                    }
+                    Mode::Log => report.add(Mode::Log, &f.kind),
+                    Mode::Off => {}
+                }
+            }
+        }
+        if !extra_blocked {
+            for (_, s) in top_segments {
+                response_segments.push((next_resp_seg_id, s));
+                next_resp_seg_id += 1;
+            }
+        }
+        if response_segments.len() >= 2 {
+            let resp_refs: Vec<(usize, &str)> = response_segments
+                .iter()
+                .map(|(id, s)| (*id, s.as_str()))
+                .collect();
+            for (f, mode) in scan_cross_segment_spans(&self.output, &resp_refs) {
+                match mode {
+                    Mode::Block | Mode::Redact => {
+                        report.add(Mode::Block, &f.kind);
+                        extra_blocked = true;
+                        cross_response_blocked = true;
+                    }
+                    Mode::Log => report.add(Mode::Log, &f.kind),
+                    Mode::Off => {}
+                }
+            }
+        }
+        let extra_text = top_sink.text;
         if !extra_blocked
             && !extra_text.is_empty()
             && let Some(cs) = check_harm
@@ -3248,10 +3331,20 @@ impl LlmGuard {
                 }
             }
         }
+        if cross_response_blocked {
+            for (choice, chat) in completion_texts(json) {
+                withhold(choice, chat);
+            }
+        }
         if extra_blocked {
             if has_choices && let Some(obj) = json.as_object_mut() {
                 for k in extra_keys {
                     obj.remove(&k);
+                }
+                if cross_response_blocked {
+                    for k in top_id_keys {
+                        obj.remove(&k);
+                    }
                 }
             } else {
                 *json = serde_json::json!({
@@ -3301,8 +3394,8 @@ impl LlmGuard {
             extra_keys_pieces: std::collections::VecDeque::new(),
             extra_field_tails: BTreeMap::new(),
             pinned_meta: BTreeMap::new(),
-            cross_bucket_tail: String::new(),
-            last_released_bucket: None,
+            cross_bucket_pieces: std::collections::VecDeque::new(),
+            finished_choices: std::collections::BTreeSet::new(),
             cross_bucket_blocked: false,
         })
     }
@@ -3394,6 +3487,23 @@ fn release_point(pending: &str, findings: &[(Finding, Mode)]) -> Option<usize> {
         return None;
     }
     let mut cut = pending.len().saturating_sub(HOLD).min(run_start);
+    // Never release mid-word or without a trailing stream delimiter: if `cut`
+    // lands inside a token (e.g. a trailing space falls within `HOLD`), pull
+    // `cut` back to the preceding delimiter boundary so partial tokens cannot
+    // leak across chunks or mask word boundaries.
+    if cut > 0 && cut < pending.len() {
+        cut = pending.floor_char_boundary(cut);
+        let prev_is_delim = pending[..cut]
+            .chars()
+            .next_back()
+            .is_some_and(is_stream_delimiter);
+        if !prev_is_delim {
+            cut = last_run_start(&pending[..cut]);
+        }
+    }
+    if pending.len() - cut > MAX_RUN + HOLD {
+        return None;
+    }
     // Also check PEM/IBAN patterns anchored near the end of `pending` (beyond
     // `cut`) whose prefix may start before `cut`.
     let pem_tail_start = pending.floor_char_boundary(pending.len().saturating_sub(128));
@@ -3494,12 +3604,15 @@ pub struct StreamFilter {
     /// `system_fingerprint`); mutating them mid-stream fails closed so they
     /// cannot be used to smuggle cross-chunk secrets.
     pinned_meta: BTreeMap<String, String>,
-    /// Rolling cross-bucket tail across released text fields so secrets or PII
-    /// split across distinct schema fields (`content` + `reasoning`,
-    /// `annotations[0]` + `annotations[1]`, etc.) fail closed before emission.
-    cross_bucket_tail: String,
-    /// Most recently released `(choice_index, bucket_name)`.
-    last_released_bucket: Option<(u64, String)>,
+    /// Bounded recent released bucket pieces `(key, text)` preserving bucket
+    /// boundaries so benign alphanumeric text from an earlier bucket cannot
+    /// mask word boundaries for a secret split across subsequent buckets or
+    /// choices.
+    cross_bucket_pieces: std::collections::VecDeque<((u64, String), String)>,
+    /// Choice indices that have already emitted a non-null `finish_reason`;
+    /// any subsequent non-empty delta, extra field, or repeat `finish_reason`
+    /// fails closed to prevent flush-then-continue cross-chunk bypasses.
+    finished_choices: std::collections::BTreeSet<u64>,
     /// Set when a cross-bucket finding fired during the current chunk/flush so
     /// all earlier buckets in that chunk are wiped before emission.
     cross_bucket_blocked: bool,
@@ -3507,6 +3620,7 @@ pub struct StreamFilter {
 
 const MAX_CROSS_PIECES: usize = 64;
 const MAX_CROSS_PIECE_BYTES: usize = 512;
+const MAX_CROSS_BUCKET_PIECES: usize = 32;
 
 fn tail_bytes_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -3544,13 +3658,17 @@ fn push_bounded_piece(buf: &mut std::collections::VecDeque<String>, piece: &str)
     }
 }
 
-/// Scan cross-segment combinations of `segments` in one batched `Stage::scan`
-/// pass, returning only findings that cross at least two segments with distinct
-/// keys `K`. Surrounding each sequence with `\n\0\n` isolates boundaries so
-/// leading/trailing benign alphanumeric fields cannot mask word boundaries
-/// (`\b`), while covering all permutations for up to 4 segments (and forward,
-/// reverse, and ordered pairs for larger sets) defeats `serde_json` BTreeMap
-/// key-order permutations.
+/// Scan cross-segment combinations of `segments` in batched `Stage::scan`
+/// passes, returning only findings that cross at least two segments with
+/// distinct keys `K`. Surrounding each sequence with `\n\0\n` isolates
+/// boundaries so leading/trailing benign alphanumeric fields cannot mask word
+/// boundaries (`\b`).
+///
+/// Unbounded forward/reverse scans run in their own buffer so large benign
+/// fields cannot starve the bounded combinatorial budget. For `n <= 5`, every
+/// permutation of length `2..=n` is scanned; for larger `n`, forward/reverse
+/// contiguous spans, all ordered pairs, all ordered triples (with bounded
+/// middle segment), and (for `n <= 8`) all ordered 4-tuples are covered.
 fn scan_cross_segment_spans<K: PartialEq>(
     stage: &Stage,
     segments: &[(K, &str)],
@@ -3568,17 +3686,28 @@ fn scan_cross_segment_spans<K: PartialEq>(
         return Vec::new();
     }
 
-    const MAX_BATCH_BYTES: usize = 128 * 1024;
+    const MAX_BOUNDED_BATCH_BYTES: usize = 512 * 1024;
     const BOUNDARY_SLICE_BYTES: usize = 128;
+    const TRIPLE_SLICE_BYTES: usize = 64;
+    const QUAD_SLICE_BYTES: usize = 32;
     const MAX_MID_BYTES: usize = 512;
+    const MAX_TRIPLE_MID_BYTES: usize = 128;
+    const MAX_QUAD_MID_BYTES: usize = 64;
 
-    let mut batch = String::new();
-    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
-    let mut append_seq = |seq: &[usize], bounded: bool| -> bool {
+    fn append_seq_to(
+        batch: &mut String,
+        ranges: &mut Vec<(usize, usize, usize, usize)>,
+        segs: &[(&impl PartialEq, &str)],
+        seq: &[usize],
+        slice_limit: Option<usize>,
+        max_batch_bytes: Option<usize>,
+    ) -> bool {
         if seq.len() < 2 {
             return true;
         }
-        if bounded && batch.len() >= MAX_BATCH_BYTES {
+        if let Some(cap) = max_batch_bytes
+            && batch.len() >= cap
+        {
             return false;
         }
         if !batch.is_empty() {
@@ -3587,42 +3716,133 @@ fn scan_cross_segment_spans<K: PartialEq>(
         let last = seq.len() - 1;
         for (pos, &m) in seq.iter().enumerate() {
             let text = segs[m].1;
-            let piece = if bounded && pos == 0 {
-                tail_bytes_utf8(text, BOUNDARY_SLICE_BYTES)
-            } else if bounded && pos == last {
-                head_bytes_utf8(text, BOUNDARY_SLICE_BYTES)
-            } else {
-                text
+            let (piece, local_start) = match slice_limit {
+                Some(limit) if pos == 0 => {
+                    let p = tail_bytes_utf8(text, limit);
+                    (p, text.len() - p.len())
+                }
+                Some(limit) if pos == last => (head_bytes_utf8(text, limit), 0),
+                _ => (text, 0),
             };
             let start = batch.len();
             batch.push_str(piece);
             let end = batch.len();
             if end > start {
-                ranges.push((start, end, m));
+                ranges.push((start, end, m, local_start));
             }
         }
         true
-    };
+    }
+
+    fn scan_batch<K: PartialEq>(
+        stage: &Stage,
+        segs: &[(&K, &str)],
+        batch: &str,
+        ranges: &[(usize, usize, usize, usize)],
+        single_cache: &mut [Option<Vec<(Finding, Mode)>>],
+        hits: &mut Vec<(Finding, Mode)>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        for (f, mode) in stage.scan(batch) {
+            let start_idx = ranges.partition_point(|&(_, e, _, _)| e <= f.start);
+            let mut first_touched: Option<&K> = None;
+            let mut crosses = false;
+            let mut touched: Vec<(usize, usize, usize)> = Vec::new();
+            for &(s, e, seg_idx, local_start) in &ranges[start_idx..] {
+                if s >= f.end {
+                    break;
+                }
+                if s < f.end && f.start < e {
+                    let loc_s = local_start + f.start.saturating_sub(s);
+                    let loc_e = local_start + (f.end.min(e) - s);
+                    touched.push((seg_idx, loc_s, loc_e));
+                    let k = segs[seg_idx].0;
+                    match first_touched {
+                        None => first_touched = Some(k),
+                        Some(prev) if prev != k => {
+                            crosses = true;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            if !crosses {
+                continue;
+            }
+            // Ignore greedy extensions of a finding that ALREADY matched the
+            // same kind inside one of the touched single segments (e.g. a PEM
+            // block or API key in `content` extending into `id: "c1"`), so
+            // single-segment redaction and prefix preservation are not
+            // overridden by spurious cross-bucket blocks.
+            let already_in_single = touched.iter().any(|&(seg_idx, loc_s, loc_e)| {
+                let sf = single_cache[seg_idx].get_or_insert_with(|| stage.scan(segs[seg_idx].1));
+                sf.iter().any(|(existing, _)| {
+                    existing.kind == f.kind && existing.start < loc_e && loc_s < existing.end
+                })
+            });
+            if !already_in_single {
+                hits.push((f, mode));
+            }
+        }
+    }
 
     let n = segs.len();
     let forward: Vec<usize> = (0..n).collect();
     let reverse: Vec<usize> = (0..n).rev().collect();
+    let mut single_cache: Vec<Option<Vec<(Finding, Mode)>>> = vec![None; n];
 
-    // Always scan full forward and reverse concatenations so large multiline
-    // secrets (e.g. PEM blocks split across fields) are covered regardless of
-    // length.
-    append_seq(&forward, false);
-    append_seq(&reverse, false);
+    // Pass 1: Unbounded full forward and reverse concatenations in their own
+    // buffer so large multiline secrets (e.g. PEM blocks) are covered without
+    // starving the bounded combinatorial budget below.
+    let mut unbounded_batch = String::new();
+    let mut unbounded_ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+    append_seq_to(
+        &mut unbounded_batch,
+        &mut unbounded_ranges,
+        &segs,
+        &forward,
+        None,
+        None,
+    );
+    append_seq_to(
+        &mut unbounded_batch,
+        &mut unbounded_ranges,
+        &segs,
+        &reverse,
+        None,
+        None,
+    );
 
-    if n <= 4 {
-        // Cover every permutation of length 2..=n (at most 24 full orders +
-        // 12 pairs + 24 triples) so arbitrary JSON key sorting cannot hide
-        // splits across up to 4 sibling fields.
+    let mut hits = Vec::new();
+    scan_batch(
+        stage,
+        &segs,
+        &unbounded_batch,
+        &unbounded_ranges,
+        &mut single_cache,
+        &mut hits,
+    );
+    if hits
+        .iter()
+        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
+    {
+        return hits;
+    }
+
+    // Pass 2: Bounded combinatorial scans with a dedicated budget.
+    let mut batch = String::new();
+    let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+    if n <= 5 {
+        // Cover every permutation of length 2..=n (for n=5: 320 sequences) so
+        // arbitrary JSON BTreeMap key ordering cannot hide non-contiguous
+        // splits across up to 5 sibling fields.
         let mut perm: Vec<usize> = Vec::with_capacity(n);
-        let mut used = [false; 4];
+        let mut used = [false; 5];
         fn visit_perms(
             n: usize,
-            used: &mut [bool; 4],
+            used: &mut [bool; 5],
             perm: &mut Vec<usize>,
             f: &mut impl FnMut(&[usize]) -> bool,
         ) -> bool {
@@ -3646,7 +3866,16 @@ fn scan_cross_segment_spans<K: PartialEq>(
             }
             true
         }
-        visit_perms(n, &mut used, &mut perm, &mut |seq| append_seq(seq, true));
+        visit_perms(n, &mut used, &mut perm, &mut |seq| {
+            append_seq_to(
+                &mut batch,
+                &mut ranges,
+                &segs,
+                seq,
+                Some(BOUNDARY_SLICE_BYTES),
+                Some(MAX_BOUNDED_BATCH_BYTES),
+            )
+        });
     } else {
         for order in [&forward, &reverse] {
             'outer: for i in 0..n {
@@ -3661,50 +3890,94 @@ fn scan_cross_segment_spans<K: PartialEq>(
                             break;
                         }
                     }
-                    if !append_seq(&order[i..=j], true) {
+                    if !append_seq_to(
+                        &mut batch,
+                        &mut ranges,
+                        &segs,
+                        &order[i..=j],
+                        Some(BOUNDARY_SLICE_BYTES),
+                        Some(MAX_BOUNDED_BATCH_BYTES),
+                    ) {
                         break 'outer;
                     }
                 }
             }
         }
-        // Cover arbitrary 2-field splits in any order across larger objects.
+        // Cover arbitrary 2-field splits in any order.
         'pairs: for i in 0..n {
             for j in 0..n {
                 if i == j {
                     continue;
                 }
-                if !append_seq(&[i, j], true) {
+                if !append_seq_to(
+                    &mut batch,
+                    &mut ranges,
+                    &segs,
+                    &[i, j],
+                    Some(BOUNDARY_SLICE_BYTES),
+                    Some(MAX_BOUNDED_BATCH_BYTES),
+                ) {
                     break 'pairs;
+                }
+            }
+        }
+        // Cover non-contiguous 3-field splits `[i, j, k]` separated by benign
+        // fields sorted in between (e.g. `annotations` + `content` + `refusal`).
+        'triples: for i in 0..n {
+            for j in 0..n {
+                if j == i || segs[j].1.len() > MAX_TRIPLE_MID_BYTES {
+                    continue;
+                }
+                for k in 0..n {
+                    if k == i || k == j {
+                        continue;
+                    }
+                    if !append_seq_to(
+                        &mut batch,
+                        &mut ranges,
+                        &segs,
+                        &[i, j, k],
+                        Some(TRIPLE_SLICE_BYTES),
+                        Some(MAX_BOUNDED_BATCH_BYTES),
+                    ) {
+                        break 'triples;
+                    }
+                }
+            }
+        }
+        // Cover non-contiguous 4-field splits for moderate field counts.
+        if n <= 8 {
+            'quads: for a in 0..n {
+                for b in 0..n {
+                    if b == a || segs[b].1.len() > MAX_QUAD_MID_BYTES {
+                        continue;
+                    }
+                    for c in 0..n {
+                        if c == a || c == b || segs[c].1.len() > MAX_QUAD_MID_BYTES {
+                            continue;
+                        }
+                        for d in 0..n {
+                            if d == a || d == b || d == c {
+                                continue;
+                            }
+                            if !append_seq_to(
+                                &mut batch,
+                                &mut ranges,
+                                &segs,
+                                &[a, b, c, d],
+                                Some(QUAD_SLICE_BYTES),
+                                Some(MAX_BOUNDED_BATCH_BYTES),
+                            ) {
+                                break 'quads;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    let mut hits = Vec::new();
-    for (f, mode) in stage.scan(&batch) {
-        let start_idx = ranges.partition_point(|&(_, e, _)| e <= f.start);
-        let mut first_touched: Option<&K> = None;
-        let mut crosses = false;
-        for &(s, e, seg_idx) in &ranges[start_idx..] {
-            if s >= f.end {
-                break;
-            }
-            if s < f.end && f.start < e {
-                let k = segs[seg_idx].0;
-                match first_touched {
-                    None => first_touched = Some(k),
-                    Some(prev) if prev != k => {
-                        crosses = true;
-                        break;
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-        if crosses {
-            hits.push((f, mode));
-        }
-    }
+    scan_batch(stage, &segs, &batch, &ranges, &mut single_cache, &mut hits);
     hits
 }
 
@@ -3825,6 +4098,26 @@ impl StreamFilter {
                 .map(|(idx, s)| (idx, s.as_str()))
                 .collect();
             for (f, mode) in scan_cross_segment_spans(&self.guard.output, &val_segs) {
+                match mode {
+                    Mode::Block | Mode::Redact => {
+                        self.report.add(Mode::Block, &f.kind);
+                        self.stopped = true;
+                        return false;
+                    }
+                    Mode::Log => self.report.add(Mode::Log, &f.kind),
+                    Mode::Off => {}
+                }
+            }
+        }
+        if !self.extra_keys_pieces.is_empty() && !self.extra_values_pieces.is_empty() {
+            let combined: Vec<(usize, &str)> = self
+                .extra_keys_pieces
+                .iter()
+                .chain(self.extra_values_pieces.iter())
+                .enumerate()
+                .map(|(idx, s)| (idx, s.as_str()))
+                .collect();
+            for (f, mode) in scan_cross_segment_spans(&self.guard.output, &combined) {
                 match mode {
                     Mode::Block | Mode::Redact => {
                         self.report.add(Mode::Block, &f.kind);
@@ -4020,15 +4313,23 @@ impl StreamFilter {
             }
         }
         if !text.is_empty()
-            && !self.cross_bucket_tail.is_empty()
-            && self.last_released_bucket.as_ref() != Some(&key)
+            && (!self.cross_bucket_pieces.is_empty() || !self.pinned_meta.is_empty())
         {
-            let tail_len = self.cross_bucket_tail.len();
-            let mut combined = String::with_capacity(tail_len + text.len());
-            combined.push_str(&self.cross_bucket_tail);
-            combined.push_str(&text);
-            for (f, mode) in self.guard.output.scan(&combined) {
-                if f.start < tail_len && f.end > tail_len {
+            let mut segs: Vec<((u64, String), &str)> =
+                Vec::with_capacity(self.pinned_meta.len() + self.cross_bucket_pieces.len() + 1);
+            for (k, v) in &self.pinned_meta {
+                if !v.is_empty() {
+                    segs.push(((u64::MAX, format!("meta:{k}")), v.as_str()));
+                }
+            }
+            for (pk, pv) in &self.cross_bucket_pieces {
+                if pk != &key && !pv.is_empty() {
+                    segs.push((pk.clone(), pv.as_str()));
+                }
+            }
+            if !segs.is_empty() {
+                segs.push((key.clone(), text.as_str()));
+                for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
                     match mode {
                         Mode::Block | Mode::Redact => {
                             self.stopped = true;
@@ -4052,11 +4353,32 @@ impl StreamFilter {
                 self.released.push('\n');
             }
             self.released.push_str(&text);
-            self.cross_bucket_tail.push_str(&text);
-            trim_rolling_tail(&mut self.cross_bucket_tail, CROSS_CHUNK_TAIL_CHARS);
-            self.last_released_bucket = Some(key);
+            self.push_cross_bucket_piece(key, &text);
         }
         text
+    }
+
+    fn push_cross_bucket_piece(&mut self, key: (u64, String), text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some((last_key, last_text)) = self.cross_bucket_pieces.back_mut()
+            && *last_key == key
+        {
+            last_text.push_str(text);
+            trim_rolling_tail(last_text, CROSS_CHUNK_TAIL_CHARS);
+            return;
+        }
+        let capped = tail_bytes_utf8(text, MAX_CROSS_PIECE_BYTES).to_string();
+        self.cross_bucket_pieces.push_back((key, capped));
+        let mut total: usize = self.cross_bucket_pieces.iter().map(|(_, s)| s.len()).sum();
+        while self.cross_bucket_pieces.len() > MAX_CROSS_BUCKET_PIECES
+            || (self.cross_bucket_pieces.len() > 1 && total > CROSS_CHUNK_TAIL_CHARS * 2)
+        {
+            if let Some((_, removed)) = self.cross_bucket_pieces.pop_front() {
+                total = total.saturating_sub(removed.len());
+            }
+        }
     }
 
     fn record_bucket_order(&mut self, key: (u64, String)) {
@@ -4070,12 +4392,17 @@ impl StreamFilter {
         self.bucket_order.retain(|(i, _)| *i != index);
     }
 
+    fn clear_all_pending(&mut self) {
+        self.pending.clear();
+        self.bucket_order.clear();
+    }
+
     fn scan_ordered_buckets(&mut self, ordered: &[(u64, String)]) -> bool {
         let mut owned: Vec<((u64, String), String)> = Vec::new();
-        if !self.cross_bucket_tail.is_empty()
-            && let Some(ref last_key) = self.last_released_bucket
-        {
-            owned.push((last_key.clone(), self.cross_bucket_tail.clone()));
+        for (pk, pv) in &self.cross_bucket_pieces {
+            if !pv.is_empty() {
+                owned.push((pk.clone(), pv.clone()));
+            }
         }
         for key in ordered {
             let Some(val) = self.pending.get(key) else {
@@ -4110,23 +4437,17 @@ impl StreamFilter {
         true
     }
 
-    fn check_cross_bucket(&mut self, index: u64) -> bool {
+    fn check_cross_bucket(&mut self) -> bool {
         let wire: Vec<(u64, String)> = self
             .bucket_order
             .iter()
-            .filter(|(i, _)| *i == index)
             .filter(|k| self.pending.contains_key(*k))
             .cloned()
             .collect();
         if !self.scan_ordered_buckets(&wire) {
             return false;
         }
-        let canon: Vec<(u64, String)> = self
-            .pending
-            .keys()
-            .filter(|(i, _)| *i == index)
-            .cloned()
-            .collect();
+        let canon: Vec<(u64, String)> = self.pending.keys().cloned().collect();
         canon == wire || self.scan_ordered_buckets(&canon)
     }
 
@@ -4427,6 +4748,7 @@ impl StreamFilter {
             let finished = choice.get("finish_reason").is_some_and(|f| !f.is_null());
             // This chunk's texts join what is pending.
             let mut present = Vec::new();
+            let mut had_non_empty_text = false;
             let texts = if chat {
                 choice
                     .get_mut("delta")
@@ -4438,6 +4760,22 @@ impl StreamFilter {
                     _ => Vec::new(),
                 }
             };
+            for (_, text) in &texts {
+                if !text.is_empty() {
+                    had_non_empty_text = true;
+                    break;
+                }
+            }
+            if self.finished_choices.contains(&index)
+                && (had_non_empty_text || !choice_extra_sink.text.is_empty() || finished)
+            {
+                self.stopped = true;
+                self.cross_bucket_blocked = true;
+                self.report.add(Mode::Block, "post_finish_stream_delta");
+                self.clear_all_pending();
+                clear_stream_choice(choice, chat);
+                continue;
+            }
             for (name, text) in texts {
                 let key = (index, name.clone());
                 self.record_bucket_order(key.clone());
@@ -4451,14 +4789,17 @@ impl StreamFilter {
                 self.stopped = true;
                 self.cross_bucket_blocked = true;
                 self.report.add(Mode::Block, "too_many_stream_buckets");
-                self.clear_choice_pending(index);
+                self.clear_all_pending();
                 clear_stream_choice(choice, chat);
                 continue;
             }
-            if !self.check_cross_bucket(index) {
-                self.clear_choice_pending(index);
+            if !self.check_cross_bucket() {
+                self.clear_all_pending();
                 clear_stream_choice(choice, chat);
                 continue;
+            }
+            if finished {
+                self.finished_choices.insert(index);
             }
             for name in self.pending_names(index) {
                 if self.stopped {
@@ -4548,18 +4889,16 @@ impl StreamFilter {
             }
         }
         let mut choices: BTreeMap<u64, Value> = BTreeMap::new();
-        for index in choice_indices {
-            if !self.check_cross_bucket(index) {
-                self.clear_choice_pending(index);
-                let mut blocked = if chat {
-                    serde_json::json!({"index": index, "delta": {}, "finish_reason": "content_filter"})
-                } else {
-                    serde_json::json!({"index": index, "text": "", "finish_reason": "content_filter"})
-                };
-                clear_stream_choice(&mut blocked, chat);
-                choices.insert(index, blocked);
-                break;
-            }
+        if !self.check_cross_bucket() {
+            self.clear_all_pending();
+            let index = choice_indices.first().copied().unwrap_or(0);
+            let mut blocked = if chat {
+                serde_json::json!({"index": index, "delta": {}, "finish_reason": "content_filter"})
+            } else {
+                serde_json::json!({"index": index, "text": "", "finish_reason": "content_filter"})
+            };
+            clear_stream_choice(&mut blocked, chat);
+            choices.insert(index, blocked);
         }
         if !self.stopped {
             for (index, name) in keys {

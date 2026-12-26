@@ -33,17 +33,69 @@ use crate::variables::{
     TxCollection, VariableResolver, CAPTURE_KEYS,
 };
 
+fn is_media_type_char(b: u8) -> bool {
+    b == b'/'
+        || b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 /// Extract the trimmed, lowercased leading media-type token (`type/subtype`
-/// before any `;`, `,`, `"`, or whitespace) from a `Content-Type` header value
-/// so malformed headers like `application/xml ";charset=utf-7;"` or
+/// stopping at the first non-tchar outside `/`, such as `;`, `,`, `"`, `(`, or
+/// whitespace) from a `Content-Type` header value so malformed headers like
+/// `application/xml ";charset=utf-7;"`, `application/xml(x); charset=utf-7`, or
 /// `application/json, text/plain` still route to the corresponding processor
-/// (where strict parameter validation runs) rather than falling through.
+/// (where strict parameter validation fails closed) rather than falling through.
 fn media_type_essence(ct: &str) -> String {
     let trimmed = ct.trim_start();
     let end = trimmed
-        .find(|c: char| c == ';' || c == ',' || c == '"' || c.is_ascii_whitespace())
+        .bytes()
+        .position(|b| !is_media_type_char(b))
         .unwrap_or(trimmed.len());
     trimmed[..end].to_ascii_lowercase()
+}
+
+/// Split a `Content-Type` header value on unquoted commas (RFC 9110 §5.3 header
+/// folding) so reverse-order folded headers such as
+/// `text/plain, application/json` or `text/plain, application/xml; charset=utf-7`
+/// are still dispatched to their structured body processors.
+fn split_unquoted_commas(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, &b) in value.as_bytes().iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                parts.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
 }
 
 /// Returns `true` if a `Content-Type` header contains an unquoted comma
@@ -501,15 +553,14 @@ impl Transaction {
             .controls
             .request_body_access_with_default(self.ruleset.body_config().request_access)
         {
-            let raw_ct = self
-                .request
-                .headers
-                .get("content-type")
-                .and_then(|v| v.first().copied())
-                .unwrap_or_default();
-            if is_multipart_content_type(raw_ct) {
+            let all_cts = self.request.headers.values("content-type");
+            let ct_parts: Vec<&str> = all_cts
+                .iter()
+                .flat_map(|ct| split_unquoted_commas(ct))
+                .collect();
+            if ct_parts.iter().any(|p| is_multipart_content_type(p)) {
                 self.request.body_processor = "MULTIPART".to_string();
-            } else if is_urlencoded_content_type(raw_ct) {
+            } else if ct_parts.iter().any(|p| is_urlencoded_content_type(p)) {
                 self.request.body_processor = "URLENCODED".to_string();
             }
         }
@@ -527,15 +578,13 @@ impl Transaction {
     pub fn process_request_body(&mut self) -> Result<()> {
         self.phase = Phase::RequestBody;
 
-        let content_type = self
-            .request
-            .headers
-            .get("content-type")
-            .and_then(|v| v.first().map(|s| s.to_string()));
-        let media_type = content_type
-            .as_deref()
-            .map(media_type_essence)
-            .unwrap_or_default();
+        let all_cts: Vec<String> = self.request.headers.values("content-type").to_vec();
+        let content_type = all_cts.first().cloned();
+        let ct_parts: Vec<&str> = all_cts
+            .iter()
+            .flat_map(|ct| split_unquoted_commas(ct))
+            .collect();
+        let has_ambiguous_ct = all_cts.len() > 1 || ct_parts.len() > all_cts.len();
 
         // ctl:requestBodyAccess=Off, typically set in phase 1, suppresses body
         // parsing entirely. Phase 2 rules still run; they just find no ARGS_POST
@@ -569,33 +618,52 @@ impl Transaction {
             return Ok(());
         }
 
-        if content_type
-            .as_deref()
-            .is_some_and(is_multipart_content_type)
-        {
+        if let Some(&mp_part) = ct_parts.iter().find(|p| is_multipart_content_type(p)) {
             // Multipart body processor: populates ARGS_POST, FILES,
             // MULTIPART_PART_HEADERS and the MULTIPART_* flags. Never fall
             // back to the urlencoded parser for multipart payloads — that
             // would produce bogus ARGS.
-            self.process_multipart_body(content_type.as_deref());
-        } else if is_xml_content_type(&media_type) {
+            let mp_ct = if all_cts.len() == 1 && ct_parts.len() == 1 {
+                content_type.as_deref()
+            } else {
+                Some(mp_part.trim())
+            };
+            self.process_multipart_body(mp_ct);
+            if has_ambiguous_ct {
+                self.request.body_error.get_or_insert_with(|| {
+                    "Multipart parsing error: ambiguous or comma-folded Content-Type header."
+                        .to_string()
+                });
+                if let Some(flags) = self.request.multipart.as_mut() {
+                    flags.fatal = true;
+                }
+            }
+        } else if ct_parts
+            .iter()
+            .any(|p| is_xml_content_type(&media_type_essence(p)))
+        {
             self.process_xml_body();
-        } else if is_json_content_type(&media_type) {
+        } else if ct_parts
+            .iter()
+            .any(|p| is_json_content_type(&media_type_essence(p)))
+        {
             // JSON bodies previously fell through to the urlencoded parser,
             // which extracts nothing usable from them -- so ARGS was empty and
             // rules like CRS 942100 (`SecRule ARGS "@detectSQLi"`) had nothing
             // to inspect. An injection payload was blocked in a form body and
             // passed unexamined in a JSON body.
             self.process_json_body();
-        } else if content_type
-            .as_deref()
-            .is_some_and(is_urlencoded_content_type)
-        {
+        } else if ct_parts.iter().any(|p| is_urlencoded_content_type(p)) {
             self.request.parse_form_body_with_limit(true);
             self.request.body_processor = "URLENCODED".to_string();
         } else {
             self.request.body_processor.clear();
             self.request.parse_form_body_with_limit(false);
+            if all_cts.len() > 1 && !self.request.body.is_empty() {
+                self.request.body_error.get_or_insert_with(|| {
+                    "Request body error: multiple Content-Type headers.".to_string()
+                });
+            }
         }
 
         self.decide_body_variable();
