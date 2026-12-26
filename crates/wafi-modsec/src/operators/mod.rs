@@ -2,6 +2,7 @@
 
 pub(crate) mod comparison;
 mod detection;
+mod fuzzy_hash;
 mod geo;
 mod inspect_file;
 mod network;
@@ -104,7 +105,8 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::InspectFile => {
             Ok(Arc::new(inspect_file::InspectFileOperator::new(argument)?))
         }
-        OperatorName::FuzzyHash | OperatorName::Rsub => Ok(Arc::new(NoMatchOperator)),
+        OperatorName::FuzzyHash => Ok(Arc::new(fuzzy_hash::FuzzyHashOperator::new(argument)?)),
+        OperatorName::Rsub => Ok(Arc::new(NoMatchOperator)),
         OperatorName::ContainsWord => Ok(Arc::new(comparison::ContainsWordOperator::new(argument))),
         OperatorName::Within => Ok(Arc::new(WithinOperator::new(argument))),
         OperatorName::StrMatch => Ok(Arc::new(ContainsOperator::new(argument))),

@@ -19,6 +19,7 @@ pub mod mmdb;
 pub mod multi_literal;
 pub mod ordered;
 pub mod simd;
+pub mod ssdeep;
 pub mod tar;
 pub mod tools;
 pub mod unicode;

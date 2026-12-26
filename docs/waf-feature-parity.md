@@ -48,7 +48,8 @@ Suites:
 | A key selector matches regardless of case (v3; it matched exactly); PCRE's octal escapes; cookie values kept as sent (v3); response header values trimmed as request ones | `44b5c61` |
 | Arguments and cookies found under their PHP names; `@pm` phrases that are not ASCII also in lower case; `lowercase`/`uppercase` change `A-Z`/`a-z` only and `removeWhitespace` drops v3's bytes (0xA0, 0xC2); `normalizePathWin` drops directory streams; `skipAfter` to a rule id; a `,` separates rule targets as v3's scanner reads it (`ARGS:a,ARGS:b` was one key) | `4b72d51` |
 | A cookie pair without `=` is also a value | `09d10b0` |
-| Coraza's `@validateSchema` with a JSON Schema; the JSON Schema validator moved to `wafi_common::json_schema` | this change |
+| Coraza's `@validateSchema` with a JSON Schema; the JSON Schema validator moved to `wafi_common::json_schema` | `0c32eed` |
+| `@fuzzyHash` (ssdeep, in-house) | this change |
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
@@ -88,7 +89,7 @@ and unused (v3 uses it only for its own temporary files).
 
 - **`@validateSchema`:** Coraza's JSON Schema form is done: a `.json` operand is a schema file, compiled at load by `wafi_common::json_schema` (drafts 4 to 2020-12, `$ref`s to files, none fetched); a value that is not JSON, repeats a member name, or violates the schema matches. v3's form, an XML Schema (`.xsd`), is not implemented (the operator does not match).
 - **`@validateDTD`:** v3 only.
-- **`@fuzzyHash`:** v3 only (ssdeep).
+- **`@fuzzyHash`:** done, as v3 (`<file of ssdeep digests> <threshold>`): the value's digest (`wafi_common::ssdeep`, written from the algorithm and checked against libfuzzy digest for digest and score for score, `scripts/testdata/ssdeep-ref.sh`) scores at least the threshold against one of the file's.
 - **SecXmlExternalEntity:** not planned. This engine never fetches external entities, and that stays so.
 
 ### 5. ModSecurity audit and debug logs (both) (#105)

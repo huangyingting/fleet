@@ -887,7 +887,17 @@ impl Parser {
                 | OperatorName::InspectFile
                 | OperatorName::ValidateSchema
                 | OperatorName::ValidateDtd
+                | OperatorName::FuzzyHash
         ) {
+            return Ok(());
+        }
+        // `<file> <threshold>`: the file is resolved, the threshold kept.
+        if operator.name == OperatorName::FuzzyHash {
+            if let Some(blank) = operator.argument.trim().rfind(' ') {
+                let argument = operator.argument.trim().to_owned();
+                let file = self.data_file(Path::new(argument[..blank].trim()))?;
+                operator.argument = format!("{}{}", file.display(), &argument[blank..]);
+            }
             return Ok(());
         }
         operator.argument = self

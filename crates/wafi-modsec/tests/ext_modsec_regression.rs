@@ -238,7 +238,7 @@ fn engine_bytes(text: &str) -> Vec<u8> {
 /// What a case needs that this engine does not have, if anything.
 fn unsupported(case: &Case, rules: &str) -> Option<String> {
     if let Some(resource) = &case.resource {
-        if resource != "libxml2" && resource != "maxmind" {
+        if !matches!(resource.as_str(), "libxml2" | "maxmind" | "ssdeep") {
             return Some(format!("resource {resource}"));
         }
     }
@@ -247,7 +247,6 @@ fn unsupported(case: &Case, rules: &str) -> Option<String> {
         ("secrulescript", "Lua (SecRuleScript)"),
         (".lua", "Lua"),
         ("secremoterules", "remote rules"),
-        ("@fuzzyhash", "@fuzzyHash (ssdeep)"),
         ("@rbl", "@rbl"),
         ("@gsblookup", "@gsbLookup"),
         ("@validatedtd", "@validateDTD"),
