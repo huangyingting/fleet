@@ -1,9 +1,9 @@
 # AGENTS.md: how WaFi is run, and how to carry on
 
-This is for any AI coding agent (or person) taking over work on WaFi. It
-covers what the project is after, how work is done and verified, how test
-machines are brought up, and where things stand. The details live in the
-documents it links; read those before changing the area they cover.
+This document covers what the project is after, how work is done and
+verified, how test machines are brought up, and where things stand. The
+details live in the documents it links; read those before changing the
+area they cover.
 
 ## 1. What WaFi is
 
