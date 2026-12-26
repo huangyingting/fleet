@@ -1,0 +1,134 @@
+# WAF engine: feature parity with ModSecurity v3 and Coraza
+
+What wafi-modsec supports of the SecLang features that ModSecurity v3.0.19
+(libmodsecurity, the reference) and Coraza v3.9.0 implement, what is
+missing, and what differs on purpose. Status as of 2026-12-26 (`a941ccc`);
+the work is tracked in #109, one issue per gap below.
+Speed against the two is in [waf-comparison.md](waf-comparison.md).
+
+## How it is measured
+
+- **`scripts/waf-feature-inventory.py`** collects every name the two
+  engines know: directives, operators, actions, `ctl:` options,
+  transformations and variables. It reads them from v3's scanner and
+  Coraza's registries, then asks this engine what it makes of each
+  (`crates/wafi-modsec/examples/feature_probe.rs`). The full table goes to
+  `~/wafi-work/reports/waf-features.tsv`.
+- **The ModSecurity v3.0.19 regression and unit suites, and the CRS
+  corpus** (docs/testing.md) check behaviour. Every remaining failure is
+  listed with a reason in `crates/wafi-modsec/tests/data/*.known`.
+
+| kind | supported | accepted, no effect | not known |
+| --- | --- | --- | --- |
+| transformations | 38 | 0 | 0 |
+| variables | 106 | 2 (GEO, FILES_TMPNAMES) | 14 |
+| operators | 35 (+5 that need a file or network) | 0 | 4 (Coraza's) |
+| actions | 42 | 0 | 6 (v3 does not run them either) |
+| `ctl:` options | 11 | 10 (Coraza's) | 0 |
+| directives | 19 (+10 the probe gave a bad argument) | 59 | 0 |
+
+Suites:
+- **ModSecurity v3.0.19 regression:** 885 cases pass, 561 pass in part, 127 are known failures (mostly deviations and log-text differences, below), and 163 are unsupported.
+- **ModSecurity unit tests:** 4,508 pass.
+- **CRS corpus:** 5463/5463.
+
+## Done recently
+
+| Feature | Commit |
+| --- | --- |
+| SecArgumentSeparator, FULL_REQUEST(_LENGTH), header blanks trimmed, quoted `maturity`/`accuracy` | `136f589` |
+| HIGHEST_SEVERITY, RULE and `%{rule.*}`, ENV + `setenv`, REMOTE_USER, URLENCODED_ERROR, STATUS(_LINE), RESPONSE_PROTOCOL, RESPONSE_CONTENT_LENGTH, MODSEC_BUILD, MSC_PCRE_ERROR | `be0bc3b` |
+| `@rxGlobal`, `@verifySVNR`, `%{COLLECTION:key}` macros | `be0bc3b` |
+| Persistent collections: IP, SESSION, USER, GLOBAL, RESOURCE; `initcol`, `setsid`, `setuid`, `setrsc`, `expirevar`; SESSIONID, USERID, WEBAPPID; SecWebAppId, SecCollectionTimeout | `a941ccc` |
+
+## Missing
+
+Ordered by what to do first. "Both" means v3 and Coraza implement it.
+
+### 1. Coraza's extensions (#101)
+
+Coraza adds these to SecLang; v3 has none of them.
+
+| Feature | What it does |
+| --- | --- |
+| `SecDataset`, `@pmFromDataset`, `@ipMatchFromDataset` | named lists in the configuration, matched like `@pmFromFile` / `@ipMatchFromFile` |
+| `@restpath`, `ARGS_PATH` | path parameters from a route template (`/users/{id}`) as arguments |
+| `@validateNid` | national identity numbers (Chile, US) |
+| Response body processors: RESPONSE_ARGS, RESPONSE_XML, RES_BODY_PROCESSOR(_ERROR(_MSG)), RES_BODY_ERROR(_MSG); `ctl:responseBodyProcessor`; SecResponseBodyJsonDepthLimit | response JSON and XML parsed into variables, as request bodies are |
+| ARGUMENTS_LIMIT_REACHED, URI_PARSE_ERROR, REQUEST_XML (alias of XML) | flags and an alias |
+| `ctl:requestBodyLimit`, `ctl:responseBodyAccess`, `ctl:responseBodyLimit`, `ctl:forceResponseBodyVariable`, `ctl:ruleRemoveByMsg`, `ctl:ruleRemoveTargetByMsg` | per-transaction overrides. Accepted today with no effect |
+| SecIgnoreRuleCompilationErrors | load a rule set with broken rules (Coraza warns it is unsafe) |
+
+### 2. GEO and `@geoLookup`, `@rbl` (#102)
+
+- **`@geoLookup` and GEO (with SecGeoLookupDb):** in v3 only; Coraza's `@geoLookup` always matches and fills nothing. The gateway already has a MaxMind reader (`wafi-core::security::geo`), so the engine needs a host hook to call it.
+- **`@rbl` (with SecHttpBlKey):** in both. A DNS blocklist lookup per value. The gateway has a DNS client (`wafi-core::dns`). Lookups must be cached and bounded, because every request would otherwise wait on DNS.
+
+### 3. File uploads (both) (#103)
+
+- **Missing:** FILES_TMPNAMES and FILES_TMP_CONTENT; SecUploadDir, SecUploadFileLimit, SecUploadFileMode, SecUploadKeepFiles, SecTmpSaveUploadedFiles and SecTmpDir; and `@inspectFile`.
+- **What they do:** multipart files are written to disk and can be handed to a program.
+- **Note:** `@inspectFile` runs an external program per file, so it should be opt-in and run under limits.
+
+### 4. Validation and fuzzy hashing (#104)
+
+- **`@validateSchema`:** v3 validates XML against an XSD; Coraza validates JSON against a JSON Schema. The gateway has a JSON Schema validator (`wafi-core::json_schema`).
+- **`@validateDTD`:** v3 only.
+- **`@fuzzyHash`:** v3 only (ssdeep).
+- **SecXmlExternalEntity:** not planned. This engine never fetches external entities, and that stays so.
+
+### 5. ModSecurity audit and debug logs (both) (#105)
+
+- **Missing:** SecAuditEngine, SecAuditLog(2), SecAuditLogParts, SecAuditLogType, SecAuditLogFormat, SecAuditLogStorageDir, SecAuditLogRelevantStatus, SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogPrefix; SecDebugLog and SecDebugLogLevel; `ctl:debugLogLevel`.
+- **Today:** these are accepted and ignored. The gateway writes its own audit log instead.
+- **Plan:** ModSecurity's JSON and native formats, serial and concurrent, as an output, so tools that read ModSecurity audit logs work.
+
+### 6. PCRE-only regular expressions (v3) (#106)
+
+- **What's refused:** look-around, backreferences, `\K`, atomic groups and possessive quantifiers. Our regexes are linear-time (RE2 syntax, as CRS 4 is written), so a rule using these is refused at load. MSC_PCRE_LIMITS_EXCEEDED never fires, because there is no match limit to reach.
+- **Plan:** a bounded backtracking matcher used only for patterns that need it, with a step limit that sets MSC_PCRE_LIMITS_EXCEEDED as PCRE's match limit does. Linear-time matching stays the default.
+
+### 7. Configuration errors and remaining v3.0.19 suite gaps (#107)
+
+| Gap | Suite cases |
+| --- | --- |
+| Directives v3 refuses at load ("not yet supported"), which this engine accepts and ignores: SecConnEngine, SecHash\*, SecGsbLookupDb, SecGuardianLog, SecContentInjection, SecStream\*BodyInspection, SecRuleInheritance, SecRulePerfTime, SecSensorId, SecServerSignature, SecCacheTransformations, SecChrootDir, SecCookieV0Separator, SecStatusEngine, SecInterceptOnError, SecConn\*StateLimit, SecDisableBackendCompression | part of 14 |
+| Other configuration errors v3 reports | rest of 14 |
+| Multipart strictness flags (Content-Disposition syntax, quoting, boundaries, charsets) | 8 |
+| XML into ARGS (`SecParseXmlIntoArgs`): attributes, namespace declarations, mixed text, SecArgumentsLimit | 9 |
+| Response bodies: default SecResponseBodyLimit (512 KiB) and its action, buffering with access or MIME types off | 5 |
+| JSON depth directive, empty XML, nested Include paths, non-UTF-8 phrase files, XPath | 5 |
+| SecArgumentsLimit / NoFilesLimit for multipart fields, JSON and part headers | 1 |
+
+### 8. Not planned without a need
+
+- **`exec` / SecRuleScript (Lua):** v3 runs Lua; Coraza accepts and ignores it. It would need an embedded interpreter on the request path; WASM plugins (`wafi-wasm`) cover custom logic.
+- **SecRemoteRules:** v3 fetches rules over HTTPS at load; Coraza refuses it. The gateway's CRS updater fetches and verifies rule sets instead.
+- **SecDataDir:** v3's on-disk (LMDB) collections. Collections are in memory per process today; a store shared across gateway processes or hosts (Redis, which the gateway already speaks) is the useful next step.
+- **Not implemented by either engine:** `sanitiseArg` / `sanitiseMatched` / `sanitiseMatchedBytes` / `sanitiseRequestHeader` / `sanitiseResponseHeader`, `append`, `prepend`, `proxy`, `pause`, `deprecatevar`, `@validateHash`, `@gsbLookup` and `@rsub`. v3 marks them "not yet supported" and Coraza lacks them.
+
+## Different on purpose
+
+Each is in the `.known` ratchets with its reason.
+
+| This engine | v3 / Coraza | Why |
+| --- | --- | --- |
+| Linear-time regexes; no PCRE match limit | PCRE with limits (v3), RE2 (Coraza) | no regex denial of service |
+| ENV holds only what `setenv` set | v3 exposes the process environment | it holds the gateway's secrets |
+| `block` with no SecDefaultAction denies | both let it pass | a rule that says block should block. Open to change |
+| Reading a whole persistent collection reads this transaction's record | v3 lists every record in the store | one client must not read another's |
+| A setvar on a collection no rule named does nothing | v3 writes to one record every request shares | as ModSecurity v2 |
+| Collections are bounded: 100,000 records, timeout, 256 variables of 64 KiB | v3's in-memory store is unbounded | keys come from requests |
+| A malformed response Content-Type has its body inspected | v3 skips it | fails closed |
+| A lone `%` in an action's text is kept | v3's scanner drops it | a lexer quirk |
+| `drop` reports 444 | v3 reports 403 | nginx's close-the-connection status |
+| A quoted string a rule file never closes is refused | v3 reads to the end of the file | a silent half-rule is worse |
+| Exclusions match argument keys exactly | v3 ignores case | never widens past what was written |
+
+## Regenerating
+
+```bash
+python3 -I scripts/waf-feature-inventory.py          # gaps table; full TSV in ~/wafi-work/reports
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*' -- --nocapture
+scripts/crs-conformance.sh
+```

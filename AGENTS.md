@@ -164,6 +164,10 @@ fuzz/run.sh 60                          # every target, a minute each
   CI uses it).
 - For the WAF, compare instructions per transaction (callgrind) before and
   after a change.
+- WAF against libmodsecurity and Coraza: docs/waf-comparison.md
+  (`scripts/bench/waf-compare/run.sh` on a quiet VM); what the engine
+  supports of their features and what is missing: docs/waf-feature-parity.md
+  (#109).
 - Best practices (read before optimising anything):
   docs/performance-practices.md. Pitfalls and the gateway's lessons:
   docs/performance-tuning.md, issue #93.
